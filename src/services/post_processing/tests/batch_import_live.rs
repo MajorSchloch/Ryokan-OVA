@@ -2299,6 +2299,8 @@ async fn live_upgrade_finds_the_old_file_named_under_another_template() {
 async fn edition_review_revalidates_tracks_quality_and_exact_files_before_replacing() {
     use crate::models::{config, download_clients, edition_review, library_activity};
     use crate::services::media_info::FileIdentity;
+    use axum::{Router, body::Body, http::Request, routing::post};
+    use tower::ServiceExt;
 
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let temp = tempfile::tempdir().unwrap();
@@ -2480,6 +2482,7 @@ async fn edition_review_revalidates_tracks_quality_and_exact_files_before_replac
     assert!(html.contains(&format!("/preview/current/start?comparison={refreshed}")));
     assert!(html.contains(&format!("/preview/candidate/start?comparison={refreshed}")));
     assert!(html.contains(&format!("name=\"comparison\" value=\"{refreshed}\"")));
+    assert!(html.contains("name=\"confirmed\" value=\"yes\" data-ryokan-confirmed disabled"));
     assert!(html.contains("Use this file"));
     assert_eq!(
         edition_review::get_open(&db, review.id)
@@ -2498,9 +2501,43 @@ async fn edition_review_revalidates_tracks_quality_and_exact_files_before_replac
     assert_eq!(std::fs::read(&old).unwrap(), current);
     std::fs::remove_file(overlapping).unwrap();
 
-    post_processing::resolve_edition(&state, review.id, true, false, Some(&refreshed))
+    let app = Router::new()
+        .route(
+            "/system/edition-review/{id}",
+            post(crate::handlers::edition_review::decide),
+        )
+        .with_state(state.clone());
+    let submit = |confirmation| {
+        app.clone().oneshot(
+            Request::post(format!("/system/edition-review/{}", review.id))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "decision=use&comparison={refreshed}{confirmation}"
+                )))
+                .unwrap(),
+        )
+    };
+    let unconfirmed = submit("").await.unwrap();
+    assert_eq!(unconfirmed.status(), reqwest::StatusCode::OK);
+    let body = axum::body::to_bytes(unconfirmed.into_body(), 1 << 20)
         .await
         .unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("Confirm the replacement before using this file.")
+    );
+    assert_eq!(std::fs::read(&old).unwrap(), current);
+    assert_eq!(grab_state(&db, gid).await, "failed");
+    assert!(
+        edition_review::get_open(&db, review.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let confirmed = submit("&confirmed=yes").await.unwrap();
+    assert_eq!(confirmed.status(), reqwest::StatusCode::SEE_OTHER);
     assert_eq!(grab_state(&db, gid).await, "imported");
     assert!(
         edition_review::get_open(&db, review.id)

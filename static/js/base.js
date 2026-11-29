@@ -44,7 +44,7 @@
     document.addEventListener('keydown', function (ev) {
         if (!current) return;
         if (ev.key === 'Escape') close({ok: false, extras: {}});
-        if (ev.key === 'Enter') close({ok: true, extras: collectExtras()});
+        // Confirm or cancel through the focused button's native Enter action.
     });
 
     window.ryokanConfirm = function (opts) {
@@ -842,6 +842,8 @@ window.addEventListener('DOMContentLoaded', function () {
 //   data-ryokan-confirm-danger   (any truthy value tints the Yes
 //                                 button red — use for destructive
 //                                 actions like delete / regenerate)
+//   data-ryokan-confirmed       (on a disabled input inside a native
+//                                 form; submitted only after approval)
 // Read the data-ryokan-confirm-* attributes off `elt` and call
 // `window.ryokanConfirm`. Returns the resolved promise. Shared between
 // the native-form submit listener (below) and the htmx:confirm bridge
@@ -862,36 +864,44 @@ function ryokanConfirmFromAttrs(elt) {
 //   1. Forms htmx drives — any hx-* verb, or boosted by the body-wide
 //      `hx-boost:inherited` (every plain form except the
 //      `hx-boost="false"` opt-outs) — are gated through the
-//      `htmx:confirm` bridge below. Not via the submit listener:
-//      htmx's own submit handler runs first, so the request would
-//      already be in flight by the time we prevented anything.
+//      `htmx:confirm` bridge below so htmx owns its request flow.
 //   2. Forms htmx leaves alone (`hx-boost="false"`) — the submit
 //      listener intercepts, shows the modal, and calls
 //      `form.submit()` on confirm.
 //
 // Which path applies is decided at submit time: htmx marks the
-// elements it boosted on `elt._htmx.boosted`, which is not set yet
-// when this DOMContentLoaded handler runs.
+// elements it boosted on `elt._htmx.boosted`.
 function ryokanFormIsHtmxDriven(form) {
     if (form._htmx && form._htmx.boosted) return true;
     return form.matches('[hx-get], [hx-post], [hx-put], [hx-patch], [hx-delete]');
 }
 
-window.addEventListener('DOMContentLoaded', function () {
-    document.querySelectorAll('form[data-ryokan-confirm-title]').forEach(function (form) {
-        form.addEventListener('submit', function (ev) {
-            if (ryokanFormIsHtmxDriven(form)) return; // htmx:confirm bridge owns it
-            ev.preventDefault();
-            ryokanConfirmFromAttrs(form).then(function (result) {
-                if (!result || !result.ok) return;
-                // HTMLFormElement.submit() bypasses event handlers
-                // by spec — this listener won't re-fire, so no
-                // re-prompt loop possible.
-                form.submit();
-            });
-        });
-    });
-});
+// A boosted navigation replaces the forms without a new DOMContentLoaded.
+// Bind once to the document so both initial and swapped-in forms are gated.
+if (!window.__ryokanNativeFormConfirmation) {
+    window.__ryokanNativeFormConfirmation = true;
+    const pending = new WeakSet();
+    document.addEventListener('submit', function (ev) {
+        const form = ev.target;
+        if (!(form instanceof HTMLFormElement) || !form.matches('form[data-ryokan-confirm-title]')
+            || ryokanFormIsHtmxDriven(form)) return; // htmx:confirm bridge owns it
+        ev.preventDefault();
+        if (pending.has(form) || typeof window.ryokanConfirm !== 'function') return;
+
+        pending.add(form);
+        ryokanConfirmFromAttrs(form).then(function (result) {
+            if (!result || !result.ok || !form.isConnected) return;
+            const marker = form.querySelector('input[data-ryokan-confirmed]');
+            if (marker) marker.disabled = false;
+            try {
+                // Native submit serializes the form without firing submit again.
+                HTMLFormElement.prototype.submit.call(form);
+            } finally {
+                if (marker) marker.disabled = true;
+            }
+        }).finally(function () { pending.delete(form); });
+    }, true);
+}
 
 // Bridge `data-ryokan-confirm-*` into htmx's request-confirmation hook.
 //
