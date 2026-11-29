@@ -100,34 +100,38 @@
     {% if watch_fallback %}<p class="form-hint">Ryokan could not identify one watch sequence. Releases appear in premiere order.</p>{% endif %}
     {% if search_on_monitoring_change && tracked > 0 %}<p class="form-hint" id="franchise-monitoring-hint">Changing episode monitoring can start an automatic search for that release.</p>{% endif %}
     {% for section in release_sections %}
-    {% if section.title.is_empty() %}
-        {% call release_list(section.releases.as_slice(), section.title.as_str()) %}{% endcall %}
-    {% else if section.extras %}
-        <details class="library-franchise-section library-franchise-extras" data-franchise-section{% if !section.has_matches() %} hidden{% endif %}{% if !filters.f_q.is_empty() %} open{% endif %}>
-            <summary><h4>{{ section.title }}</h4></summary>
-            {% call release_list(section.releases.as_slice(), section.title.as_str()) %}{% endcall %}
-        </details>
-    {% else %}
-        <section class="library-franchise-section" aria-labelledby="franchise-storyline-{{ loop.index }}" data-franchise-section{% if !section.has_matches() %} hidden{% endif %}>
-            <div class="library-storyline-heading">
-                <div>
-                    <h4 id="franchise-storyline-{{ loop.index }}">{{ section.title }}</h4>
-                    {% for link in section.links.iter().take(2) %}<p class="card-date">{{ link.label }} <strong>{{ link.peer_title }}</strong></p>{% endfor %}
-                    {% if section.links.len() > 2 %}
-                    <details class="library-storyline-connections card-date">
-                        <summary>More connections</summary>
-                        {% for link in section.links.iter().skip(2) %}<p>{{ link.label }} <strong>{{ link.peer_title }}</strong></p>{% endfor %}
-                    </details>
-                    {% endif %}
+    {% let shown = section.matching_count() %}
+    {% if let Some(kind) = section.kind %}
+        <details class="library-franchise-section storyline-outline" data-franchise-section{% if shown == 0 %} hidden{% else if !filters.f_q.is_empty() %} open{% endif %}>
+            <summary class="storyline-outline__summary" id="franchise-storyline-{{ loop.index }}">
+                <span class="storyline-outline__heading">{{ section.title }}</span>
+                {% if section.title.as_str() != kind.label() %}<span class="storyline-outline__kind">{{ kind.label() }}</span>{% endif %}
+                <span class="storyline-outline__count" data-storyline-count="{{ section.releases.len() }}">{% if shown != section.releases.len() %}{{ shown }} of {% endif %}{{ section.releases.len() }} release{% if section.releases.len() != 1 %}s{% endif %}</span>
+            </summary>
+            <div class="storyline-outline__body">
+                {% if !section.links.is_empty() || section.selection_path.is_some() %}
+                <div class="library-storyline-heading">
+                    <div>
+                        {% for link in section.links.iter().take(2) %}<p class="card-date">{{ link.label }} <strong>{{ link.peer_title }}</strong></p>{% endfor %}
+                        {% if section.links.len() > 2 %}
+                        <details class="library-storyline-connections card-date">
+                            <summary>More connections</summary>
+                            {% for link in section.links.iter().skip(2) %}<p>{{ link.label }} <strong>{{ link.peer_title }}</strong></p>{% endfor %}
+                        </details>
+                        {% endif %}
+                    </div>
+                    {% if let Some(path) = section.selection_path %}<a class="btn btn-secondary btn-sm" href="{{ path }}" hx-boost="false">Select this storyline</a>{% endif %}
                 </div>
-                {% if let Some(path) = section.selection_path %}<a class="btn btn-secondary btn-sm" href="{{ path }}" hx-boost="false">Select this storyline</a>{% endif %}
+                {% endif %}
+                {% call release_list(section.releases.as_slice(), section.title.as_str()) %}{% endcall %}
             </div>
-            {% if filters.f_order == "storylines" %}
-            <details class="library-storyline-releases"{% if !filters.f_q.is_empty() %} open{% endif %}>
-                <summary>{{ section.releases.len() }} release{% if section.releases.len() != 1 %}s{% endif %}</summary>
-            {% endif %}
+        </details>
+    {% else if section.title.is_empty() %}
+        {% call release_list(section.releases.as_slice(), section.title.as_str()) %}{% endcall %}
+    {% else %}
+        <section class="library-franchise-section" aria-labelledby="franchise-storyline-{{ loop.index }}" data-franchise-section{% if shown == 0 %} hidden{% endif %}>
+            <div class="library-storyline-heading"><h4 id="franchise-storyline-{{ loop.index }}">{{ section.title }}</h4></div>
             {% call release_list(section.releases.as_slice(), section.title.as_str()) %}{% endcall %}
-            {% if filters.f_order == "storylines" %}</details>{% endif %}
         </section>
     {% endif %}
     {% endfor %}

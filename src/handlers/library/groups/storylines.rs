@@ -18,6 +18,17 @@ pub(in crate::handlers::library) enum StorylineKind {
 }
 
 impl StorylineKind {
+    pub(in crate::handlers::library) fn label(self) -> &'static str {
+        match self {
+            Self::Sequence => "Sequence",
+            Self::Continuation => "Continuation",
+            Self::SpinOff => "Spin-off",
+            Self::Alternative => "Alternative",
+            Self::Extras => "Extras",
+            Self::Related => "Related releases",
+        }
+    }
+
     pub(in crate::handlers::library) fn slug(self) -> &'static str {
         match self {
             Self::Sequence => "sequence",
@@ -41,7 +52,6 @@ impl StorylineKind {
 pub(in crate::handlers::library) struct Storyline {
     pub title: String,
     pub releases: Vec<i64>,
-    pub extras: bool,
     pub kind: StorylineKind,
     pub links: Vec<StorylineLink>,
 }
@@ -189,7 +199,6 @@ pub(in crate::handlers::library) fn sections(entries: &[Entry]) -> Vec<Storyline
             result.push(Storyline {
                 title: format!("{heading} · {}", entries[start].title),
                 releases: path.iter().map(|&pos| entries[pos].provider_id).collect(),
-                extras: false,
                 kind,
                 links: storyline_links(&path, entries, &links, &roles),
             });
@@ -204,7 +213,6 @@ pub(in crate::handlers::library) fn sections(entries: &[Entry]) -> Vec<Storyline
                 .iter()
                 .map(|&pos| entries[pos].provider_id)
                 .collect(),
-            extras: false,
             kind: StorylineKind::Related,
             links: Vec::new(),
         });
@@ -218,7 +226,6 @@ pub(in crate::handlers::library) fn sections(entries: &[Entry]) -> Vec<Storyline
         result.push(Storyline {
             title: "Side stories and recaps".into(),
             releases: extras,
-            extras: true,
             kind: StorylineKind::Extras,
             links: Vec::new(),
         });
@@ -371,11 +378,6 @@ mod tests {
                 .map(|section| section.releases.len())
                 .sum::<usize>(),
             entries.len(),
-        );
-        assert!(
-            result
-                .iter()
-                .all(|section| section.extras == (section.kind == StorylineKind::Extras))
         );
         result
             .into_iter()

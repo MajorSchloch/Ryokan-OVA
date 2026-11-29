@@ -33,9 +33,20 @@
 {% endmacro %}
 
 {% macro release_section(section, choosing, compact, focused) %}
-<section class="discover-release-section{% if compact %} discover-storyline-section{% endif %}" aria-labelledby="discover-releases-{{ section.id }}">
+{% if compact %}
+<details class="storyline-outline discover-storyline-section discover-storyline-releases"{% if choosing && section.has_selected(&selected_releases) %} open{% endif %}>
+    <summary class="storyline-outline__summary" id="discover-releases-{{ section.id }}">
+        <span class="storyline-outline__heading">{{ section.outline_title() }}</span>
+        {% if let Some(kind) = section.kind %}{% if kind.label() != section.outline_title() %}<span class="storyline-outline__kind">{{ kind.label() }}</span>{% endif %}{% endif %}
+        <span class="storyline-outline__count">{{ section.releases.len() }} release{% if section.releases.len() != 1 %}s{% endif %}</span>
+    </summary>
+    <div class="storyline-outline__body">
+{% else %}
+<section class="discover-release-section" aria-labelledby="discover-releases-{{ section.id }}">
+{% endif %}
+    {% if !compact || (!choosing && guide_input.is_none() && section.selection_path.is_some()) %}
     <div class="discover-section-heading">
-        <h4 id="discover-releases-{{ section.id }}">{% if focused %}Releases in this storyline{% else %}{{ section.title }}{% endif %}</h4>
+        {% if !compact %}<h4 id="discover-releases-{{ section.id }}">{% if focused %}Releases in this storyline{% else %}{{ section.title }}{% endif %}</h4>{% endif %}
         {% if !choosing && guide_input.is_none() %}
         {% if let Some(path) = section.selection_path %}
         <div class="discover-storyline-action">
@@ -45,6 +56,7 @@
         {% endif %}
         {% endif %}
     </div>
+    {% endif %}
     {% if !focused && !section.links.is_empty() %}
     <ul class="discover-storyline-context" aria-label="Storyline connections">
         {% for link in section.links.iter().take(2) %}<li>{{ link.label }} <a href="#discover-release-{{ link.id }}">{{ link.title }}</a></li>{% endfor %}
@@ -57,10 +69,6 @@
         </details></li>
         {% endif %}
     </ul>
-    {% endif %}
-    {% if compact %}
-    <details class="discover-storyline-releases"{% if choosing && section.has_selected(&selected_releases) %} open{% endif %}>
-        <summary>{{ section.releases.len() }} release{% if section.releases.len() != 1 %}s{% endif %}</summary>
     {% endif %}
     <ul class="add-anime-results{% if choosing %} add-anime-results--select{% endif %}">
         {% for release in section.releases %}
@@ -91,8 +99,12 @@
         </li>
         {% endfor %}
     </ul>
-    {% if compact %}</details>{% endif %}
+{% if compact %}
+    </div>
+</details>
+{% else %}
 </section>
+{% endif %}
 {% endmacro %}
 
 {% macro watch_guide_editor(input) %}
