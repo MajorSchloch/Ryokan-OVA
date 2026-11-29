@@ -35,6 +35,8 @@ pub(super) struct Browse {
     select: bool,
     storyline: Option<i64>,
     branch: Option<i64>,
+    timeline: Timeline,
+    relations: String,
     order: ReleaseOrder,
     guide: bool,
 }
@@ -49,6 +51,10 @@ pub(super) struct Save {
     #[serde(default)]
     order: ReleaseOrder,
     branch: Option<i64>,
+    #[serde(default)]
+    timeline: Timeline,
+    #[serde(default)]
+    relations: String,
     #[serde(default)]
     search_now: bool,
     #[serde(default)]
@@ -148,7 +154,10 @@ struct Setup {
 
 mod branch_map;
 pub(super) mod bulk;
+mod curated_guides;
 mod discovery;
+mod graph_view;
+use graph_view::Timeline;
 mod guide;
 pub(super) mod preview;
 mod upcoming;
@@ -175,6 +184,10 @@ pub(super) struct GuideForm {
     #[serde(default)]
     order: ReleaseOrder,
     branch: Option<i64>,
+    #[serde(default)]
+    timeline: Timeline,
+    #[serde(default)]
+    relations: String,
     guide_name: String,
     guide_entries: String,
 }
@@ -192,6 +205,8 @@ struct AddPage {
     select: bool,
     order: ReleaseOrder,
     branch: Option<i64>,
+    timeline: Timeline,
+    relations: String,
     selection_notice: String,
     selected_releases: HashSet<i64>,
     selection_mode: Choice,
@@ -225,6 +240,8 @@ impl AddPage {
             select: false,
             order: ReleaseOrder::default(),
             branch: None,
+            timeline: Timeline::default(),
+            relations: String::new(),
             selection_notice: String::new(),
             selected_releases: HashSet::new(),
             selection_mode: Choice::default(),
@@ -253,14 +270,33 @@ impl AddPage {
         if let Some(branch) = self.branch {
             query.push_str(&format!("&branch={branch}"));
         }
+        if self.order == ReleaseOrder::Branches {
+            query.push_str(&self.graph_query(self.timeline));
+        }
         query
     }
 
     fn branch_path(&self, seed: i64, branch: i64) -> String {
+        self.branch_path_with_timeline(seed, branch, self.timeline)
+    }
+
+    fn branch_path_with_timeline(&self, seed: i64, branch: i64, timeline: Timeline) -> String {
         format!(
-            "{}&franchise_id={seed}&order=branches&branch={branch}",
-            self.back
+            "{}&franchise_id={seed}&order=branches&branch={branch}{}",
+            self.back,
+            self.graph_query(timeline)
         )
+    }
+
+    fn graph_query(&self, timeline: Timeline) -> String {
+        let mut query = timeline.query();
+        if !self.relations.is_empty() {
+            query.push_str(&format!(
+                "&relations={}",
+                urlencoding::encode(&self.relations)
+            ));
+        }
+        query
     }
 
     fn visible_branch_map(&self) -> Option<&branch_map::BranchMap> {
@@ -484,6 +520,8 @@ pub(super) async fn page(
         .unwrap_or_default();
     let mut view = AddPage::new(&cfg, query.q, &query.source, query.franchise_id);
     view.set_order(query.order, query.branch);
+    view.timeline = query.timeline;
+    view.relations = graph_view::relation_filters(&query.relations);
     if let Some(id) = query.provider_id {
         if !supported_provider(id) {
             return (StatusCode::BAD_REQUEST, "Choose a valid anime.").into_response();
@@ -576,6 +614,8 @@ pub(super) async fn preview_guide(
         .unwrap_or_default();
     let mut view = AddPage::new(&cfg, form.q, &form.source, Some(seed));
     view.set_order(form.order, form.branch);
+    view.timeline = form.timeline;
+    view.relations = graph_view::relation_filters(&form.relations);
     let input = GuideInput {
         name: form.guide_name,
         entries: form.guide_entries,
@@ -618,6 +658,8 @@ pub(super) async fn save(
         .unwrap_or_default();
     let mut view = AddPage::new(&cfg, form.q, &form.source, form.franchise_id);
     view.set_order(form.order, form.branch);
+    view.timeline = form.timeline;
+    view.relations = graph_view::relation_filters(&form.relations);
     view.configure_follow = form.configure_follow && form.provider_id > 0;
     match existing(&state, form.provider_id).await {
         Ok(Some(row)) => {

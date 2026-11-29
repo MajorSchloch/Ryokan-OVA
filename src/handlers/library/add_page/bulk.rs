@@ -10,9 +10,9 @@ use axum::{
 use axum_htmx::HxRequest;
 
 use super::{
-    AddOptions, AddPage, AppState, Choice, GuideInput, ReleaseOrder, add_entry, add_series_form,
-    config, discovery, exact_detail, follow_setup_for_provider, htmx_aware_redirect,
-    metadata_cache, series, supported_provider,
+    AddOptions, AddPage, AppState, Choice, GuideInput, ReleaseOrder, Timeline, add_entry,
+    add_series_form, config, discovery, exact_detail, follow_setup_for_provider,
+    htmx_aware_redirect, metadata_cache, series, supported_provider,
 };
 
 struct Selection {
@@ -22,6 +22,8 @@ struct Selection {
     mode: Choice,
     order: ReleaseOrder,
     branch: Option<i64>,
+    timeline: Timeline,
+    relations: String,
     releases: HashSet<i64>,
     guide_input: Option<GuideInput>,
     configure_follow: bool,
@@ -41,6 +43,8 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, &'static str> {
     let mut mode = None;
     let mut order = None;
     let mut branch = None;
+    let mut timeline = None;
+    let mut relations = None;
     let mut guide_name = None;
     let mut guide_entries = None;
     let mut configure_follow = None;
@@ -55,6 +59,10 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, &'static str> {
             "order" if order.is_none() => order = Some(ReleaseOrder::from_param(&value)),
             "branch" if branch.is_none() => {
                 branch = Some(provider_id(&value).ok_or("Choose a valid storyline.")?);
+            }
+            "timeline" if timeline.is_none() => timeline = Some(Timeline::from_param(&value)),
+            "relations" if relations.is_none() => {
+                relations = Some(super::graph_view::relation_filters(&value))
             }
             "guide_name" if guide_name.is_none() => guide_name = Some(value),
             "guide_entries" if guide_entries.is_none() => guide_entries = Some(value),
@@ -76,8 +84,8 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, &'static str> {
             "release" => {
                 releases.insert(provider_id(&value).ok_or("Choose a valid release.")?);
             }
-            "franchise_id" | "q" | "source" | "monitor_mode" | "order" | "branch"
-            | "guide_name" | "guide_entries" | "configure_follow" => {
+            "franchise_id" | "q" | "source" | "monitor_mode" | "order" | "branch" | "timeline"
+            | "relations" | "guide_name" | "guide_entries" | "configure_follow" => {
                 return Err("Reload the franchise and review your choices.");
             }
             _ => {}
@@ -96,6 +104,8 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, &'static str> {
         mode: mode.ok_or("Choose how to monitor the selected releases.")?,
         order: order.unwrap_or_default(),
         branch,
+        timeline: timeline.unwrap_or_default(),
+        relations: relations.unwrap_or_default(),
         releases,
         guide_input,
         configure_follow: seed > 0 && configure_follow.unwrap_or_default(),
@@ -141,6 +151,8 @@ pub(in crate::handlers::library) async fn save(
     view.selection_mode = selection.mode;
     view.configure_follow = selection.configure_follow;
     view.set_order(selection.order, selection.branch);
+    view.timeline = selection.timeline;
+    view.relations = selection.relations;
     view.guide_input = selection.guide_input;
     let mut resolved = match discovery::resolve_group(&state, &view, seed).await {
         Ok(resolved) => resolved,

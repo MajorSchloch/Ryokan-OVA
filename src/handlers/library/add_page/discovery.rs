@@ -570,8 +570,8 @@ pub(super) async fn project(
     let main_detail = representative_detail(&state.db, main, detail, fetch_overview).await;
     let storylines = groups::storylines::sections(&group.entries);
     let edges = groups::storylines::branches::timeline_edges(&group.entries, &storylines);
-    let has_branch_map = !edges.is_empty();
-    let branch_map = if view.order == ReleaseOrder::Branches {
+    let has_branch_map = group.entries.len() > 1;
+    let branch_map = if view.order == ReleaseOrder::Branches && has_branch_map {
         branch_map::build(
             &group.entries,
             &storylines,

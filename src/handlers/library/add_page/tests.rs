@@ -801,6 +801,217 @@ async fn watch_guide_previews_exact_releases_and_only_presets_required_choices()
     assert_no_additions(&db).await;
 }
 
+const FATE_RELEASES: [(i64, &str, u32); 9] = [
+    (19603, "Unlimited Blade Works", 2014),
+    (20792, "Unlimited Blade Works 2nd Season", 2015),
+    (21318, "Unlimited Blade Works: Sunny Day", 2015),
+    (20791, "Heaven’s Feel I", 2017),
+    (21718, "Heaven’s Feel II", 2019),
+    (21719, "Heaven’s Feel III", 2020),
+    (10087, "Fate/Zero", 2011),
+    (11741, "Fate/Zero Season 2", 2012),
+    (14829, "Prisma Illya", 2013),
+];
+
+const FATE_RELATIONS: [(i64, &str, i64); 8] = [
+    (19603, "SEQUEL", 20792),
+    (20792, "ALTERNATIVE", 21318),
+    (19603, "ALTERNATIVE", 20791),
+    (20791, "SEQUEL", 21718),
+    (21718, "SEQUEL", 21719),
+    (10087, "SEQUEL", 11741),
+    (11741, "SEQUEL", 19603),
+    (19603, "SPIN_OFF", 14829),
+];
+
+async fn cache_graph_fixture(
+    db: &SqlitePool,
+    releases: &[(i64, &str, u32)],
+    links: &[(i64, &str, i64)],
+) {
+    // The identities are public AniList IDs. The transport data is local and synthetic.
+    let nodes: std::collections::HashMap<_, _> = releases
+        .iter()
+        .map(|&(id, title, year)| {
+            let mut node = provider_entry(id, title);
+            node["startDate"] = json!({"year": year, "month": 1, "day": 1});
+            node["seasonYear"] = json!(year);
+            (id, node)
+        })
+        .collect();
+    for &(id, _, _) in releases {
+        let mut node = nodes[&id].clone();
+        node["relations"]["edges"] = json!(
+            links
+                .iter()
+                .filter(|(owner, _, _)| *owner == id)
+                .map(|&(_, kind, peer)| json!({"relationType": kind, "node": nodes[&peer]}))
+                .collect::<Vec<_>>()
+        );
+        let detail = anilist::parse_media_node(&node).unwrap();
+        metadata_cache::upsert_provider(db, id, None, &detail)
+            .await
+            .unwrap();
+    }
+}
+
+fn ordered_graph_nodes(document: &scraper::Html) -> Vec<i64> {
+    let selector = scraper::Selector::parse("[data-graph-node][data-graph-step]").unwrap();
+    let mut steps: Vec<(usize, i64)> = document
+        .select(&selector)
+        .filter_map(|node| {
+            let step = node.value().attr("data-graph-step")?.parse().ok()?;
+            let id = node.value().attr("data-graph-node")?.parse().ok()?;
+            Some((step, id))
+        })
+        .collect();
+    steps.sort_unstable();
+    steps.into_iter().map(|(_, id)| id).collect()
+}
+
+#[tokio::test]
+async fn guided_graph_defaults_to_first_watch_and_reviews_the_same_route() {
+    let db = in_memory_pool().await;
+    cache_graph_fixture(&db, &FATE_RELEASES, &FATE_RELATIONS).await;
+    let state = build_test_app_state(db.clone(), None);
+    let path = "/discover?franchise_id=19603&order=branches";
+    let page = html(request(&state, path, None).await).await;
+    assert!(page.contains("data-graph-timeline=\"first-watch\""));
+    assert!(page.contains("data-graph-focus=\"19603\""));
+    let document = scraper::Html::parse_document(&page);
+    let first_watch = [19603, 20792, 20791, 21718, 21719, 10087, 11741];
+    assert_eq!(ordered_graph_nodes(&document), first_watch);
+    let optional =
+        scraper::Selector::parse("[data-graph-node='21318'][data-graph-role='Optional']").unwrap();
+    assert_eq!(document.select(&optional).count(), 1);
+
+    let form = scraper::Selector::parse("form[action^='/discover/guide']").unwrap();
+    let form = document.select(&form).next().expect("Review route form");
+    let fields = scraper::Selector::parse("input[name], textarea[name]").unwrap();
+    let mut url = reqwest::Url::parse("http://localhost").unwrap();
+    for field in form.select(&fields) {
+        let name = field.value().attr("name").unwrap();
+        let value = field
+            .value()
+            .attr("value")
+            .map_or_else(|| field.text().collect::<String>(), str::to_owned);
+        url.query_pairs_mut().append_pair(name, &value);
+    }
+    let preview = html(request(&state, "/discover/guide", url.query()).await).await;
+    let choices = scraper::Selector::parse("input[name='release']").unwrap();
+    let checked = scraper::Html::parse_document(&preview)
+        .select(&choices)
+        .map(|input| {
+            (
+                input.value().attr("value").unwrap().parse::<i64>().unwrap(),
+                input.value().attr("checked").is_some(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        checked
+            .iter()
+            .filter(|(_, checked)| *checked)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        first_watch
+    );
+    assert!(checked.contains(&(21318, false)));
+    assert!(!checked.iter().any(|(id, _)| *id == 14829));
+
+    let story =
+        html(request(&state, &format!("{path}&timeline=story&branch=20791"), None).await).await;
+    assert!(story.contains("data-graph-timeline=\"premiere\""));
+    assert!(story.contains("data-graph-focus=\"20791\""));
+    assert!(!story.contains("Story chronology"));
+    assert_eq!(
+        ordered_graph_nodes(&scraper::Html::parse_document(&story))[0],
+        10087
+    );
+    assert_no_additions(&db).await;
+}
+
+#[tokio::test]
+async fn story_chronology_keeps_exact_focus_and_one_recap_with_three_links() {
+    let db = in_memory_pool().await;
+    cache_graph_fixture(
+        &db,
+        &[
+            (5081, "Bakemonogatari", 2009),
+            (9260, "Kizumonogatari Part 1", 2016),
+            (21399, "Kizumonogatari Part 2", 2016),
+            (21400, "Kizumonogatari Part 3", 2017),
+            (11597, "Nisemonogatari", 2012),
+            (15689, "Nekomonogatari Black", 2012),
+            (181970, "Koyomi Vamp", 2024),
+        ],
+        &[
+            (9260, "SEQUEL", 21399),
+            (21399, "SEQUEL", 21400),
+            (21400, "SEQUEL", 15689),
+            (15689, "SEQUEL", 5081),
+            (5081, "SEQUEL", 11597),
+            (181970, "FULL_STORY", 9260),
+            (181970, "FULL_STORY", 21399),
+            (181970, "FULL_STORY", 21400),
+            (181970, "PARENT", 9260),
+        ],
+    )
+    .await;
+    let state = build_test_app_state(db.clone(), None);
+    let path = "/discover?franchise_id=5081&order=branches&timeline=story&branch=21399";
+    let page = html(request(&state, path, None).await).await;
+    assert!(page.contains("data-graph-timeline=\"story\""));
+    assert!(page.contains("data-graph-focus=\"21399\""));
+    let document = scraper::Html::parse_document(&page);
+    assert_eq!(
+        ordered_graph_nodes(&document),
+        [9260, 21399, 21400, 15689, 5081, 11597]
+    );
+    let recap_node = scraper::Selector::parse("[data-graph-node='181970']").unwrap();
+    assert_eq!(document.select(&recap_node).count(), 1);
+    let edges = scraper::Selector::parse("[data-graph-edge]").unwrap();
+    let mut recap_links: Vec<_> = document
+        .select(&edges)
+        .filter_map(|edge| {
+            let src = edge.value().attr("data-graph-from")?;
+            let dst = edge.value().attr("data-graph-to")?;
+            let peer = if src == "181970" {
+                dst
+            } else if dst == "181970" {
+                src
+            } else {
+                return None;
+            };
+            Some((
+                peer.parse::<i64>().unwrap(),
+                edge.value().attr("data-graph-kind").unwrap(),
+            ))
+        })
+        .collect();
+    recap_links.sort_unstable();
+    assert_eq!(
+        recap_links,
+        [(9260, "recap"), (21399, "recap"), (21400, "recap")]
+    );
+    assert_no_additions(&db).await;
+}
+
+#[tokio::test]
+async fn incomplete_guided_route_falls_back_to_premiere_dates() {
+    let db = in_memory_pool().await;
+    cache_graph_fixture(&db, &FATE_RELEASES[..2], &FATE_RELATIONS[..1]).await;
+    let state = build_test_app_state(db.clone(), None);
+    let path = "/discover?franchise_id=19603&order=branches&timeline=first-watch";
+    let page = html(request(&state, path, None).await).await;
+    assert!(page.contains("data-graph-timeline=\"premiere\""));
+    let document = scraper::Html::parse_document(&page);
+    assert_eq!(ordered_graph_nodes(&document), [19603, 20792]);
+    let guide = scraper::Selector::parse("form[action^='/discover/guide']").unwrap();
+    assert_eq!(document.select(&guide).count(), 0);
+    assert_no_additions(&db).await;
+}
+
 #[tokio::test]
 async fn cold_search_groups_releases_and_saves_the_selected_mode() {
     let server = MockServer::start().await;

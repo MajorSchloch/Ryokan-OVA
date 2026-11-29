@@ -14,10 +14,11 @@ use crate::handlers::library::{
 use super::{
     AddPage,
     discovery::{cover, release_href},
-    facts,
+    facts, graph_view,
 };
 
 pub(super) struct BranchMap {
+    pub graph: graph_view::GraphView,
     pub choices: Vec<BranchOption>,
     pub focus: i64,
     pub storyline_head: i64,
@@ -161,9 +162,6 @@ pub(super) fn build(
         .iter()
         .flat_map(|link| [link.edge.from, link.edge.to])
         .collect();
-    if connected_heads.is_empty() {
-        return None;
-    }
     let storylines: HashMap<_, _> = sections
         .iter()
         .filter(|section| section.kind.can_select())
@@ -172,10 +170,6 @@ pub(super) fn build(
     let neighbors = exact_neighbors(edges);
     let choices: Vec<_> = entries
         .iter()
-        .filter(|entry| {
-            storylines.contains_key(&entry.provider_id)
-                || neighbors.contains_key(&entry.provider_id)
-        })
         .map(|entry| BranchOption {
             id: entry.provider_id,
             title: entry.title.clone(),
@@ -184,6 +178,7 @@ pub(super) fn build(
     let focus = view
         .branch
         .filter(|id| choices.iter().any(|choice| choice.id == *id))
+        .or_else(|| graph_view::recommended_start(entries, view.timeline))
         .or_else(|| {
             storylines
                 .get(&representative)
@@ -200,7 +195,14 @@ pub(super) fn build(
                 .iter()
                 .find(|choice| connected_heads.contains(&choice.id))
                 .map(|choice| choice.id)
-        })?;
+        })
+        .or_else(|| {
+            choices
+                .iter()
+                .find(|choice| choice.id == representative)
+                .map(|choice| choice.id)
+        })
+        .or_else(|| choices.first().map(|choice| choice.id))?;
 
     let sequence_ids = storylines.get(&focus).map_or_else(
         || std::slice::from_ref(&focus),
@@ -292,6 +294,7 @@ pub(super) fn build(
     );
 
     Some(BranchMap {
+        graph: graph_view::GraphView::build(entries, sections, edges, view, seed, focus, release),
         choices,
         focus,
         storyline_head,
