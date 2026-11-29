@@ -44,6 +44,7 @@ pub(super) struct ReleaseSection {
     pub title: String,
     pub releases: Vec<FranchiseRelease>,
     pub storyline: Option<i64>,
+    pub kind: Option<groups::storylines::StorylineKind>,
     pub links: Vec<Relationship>,
     pub selection_path: Option<String>,
     pub selection_count: usize,
@@ -60,6 +61,7 @@ impl ReleaseSection {
             title: title.into(),
             releases,
             storyline: None,
+            kind: None,
             links: Vec::new(),
             selection_path: None,
             selection_count: 0,
@@ -70,6 +72,15 @@ impl ReleaseSection {
         self.releases
             .iter()
             .any(|release| selected.contains(&release.id) && !release.row.existing)
+    }
+
+    pub fn outline_title(&self) -> &str {
+        if self.storyline.is_some()
+            && let Some(head) = self.releases.first()
+        {
+            return &head.row.title;
+        }
+        &self.title
     }
 }
 
@@ -447,6 +458,7 @@ fn release_sections(
                     title: section.title,
                     releases,
                     storyline,
+                    kind: Some(section.kind),
                     links: section
                         .links
                         .into_iter()

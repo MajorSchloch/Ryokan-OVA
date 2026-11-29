@@ -362,6 +362,24 @@ async fn selects_only_untracked_releases_in_the_requested_storyline() {
     assert!(browse.contains(&format!(
         "Continues from <a href=\"#discover-release-{TRACKED}\""
     )));
+    let outlines = scraper::Selector::parse("details.storyline-outline").unwrap();
+    let summary = scraper::Selector::parse("summary").unwrap();
+    let count = scraper::Selector::parse("summary .storyline-outline__count").unwrap();
+    let rows = scraper::Selector::parse(".anilist-result").unwrap();
+    let document = scraper::Html::parse_document(&browse);
+    let sections: Vec<_> = document.select(&outlines).collect();
+    assert_eq!(sections.len(), 4);
+    for outline in sections {
+        assert!(outline.value().attr("open").is_none());
+        let title = outline.select(&summary).next().unwrap();
+        assert!(title.select(&rows).next().is_none());
+        let release_count = outline.select(&rows).count();
+        let reported = outline.select(&count).next().unwrap().inner_html();
+        assert_eq!(
+            reported.split_whitespace().next().unwrap(),
+            release_count.to_string()
+        );
+    }
 
     let choose =
         html(request(&state, &format!("{base}&select=true&storyline={NEW}"), None).await).await;
@@ -376,6 +394,13 @@ async fn selects_only_untracked_releases_in_the_requested_storyline() {
     assert!(choose.contains(&format!("name=\"release\" value=\"{OTHER}\"")));
     assert!(choose.contains(&format!("name=\"release\" value=\"{EXTRA}\"")));
     assert!(!choose.contains(&format!("name=\"release\" value=\"{TRACKED}\"")));
+    let choose_document = scraper::Html::parse_document(&choose);
+    let open: Vec<_> = choose_document
+        .select(&outlines)
+        .filter(|section| section.value().attr("open").is_some())
+        .collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].select(&checked).count(), 2);
 
     let map_path = format!("/discover?franchise_id={TRACKED}&order=branches&branch={NEW}");
     let map = html(request(&state, &map_path, None).await).await;

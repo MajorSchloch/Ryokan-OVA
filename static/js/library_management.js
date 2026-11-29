@@ -108,11 +108,14 @@
                     if (matches) shown++;
                 });
                 sections.forEach(section => {
-                    section.hidden = !section.querySelector('[data-franchise-release]:not([hidden])');
-                    if (!section.hidden && term) {
-                        const details = section.matches('.library-franchise-extras')
-                            ? section : section.querySelector('.library-storyline-releases');
-                        if (details) details.open = true;
+                    const visible = section.querySelectorAll('[data-franchise-release]:not([hidden])').length;
+                    section.hidden = visible === 0;
+                    const count = section.querySelector('[data-storyline-count]');
+                    if (count) {
+                        const total = Number(count.dataset.storylineCount);
+                        const matching = visible < total ? `${visible} of ` : '';
+                        count.textContent = `${matching}${total} release${total === 1 ? '' : 's'}`;
+                        if (visible && term) section.open = true;
                     }
                 });
                 filters.querySelector('[data-franchise-count]').textContent = `${shown} of ${rows.length} releases`;

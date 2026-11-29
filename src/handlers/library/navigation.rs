@@ -1,5 +1,6 @@
 //! Franchise navigation is a cached projection. Browsing never adds releases,
 //! follows, or paths; storage membership is the saved grouping boundary.
+use super::groups::storylines::StorylineKind;
 use super::{CardProgress, availability, groups, reconcile::populate_series_cover_urls};
 use crate::{
     AppState,
@@ -422,14 +423,17 @@ impl FranchiseFilters {
 struct ReleaseSection {
     title: String,
     releases: Vec<Release>,
-    extras: bool,
+    kind: Option<StorylineKind>,
     links: Vec<groups::storylines::StorylineLink>,
     selection_path: Option<String>,
 }
 
 impl ReleaseSection {
-    fn has_matches(&self) -> bool {
-        self.releases.iter().any(|release| release.matches_filter)
+    fn matching_count(&self) -> usize {
+        self.releases
+            .iter()
+            .filter(|release| release.matches_filter)
+            .count()
     }
 }
 
@@ -448,7 +452,7 @@ fn release_sections(
                 (
                     section.title,
                     section.releases,
-                    section.extras,
+                    Some(section.kind),
                     section.links,
                     head,
                 )
@@ -465,14 +469,14 @@ fn release_sections(
                 (
                     "Known watch sequence".into(),
                     sequence,
-                    false,
+                    None,
                     Vec::new(),
                     None,
                 ),
                 (
                     "No known watch position".into(),
                     other,
-                    false,
+                    None,
                     Vec::new(),
                     None,
                 ),
@@ -484,7 +488,7 @@ fn release_sections(
         return vec![ReleaseSection {
             title: String::new(),
             releases,
-            extras: false,
+            kind: None,
             links: Vec::new(),
             selection_path: None,
         }];
@@ -496,8 +500,12 @@ fn release_sections(
         .collect();
     let mut grouped: Vec<_> = sections
         .into_iter()
-        .filter_map(|(title, ids, extras, links, head)| {
+        .filter_map(|(title, ids, kind, links, head)| {
             let releases: Vec<_> = ids.into_iter().filter_map(|id| by_id.remove(&id)).collect();
+            let title = releases
+                .first()
+                .filter(|_| kind.is_some_and(StorylineKind::can_select))
+                .map_or(title, |release| release.title.clone());
             let selection_path = head
                 .filter(|_| seed != 0 && releases.iter().any(|release| !release.in_library))
                 .map(|head| {
@@ -509,7 +517,7 @@ fn release_sections(
             (!releases.is_empty()).then_some(ReleaseSection {
                 title,
                 releases,
-                extras,
+                kind,
                 links,
                 selection_path,
             })
@@ -522,7 +530,7 @@ fn release_sections(
                 .iter()
                 .filter_map(|entry| by_id.remove(&entry.provider_id))
                 .collect(),
-            extras: false,
+            kind: (order == "storylines").then_some(StorylineKind::Related),
             links: Vec::new(),
             selection_path: None,
         });

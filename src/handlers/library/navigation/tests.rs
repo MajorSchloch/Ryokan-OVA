@@ -241,6 +241,28 @@ async fn release_rows_support_watch_order_and_hiding_unfollowed() {
         ]
     );
 
+    let selector = |css| scraper::Selector::parse(css).unwrap();
+    let outline = render(FranchiseFilters {
+        f_order: "storylines".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .0;
+    let outline = scraper::Html::parse_document(&outline);
+    let groups: Vec<_> = outline
+        .select(&selector("details[data-franchise-section]"))
+        .collect();
+    assert_eq!(groups.len(), 2);
+    assert!(groups.iter().all(|group| group.attr("open").is_none()));
+    assert_eq!(
+        outline
+            .select(&selector("summary .storyline-outline__kind"))
+            .map(|label| label.text().collect::<String>())
+            .collect::<Vec<_>>(),
+        ["Sequence", "Extras"]
+    );
+
     let storylines = render(FranchiseFilters {
         f_order: "storylines".into(),
         f_q: "original".into(),
@@ -250,7 +272,6 @@ async fn release_rows_support_watch_order_and_hiding_unfollowed() {
     .unwrap()
     .0;
     let document = scraper::Html::parse_document(&storylines);
-    let selector = |css| scraper::Selector::parse(css).unwrap();
     let discover_links: Vec<_> = document
         .select(&selector("a[href^='/discover']"))
         .filter_map(|link| link.attr("href"))
@@ -267,6 +288,29 @@ async fn release_rows_support_watch_order_and_hiding_unfollowed() {
             .select(&selector("option[value='storylines'][selected]"))
             .next()
             .is_some()
+    );
+    let matching_group = document
+        .select(&selector(
+            "details[data-franchise-section][open]:not([hidden])",
+        ))
+        .next()
+        .unwrap();
+    assert!(
+        matching_group
+            .select(&selector(
+                ".storyline-outline__body #franchise-release-100:not([hidden])"
+            ))
+            .next()
+            .is_some()
+    );
+    assert_eq!(
+        matching_group
+            .select(&selector("summary [data-storyline-count]"))
+            .next()
+            .unwrap()
+            .text()
+            .collect::<String>(),
+        "1 of 2 releases"
     );
     assert!(
         document
