@@ -167,6 +167,10 @@
             </fieldset>
             <label class="checkbox-row add-anime-search-toggle"><input type="checkbox" name="search_now" value="true" aria-describedby="add-anime-search-hint"{% if release.search_now %} checked{% endif %}{% if !release.can_search %} disabled{% endif %}><span>Search after adding</span></label>
             <p class="form-hint" id="add-anime-search-hint">{{ release.search_hint }}</p>
+            {% if release.id > 0 %}
+            <label class="checkbox-row add-anime-search-toggle"><input type="checkbox" name="configure_follow" value="true" aria-describedby="add-anime-follow-hint"{% if configure_follow %} checked{% endif %}><span>Set up franchise follow after adding</span></label>
+            <p class="form-hint" id="add-anime-follow-hint">Choose which future seasons, movies, or OVAs to add automatically.</p>
+            {% endif %}
             <div class="add-anime-actions">
                 <a class="btn btn-secondary" href="{{ self.back_to_setup_parent() }}">{% if franchise_id.is_some() %}Back to franchise{% else if !q.is_empty() %}Back to search{% else %}Back to Discover{% endif %}</a>
                 <button type="submit" class="btn btn-primary">Add to library</button>
@@ -202,6 +206,7 @@
             <a href="#discover-selection-review" data-discover-review-link hidden>Review selection</a>
             {% else if guide_input.is_none() %}
             <div class="discover-release-toolbar">
+                {% if let Some(path) = group.future_follow_url %}<a class="btn btn-secondary" href="{{ path }}" hx-boost="false">Franchise follow settings</a>{% endif %}
                 {% if self.can_preview_guide() %}<a class="btn btn-secondary" href="{{ self.guide_path() }}" hx-boost="false">Preview watch guide</a>{% endif %}
                 {% if group.can_select %}<a class="btn btn-primary" href="{{ self.select_releases_path() }}" hx-boost="false">Add releases</a>{% endif %}
             </div>
@@ -260,6 +265,10 @@
                 </select>
                 <p class="form-hint" id="discover-monitor-hint">Ryokan checks monitored episodes on its usual schedule.</p>
             </div>
+            {% if self.can_preview_guide() %}
+            <label class="checkbox-row add-anime-search-toggle"><input type="checkbox" name="configure_follow" value="true" aria-describedby="add-anime-follow-hint"{% if configure_follow %} checked{% endif %}><span>Set up franchise follow after adding</span></label>
+            <p class="form-hint" id="add-anime-follow-hint">Choose which future seasons, movies, or OVAs to add automatically.</p>
+            {% endif %}
             <details class="discover-selection-review" id="discover-selection-review" tabindex="-1" open hidden>
                 <summary><span data-discover-selection-count aria-live="polite"></span></summary>
                 <ul hidden></ul>

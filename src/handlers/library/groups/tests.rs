@@ -916,18 +916,36 @@ async fn future_only_controls_preserve_existing_releases_choices_and_monitoring(
     cache(&db, FIRST, &[("SEQUEL", SECOND)]).await;
     cache(&db, SECOND, &[("PREQUEL", FIRST)]).await;
     for enabled in [true, false] {
-        let version = preview::draft(&db, FIRST, &[]).await.unwrap().version;
-        let mut fields = vec![
-            ("version".into(), version),
-            ("selection".into(), "1".into()),
-            ("owner".into(), FIRST.to_string()),
-            ("future_controls".into(), "1".into()),
-            ("include".into(), "tv".into()),
-        ];
+        let Html(html) = preview::page(
+            State(db.clone()),
+            Path(FIRST),
+            Query(vec![("future".into(), "1".into())]),
+        )
+        .await
+        .unwrap();
+        assert!(html.contains("Franchise follow settings"));
+        assert!(!html.contains("Current releases"));
+        assert!(!html.contains("Advanced organization"));
+        assert!(html.contains(&format!("action=\"/library/groups/{FIRST}/follow\"")));
+        let mut fields: Vec<_> = {
+            let doc = scraper::Html::parse_document(&html);
+            let inputs = scraper::Selector::parse(".follow-editor input[type='hidden']").unwrap();
+            doc.select(&inputs)
+                .map(|input| {
+                    let value = input.value();
+                    (
+                        value.attr("name").unwrap().to_owned(),
+                        value.attr("value").unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        };
+        assert!(fields.contains(&("future_controls".into(), "1".into())));
+        fields.push(("include".into(), "tv".into()));
         if enabled {
             fields.push(("future_enabled".into(), "on".into()));
         }
-        follow::save(
+        let saved = follow::save(
             State(db.clone()),
             Path(FIRST),
             HxRequest(false),
@@ -935,6 +953,10 @@ async fn future_only_controls_preserve_existing_releases_choices_and_monitoring(
         )
         .await
         .unwrap();
+        assert_eq!(
+            saved.headers()[axum::http::header::LOCATION],
+            format!("/library/groups/{FIRST}/preview?future=1")
+        );
         let follows = crate::models::release_follows::list(&db).await.unwrap();
         assert_eq!(follows.len(), 1);
         assert_eq!(follows[0].tv, enabled);

@@ -1,17 +1,33 @@
 {% extends "base.html" %}
-{% block title %} - Choose releases{% endblock %}
+{% block title %} - {% if future_only %}Franchise follow settings{% else %}Choose releases{% endif %}{% endblock %}
 {% block content %}
 <div class="page-header follow-editor-heading">
-    <div><p class="follow-editor-eyebrow">Choose releases and follow</p><h2>{{ title }}</h2></div>
+    <div><p class="follow-editor-eyebrow">{% if future_only %}Franchise follow settings{% else %}Choose releases and follow{% endif %}</p><h2>{{ title }}</h2></div>
     <a class="btn btn-secondary" href="{{ back_path }}">&larr; {{ back_label }}</a>
 </div>
 {% if seed < 0 %}
 {% for row in rows %}<h3>{{ row.entry.title }}</h3><p>This release is in your library. An AniList match is needed to follow future releases.</p>{% endfor %}
 {% else %}
-<form hx-boost="false" method="get" action="/library/groups/{{ seed }}/preview" class="follow-editor">
+<form hx-boost="false" method="{% if future_only %}post{% else %}get{% endif %}" action="/library/groups/{{ seed }}/{% if future_only %}follow{% else %}preview{% endif %}" class="follow-editor">
     <input type="hidden" name="selection" value="1">
     <input type="hidden" name="version" value="{{ version }}">
     <input type="hidden" name="return_to" value="{{ back_path }}">
+    {% if future_only %}
+    <input type="hidden" name="future" value="1">
+    <input type="hidden" name="future_controls" value="1">
+    <input type="hidden" name="name" value="{{ name_override }}">
+    {% if let Some(id) = self.future_owner() %}
+    <input type="hidden" name="owner" value="{{ id }}">
+    {% else %}
+    <div class="form-group">
+        <label for="franchise-owner">Main title</label>
+        <select id="franchise-owner" name="owner" required>
+            <option value="">Choose a release</option>
+            {% for row in rows %}{% if row.entry.provider_id > 0 %}<option value="{{ row.entry.provider_id }}">{{ row.entry.title }}</option>{% endif %}{% endfor %}
+        </select>
+    </div>
+    {% endif %}
+    {% else %}
     <fieldset class="follow-editor-section" id="follow-current-releases">
         <legend><span class="follow-step" aria-hidden="true">1</span> Current releases</legend>
         <p class="form-hint">Choose the releases to include now. Existing library files and episode settings stay as set.</p>
@@ -34,18 +50,21 @@
         </div>
         <p class="form-hint follow-editor-selection-hint">Selected releases outside your library will be added with all episodes monitored. Unchecked releases stay outside this follow.</p>
     </fieldset>
+    {% endif %}
     <fieldset class="follow-editor-section" id="follow-future-releases">
-        <legend><span class="follow-step" aria-hidden="true">2</span> Follow future releases</legend>
+        <legend>{% if !future_only %}<span class="follow-step" aria-hidden="true">2</span> {% endif %}Follow future releases</legend>
         <p class="form-hint">Automatically add new matching releases. Includes upcoming releases and releases that start on or after <time datetime="{{ follow_started_on }}">{{ follow_started_on }}</time>.</p>
         {% if follows.len() > 1 %}<p class="follow-editor-merge-note">Your current follows will combine into one. Review the future formats below; the earliest follow date will be kept.</p>{% endif %}
+        {% if future_only %}<label class="checkbox-row"><input type="checkbox" name="future_enabled"{% if self.future_enabled() %} checked{% endif %}> Automatically add future releases</label>{% endif %}
         <div class="follow-editor-formats">
-            <label class="follow-editor-format"><input type="checkbox" name="include" value="tv"{% if policy.tv %} checked{% endif %}><span><strong>TV and online series</strong><small>New seasons and series</small></span></label>
+            <label class="follow-editor-format"><input type="checkbox" name="include" value="tv"{% if policy.tv || (future_only && !policy.movies && !policy.ovas) %} checked{% endif %}><span><strong>TV and online series</strong><small>New seasons and series</small></span></label>
             <label class="follow-editor-format"><input type="checkbox" name="include" value="movies"{% if policy.movies %} checked{% endif %}><span><strong>Movies</strong><small>New films in this franchise</small></span></label>
             <label class="follow-editor-format"><input type="checkbox" name="include" value="ovas"{% if policy.ovas %} checked{% endif %}><span><strong>OVAs</strong><small>Original video releases</small></span></label>
             <label class="follow-editor-format"><input type="checkbox" name="include" value="alternatives"{% if policy.alternatives %} checked{% endif %}><span><strong>Alternative versions</strong><small>Include alternatives of the selected formats</small></span></label>
         </div>
         {% if !follows.is_empty() %}<p class="form-hint follow-editor-follow-status">Following since <time datetime="{{ follow_started_on }}">{{ follow_started_on }}</time>.</p>{% else %}<p class="form-hint follow-editor-follow-status">A new follow starts today.</p>{% endif %}
     </fieldset>
+    {% if !future_only %}
     <details class="follow-editor-advanced"{% if advanced_open || files_requested || owner.is_none() %} open{% endif %}>
         <summary>Advanced organization</summary>
         <div class="follow-editor-advanced-body">
@@ -93,8 +112,9 @@
             </ul></details>{% endif %}
         </div>
     </details>
+    {% endif %}
     <div class="follow-editor-submit">
-        <button class="btn btn-primary" type="submit" formaction="/library/groups/{{ seed }}/follow" formmethod="post">Save selection and follow</button>
+        <button class="btn btn-primary" type="submit" formaction="/library/groups/{{ seed }}/follow" formmethod="post">{% if future_only %}Save future releases{% else %}Save selection and follow{% endif %}</button>
         <a class="btn btn-ghost" href="{{ back_path }}">Cancel</a>
     </div>
 </form>
