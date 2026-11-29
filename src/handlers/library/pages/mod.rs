@@ -756,6 +756,11 @@ pub async fn series_detail(
         .filter(|id| *id > 0)
         .map(|id| format!("https://myanimelist.net/anime/{}", id))
         .unwrap_or_default();
+    let anisearch_url = if !mal_url.is_empty() && provider_id == detail.id && detail.id != 0 {
+        super::detail::anisearch::path(provider_id)
+    } else {
+        String::new()
+    };
 
     let all_monitored = ep_total > 0 && monitored_count >= ep_total;
     let allow_upgrades = db_series.as_ref().map(|s| s.allow_upgrades).unwrap_or(true);
@@ -865,6 +870,7 @@ pub async fn series_detail(
         relation_groups,
         anilist_url,
         mal_url,
+        anisearch_url,
         metadata_refreshed_at,
         metadata_is_stale,
         metadata_mapping_hold,

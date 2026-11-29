@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 
@@ -39,22 +39,6 @@ pub(crate) fn is_rate_limit(error: &str) -> bool {
 
 pub(crate) fn is_deferred(error: &str) -> bool {
     error.starts_with(DEFERRED)
-}
-
-/// Retry-After permits delay seconds or an HTTP date. A zero, past, or
-/// malformed value uses the default wait to avoid a tight retry loop.
-pub(super) fn retry_after_seconds(value: &str, now: SystemTime) -> Option<u64> {
-    let value = value.trim();
-    let seconds = value.parse::<u64>().ok().or_else(|| {
-        let date = httpdate::parse_http_date(value).ok()?;
-        let delay = date.duration_since(now).ok()?;
-        Some(
-            delay
-                .as_secs()
-                .saturating_add(u64::from(delay.subsec_nanos() > 0)),
-        )
-    })?;
-    (seconds > 0).then_some(seconds)
 }
 
 pub(super) fn deferred(endpoint: Endpoint) -> Option<String> {
@@ -119,6 +103,7 @@ fn utc_stamp(retry_at: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::http_body::retry_after_seconds;
     use std::time::UNIX_EPOCH;
 
     #[test]

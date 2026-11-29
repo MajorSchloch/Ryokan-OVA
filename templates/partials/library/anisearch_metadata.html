@@ -1,0 +1,55 @@
+<section class="management-panel anisearch-panel" aria-labelledby="anisearch-title">
+    <div class="release-panel-heading">
+        <h2 id="anisearch-title">aniSearch metadata</h2>
+        {% if let Outcome::Found(metadata, _) = model.outcome %}
+        <a href="{{ metadata.url }}" target="_blank" rel="noopener noreferrer">View on aniSearch</a>
+        {% endif %}
+    </div>
+    {% match model.outcome %}
+    {% when Outcome::Found with (metadata, titles) %}
+    {% if let Some(title) = metadata.title %}<p class="anisearch-title">{{ title }}</p>{% endif %}
+    {% let dates = model.dates(metadata.aired_from, metadata.aired_to) %}
+    {% if metadata.origin.is_some() || metadata.episodes.is_some() || dates.is_some() %}
+    <dl class="release-policy-values">
+        {% if let Some(origin) = metadata.origin %}<div><dt>Country of origin</dt><dd>{{ origin }}</dd></div>{% endif %}
+        {% if let Some(count) = metadata.episodes %}<div><dt>Episodes</dt><dd>{{ count }}</dd></div>{% endif %}
+        {% if let Some(dates) = dates %}<div><dt>Original release dates</dt><dd>{{ dates }}</dd></div>{% endif %}
+    </dl>
+    {% endif %}
+    {% if !metadata.locales.is_empty() %}
+    <details open class="anisearch-details">
+        <summary>Localized releases ({{ metadata.locales.len() }})</summary>
+        <dl class="release-policy-values">
+        {% for locale in metadata.locales %}
+            <div>
+                <dt>{{ model.language_name(locale.language) }}</dt>
+                {% if let Some(title) = locale.title %}<dd>{{ title }}</dd>{% endif %}
+                {% if let Some(dates) = model.dates(locale.published_from, locale.published_to) %}<dd>{{ dates }}</dd>{% endif %}
+                {% if let Some(dubbed) = locale.dubbed %}<dd>{% if *dubbed %}Dub listed{% else %}No dub listed{% endif %}</dd>{% endif %}
+            </div>
+        {% endfor %}
+        </dl>
+    </details>
+    {% endif %}
+    {% if !metadata.relations.is_empty() %}
+    <details class="anisearch-details"{% if metadata.relations.len() <= 6 %} open{% endif %}>
+        <summary>Relations listed by aniSearch ({{ metadata.relations.len() }})</summary>
+        <ul class="anisearch-relations">
+            {% for relation in metadata.relations %}
+            <li><span class="tag tag-res">{{ relation.kind }}</span><a href="{{ relation.url }}" target="_blank" rel="noopener noreferrer">{% if let Some(title) = titles.get(&relation.related_id) %}{{ title }}{% else %}Entry {{ relation.related_id }}{% endif %}</a></li>
+            {% endfor %}
+        </ul>
+    </details>
+    {% endif %}
+    {% if metadata.locales.is_empty() && metadata.relations.is_empty() %}<p class="form-hint">aniSearch lists no localized releases or relations for this entry.</p>{% endif %}
+    {% when Outcome::MissingIdentity %}
+    <p class="form-hint">Ryokan could not verify a unique MyAnimeList link for this release.</p>
+    {% when Outcome::NoMatch %}
+    <p class="form-hint">aniSearch has no verified match for this release.</p>
+    {% when Outcome::DifferentEpisodeCount %}
+    <p class="form-hint">The episode counts differ. Ryokan could not verify that the aniSearch entry covers this release.</p>
+    {% when Outcome::Unavailable with (error) %}
+    <p class="form-hint">{{ error }}</p>
+    <a href="{{ model.lookup_url }}" class="btn btn-secondary anisearch-action" hx-get="{{ model.lookup_url }}" hx-target="#anisearch-metadata" hx-sync="#anisearch-metadata:drop" hx-push-url="false" aria-controls="anisearch-metadata"><span class="anisearch-action-label">Try again</span><span class="anisearch-loading" role="status">Loading aniSearch…</span></a>
+    {% endmatch %}
+</section>

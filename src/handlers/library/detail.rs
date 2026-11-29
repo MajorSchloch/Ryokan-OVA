@@ -12,6 +12,8 @@ use crate::{AppState, handlers::responses::htmx_aware_redirect};
 
 use super::{SeriesIdKind, pages, reconcile::resolve_series_request};
 
+pub(super) mod anisearch;
+
 /// A positive provider id is AniList; a negative id is Ryokan's MAL sentinel.
 /// Library row ids are deliberately not accepted here.
 pub fn path(provider_id: impl std::borrow::Borrow<i64>) -> String {
@@ -46,6 +48,7 @@ pub fn routes() -> Router<AppState> {
         .merge(super::management::routes())
         .route("/anime/anilist/{id}", get(anilist_detail))
         .route("/anime/mal/{id}", get(mal_detail))
+        .route("/anime/{provider}/{id}/anisearch", get(anisearch::page))
         .route("/series/{id}", get(legacy_detail))
 }
 

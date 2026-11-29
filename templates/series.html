@@ -98,6 +98,9 @@
             {% else if follow_anilist_id > 0 %}<a href="/library/groups/{{ follow_anilist_id }}/preview" class="btn btn-secondary">Explore franchise</a>{% endif %}
             {% if !anilist_url.is_empty() %}<a href="{{ anilist_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">AniList</a>{% endif %}
             {% if !mal_url.is_empty() %}<a href="{{ mal_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">MyAnimeList</a>{% endif %}
+            {% if !anisearch_url.is_empty() %}
+            <a href="{{ anisearch_url }}" class="btn btn-ghost anisearch-action" hx-get="{{ anisearch_url }}" hx-target="#anisearch-metadata" hx-sync="#anisearch-metadata:drop" hx-push-url="false" aria-controls="anisearch-metadata"><span class="anisearch-action-label">aniSearch metadata</span><span class="anisearch-loading" role="status">Loading aniSearch…</span></a>
+            {% endif %}
         </div>
         {% if is_tracked %}<p class="form-hint">Search uses monitored episodes and may download matching files. Choose a batch to review available releases before download.</p>{% endif %}
         {% if !is_tracked %}<p class="form-hint">Outside your library. Explore this release and its relations, then add what you want to track.</p>{% endif %}
@@ -135,6 +138,8 @@
         {% endif %}
     </div>
 </div>
+
+{% if !anisearch_url.is_empty() %}<div id="anisearch-metadata" aria-live="polite"></div>{% endif %}
 
 <!-- Relations -->
 {% if !relation_groups.is_empty() %}

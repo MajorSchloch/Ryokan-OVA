@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+
+{% block title %} - aniSearch metadata{% endblock %}
+
+{% block content %}
+<nav class="management-breadcrumb" aria-label="Release navigation"><a href="{{ release_url }}">Back to release</a></nav>
+<div id="anisearch-metadata" aria-live="polite">
+    {% include "partials/library/anisearch_metadata.html" %}
+</div>
+{% endblock %}

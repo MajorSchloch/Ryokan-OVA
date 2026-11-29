@@ -318,6 +318,24 @@ const MAL_IDENTITIES: &str = "WITH library_mal_identity AS (
     WHERE s.anilist_id<0 AND (m.mal_id IS NULL OR m.unique_anilist_id IS NOT NULL)
 )";
 
+/// Keep cached detail links unless local data identifies a different AniList
+/// release or a split of the same MAL entry. Negative IDs are MAL releases.
+pub(crate) async fn compatible_cached_mal_pairs(
+    db: &SqlitePool,
+    candidates: &[(i64, i64)],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{MAL_IDENTITIES}, candidates AS (
+             SELECT value ->> '$[0]' AS provider_id, value ->> '$[1]' AS mal_id FROM json_each(?)
+         ) SELECT c.provider_id,c.mal_id FROM candidates c LEFT JOIN library_mal_identity m
+             ON c.mal_id=m.mal_id WHERE m.mal_id IS NULL OR
+             (m.unique_anilist_id IS NOT NULL AND (c.provider_id<0 OR m.unique_anilist_id=c.provider_id))"
+    )))
+    .bind(serde_json::json!(candidates).to_string())
+    .fetch_all(db)
+    .await
+}
+
 /// Batch membership for provider-backed library views. An exact Ryokan row
 /// takes precedence. A MAL-only row represents only its unique known AniList ID.
 pub(crate) async fn library_ids_by_anilist(

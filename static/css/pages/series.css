@@ -282,6 +282,18 @@
     margin-bottom: 36px;
 }
 
+.anisearch-loading,
+.anisearch-action.htmx-request .anisearch-action-label { display: none; }
+.anisearch-action.htmx-request .anisearch-loading { display: inline; }
+.anisearch-panel h2 { margin: 0; font-size: 1.2rem; }
+.anisearch-title { margin: 0; }
+.anisearch-details { margin-top: 16px; }
+.anisearch-details summary { cursor: pointer; }
+.anisearch-details .release-policy-values { margin-top: 10px; }
+.anisearch-relations { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 0; list-style: none; }
+.anisearch-relations li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.anisearch-panel .anisearch-action { margin-top: 10px; }
+
 .relation-card {
     display: flex;
     gap: 12px;
