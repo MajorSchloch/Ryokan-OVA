@@ -1040,6 +1040,45 @@ async fn nzbget_import_can_clean_up_immediately_after_committing() {
 }
 
 #[tokio::test]
+async fn nzbget_import_checks_and_imports_the_full_episode_beside_a_sample() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fixture = nzbget_cleanup_fixture().await;
+    let sample = fixture
+        .source
+        .with_file_name(format!("{NZBGET_RELEASE}-sample.mkv"));
+    std::fs::write(&sample, b"x").unwrap();
+    let mapping = serde_json::json!({
+        "version": 1,
+        "anilist_id": 981_001,
+        "tv_series": true,
+        "source_first": 1,
+        "source_last": 1,
+        "target_first": 1,
+        "source_season": 1,
+        "basis": "season_relative"
+    });
+    sqlx::query("UPDATE grabbed_torrents SET release_mapping=? WHERE id=?")
+        .bind(mapping.to_string())
+        .bind(fixture.grab_id)
+        .execute(&fixture.state.db)
+        .await
+        .unwrap();
+
+    post_processing::run_once(&fixture.state).await;
+
+    let state: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id=?")
+        .bind(fixture.grab_id)
+        .fetch_one(&fixture.state.db)
+        .await
+        .unwrap();
+    assert_eq!(state, "imported");
+    assert_eq!(std::fs::read(&fixture.library_file).unwrap(), NZBGET_VIDEO);
+    assert_eq!(std::fs::read(sample).unwrap(), b"x");
+    assert!(fixture.receipt().await.is_none());
+    fixture.assert_retained().await;
+}
+
+#[tokio::test]
 async fn nzbget_sweep_keeps_a_legacy_import_without_cleanup_proof() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let fixture = nzbget_cleanup_fixture().await;

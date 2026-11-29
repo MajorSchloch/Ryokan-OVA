@@ -13,7 +13,8 @@
 use std::fs;
 use std::io::Write;
 
-use crate::services::post_processing::walk_video_files;
+use crate::services::download_client::DownloadFile;
+use crate::services::post_processing::{exclude_sample_companions, walk_video_files};
 
 /// SAB's canonical extraction shape: `<storage>/<filename>` with
 /// the storage directory named after the NZB. Most common case for
@@ -173,4 +174,29 @@ fn case_insensitive_extension_match() {
     let mut files = walk_video_files(storage);
     files.sort_by(|a, b| a.name.cmp(&b.name));
     assert_eq!(files.len(), 2);
+}
+
+#[test]
+fn sample_companion_needs_an_exact_wanted_sibling_and_a_small_size() {
+    let file = |name: &str, size, wanted| DownloadFile {
+        name: name.into(),
+        size,
+        progress: 1.0,
+        wanted,
+    };
+    let mut files = [
+        file("Show - 01.mkv", 800, true),
+        file("Show - 01-SAMPLE.mkv", 100, true),
+        file("Other/Show - 01-sample.mkv", 100, true),
+        file("Show - 02.mkv", 800, false),
+        file("Show - 02-sample.mkv", 100, true),
+        file("Show - 03.mkv", 800, true),
+        file("Show - 03-sample.mkv", 799, true),
+        file("Show - 04 - Sample Story.mkv", 100, true),
+    ];
+    exclude_sample_companions(&mut files);
+    assert_eq!(
+        files.map(|file| file.wanted),
+        [true, false, true, false, true, true, true, true],
+    );
 }

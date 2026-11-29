@@ -434,6 +434,38 @@ pub(crate) fn ready_wanted_video_indices(
     Ok(wanted.into_iter().map(|(idx, _)| idx).collect())
 }
 
+/// A completed Usenet extraction can include a preview alongside the episode.
+/// Only exclude an explicit `-sample` sibling of a substantially larger
+/// wanted video with the same directory, stem and extension.
+fn exclude_sample_companions(files: &mut [crate::services::download_client::DownloadFile]) {
+    let wanted: HashMap<_, _> = files
+        .iter()
+        .filter(|file| file.wanted && is_video_file(&file.name))
+        .map(|file| (Path::new(&file.name), file.size))
+        .collect();
+    let sample_indices: Vec<_> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(index, file)| {
+            if !file.wanted || file.size <= 0 || !is_video_file(&file.name) {
+                return None;
+            }
+            let path = Path::new(&file.name);
+            let (stem, marker) = path.file_stem()?.to_str()?.rsplit_once('-')?;
+            if stem.is_empty() || !marker.eq_ignore_ascii_case("sample") {
+                return None;
+            }
+            let extension = path.extension()?.to_str()?;
+            let episode = path.with_file_name(format!("{stem}.{extension}"));
+            let episode_size = wanted.get(episode.as_path())?;
+            (file.size <= episode_size / 8).then_some(index)
+        })
+        .collect();
+    for index in sample_indices {
+        files[index].wanted = false;
+    }
+}
+
 /// Validate an untrusted relative path fragment from a download client's
 /// file-list API (`DownloadClient::get_files`) before joining it onto a
 /// trusted base path.
@@ -1597,6 +1629,19 @@ async fn import_torrent(
             files_for_readiness[file_idx].wanted = false;
             unsafe_video_indices.insert(file_idx);
         }
+    }
+
+    // Keep the canonical file list and any saved file assignments intact.
+    // Only ordinary Usenet imports can omit a verified companion this way.
+    if client.protocol() == "usenet"
+        && migration_replay.is_none()
+        && numbering_snapshot.is_none()
+        && routes.is_empty()
+        && release_mapping
+            .as_ref()
+            .is_none_or(|mapping| mapping.bound_source().is_none())
+    {
+        exclude_sample_companions(&mut files_for_readiness);
     }
 
     let wanted_video_indices = match ready_wanted_video_indices(&files_for_readiness) {
