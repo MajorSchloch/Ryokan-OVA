@@ -3963,6 +3963,77 @@ mod tests {
     }
 
     #[test]
+    fn related_special_requires_a_qualified_release_title() {
+        let mut d = detail(
+            7338,
+            "DARKER THAN BLACK: Kuro no Keiyakusha - Gaiden",
+            "Darker than Black: Origins",
+            "DARKER THAN BLACK -黒の契約者- 外伝",
+        );
+        d.format = "SPECIAL".into();
+        d.episodes = Some(4);
+        d.synonyms = vec!["Darker than BLACK: Origin".into()];
+        d.relations = vec![
+            related_anime(
+                "SEQUEL",
+                "DARKER THAN BLACK: Ryuusei no Gemini",
+                "Darker than Black: Gemini of the Meteor",
+            ),
+            related_anime(
+                "PREQUEL",
+                "DARKER THAN BLACK: Sakura no Hana no Mankai no Shita",
+                "",
+            ),
+        ];
+
+        let (aliases, canonical, variants) = collect_aliases_with_variants(&d);
+        let (mut aliases, _, _) = add_alternate_aliases(
+            aliases,
+            canonical,
+            variants,
+            &["Black Contract Side Story".into()],
+        );
+        let siblings = collect_related_identity_aliases(&d, &aliases);
+        aliases.extend(collect_extended_aliases(&d));
+        let sibling_precompute = SiblingRejectPrecompute::build(&aliases, &siblings);
+        let allows_automatic_match = |name, episode| {
+            classify_match(
+                name,
+                &aliases,
+                &sibling_precompute,
+                &SearchTarget::Episode(episode),
+                infer_season_from_detail(&d),
+                false,
+                0,
+            )
+            .is_some_and(|matched| matched.kind == MatchKind::Verbatim)
+                && !aliases::names_more_than_the_series(name, &aliases)
+        };
+
+        for title in [
+            "[Fixture]Darker than Black Kuro no Keiyakusha - 01 (Dual Audio 10bit BD1080p x265)",
+            "[Group] Darker than Black - 01 [1080p]",
+            "[Group] Kuro no Keiyakusha - 01 [1080p]",
+        ] {
+            assert!(
+                !allows_automatic_match(title, 1),
+                "main series admitted: {title}"
+            );
+        }
+        for title in [
+            "[Fixture] Darker than Black Gaiden - 04 [10bit BD 1080p]",
+            "[Group] Darker than Black Kuro no Keiyakusha Gaiden - 04 [1080p]",
+            "[Group] Darker than Black Origin - 04 [1080p]",
+            "[Group] Black Contract Side Story - 04 [1080p]",
+        ] {
+            assert!(
+                allows_automatic_match(title, 4),
+                "Gaiden title rejected: {title}"
+            );
+        }
+    }
+
+    #[test]
     fn a_synonym_that_is_a_related_title_is_not_an_alias() {
         let mut d = frieren_minis();
         d.synonyms.push("Frieren: Beyond Journey's End".into());
