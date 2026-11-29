@@ -18,6 +18,7 @@ use super::super::{
 };
 use super::parser::{TorznabError, parse_caps_response, parse_search_response};
 use crate::models::indexers as model;
+use crate::services::http_body::retry_after_seconds;
 
 /// Concrete [`Indexer`] for any torznab/newznab endpoint
 /// (Prowlarr, Jackett, raw indexer). Wire format is identical
@@ -142,7 +143,7 @@ impl TorznabIndexer {
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|value| cooldown::retry_after_seconds(value, SystemTime::now()));
+                .and_then(|value| retry_after_seconds(value, SystemTime::now()));
             // The upstream error body can contain credentials or query URLs.
             return Err(cooldown::record_429(self.cooldown_endpoint, retry));
         }

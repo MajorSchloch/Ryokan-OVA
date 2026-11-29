@@ -207,6 +207,7 @@ struct SeriesTemplate {
     /// field on the detail struct. The synthetic-negative sentinel
     /// stored on `series.anilist_id` is never read here.
     mal_url: String,
+    anisearch_url: String,
     /// Last refresh timestamp from `provider_metadata_cache.cached_at`.
     /// Empty when we've never cached metadata (shouldn't normally
     /// happen for a series reaching this page — be defensive).

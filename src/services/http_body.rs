@@ -2,6 +2,23 @@
 //! from a third party (metadata providers, feeds, indexers): a server
 //! there must not be able to make Ryokan buffer an unbounded body.
 
+use std::time::SystemTime;
+
+/// Parse a positive HTTP Retry-After delay in seconds or as an HTTP date.
+pub(crate) fn retry_after_seconds(value: &str, now: SystemTime) -> Option<u64> {
+    let value = value.trim();
+    let seconds = value.parse::<u64>().ok().or_else(|| {
+        let date = httpdate::parse_http_date(value).ok()?;
+        let delay = date.duration_since(now).ok()?;
+        Some(
+            delay
+                .as_secs()
+                .saturating_add(u64::from(delay.subsec_nanos() > 0)),
+        )
+    })?;
+    (seconds > 0).then_some(seconds)
+}
+
 /// Read `resp`'s body, refusing more than `cap` bytes. A declared
 /// `Content-Length` over the cap is refused before anything is read.
 pub(crate) async fn read_capped(
