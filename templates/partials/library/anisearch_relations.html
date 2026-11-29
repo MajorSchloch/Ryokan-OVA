@@ -1,6 +1,6 @@
 <section class="management-panel anisearch-panel discover-anisearch-panel" aria-labelledby="discover-anisearch-relations-title">
     <div class="release-panel-heading">
-        <h3 id="discover-anisearch-relations-title">Related releases</h3>
+        <h3 id="discover-anisearch-relations-title">More connections</h3>
         {% if let Outcome::Found(metadata, _) = model.outcome %}
         <a href="{{ metadata.url }}" target="_blank" rel="noopener noreferrer" aria-label="Source on aniSearch">Source</a>
         {% endif %}
@@ -8,9 +8,9 @@
     {% match model.outcome %}
     {% when Outcome::Found with (metadata, titles) %}
     {% if let Some(title) = metadata.title %}<p class="anisearch-title">{{ title }}</p>{% endif %}
-    {% let groups = model.relation_groups() %}
+    {% let groups = model.relation_groups(exclusions) %}
     {% if groups.is_empty() %}
-    <p class="form-hint">No side stories or shared-universe links are listed for this release.</p>
+    <p class="form-hint">No additional connections to show.</p>
     {% else %}
     <div class="discover-anisearch-groups">
         {% for group in groups %}
@@ -18,7 +18,7 @@
             <summary>{{ group.label }} ({{ group.relations.len() }})</summary>
             <ul class="anisearch-relations">
                 {% for relation in group.relations %}
-                <li>{% if let Some(label) = titles.get(&relation.related_id) %}<a href="{{ label.url }}">{{ label.title }}</a>{% else %}<a href="{{ relation.url }}" target="_blank" rel="noopener noreferrer">Entry {{ relation.related_id }}</a>{% endif %}</li>
+                <li>{% if let Some(label) = titles.get(&relation.related_id) %}<a href="{{ label.url() }}">{{ label.title }}</a>{% else %}<a href="{{ relation.url }}" target="_blank" rel="noopener noreferrer">Entry {{ relation.related_id }}</a>{% endif %}</li>
                 {% endfor %}
             </ul>
         </details>
@@ -33,6 +33,6 @@
     <p class="form-hint">The episode counts differ. Ryokan could not verify the match.</p>
     {% when Outcome::Unavailable with (error) %}
     <p class="form-hint">{{ model.relation_error(error) }}</p>
-    <a href="{{ model.lookup_url }}" class="btn btn-secondary anisearch-action" hx-get="{{ model.lookup_url }}" hx-target="#discover-anisearch-relations" hx-sync="#discover-anisearch-relations:drop" hx-push-url="false" aria-controls="discover-anisearch-relations"><span class="anisearch-action-label">Try again</span><span class="anisearch-loading" role="status">Loading related releases…</span></a>
+    <a href="{{ model.lookup_url }}" class="btn btn-secondary anisearch-action" hx-get="{{ model.lookup_url }}" hx-target="#discover-anisearch-relations" hx-sync="#discover-anisearch-relations:drop" hx-push-url="false" aria-controls="discover-anisearch-relations"><span class="anisearch-action-label">Try again</span><span class="anisearch-loading" role="status">Loading connections…</span></a>
     {% endmatch %}
 </section>

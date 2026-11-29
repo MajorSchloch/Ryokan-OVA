@@ -237,7 +237,12 @@
         {% include "partials/library/discover_branch_map.html" %}
         {% for section in group.sections %}
             {% if let Some(head) = section.storyline %}
-                {% if *head == map.focus %}{% call release_section(section, false, false, true) %}{% endcall %}{% endif %}
+                {% if *head == map.storyline_head %}
+                <details class="discover-map-release-list">
+                    <summary>Release details and selection</summary>
+                    {% call release_section(section, false, false, true) %}{% endcall %}
+                </details>
+                {% endif %}
             {% endif %}
         {% endfor %}
         {% else %}

@@ -445,6 +445,7 @@ fn release_sections(
             .enumerate()
             .map(|(index, section)| {
                 let storyline = section.kind.can_select().then(|| section.head());
+                let focused_release = view.branch.filter(|id| section.releases.contains(id));
                 let releases: Vec<_> = section
                     .releases
                     .into_iter()
@@ -471,7 +472,10 @@ fn release_sections(
                         .collect(),
                     selection_path: storyline.filter(|_| selection_count > 0).map(|head| {
                         if view.order == ReleaseOrder::Branches {
-                            storyline_selection_path(&view.branch_path(seed, head), head)
+                            storyline_selection_path(
+                                &view.branch_path(seed, focused_release.unwrap_or(head)),
+                                head,
+                            )
                         } else {
                             storyline_selection_path(&path, head)
                         }

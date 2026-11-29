@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::handlers::library::{
     availability::premiere_label,
@@ -20,8 +20,11 @@ use super::{
 pub(super) struct BranchMap {
     pub choices: Vec<BranchOption>,
     pub focus: i64,
+    pub storyline_head: i64,
+    pub focused: TimelineRelease,
+    pub sequence: Vec<TimelineRelease>,
+    pub groups: Vec<ConnectionGroup>,
     pub anisearch_path: String,
-    pub stops: Vec<TimelineStop>,
 }
 
 pub(super) struct BranchOption {
@@ -29,56 +32,121 @@ pub(super) struct BranchOption {
     pub title: String,
 }
 
-pub(super) struct TimelineStop {
-    pub story: BranchCard,
-    pub branches: Vec<BranchCard>,
-}
-
-pub(super) struct BranchCard {
-    pub id: i64,
-    pub title: String,
-    pub href: String,
-    pub solid: bool,
-    pub active: bool,
-    pub releases: Vec<TimelineRelease>,
-}
-
 pub(super) struct TimelineRelease {
+    pub id: i64,
     pub title: String,
     pub cover: String,
     pub facts: String,
     pub date: String,
     pub href: String,
-    pub labels: Vec<&'static str>,
+    pub focus_href: String,
+    pub active: bool,
 }
 
-#[derive(Default)]
-struct Connection {
-    labels: HashMap<i64, Vec<&'static str>>,
-    solid: bool,
+pub(super) struct ConnectionGroup {
+    pub label: &'static str,
+    pub cards: Vec<ConnectionCard>,
 }
 
-impl Connection {
-    fn record(&mut self, kind: BranchKind, outgoing: bool, peer: i64) {
+pub(super) struct ConnectionCard {
+    pub release: TimelineRelease,
+    pub edges: Vec<ConnectionEdge>,
+}
+
+pub(super) struct ConnectionEdge {
+    pub label: &'static str,
+    pub target_title: String,
+    pub target_href: String,
+    pub solid: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Neighbor {
+    id: i64,
+    kind: BranchKind,
+    outgoing: bool,
+}
+
+impl Neighbor {
+    fn label(self) -> &'static str {
         use BranchKind::*;
-        let label = match (kind, outgoing) {
-            (Sequence, true) => "Sequel",
-            (Sequence, false) => "Prequel",
-            (SpinOff, true) => "Spin-off",
-            (SpinOff, false) => "Parent of this spin-off",
-            (SideStory, true) => "Side story",
-            (SideStory, false) => "Parent of this side story",
-            (Recap, true) => "Recap",
-            (Recap, false) => "Original release",
-            (Alternative, _) => "Alternative version",
-            (Related, _) => "Related release",
-        };
-        self.solid |= kind == Sequence;
-        let labels = self.labels.entry(peer).or_default();
-        if !labels.contains(&label) {
-            labels.push(label);
+        match (self.kind, self.outgoing) {
+            (Sequence, true) => "Prequel to",
+            (Sequence, false) => "Sequel to",
+            (SpinOff, true) => "Parent of spin-off",
+            (SpinOff, false) => "Spin-off of",
+            (SideStory, true) => "Parent of side story",
+            (SideStory, false) => "Side story of",
+            (Recap, true) => "Original release for",
+            (Recap, false) => "Recap of",
+            (Alternative, _) => "Alternative to",
+            (Related, _) => "Related to",
         }
     }
+
+    fn group(self) -> GroupKind {
+        use BranchKind::*;
+        match (self.kind, self.outgoing) {
+            (Sequence, _) => GroupKind::Sequence,
+            (SpinOff, true) => GroupKind::SpinOff,
+            (SideStory, true) => GroupKind::SideStory,
+            (SpinOff | SideStory, false) => GroupKind::Parent,
+            (Recap, true) => GroupKind::Recap,
+            (Recap, false) => GroupKind::Original,
+            (Alternative, _) => GroupKind::Alternative,
+            (Related, _) => GroupKind::Related,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GroupKind {
+    Sequence,
+    SpinOff,
+    Parent,
+    Recap,
+    Original,
+    SideStory,
+    Alternative,
+    Related,
+}
+
+impl GroupKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sequence => "Prequels and sequels",
+            Self::SpinOff => "Spin-offs",
+            Self::Parent => "Parent releases",
+            Self::Recap => "Recaps",
+            Self::Original => "Original releases",
+            Self::SideStory => "Side stories",
+            Self::Alternative => "Alternative versions",
+            Self::Related => "Other connections",
+        }
+    }
+}
+
+fn exact_neighbors(edges: &[TimelineEdge]) -> HashMap<i64, Vec<Neighbor>> {
+    let mut neighbors: HashMap<i64, Vec<Neighbor>> = HashMap::new();
+    for link in edges {
+        neighbors
+            .entry(link.from_release)
+            .or_default()
+            .push(Neighbor {
+                id: link.to_release,
+                kind: link.edge.kind,
+                outgoing: true,
+            });
+        neighbors
+            .entry(link.to_release)
+            .or_default()
+            .push(Neighbor {
+                id: link.from_release,
+                kind: link.edge.kind,
+                outgoing: false,
+            });
+    }
+    neighbors
 }
 
 pub(super) fn build(
@@ -89,20 +157,25 @@ pub(super) fn build(
     seed: i64,
     representative: i64,
 ) -> Option<BranchMap> {
-    let sections: HashMap<_, _> = sections
-        .iter()
-        .filter(|section| section.kind.can_select())
-        .map(|section| (section.head(), section))
-        .collect();
-    let connected: HashSet<_> = edges
+    let connected_heads: HashSet<_> = edges
         .iter()
         .flat_map(|link| [link.edge.from, link.edge.to])
         .collect();
-    // Keep the same stable order as the release list, including standalone
-    // releases that have a real connection but no ordered storyline.
+    if connected_heads.is_empty() {
+        return None;
+    }
+    let storylines: HashMap<_, _> = sections
+        .iter()
+        .filter(|section| section.kind.can_select())
+        .flat_map(|section| section.releases.iter().map(move |&id| (id, section)))
+        .collect();
+    let neighbors = exact_neighbors(edges);
     let choices: Vec<_> = entries
         .iter()
-        .filter(|entry| connected.contains(&entry.provider_id))
+        .filter(|entry| {
+            storylines.contains_key(&entry.provider_id)
+                || neighbors.contains_key(&entry.provider_id)
+        })
         .map(|entry| BranchOption {
             id: entry.provider_id,
             title: entry.title.clone(),
@@ -110,114 +183,121 @@ pub(super) fn build(
         .collect();
     let focus = view
         .branch
-        .filter(|id| connected.contains(id))
+        .filter(|id| choices.iter().any(|choice| choice.id == *id))
         .or_else(|| {
-            sections
-                .values()
-                .find(|section| {
-                    connected.contains(&section.head())
-                        && section.releases.contains(&representative)
-                })
+            storylines
+                .get(&representative)
                 .map(|section| section.head())
+                .filter(|head| connected_heads.contains(head))
         })
         .or_else(|| {
-            connected
+            connected_heads
                 .contains(&representative)
                 .then_some(representative)
         })
-        .or_else(|| choices.first().map(|choice| choice.id))?;
+        .or_else(|| {
+            choices
+                .iter()
+                .find(|choice| connected_heads.contains(&choice.id))
+                .map(|choice| choice.id)
+        })?;
 
-    let release_ids = |id| {
-        sections
-            .get(&id)
-            .map_or_else(|| vec![id], |section| section.releases.clone())
-    };
+    let sequence_ids = storylines.get(&focus).map_or_else(
+        || std::slice::from_ref(&focus),
+        |section| section.releases.as_slice(),
+    );
+    let storyline_head = sequence_ids[0];
+    let sequence_positions: HashMap<_, _> = sequence_ids
+        .iter()
+        .enumerate()
+        .map(|(index, &id)| (id, index))
+        .collect();
     let entries_by_id: HashMap<_, _> = entries
         .iter()
         .map(|entry| (entry.provider_id, entry))
         .collect();
-    let release = |id, labels| {
+    let focus_href = |id| format!("{}#discover-branch-map", view.branch_path(seed, id));
+    let release = |id| {
         let entry = entries_by_id[&id];
         let date = premiere_label(&entry.date);
         TimelineRelease {
+            id,
             title: entry.title.clone(),
             cover: cover(entry),
             facts: facts(&entry.format, entry.episodes, None),
             date: if date == "TBA" { String::new() } else { date },
             href: release_href(view, seed, entry),
-            labels,
+            focus_href: focus_href(id),
+            active: id == focus,
         }
     };
-    let mut branches: HashMap<i64, HashMap<i64, Connection>> = HashMap::new();
-    for link in edges {
-        if link.edge.from == focus {
-            branches
-                .entry(link.from_release)
-                .or_default()
-                .entry(link.edge.to)
-                .or_default()
-                .record(link.edge.kind, true, link.to_release);
-        } else if link.edge.to == focus {
-            branches
-                .entry(link.to_release)
-                .or_default()
-                .entry(link.edge.from)
-                .or_default()
-                .record(link.edge.kind, false, link.from_release);
+
+    // Each directly connected release gets one card. A specific link to the
+    // focus determines its group, while links to other sequence members remain
+    // visible on the same card.
+    let mut direct = HashMap::new();
+    for neighbor in neighbors.get(&focus).into_iter().flatten() {
+        if !sequence_positions.contains_key(&neighbor.id) {
+            let group = neighbor.group();
+            direct
+                .entry(neighbor.id)
+                .and_modify(|existing: &mut GroupKind| *existing = (*existing).min(group))
+                .or_insert(group);
         }
     }
-    let stops = release_ids(focus)
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for entry in entries {
+        let id = entry.provider_id;
+        let Some(kind) = direct.get(&id) else {
+            continue;
+        };
+        let mut ties: Vec<_> = neighbors[&id]
+            .iter()
+            .copied()
+            .filter(|neighbor| sequence_positions.contains_key(&neighbor.id))
+            .collect();
+        let specific_targets: HashSet<_> = ties
+            .iter()
+            .filter(|tie| tie.kind != BranchKind::Related)
+            .map(|tie| tie.id)
+            .collect();
+        ties.retain(|tie| tie.kind != BranchKind::Related || !specific_targets.contains(&tie.id));
+        ties.sort_unstable_by_key(|tie| (sequence_positions[&tie.id], tie.kind, tie.outgoing));
+        ties.dedup();
+        let edges = ties
+            .into_iter()
+            .map(|tie| ConnectionEdge {
+                label: tie.label(),
+                target_title: entries_by_id[&tie.id].title.clone(),
+                target_href: focus_href(tie.id),
+                solid: tie.kind == BranchKind::Sequence,
+            })
+            .collect();
+        groups.entry(*kind).or_default().push(ConnectionCard {
+            release: release(id),
+            edges,
+        });
+    }
+    let groups: Vec<_> = groups
         .into_iter()
-        .map(|id| {
-            let story = release(id, Vec::new());
-            let branches = if let Some(mut attached) = branches.remove(&id) {
-                choices
-                    .iter()
-                    .filter_map(|choice| {
-                        let mut connection = attached.remove(&choice.id)?;
-                        Some(BranchCard {
-                            id: choice.id,
-                            title: choice.title.clone(),
-                            href: format!(
-                                "{}#discover-branch-map",
-                                view.branch_path(seed, choice.id)
-                            ),
-                            solid: connection.solid,
-                            active: false,
-                            releases: release_ids(choice.id)
-                                .into_iter()
-                                .filter_map(|id| {
-                                    let mut labels = connection.labels.remove(&id)?;
-                                    if labels.len() > 1 {
-                                        labels.retain(|label| *label != "Related release");
-                                    }
-                                    Some(release(id, labels))
-                                })
-                                .collect(),
-                        })
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            TimelineStop {
-                story: BranchCard {
-                    id,
-                    title: story.title.clone(),
-                    href: story.href.clone(),
-                    solid: true,
-                    active: id == focus,
-                    releases: vec![story],
-                },
-                branches,
-            }
+        .map(|(kind, cards)| ConnectionGroup {
+            label: kind.label(),
+            cards,
         })
         .collect();
+    let displayed_provider_ids = sequence_ids.iter().copied().chain(
+        groups
+            .iter()
+            .flat_map(|group| group.cards.iter().map(|card| card.release.id)),
+    );
 
     Some(BranchMap {
         choices,
         focus,
-        anisearch_path: super::detail::anisearch::relations_path(focus),
-        stops,
+        storyline_head,
+        focused: release(focus),
+        sequence: sequence_ids.iter().copied().map(release).collect(),
+        anisearch_path: super::detail::anisearch::relations_path(focus, displayed_provider_ids),
+        groups,
     })
 }

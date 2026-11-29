@@ -106,7 +106,7 @@ async fn labels_only_use_unique_canonical_crosswalks() {
     let labels = relation_overlays(identity.related_releases, &mapped);
     assert_eq!(labels.len(), 1);
     assert_eq!(labels[&2002].title, "Known sequel");
-    assert_eq!(labels[&2002].url, "/anime/anilist/22");
+    assert_eq!(labels[&2002].url(), "/anime/anilist/22");
 }
 
 #[tokio::test]
@@ -186,7 +186,7 @@ fn metadata_view_keeps_partial_dates_link_provenance_and_escaped_titles() {
                 222,
                 RelatedReleaseLabel {
                     title: "Known sequel".into(),
-                    url: "/anime/anilist/22".into(),
+                    provider_id: 22,
                 },
             )]),
         ),
@@ -214,7 +214,7 @@ async fn relations_route_requires_an_exact_identity_and_supports_native_navigati
     let db = in_memory_pool().await;
     seed_detail(&db, 11, Some(101)).await;
     seed_detail(&db, 12, Some(101)).await;
-    let uri = "/anime/anilist/11/anisearch/relations?mal_id=999&anisearch_id=123";
+    let uri = "/anime/anilist/11/anisearch/relations?exclude=22,33&mal_id=999&anisearch_id=123";
 
     let fragment = html(request(&db, uri, true, "same-origin").await).await;
     assert!(fragment.contains("could not verify this release"));
@@ -251,7 +251,7 @@ fn relation_model(kinds: &[&str]) -> MetadataView {
         })
         .collect();
     MetadataView {
-        lookup_url: relations_path(11),
+        lookup_url: relations_path(11, []),
         outcome: Outcome::Found(
             Box::new(AnimeMetadata {
                 id: 111,
@@ -269,7 +269,7 @@ fn relation_model(kinds: &[&str]) -> MetadataView {
                 222,
                 RelatedReleaseLabel {
                     title: "Known <side story>".into(),
-                    url: "/anime/anilist/22".into(),
+                    provider_id: 22,
                 },
             )]),
         ),
@@ -288,7 +288,12 @@ fn relations_panel_shows_only_side_stories_and_shared_universe() {
         "Character",
         "Parent Story",
     ]);
-    let html = RelationsPartial { model: &model }.render().unwrap();
+    let html = RelationsPartial {
+        model: &model,
+        exclusions: &BTreeSet::new(),
+    }
+    .render()
+    .unwrap();
     let document = scraper::Html::parse_fragment(&html);
     let groups = scraper::Selector::parse(".discover-anisearch-groups details").unwrap();
     let summaries = scraper::Selector::parse("summary").unwrap();
@@ -325,16 +330,75 @@ fn relations_panel_shows_only_side_stories_and_shared_universe() {
 }
 
 #[test]
+fn relations_panel_omits_only_verified_releases_already_displayed() {
+    let model = relation_model(&["Side Story", "Shared Universe"]);
+    let exclusions = BTreeSet::from([22, 223]);
+    let html = RelationsPartial {
+        model: &model,
+        exclusions: &exclusions,
+    }
+    .render()
+    .unwrap();
+    assert!(html.contains("More connections"));
+    assert!(!html.contains("/anime/anilist/22"));
+    assert!(!html.contains("Side stories"));
+    assert!(html.contains("Shared universe (1)"));
+    assert!(html.contains("rel=\"noopener noreferrer\">Entry 223</a>"));
+
+    let html = MetadataPartial { model: &model }.render().unwrap();
+    assert!(html.contains("Relations listed by aniSearch (2)"));
+    assert!(html.contains("https://www.anisearch.com/anime/222"));
+}
+
+#[test]
+fn local_exclusions_use_bounded_canonical_ids_in_the_lookup_url() {
+    let path = relations_path(11, [33, 22, 33, -4, 0]);
+    assert_eq!(path, "/anime/anilist/11/anisearch/relations?exclude=22,33");
+    let input = RelationsQuery {
+        exclude: "33,invalid,22,0,-4,33".into(),
+    };
+    assert_eq!(input.exclusions(), BTreeSet::from([22, 33]));
+
+    let source = 1..=MAX_EXCLUSIONS as i64 + 1;
+    let path = relations_path(11, source);
+    let (_, exclude) = path.split_once("?exclude=").unwrap();
+    let parsed = RelationsQuery {
+        exclude: exclude.to_owned(),
+    }
+    .exclusions();
+    assert_eq!(parsed.len(), MAX_EXCLUSIONS);
+    assert!(!parsed.contains(&(MAX_EXCLUSIONS as i64 + 1)));
+
+    let oversized = RelationsQuery {
+        exclude: "1".repeat(MAX_EXCLUSION_BYTES + 1),
+    };
+    assert!(oversized.exclusions().is_empty());
+}
+
+#[test]
 fn relations_panel_explains_an_empty_category_result_and_provider_cooldown() {
     let mut model = relation_model(&["Prequel", "Sequel"]);
-    let html = RelationsPartial { model: &model }.render().unwrap();
-    assert!(html.contains("No side stories or shared-universe links are listed"));
+    let exclusions = BTreeSet::from([22, 33]);
+    model.lookup_url = relations_path(11, exclusions.iter().copied());
+    let html = RelationsPartial {
+        model: &model,
+        exclusions: &exclusions,
+    }
+    .render()
+    .unwrap();
+    assert!(html.contains("No additional connections to show."));
     assert!(!html.contains("<details"));
 
     model.outcome = Outcome::Unavailable(LookupError::Cooldown { seconds: 180 });
-    let html = RelationsPartial { model: &model }.render().unwrap();
+    let html = RelationsPartial {
+        model: &model,
+        exclusions: &exclusions,
+    }
+    .render()
+    .unwrap();
     assert!(html.contains("Try again in 180 seconds."));
-    assert!(html.contains("href=\"/anime/anilist/11/anisearch/relations\""));
+    assert!(html.contains("href=\"/anime/anilist/11/anisearch/relations?exclude=22,33\""));
+    assert!(html.contains("hx-get=\"/anime/anilist/11/anisearch/relations?exclude=22,33\""));
     assert!(html.contains("hx-target=\"#discover-anisearch-relations\""));
     assert!(!html.contains("<details"));
 }

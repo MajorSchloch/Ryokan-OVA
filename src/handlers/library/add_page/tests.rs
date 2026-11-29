@@ -348,7 +348,16 @@ async fn orders_releases_across_formats_and_keeps_unknown_watch_positions_separa
     let path = format!("/discover?franchise_id={TRACKED}");
     let timeline = html(request(&state, &format!("{path}&order=branches"), None).await).await;
     assert!(timeline.contains("id=\"discover-branch-map\""));
-    assert!(timeline.contains("Related release"));
+    let focused = html(
+        request(
+            &state,
+            &format!("{path}&order=branches&branch={TRACKED}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert!(focused.contains("Related to"));
     let premiere = html(request(&state, &format!("{path}&order=premiere"), None).await).await;
     let release_ids = |page: &str, selector: &str| {
         add_links(page, selector)
@@ -408,6 +417,179 @@ async fn orders_releases_across_formats_and_keeps_unknown_watch_positions_separa
         HashSet::from([TRACKED, NEW, OTHER, UPCOMING])
     );
     assert!(storylines.contains("Preview watch guide"));
+}
+
+#[tokio::test]
+async fn branch_map_keeps_exact_focus_and_deduplicates_direct_connections() {
+    use super::super::groups::{self, storylines};
+
+    let db = in_memory_pool().await;
+    let relations: [(i64, &[(&str, i64)]); 9] = [
+        (101, &[("SIDE_STORY", 105), ("SPIN_OFF", 109)]),
+        (102, &[("PREQUEL", 101)]),
+        (103, &[("PREQUEL", 102)]),
+        (
+            104,
+            &[
+                ("FULL_STORY", 101),
+                ("FULL_STORY", 102),
+                ("FULL_STORY", 102),
+                ("FULL_STORY", 103),
+                ("ALTERNATIVE", 103),
+                ("PARENT", 103),
+            ],
+        ),
+        (105, &[]),
+        (106, &[("PREQUEL", 103)]),
+        (107, &[("PREQUEL", 103)]),
+        (108, &[("PARENT", 104)]),
+        (109, &[]),
+    ];
+    let node = |id| provider_entry(id, &format!("Release {id}"));
+    for (id, links) in relations {
+        let mut item = node(id);
+        item["relations"]["edges"] = json!(
+            links
+                .iter()
+                .map(|&(kind, peer)| json!({"relationType": kind, "node": node(peer)}))
+                .collect::<Vec<_>>()
+        );
+        let detail = anilist::parse_media_node(&item).unwrap();
+        metadata_cache::upsert_provider(&db, id, None, &detail)
+            .await
+            .unwrap();
+    }
+    let groups = groups::load_groups(&db, false, Some((101, "Release 101")))
+        .await
+        .unwrap();
+    let entries = groups.groups[0].entries.as_slice();
+    let sections = storylines::sections(entries);
+    let edges = storylines::branches::timeline_edges(entries, &sections);
+    let mut view = AddPage::new(&config::Config::default(), String::new(), "al", Some(101));
+    view.set_order(ReleaseOrder::Branches, None);
+    let default = branch_map::build(entries, &sections, &edges, &view, 101, 102).unwrap();
+    assert_eq!(default.focus, 101);
+    assert_eq!(
+        default
+            .choices
+            .iter()
+            .map(|choice| choice.id)
+            .collect::<Vec<_>>(),
+        [101, 102, 103, 104, 105, 106, 107, 108, 109]
+    );
+
+    view.set_order(ReleaseOrder::Branches, Some(102));
+    let map = branch_map::build(entries, &sections, &edges, &view, 101, 101).unwrap();
+    assert_eq!(map.focus, 102);
+    assert_eq!(map.focused.id, 102);
+    assert_eq!(map.storyline_head, 101);
+    assert_eq!(
+        map.sequence
+            .iter()
+            .map(|release| (release.id, release.active))
+            .collect::<Vec<_>>(),
+        [(101, false), (102, true), (103, false)]
+    );
+    let [group] = map.groups.as_slice() else {
+        panic!("Only the direct recap belongs here");
+    };
+    assert_eq!(group.label, "Recaps");
+    let [recap] = group.cards.as_slice() else {
+        panic!("Render the recap only once");
+    };
+    assert_eq!(recap.release.id, 104);
+    assert_eq!(
+        recap.release.focus_href,
+        format!("{}#discover-branch-map", view.branch_path(101, 104))
+    );
+    assert_eq!(
+        recap
+            .edges
+            .iter()
+            .map(|edge| (edge.label, edge.target_title.as_str(), edge.solid))
+            .collect::<Vec<_>>(),
+        [
+            ("Recap of", "Release 101", false),
+            ("Recap of", "Release 102", false),
+            ("Recap of", "Release 103", false),
+            ("Alternative to", "Release 103", false),
+        ]
+    );
+    assert_eq!(
+        recap.edges[2].target_href,
+        format!("{}#discover-branch-map", view.branch_path(101, 103))
+    );
+    let lookup = reqwest::Url::parse(&format!("http://localhost{}", map.anisearch_path)).unwrap();
+    assert_eq!(
+        parameter(&lookup, "exclude").as_deref(),
+        Some("101,102,103,104")
+    );
+
+    view.set_order(ReleaseOrder::Branches, Some(103));
+    let fork = branch_map::build(entries, &sections, &edges, &view, 101, 101).unwrap();
+    assert_eq!(
+        fork.sequence.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [101, 102, 103]
+    );
+    let continuation = &fork.groups[0];
+    assert_eq!(continuation.label, "Prequels and sequels");
+    assert_eq!(
+        continuation
+            .cards
+            .iter()
+            .map(|card| card.release.id)
+            .collect::<Vec<_>>(),
+        [106, 107]
+    );
+    for card in &continuation.cards {
+        let [edge] = card.edges.as_slice() else {
+            panic!("Expected one continuation edge");
+        };
+        assert_eq!(
+            (edge.label, edge.target_title.as_str(), edge.solid),
+            ("Sequel to", "Release 103", true)
+        );
+    }
+
+    view.set_order(ReleaseOrder::Branches, Some(104));
+    let recap = branch_map::build(entries, &sections, &edges, &view, 101, 101).unwrap();
+    assert!(recap.groups.iter().all(|group| group.label != "Recaps"));
+    let originals = recap
+        .groups
+        .iter()
+        .find(|group| group.label == "Original releases")
+        .unwrap();
+    assert_eq!(
+        originals
+            .cards
+            .iter()
+            .map(|card| card.release.id)
+            .collect::<Vec<_>>(),
+        [101, 102, 103]
+    );
+    assert_eq!(originals.cards[0].edges[0].label, "Original release for");
+    let other = recap
+        .groups
+        .iter()
+        .find(|group| group.label == "Other connections")
+        .unwrap();
+    let [card] = other.cards.as_slice() else {
+        panic!("Expected the standalone generic connection");
+    };
+    assert_eq!(card.release.id, 108);
+    let [edge] = card.edges.as_slice() else {
+        panic!("Expected one generic edge");
+    };
+    assert_eq!(edge.label, "Related to");
+
+    view.set_order(ReleaseOrder::Branches, Some(109));
+    let spin_off = branch_map::build(entries, &sections, &edges, &view, 101, 101).unwrap();
+    let [parents] = spin_off.groups.as_slice() else {
+        panic!("Expected the spin-off's parent group");
+    };
+    assert_eq!(parents.label, "Parent releases");
+    assert_eq!(parents.cards[0].release.id, 101);
+    assert_eq!(parents.cards[0].edges[0].label, "Parent of spin-off");
 }
 
 #[tokio::test]
@@ -487,49 +669,50 @@ async fn selects_only_untracked_releases_in_the_requested_storyline() {
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].select(&checked).count(), 2);
 
-    let map_path = format!("/discover?franchise_id={TRACKED}&order=branches&branch={NEW}");
+    let map_path = format!("/discover?franchise_id={TRACKED}&order=branches&branch={UPCOMING}");
     let map = html(request(&state, &map_path, None).await).await;
     assert!(map.contains("id=\"discover-branch-map\""));
-    assert!(map.contains("Storyline timeline"));
-    assert!(!browse.contains("Show related releases"));
+    assert!(!browse.contains("Find more connections"));
     let document = scraper::Html::parse_document(&map);
-    let supplement = scraper::Selector::parse(".discover-anisearch a[hx-get]").unwrap();
+    let supplement =
+        scraper::Selector::parse("a[hx-target='#discover-anisearch-relations']").unwrap();
     let lookup = document.select(&supplement).next().unwrap();
+    let lookup_url = reqwest::Url::parse(&format!(
+        "http://localhost{}",
+        lookup.value().attr("hx-get").unwrap()
+    ))
+    .unwrap();
     assert_eq!(
-        lookup.value().attr("hx-get"),
-        Some(format!("/anime/anilist/{NEW}/anisearch/relations").as_str())
+        lookup_url.path(),
+        format!("/anime/anilist/{UPCOMING}/anisearch/relations")
+    );
+    let exclusions = parameter(&lookup_url, "exclude").unwrap();
+    assert_eq!(
+        exclusions
+            .split(',')
+            .map(|id| id.parse().unwrap())
+            .collect::<HashSet<i64>>(),
+        HashSet::from([NEW, OTHER, UPCOMING, EXTRA])
     );
     assert_eq!(
         lookup.value().attr("hx-target"),
         Some("#discover-anisearch-relations")
     );
     assert!(lookup.value().attr("hx-trigger").is_none());
-    let timeline_stops = scraper::Selector::parse(".discover-timeline-stop").unwrap();
-    let stops: Vec<_> = document.select(&timeline_stops).collect();
-    assert_eq!(stops.len(), 2);
-    let first = stops[0].html();
-    let finale = stops[1].html();
-    assert!(first.contains("Prequel"));
-    assert!(first.contains("discover-timeline-branch is-direct"));
-    assert!(first.contains(&format!("branch={TRACKED}")));
-    assert!(!first.contains("Alternative version"));
-    assert!(!first.contains("Ada Orbit Short"));
-    assert!(finale.contains("Alternative version"));
-    assert!(finale.contains(&format!("branch={OTHER}")));
-    assert!(finale.contains("Recap"));
-    assert!(finale.contains("Ada Orbit Short"));
-    assert!(!finale.contains("discover-timeline-branch is-direct"));
+    assert!(map.contains("Alternative version"));
+    assert!(map.contains("Recap"));
+    assert!(map.contains("Ada Orbit Short"));
     assert!(map.contains(&format!("id=\"discover-release-{UPCOMING}\"")));
     assert!(!map.contains(&format!("id=\"discover-release-{OTHER}\"")));
     let launches = add_links(&map, ".discover-storyline-action a");
     assert_eq!(launches.len(), 1);
     let launch = &launches[0];
-    assert_eq!(link_id(launch, "branch"), Some(NEW));
+    assert_eq!(link_id(launch, "branch"), Some(UPCOMING));
     assert_eq!(link_id(launch, "storyline"), Some(NEW));
     let review = html(request(&state, &request_uri(launch), None).await).await;
     assert_eq!(chosen_ids(&review), [NEW, UPCOMING]);
     assert!(!review.contains("id=\"discover-branch-map\""));
-    assert!(review.contains(&format!("name=\"branch\" value=\"{NEW}\"")));
+    assert!(review.contains(&format!("name=\"branch\" value=\"{UPCOMING}\"")));
 
     for head in [EXTRA, 42] {
         let stale = html(request(&state, &format!("{base}&storyline={head}"), None).await).await;
