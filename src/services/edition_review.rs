@@ -1,6 +1,8 @@
 //! Resolve an exact episode edition hold without accepting paths from the browser.
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use crate::{
     AppState,
     models::{
@@ -76,7 +78,7 @@ pub(crate) async fn checked_current(
     review: &Review,
     cfg: &Config,
     series: &Series,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, String), String> {
     if cfg.media_root.trim().is_empty() || series.folder_name.trim().is_empty() {
         return Err("This episode no longer has a library folder.".into());
     }
@@ -86,7 +88,7 @@ pub(crate) async fn checked_current(
     let folder = tokio::fs::canonicalize(root.join(&series.folder_name))
         .await
         .map_err(|_| "The episode folder is unavailable.".to_string())?;
-    let current = review.checked_file(false).await?;
+    let (current, identity) = Review::file_identity(Path::new(&review.current_path)).await?;
     if series.id != review.series_id
         || series.anilist_id != review.provider_id
         || !folder.starts_with(&root)
@@ -94,15 +96,39 @@ pub(crate) async fn checked_current(
     {
         return Err("The current file location changed. Reload the review.".into());
     }
-    Ok(current)
+    if identity != review.current_identity {
+        let files =
+            super::media::scan_series_folder_checked(&cfg.media_root, &series.folder_name).await?;
+        let mut matches = files.iter().filter(|file| file.holds(review.episode));
+        let exact_slot = matches.next().is_some_and(|file| {
+            !file.is_multi_episode()
+                && !super::media::is_stream_stub(&file.filename)
+                && folder.join(&file.filename) == current
+        }) && matches.next().is_none();
+        if !exact_slot {
+            return Err(
+                "The original library path no longer identifies one file for this episode.".into(),
+            );
+        }
+    }
+    Ok((current, identity))
 }
 
 pub(crate) async fn checked_paths(
     review: &Review,
     cfg: &Config,
     series: &Series,
-) -> Result<(PathBuf, PathBuf), String> {
-    let current = checked_current(review, cfg, series).await?;
+) -> Result<(PathBuf, PathBuf, String), String> {
+    let (current, identity) = checked_current(review, cfg, series).await?;
+    let source = checked_source(review, cfg, &identity).await?;
+    Ok((current, source, identity))
+}
+
+pub(crate) async fn checked_source(
+    review: &Review,
+    cfg: &Config,
+    current_identity: &str,
+) -> Result<PathBuf, String> {
     let root = tokio::fs::canonicalize(&cfg.media_root)
         .await
         .map_err(|_| "The library is unavailable.".to_string())?;
@@ -115,11 +141,33 @@ pub(crate) async fn checked_paths(
     if !source.starts_with(Path::new(&review.source_root))
         || source.starts_with(&root)
         || recovery.is_some_and(|bin| source.starts_with(bin))
-        || review.source_identity == review.current_identity
+        || review.source_identity == current_identity
     {
         return Err("The candidate location changed. Reload the review.".into());
     }
-    Ok((current, source))
+    Ok(source)
+}
+
+/// Bind a comparison to the exact file versions shown. A refreshed view
+/// stays read-only, and the saved hold still records the original evidence.
+pub(crate) fn comparison_token(review: &Review, current_identity: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(review.id.to_be_bytes());
+    digest.update(review.source_identity.as_bytes());
+    digest.update([0]);
+    digest.update(current_identity.as_bytes());
+    hex::encode(digest.finalize())
+}
+
+pub(crate) fn matches_comparison(
+    review: &Review,
+    current_identity: &str,
+    comparison: Option<&str>,
+) -> bool {
+    match comparison {
+        Some(token) => comparison_token(review, current_identity) == token,
+        None => review.current_identity == current_identity,
+    }
 }
 
 pub(crate) async fn keep(state: &AppState, review: &Review, all: bool) -> Result<(), String> {

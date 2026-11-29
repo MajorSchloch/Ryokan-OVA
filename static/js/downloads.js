@@ -56,6 +56,18 @@ function deleteTorrent(hash) {
 if (!window.__ryokanDownloadsQueueActions) {
     window.__ryokanDownloadsQueueActions = true;
     document.addEventListener('click', function (ev) {
+        const sourceLink = ev.target.closest('[data-dl-source-job]');
+        if (sourceLink) {
+            const job = document.getElementById(sourceLink.dataset.dlSourceJob);
+            if (!job) {
+                queueActionError('This job is no longer in the client. Reload the source checks.');
+                ev.preventDefault();
+                return;
+            }
+            job.closest('details').open = true;
+            job.querySelector('[data-dl-action="copy"]')?.focus({preventScroll:true});
+            return;
+        }
         const btn = ev.target.closest('#queue-container [data-dl-action], #source-job-controls [data-dl-action]');
         const row = btn && btn.closest('tr[data-hash]');
         if (!row) return;

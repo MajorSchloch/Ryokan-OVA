@@ -46,28 +46,32 @@ impl Review {
     }
 
     pub(crate) async fn checked_file(&self, source: bool) -> Result<PathBuf, String> {
-        let (path, identity) = if source {
+        let (path, expected) = if source {
             (&self.source_path, &self.source_identity)
         } else {
             (&self.current_path, &self.current_identity)
         };
-        let path = Path::new(path);
+        let (resolved, actual) = Self::file_identity(Path::new(path)).await?;
+        if actual != *expected {
+            return Err("The file changed. Reload the episode.".into());
+        }
+        Ok(resolved)
+    }
+
+    pub(crate) async fn file_identity(path: &Path) -> Result<(PathBuf, String), String> {
         let resolved = tokio::fs::canonicalize(path)
             .await
             .map_err(|_| "The file is unavailable. Reload the episode.".to_string())?;
         let meta = tokio::fs::symlink_metadata(path)
             .await
             .map_err(|_| "The file is unavailable. Reload the episode.".to_string())?;
-        if resolved != path
-            || !meta.is_file()
-            || FileIdentity::from_metadata(&meta)
-                .map_err(|e| e.to_string())?
-                .cache_key()
-                != *identity
-        {
+        if resolved != path || !meta.is_file() {
             return Err("The file changed. Reload the episode.".into());
         }
-        Ok(resolved)
+        let identity = FileIdentity::from_metadata(&meta)
+            .map_err(|e| e.to_string())?
+            .cache_key();
+        Ok((resolved, identity))
     }
 }
 
@@ -173,6 +177,21 @@ pub async fn summaries(db: &SqlitePool) -> Result<Vec<Summary>, sqlx::Error> {
          JOIN grabbed_torrents g ON g.id = r.grab_id AND g.grabbed_at = r.grabbed_at
          WHERE r.decision IS NULL AND g.state = 'failed'
          GROUP BY r.series_id, r.episode ORDER BY id DESC LIMIT 100",
+    )
+    .fetch_all(db)
+    .await
+}
+
+pub(crate) async fn open_source_cases(
+    db: &SqlitePool,
+) -> Result<Vec<(i64, String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT g.download_client_id, lower(g.hash), MAX(r.id)
+         FROM episode_edition_reviews r
+         JOIN series s ON s.id = r.series_id AND s.anilist_id = r.provider_id
+         JOIN grabbed_torrents g ON g.id = r.grab_id AND g.grabbed_at = r.grabbed_at
+         WHERE r.decision IS NULL AND g.state = 'failed' AND g.download_client_id IS NOT NULL
+         GROUP BY g.download_client_id, lower(g.hash) HAVING COUNT(*) = 1",
     )
     .fetch_all(db)
     .await

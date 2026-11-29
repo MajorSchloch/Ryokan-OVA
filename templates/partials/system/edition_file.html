@@ -4,8 +4,8 @@
 <div class="edition-player">
     <video controls preload="none" playsinline aria-label="{{ label }} preview" hidden></video>
     <div class="edition-preview-buttons">
-        <button class="btn btn-secondary" type="button" data-edition-sample="/system/edition-review/{{ file.id }}/preview/{{ part }}/start">Preview start</button>
-        <button class="btn btn-secondary" type="button" data-edition-sample="/system/edition-review/{{ file.id }}/preview/{{ part }}/end">Preview end</button>
+        <button class="btn btn-secondary" type="button" data-edition-sample="/system/edition-review/{{ file.id }}/preview/{{ part }}/start?comparison={{ file.comparison }}">Preview start</button>
+        <button class="btn btn-secondary" type="button" data-edition-sample="/system/edition-review/{{ file.id }}/preview/{{ part }}/end?comparison={{ file.comparison }}">Preview end</button>
     </div>
     <p role="status" class="form-hint" hidden></p>
 </div>

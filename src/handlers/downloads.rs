@@ -41,6 +41,7 @@ struct QueueTorrentView {
     is_paused: bool,
     can_resume: bool,
     can_pause: bool,
+    link_from_hold: bool,
     protocol_label: String,
     detail: String,
 }
@@ -137,6 +138,7 @@ fn torrent_to_view(t: &crate::services::download_client::DownloadItem) -> QueueT
             t.state_kind,
             DownloadItemState::Paused | DownloadItemState::PausedComplete
         ),
+        link_from_hold: false,
         protocol_label: "Torrent".into(),
         detail: String::new(),
     }
@@ -157,12 +159,33 @@ struct DownloadsTemplate {
     seed_reviews: Vec<crate::models::seed_policy::Review>,
     seed_accepted: Vec<crate::models::seed_policy::Review>,
     seed_previous: Vec<crate::models::seed_policy::Review>,
+    source_edition_cases: HashMap<(i64, String), i64>,
     accepted_only_seeding: bool,
     retire_unaccepted_sources: bool,
     source_retirements: Vec<cleanup::RetirementView>,
     seed_check_running: bool,
     cleanup_summary: String,
     cleanup_error: String,
+}
+
+impl DownloadsTemplate {
+    fn edition_case(&self, review: &crate::models::seed_policy::Review) -> Option<i64> {
+        self.source_edition_cases
+            .get(&(review.client_id, review.hash.to_ascii_lowercase()))
+            .copied()
+    }
+
+    fn source_job_key(&self, review: &crate::models::seed_policy::Review) -> Option<&str> {
+        let key = format!(
+            "download-job-{}-{}",
+            review.client_id,
+            hex::encode(review.hash.as_bytes())
+        );
+        self.source_jobs
+            .iter()
+            .find(|job| job.link_from_hold && job.key == key)
+            .map(|job| job.key.as_str())
+    }
 }
 
 #[derive(Deserialize)]
@@ -320,17 +343,23 @@ pub async fn downloads_page(
     let mut usenet_history = Vec::new();
     let mut current_sources = HashSet::new();
     let import_result = sqlx::query_as::<_, (Option<i64>, String, String, String, bool)>(
-        "SELECT download_client_id,lower(hash),state,COALESCE(failure_reason,''),datetime(imported_at) IS NOT NULL FROM grabbed_torrents",
+        "SELECT download_client_id,hash,state,COALESCE(failure_reason,''),datetime(imported_at) IS NOT NULL FROM grabbed_torrents",
     )
     .fetch_all(&state.db)
     .await;
     let import_known = import_result.is_ok();
     let mut imports = HashMap::new();
+    let mut source_owners = HashMap::new();
     for (client, hash, state, failure_reason, completed) in import_result.unwrap_or_default() {
+        let normalized = hash.to_ascii_lowercase();
+        source_owners
+            .entry(normalized.clone())
+            .and_modify(|owner| *owner = None)
+            .or_insert_with(|| client.map(|id| (id, hash)));
         if let Some(client) = client {
             // Missing, legacy unscoped, or conflicting ownership stays visible.
             imports
-                .entry((client, hash))
+                .entry((client, normalized))
                 .and_modify(|s| *s = None)
                 .or_insert(Some(ImportStatus {
                     state,
@@ -413,6 +442,10 @@ pub async fn downloads_page(
                                     && r.hash.eq_ignore_ascii_case(&item.hash)
                                     && r.verdict == "Accepted"
                             });
+                            view.link_from_hold = source_owners
+                                .get(&item.hash.to_ascii_lowercase())
+                                .and_then(Option::as_ref)
+                                .is_some_and(|(owner, hash)| owner == id && hash == &item.hash);
                             source_jobs.push(view);
                             None
                         }
@@ -567,10 +600,21 @@ pub async fn downloads_page(
             record,
         })
         .collect();
+    let source_edition_cases = if seed_reviews.is_empty() {
+        HashMap::new()
+    } else {
+        crate::models::edition_review::open_source_cases(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(client_id, hash, case_id)| ((client_id, hash), case_id))
+            .collect()
+    };
     let template = DownloadsTemplate {
         source_jobs,
         seed_accepted,
         seed_previous,
+        source_edition_cases,
         cleanup_summary: cleanup.summary(),
         cleanup_error: cleanup.error,
         retire_unaccepted_sources,

@@ -2422,7 +2422,7 @@ async fn edition_review_revalidates_tracks_quality_and_exact_files_before_replac
     ] {
         config::save_config(&db, &changed).await.unwrap();
         assert!(
-            post_processing::resolve_edition(&state, review.id, true, false)
+            post_processing::resolve_edition(&state, review.id, true, false, None)
                 .await
                 .is_err()
         );
@@ -2436,7 +2436,69 @@ async fn edition_review_revalidates_tracks_quality_and_exact_files_before_replac
     }
 
     config::save_config(&db, &cfg).await.unwrap();
-    post_processing::resolve_edition(&state, review.id, true, false)
+    let old_comparison =
+        crate::services::edition_review::comparison_token(review, &review.current_identity);
+    let current = b"same library slot after a converter rewrote the file";
+    let probe_json: String =
+        sqlx::query_scalar("SELECT probe_json FROM media_probe_cache WHERE path=?")
+            .bind(old.to_str().unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    std::fs::write(&old, current).unwrap();
+    let identity = FileIdentity::from_metadata(&old.metadata().unwrap()).unwrap();
+    let current_identity = identity.cache_key();
+    crate::models::media_probe_cache::upsert_identified(
+        &db,
+        old.to_str().unwrap(),
+        &current_identity,
+        identity.size as i64,
+        &probe_json,
+    )
+    .await;
+    let refreshed = crate::services::edition_review::comparison_token(review, &current_identity);
+    assert_ne!(old_comparison, refreshed);
+    for stale in [None, Some(old_comparison.as_str())] {
+        let result = post_processing::resolve_edition(&state, review.id, true, false, stale).await;
+        assert!(result.unwrap_err().contains("refreshed comparison"));
+        assert_eq!(std::fs::read(&old).unwrap(), current);
+    }
+
+    let comparison_page = crate::handlers::edition_review::page(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(review.id),
+        axum::extract::Query::try_from_uri(&"/review?return_to=%2Freview".parse().unwrap())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(comparison_page.status(), reqwest::StatusCode::OK);
+    let html = axum::body::to_bytes(comparison_page.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains("The library file changed since this case opened."));
+    assert!(html.contains(&format!("/preview/current/start?comparison={refreshed}")));
+    assert!(html.contains(&format!("/preview/candidate/start?comparison={refreshed}")));
+    assert!(html.contains(&format!("name=\"comparison\" value=\"{refreshed}\"")));
+    assert!(html.contains("Use this file"));
+    assert_eq!(
+        edition_review::get_open(&db, review.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .current_identity,
+        review.current_identity
+    );
+
+    let overlapping = old.with_file_name("Show - S01E01-E02.mkv");
+    std::fs::write(&overlapping, b"overlaps the original slot").unwrap();
+    let result =
+        post_processing::resolve_edition(&state, review.id, true, false, Some(&refreshed)).await;
+    assert!(result.unwrap_err().contains("identifies one file"));
+    assert_eq!(std::fs::read(&old).unwrap(), current);
+    std::fs::remove_file(overlapping).unwrap();
+
+    post_processing::resolve_edition(&state, review.id, true, false, Some(&refreshed))
         .await
         .unwrap();
     assert_eq!(grab_state(&db, gid).await, "imported");
@@ -2451,6 +2513,20 @@ async fn edition_review_revalidates_tracks_quality_and_exact_files_before_replac
     assert_eq!(
         collect_files(&recycle, "mkv"),
         vec![old.file_name().unwrap().to_str().unwrap()]
+    );
+    let day = std::fs::read_dir(&recycle)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let entry = std::fs::read_dir(day.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read(entry.path().join(old.file_name().unwrap())).unwrap(),
+        current
     );
     assert_eq!(client.deleted.load(Ordering::SeqCst), 0);
     assert!(

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 struct Client {
     items: Vec<DownloadItem>,
     fail: Arc<AtomicBool>,
+    protocol: &'static str,
 }
 #[async_trait::async_trait]
 impl DownloadClient for Client {
@@ -48,7 +49,7 @@ impl DownloadClient for Client {
         "NZBGet"
     }
     fn protocol(&self) -> &'static str {
-        "usenet"
+        self.protocol
     }
 }
 
@@ -139,6 +140,7 @@ async fn queue_and_poll_keep_client_scoping_and_truthful_history_on_failures() {
                     item("bad-time", "Malformed completion time"),
                 ],
                 fail: fail.clone(),
+                protocol: "usenet",
             }) as Arc<dyn DownloadClient>,
         ),
         (
@@ -146,6 +148,7 @@ async fn queue_and_poll_keep_client_scoping_and_truthful_history_on_failures() {
             Arc::new(Client {
                 items: vec![item("same", "Unowned source from another client")],
                 fail: fail.clone(),
+                protocol: "usenet",
             }) as Arc<dyn DownloadClient>,
         ),
     ]);
@@ -187,6 +190,7 @@ async fn queue_and_poll_keep_client_scoping_and_truthful_history_on_failures() {
         Arc::new(Client {
             items: vec![],
             fail: Arc::new(AtomicBool::new(true)),
+            protocol: "usenet",
         }),
     );
     *state.download_clients.write().await = Arc::new(crate::DownloadClientPool {
@@ -216,4 +220,130 @@ async fn queue_and_poll_keep_client_scoping_and_truthful_history_on_failures() {
     let (status, html) = page(state, Some("queue")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(html.contains("last displayed queue is retained"));
+}
+
+#[tokio::test]
+async fn held_sources_link_only_the_current_clients_exact_open_edition_case() {
+    use crate::models::{edition_review, seed_policy};
+    use crate::test_support::{
+        build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
+    };
+
+    let db = in_memory_pool().await;
+    let sid = seed_series(&db, 123, "Fixture").await;
+    let grab_id = seed_grabbed_torrent(&db, sid, "matched", "Edition source", &[1]).await;
+    grabbed_torrents::set_download_client(&db, grab_id, Some(7))
+        .await
+        .unwrap();
+    grabbed_torrents::mark_failed(&db, grab_id).await.unwrap();
+    let grab = grabbed_torrents::get_by_id(&db, grab_id)
+        .await
+        .unwrap()
+        .unwrap();
+    edition_review::save(
+        &db,
+        &edition_review::Review {
+            id: 0,
+            grab_id,
+            grabbed_at: grab.grabbed_at,
+            series_id: sid,
+            provider_id: 123,
+            episode: 1,
+            source_root: "/download".into(),
+            source_path: "/download/fixture.mkv".into(),
+            source_identity: "original source".into(),
+            current_path: "/media/fixture.mkv".into(),
+            current_identity: "original library file".into(),
+            reason: "Candidate is shorter".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let id = edition_review::for_episode(&db, sid, 1).await.unwrap()[0].id;
+    let held = seed_grabbed_torrent(&db, sid, "held", "Held source", &[2]).await;
+    grabbed_torrents::set_download_client(&db, held, Some(7))
+        .await
+        .unwrap();
+    grabbed_torrents::mark_failed(&db, held).await.unwrap();
+    for (client_id, hash, name) in [
+        (7, "matched", "Edition source"),
+        (7, "held", "Held source"),
+        (8, "matched", "Other client"),
+        (7, "unavailable", "Unavailable source"),
+    ] {
+        seed_policy::save(
+            &db,
+            &seed_policy::Review {
+                client_id,
+                hash: hash.into(),
+                name: name.into(),
+                verdict: "Unverified".into(),
+                reason: "Awaiting source verification".into(),
+                control: "Paused".into(),
+                checked_at: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let state = build_test_app_state(db, None);
+    let clients = [
+        (
+            7,
+            vec![
+                item("matched", "Edition source"),
+                item("held", "Held source"),
+            ],
+        ),
+        (8, vec![item("matched", "Other client")]),
+    ]
+    .into_iter()
+    .map(|(id, items)| {
+        (
+            id,
+            Arc::new(Client {
+                items,
+                fail: Arc::new(AtomicBool::new(false)),
+                protocol: "torrent",
+            }) as Arc<dyn DownloadClient>,
+        )
+    })
+    .collect();
+    *state.download_clients.write().await = Arc::new(crate::DownloadClientPool {
+        clients,
+        default_torrent_id: Some(7),
+        default_usenet_id: None,
+    });
+    let response = downloads_page(
+        State(state),
+        Query(DownloadsQuery {
+            tab: Some("seeding".into()),
+            fragment: None,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let html = std::str::from_utf8(&bytes).unwrap();
+    let link = format!("/system/edition-review/{id}?return_to=%2Fdownloads%3Ftab%3Dseeding");
+    assert_eq!(html.matches(&link).count(), 1);
+    let row = html.split_once("<h4>Held source checks</h4>").unwrap().1;
+    assert!(
+        row.split("</tr>")
+            .any(|row| row.contains("Edition source") && row.contains(&link))
+    );
+    assert!(
+        row.split("</tr>")
+            .any(|row| row.contains("Other client") && !row.contains(&link))
+    );
+    let key = format!("download-job-7-{}", hex::encode("held"));
+    assert!(html.contains(&format!("id=\"{key}\"")));
+    assert!(
+        row.split("</tr>").any(|row| row.contains("Held source")
+            && row.contains(&format!("data-dl-source-job=\"{key}\"")))
+    );
+    assert_eq!(html.matches("data-dl-source-job=").count(), 1);
+    assert!(html.contains("Previous or unavailable observations (1)"));
 }
