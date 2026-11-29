@@ -39,6 +39,7 @@
             data-ryokan-confirm-body="Ryokan will verify the tracks and quality again and keep the current file in the recycle bin. Download files stay in place."
             data-ryokan-confirm-yes="Use this file">
             <input type="hidden" name="decision" value="use">
+            <input type="hidden" name="confirmed" value="yes" data-ryokan-confirmed disabled>
             <input type="hidden" name="comparison" value="{{ file.comparison }}">
             <input type="hidden" name="return_to" value="{{ return_to }}">
             <label class="checkbox-row"><input type="checkbox" name="dismiss_others" value="yes"> Close the other candidate reviews</label>

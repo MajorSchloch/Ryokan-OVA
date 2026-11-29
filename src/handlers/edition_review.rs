@@ -319,6 +319,7 @@ async fn show(state: &AppState, id: i64, message: String, return_to: Option<Stri
 #[derive(serde::Deserialize)]
 pub struct Decision {
     decision: String,
+    confirmed: Option<String>,
     comparison: Option<String>,
     dismiss_others: Option<String>,
     return_to: Option<String>,
@@ -336,8 +337,17 @@ pub async fn decide(
         "dismiss" => (false, false),
         _ => return unavailable(StatusCode::BAD_REQUEST, "Select a file decision."),
     };
-    let owned_state = state.clone();
     let return_to = review_return(form.return_to);
+    if use_candidate && form.confirmed.as_deref() != Some("yes") {
+        return show(
+            &state,
+            id,
+            "Confirm the replacement before using this file.".into(),
+            return_to,
+        )
+        .await;
+    }
+    let owned_state = state.clone();
     match tokio::spawn(async move {
         crate::services::post_processing::resolve_edition(
             &owned_state,
