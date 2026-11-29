@@ -15,7 +15,9 @@ use crate::{
     AppState,
     models::{config, edition_review as reviews, series},
     services::{
-        edition_review::{checked_current, checked_paths},
+        edition_review::{
+            checked_current, checked_paths, checked_source, comparison_token, matches_comparison,
+        },
         media_info::{self, MediaInfo},
         media_requirements::Policy,
     },
@@ -34,6 +36,7 @@ struct Page {
     episode: i32,
     current: Candidate,
     candidates: Vec<Candidate>,
+    current_changed: bool,
     message: String,
     return_to: String,
 }
@@ -47,6 +50,7 @@ struct Candidate {
     subtitles: String,
     status: String,
     reason: String,
+    comparison: String,
     playable: bool,
     meets_minimum: bool,
 }
@@ -66,6 +70,7 @@ impl Candidate {
             subtitles: "Unverified".into(),
             status: "Current file changed or unavailable".into(),
             reason: String::new(),
+            comparison: String::new(),
             playable: false,
             meets_minimum: false,
         }
@@ -136,6 +141,7 @@ impl Candidate {
             } else {
                 String::new()
             },
+            comparison: String::new(),
             playable: info.duration_seconds.is_some_and(|seconds| seconds > 0.0),
             meets_minimum: policy.enabled && verdict.minimum_met,
         }
@@ -168,7 +174,7 @@ pub struct Navigation {
 
 fn review_return(value: Option<String>) -> Option<String> {
     let value = value?;
-    if value == "/review" {
+    if matches!(value.as_str(), "/review" | "/downloads?tab=seeding") {
         return Some(value);
     }
     if !value.starts_with("/franchises/") {
@@ -192,11 +198,17 @@ fn review_queue_return_is_exact_and_internal() {
     );
     for denied in [
         "/review?next=https://example.com",
+        "/downloads?tab=seeding&next=https://example.com",
         "//example.com/review",
         "/system",
     ] {
         assert!(review_return(Some(denied.into())).is_none());
     }
+    let sources = "/downloads?tab=seeding";
+    assert_eq!(
+        review_return(Some(sources.into())).as_deref(),
+        Some(sources)
+    );
 }
 
 pub async fn page(
@@ -242,38 +254,41 @@ async fn show(state: &AppState, id: i64, message: String, return_to: Option<Stri
     };
     let policy = Policy::from_config(&cfg);
     let mut current = Candidate::unavailable(&review);
-    if let Ok(path) = checked_current(&review, &cfg, &series).await
+    let mut current_changed = false;
+    let mut candidates = Vec::new();
+    if let Ok((path, identity)) = checked_current(&review, &cfg, &series).await
         && let Ok(info) = media_info::inspect(&state.db, &path).await
-        && info.identity.cache_key() == review.current_identity
+        && info.identity.cache_key() == identity
     {
         current = Candidate::from_info(&review, &path, &info, &policy, false);
-    }
-    let rows = reviews::for_episode(&state.db, series.id, review.episode)
-        .await
-        .unwrap_or_default();
-    let mut candidates = Vec::new();
-    for receipt in rows.into_iter().filter(|other| {
-        other.current_path == review.current_path
-            && other.current_identity == review.current_identity
-    }) {
-        let Ok((_, source)) = checked_paths(&receipt, &cfg, &series).await else {
-            continue;
-        };
-        let Ok(info) = media_info::inspect(&state.db, &source).await else {
-            continue;
-        };
-        if info.identity.cache_key() != receipt.source_identity {
-            continue;
-        }
-        candidates.push(Candidate::from_info(
-            &receipt, &source, &info, &policy, true,
-        ));
-        if candidates.len() == 5 {
-            break;
+        current_changed = review.current_identity != identity;
+        let rows = reviews::for_episode(&state.db, series.id, review.episode)
+            .await
+            .unwrap_or_default();
+        for receipt in rows.into_iter().filter(|other| {
+            other.current_path == review.current_path
+                && other.current_identity == review.current_identity
+        }) {
+            let Ok(source) = checked_source(&receipt, &cfg, &identity).await else {
+                continue;
+            };
+            let Ok(info) = media_info::inspect(&state.db, &source).await else {
+                continue;
+            };
+            if info.identity.cache_key() != receipt.source_identity {
+                continue;
+            }
+            let mut candidate = Candidate::from_info(&receipt, &source, &info, &policy, true);
+            candidate.comparison = comparison_token(&receipt, &identity);
+            candidates.push(candidate);
+            if candidates.len() == 5 {
+                break;
+            }
         }
     }
     if let Some(candidate) = candidates.first() {
         current.id = candidate.id;
+        current.comparison = candidate.comparison.clone();
     } else {
         current.playable = false;
     }
@@ -285,6 +300,7 @@ async fn show(state: &AppState, id: i64, message: String, return_to: Option<Stri
         episode: review.episode,
         current,
         candidates,
+        current_changed,
         message,
         return_to: return_to.unwrap_or_default(),
     };
@@ -303,6 +319,7 @@ async fn show(state: &AppState, id: i64, message: String, return_to: Option<Stri
 #[derive(serde::Deserialize)]
 pub struct Decision {
     decision: String,
+    comparison: Option<String>,
     dismiss_others: Option<String>,
     return_to: Option<String>,
 }
@@ -327,6 +344,7 @@ pub async fn decide(
             id,
             use_candidate,
             dismiss_others,
+            form.comparison.as_deref(),
         )
         .await
     })
@@ -347,9 +365,15 @@ pub async fn decide(
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct PreviewComparison {
+    comparison: Option<String>,
+}
+
 pub async fn preview(
     State(state): State<AppState>,
     UrlPath((id, part, sample)): UrlPath<(i64, String, String)>,
+    Query(input): Query<PreviewComparison>,
     headers: HeaderMap,
 ) -> Response {
     if let Some(refused) = crate::handlers::auth::refuse_cross_site_get(&headers) {
@@ -363,7 +387,7 @@ pub async fn preview(
     let Ok(_slot) = CLIP_SLOTS.try_acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Ok(Some(review)) = reviews::get_open(&state.db, id).await else {
+    let Ok(Some(mut review)) = reviews::get_open(&state.db, id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let (Ok(Some(cfg)), Ok(Some(series))) = tokio::join!(
@@ -372,15 +396,25 @@ pub async fn preview(
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok((current_path, source_path)) = checked_paths(&review, &cfg, &series).await else {
+    let Ok((current_path, source_path, identity)) = checked_paths(&review, &cfg, &series).await
+    else {
         return StatusCode::CONFLICT.into_response();
     };
+    if !matches_comparison(&review, &identity, input.comparison.as_deref()) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    review.current_identity = identity;
     let (Ok(current_info), Ok(source_info)) = tokio::join!(
         media_info::inspect(&state.db, &current_path),
         media_info::inspect(&state.db, &source_path),
     ) else {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     };
+    if current_info.identity.cache_key() != review.current_identity
+        || source_info.identity.cache_key() != review.source_identity
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
     let current_duration = current_info.duration_seconds.unwrap_or_default();
     let source_duration = source_info.duration_seconds.unwrap_or_default();
     let offset = match sample.as_str() {

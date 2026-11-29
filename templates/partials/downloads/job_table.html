@@ -2,7 +2,7 @@
     <th>Name</th><th>Size</th>{% if show_transfer %}<th>Progress</th><th>Speed</th><th>ETA</th>{% endif %}<th>{% if show_transfer %}Status{% else %}Recorded result{% endif %}</th><th>Actions</th>
 </tr></thead><tbody>
 {% for t in queue %}
-<tr data-hash="{{ t.hash }}" data-job-key="{{ t.key }}">
+<tr {% if source_controls %}id="{{ t.key }}"{% endif %} data-hash="{{ t.hash }}" data-job-key="{{ t.key }}">
     <td><div class="dl-torrent-name" title="{{ t.name }}">{{ t.name }}</div><small>{{ t.protocol_label }}</small>{% if !t.detail.is_empty() %}<details id="{{ t.key }}-details"><summary>Details</summary>{{ t.detail }}</details>{% endif %}</td>
     <td>{{ t.size_display }}</td>
     {% if show_transfer %}

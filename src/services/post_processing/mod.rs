@@ -3805,6 +3805,7 @@ pub(crate) async fn resolve_edition(
     review_id: i64,
     use_candidate: bool,
     dismiss_others: bool,
+    comparison: Option<&str>,
 ) -> Result<(), String> {
     let (Ok(_post_processing), Ok(_manual_import)) = (
         POST_PROC_LOCK.try_lock(),
@@ -3828,7 +3829,16 @@ pub(crate) async fn resolve_edition(
         .await
         .map_err(db_error)?
         .ok_or("This release is no longer in the library.")?;
-    super::edition_review::checked_paths(&review, &cfg, &tracked).await?;
+    let (_, _, identity) = super::edition_review::checked_paths(&review, &cfg, &tracked).await?;
+    if !super::edition_review::matches_comparison(&review, &identity, comparison) {
+        return Err(
+            "The library file changed. Review the refreshed comparison before replacing it.".into(),
+        );
+    }
+    let compared = crate::models::edition_review::Review {
+        current_identity: identity,
+        ..review.clone()
+    };
     if cfg.recycle_bin_path.trim().is_empty()
         || recycle::check_unwritable(&cfg.recycle_bin_path).await
     {
@@ -3890,7 +3900,7 @@ pub(crate) async fn resolve_edition(
         &root,
         &client,
         None,
-        Some(&review),
+        Some(&compared),
     )
     .await?;
     if !matches!(outcome, ImportOutcome::Imported(_)) {

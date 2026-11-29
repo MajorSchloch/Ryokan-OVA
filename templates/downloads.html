@@ -27,9 +27,9 @@
 {% if tab == "seeding" %}
 <div class="rss-panel dl-sources">
     <h3>Sources &amp; cleanup</h3>
-    <p>Accepted sources may seed within their client limits. Uncertain sources stay paused for review.</p>
+    <p>Accepted sources may seed within their client limits. Sources with unresolved checks stay on hold.</p>
     <div class="dl-summary" aria-label="Source overview">
-        <span><strong>{{ seed_reviews.len() }}</strong> need review</span>
+        <span><strong>{{ seed_reviews.len() }}</strong> held for checks</span>
         <span><strong>{{ seed_accepted.len() }}</strong> accepted for seeding</span>
         <span><strong>{{ source_retirements.len() }}</strong> removed or blocked</span>
     </div>
@@ -41,12 +41,13 @@
     <p>Pause or remove a completed source job. Resume is available only for accepted sources. Removal keeps files unless you explicitly choose otherwise.</p>
     <div id="source-job-controls">{% let queue = source_jobs %}{% let queue_error = "" %}{% let source_controls = true %}{% include "partials/downloads/queue.html" %}</div>
     </details>
-    <h4>Needs review</h4>
+    <h4>Held source checks</h4>
     {% if seed_reviews.is_empty() %}<p>No current source holds were reported.</p>{% else %}
-    {% let reviews = seed_reviews %}{% include "partials/downloads/source_reviews.html" %}{% endif %}
+    <p>Compare files to make an episode decision. Open the client job to remove it while keeping its files.</p>
+    {% let reviews = seed_reviews %}{% let show_case_links = true %}{% include "partials/downloads/source_reviews.html" %}{% endif %}
     <details class="dl-section"><summary>Accepted for seeding ({{ seed_accepted.len() }})</summary>
     <p>These sources meet their effective minimum requirements. Existing stops and native seed limits remain in force.</p>
-    {% let reviews = seed_accepted %}{% include "partials/downloads/source_reviews.html" %}</details>
+    {% let reviews = seed_accepted %}{% let show_case_links = false %}{% include "partials/downloads/source_reviews.html" %}</details>
     {% if !source_retirements.is_empty() %}
     <details><summary>Removed or blocked sources ({{ source_retirements.len() }})</summary>
     <p>Job removal and file cleanup are recorded separately. Reconsider clears this policy block only. It does not download or resume anything, and it does not clear older failure blocks.</p>
@@ -58,7 +59,7 @@
     </tr>{% endfor %}</tbody></table></div></details>
     {% endif %}
 
-    {% if !seed_previous.is_empty() %}<details class="dl-section"><summary>Previous or unavailable observations ({{ seed_previous.len() }})</summary><p>These saved checks do not confirm a current client job.</p>{% let reviews = seed_previous %}{% include "partials/downloads/source_reviews.html" %}</details>{% endif %}
+    {% if !seed_previous.is_empty() %}<details class="dl-section"><summary>Previous or unavailable observations ({{ seed_previous.len() }})</summary><p>These saved checks do not confirm a current client job.</p>{% let reviews = seed_previous %}{% let show_case_links = false %}{% include "partials/downloads/source_reviews.html" %}</details>{% endif %}
     <details class="dl-section"><summary>Policy settings &amp; recovery details</summary>
     <h3>Accepted-only seeding</h3>
     <p>Keep seeding only when the original source videos have a complete accepted import and meet each release's current minimum requirements. The upgrade target does not affect seeding.</p>

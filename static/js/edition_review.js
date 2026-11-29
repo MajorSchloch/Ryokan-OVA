@@ -21,6 +21,10 @@ ryokanRegisterPageInit('episode-edition-review', (() => {
         const signal = page.signal;
         try {
             const response = await fetch(button.dataset.editionSample, {signal});
+            if (response.status === 409) {
+                status.textContent = 'A file changed. Reload this comparison before trying again.';
+                return;
+            }
             if (!response.ok || response.headers.get('Content-Type') !== 'video/mp4') {
                 throw new Error('Preview unavailable');
             }

@@ -3,10 +3,18 @@
 {% block title %} - Compare episode files{% endblock %}
 
 {% block content %}
-<nav class="detail-breadcrumb" aria-label="Breadcrumb">{% if !return_to.is_empty() && return_to != "/review" %}<a href="{{ return_to }}">Back to franchise</a> · {% endif %}<a href="/review">Back to review queue</a> · <a href="/series/{{ series_id }}">Back to release</a></nav>
+<nav class="detail-breadcrumb" aria-label="Breadcrumb">
+    {% if return_to == "/downloads?tab=seeding" %}
+    <a href="{{ return_to }}">Back to sources</a> ·
+    {% else if !return_to.is_empty() && return_to != "/review" %}
+    <a href="{{ return_to }}">Back to franchise</a> ·
+    {% endif %}
+    <a href="/review">Back to review queue</a> · <a href="/series/{{ series_id }}">Back to release</a>
+</nav>
 <div class="page-header"><h2>{{ title }} · Episode {{ episode }}</h2></div>
 <p>Compare the current file with the shorter editions Ryokan held. Each 12-second sample uses the first audio track.</p>
 {% if !message.is_empty() %}<p class="alert alert-warn" role="alert">{{ message }}</p>{% endif %}
+{% if current_changed %}<p class="alert alert-warn" role="status">The library file changed since this case opened. Compare the new current file before choosing a replacement.</p>{% endif %}
 {% if candidates.is_empty() %}<p class="alert alert-warn">The saved candidates are unavailable or changed. You can close this review and keep the current file.</p>{% endif %}
 <div class="edition-comparison">
     {% let file = current %}
@@ -31,6 +39,7 @@
             data-ryokan-confirm-body="Ryokan will verify the tracks and quality again and keep the current file in the recycle bin. Download files stay in place."
             data-ryokan-confirm-yes="Use this file">
             <input type="hidden" name="decision" value="use">
+            <input type="hidden" name="comparison" value="{{ file.comparison }}">
             <input type="hidden" name="return_to" value="{{ return_to }}">
             <label class="checkbox-row"><input type="checkbox" name="dismiss_others" value="yes"> Close the other candidate reviews</label>
             <button class="btn btn-primary" type="submit">Use this file</button>
