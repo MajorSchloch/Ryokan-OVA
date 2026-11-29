@@ -435,6 +435,7 @@ async fn branch_map_keeps_exact_focus_and_deduplicates_direct_connections() {
                 ("FULL_STORY", 102),
                 ("FULL_STORY", 102),
                 ("FULL_STORY", 103),
+                ("ALTERNATIVE", 103),
                 ("PARENT", 103),
             ],
         ),
@@ -511,7 +512,7 @@ async fn branch_map_keeps_exact_focus_and_deduplicates_direct_connections() {
             ("Recap of", "Release 101", false),
             ("Recap of", "Release 102", false),
             ("Recap of", "Release 103", false),
-            ("Related to", "Release 103", false),
+            ("Alternative to", "Release 103", false),
         ]
     );
     assert_eq!(
@@ -567,6 +568,19 @@ async fn branch_map_keeps_exact_focus_and_deduplicates_direct_connections() {
         [101, 102, 103]
     );
     assert_eq!(originals.cards[0].edges[0].label, "Original release for");
+    let other = recap
+        .groups
+        .iter()
+        .find(|group| group.label == "Other connections")
+        .unwrap();
+    let [card] = other.cards.as_slice() else {
+        panic!("Expected the standalone generic connection");
+    };
+    assert_eq!(card.release.id, 108);
+    let [edge] = card.edges.as_slice() else {
+        panic!("Expected one generic edge");
+    };
+    assert_eq!(edge.label, "Related to");
 
     view.set_order(ReleaseOrder::Branches, Some(109));
     let spin_off = branch_map::build(entries, &sections, &edges, &view, 101, 101).unwrap();

@@ -256,6 +256,12 @@ pub(super) fn build(
             .copied()
             .filter(|neighbor| sequence_positions.contains_key(&neighbor.id))
             .collect();
+        let specific_targets: HashSet<_> = ties
+            .iter()
+            .filter(|tie| tie.kind != BranchKind::Related)
+            .map(|tie| tie.id)
+            .collect();
+        ties.retain(|tie| tie.kind != BranchKind::Related || !specific_targets.contains(&tie.id));
         ties.sort_unstable_by_key(|tie| (sequence_positions[&tie.id], tie.kind, tie.outgoing));
         ties.dedup();
         let edges = ties
