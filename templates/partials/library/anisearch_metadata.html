@@ -36,7 +36,7 @@
         <summary>Relations listed by aniSearch ({{ metadata.relations.len() }})</summary>
         <ul class="anisearch-relations">
             {% for relation in metadata.relations %}
-            <li><span class="tag tag-res">{{ relation.kind }}</span><a href="{{ relation.url }}" target="_blank" rel="noopener noreferrer">{% if let Some(title) = titles.get(&relation.related_id) %}{{ title }}{% else %}Entry {{ relation.related_id }}{% endif %}</a></li>
+            <li><span class="tag tag-res">{{ relation.kind }}</span><a href="{{ relation.url }}" target="_blank" rel="noopener noreferrer">{% if let Some(label) = titles.get(&relation.related_id) %}{{ label.title }}{% else %}Entry {{ relation.related_id }}{% endif %}</a></li>
             {% endfor %}
         </ul>
     </details>
