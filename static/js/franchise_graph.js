@@ -156,12 +156,12 @@
         return card;
     }
 
-    function graphRows({ nodes, edges }, focus, filters, all) {
+    function projectGraph({ nodes, edges }, focus, filters, all) {
         const steps = [...nodes.values()].filter(node => Number.isFinite(node.step))
             .sort((a, b) => a.step - b.step);
         if (!steps.length) steps.push(nodes.get(focus));
         const primary = new Map(steps.map((step, index) => [step.id, index]));
-        const rows = steps.map(step => ({ step, branches: [] }));
+        const branches = [];
         const visibleEdges = edges.filter(edge => filters.get(edge.kind) !== 'hide');
         const adjacent = new Map();
         for (const edge of visibleEdges) {
@@ -174,6 +174,7 @@
             .map(edge => edge.from === focus ? edge.to : edge.from)
             .find(id => primary.has(id));
         const anchorStep = primary.get(focus) ?? primary.get(focusAnchor) ?? 0;
+        const optionalLinks = new Set();
         for (const node of nodes.values()) {
             if (primary.has(node.id)) continue;
             const relations = adjacent.get(node.id) || [];
@@ -181,14 +182,26 @@
             const highlighted = relations.some(edge => filters.get(edge.kind) === 'highlight');
             const relatedOptional = node.role === 'Optional' && relations.length > 0;
             if (node.id !== focus && !all && !relatedOptional && !highlighted && !neighborIds.includes(focus)) continue;
-            const row = neighborIds.includes(focus) ? anchorStep :
-                neighborIds.filter(id => primary.has(id)).map(id => primary.get(id))[0] ?? anchorStep;
-            rows[row].branches.push({ node, relations });
+            const guideRelation = neighborIds.findIndex(id => primary.has(id));
+            const anchor = neighborIds.includes(focus) ? anchorStep : primary.get(neighborIds[guideRelation]) ?? anchorStep;
+            if (relatedOptional && guideRelation >= 0) optionalLinks.add(relations[guideRelation]);
+            branches.push({ node, anchor });
         }
-        return { rows, visibleEdges, adjacent };
+        branches.sort((a, b) => Number(b.node.id === focus) - Number(a.node.id === focus)
+            || Number(b.node.role === 'Optional') - Number(a.node.role === 'Optional') || a.anchor - b.anchor);
+
+        const displayed = new Set([...primary.keys(), ...branches.map(({ node }) => node.id)]);
+        // Keep the guide and its recap relationships legible at the default scope.
+        const drawn = visibleEdges.filter(edge => displayed.has(edge.from) && displayed.has(edge.to) && (
+            all || filters.get(edge.kind) === 'highlight' || edge.from === focus || edge.to === focus
+            || (edge.kind === 'sequence' && Math.abs(primary.get(edge.to) - primary.get(edge.from)) === 1)
+            || (edge.kind === 'recap' && primary.has(edge.from) !== primary.has(edge.to))
+            || optionalLinks.has(edge)
+        ));
+        return { steps, branches, drawn, optionalLinks };
     }
 
-    function positionEdge(start, end, sameLane, index, parallel) {
+    function positionEdge(start, end, sameLane, index, parallel, labelReach = 48) {
         if (sameLane) {
             const x = Math.min(start.left, end.left);
             const y1 = start.top + start.height / 2;
@@ -206,11 +219,11 @@
         const midY = (y1 + y2) / 2 + bend * 0.75;
         return {
             d: `M ${x1} ${y1} C ${middle} ${y1 + bend} ${middle} ${y2 + bend} ${x2} ${y2}`,
-            label: Math.abs(x2 - x1) >= 84 && Math.abs(y2 - y1) < 48 ? { x: middle, y: midY - 5 } : null,
+            label: Math.abs(x2 - x1) >= 84 && Math.abs(y2 - y1) < labelReach ? { x: middle, y: midY - 5 } : null,
         };
     }
 
-    function paintEdges(chart, svgLayer, cards, edges, filters, focus) {
+    function paintEdges(chart, svgLayer, cards, edges, filters, focus, optionalLinks) {
         const area = chart.getBoundingClientRect();
         if (!area.width || !area.height) return;
         svgLayer.setAttribute('viewBox', `0 0 ${area.width} ${area.height}`);
@@ -230,7 +243,8 @@
             const end = positions.get(edge.to);
             if (!start || !end) continue;
             const high = filters.get(edge.kind) === 'highlight';
-            const current = edge.from === focus || edge.to === focus;
+            const guideExtra = optionalLinks.has(edge);
+            const current = edge.from === focus || edge.to === focus || guideExtra;
             const group = svg('g', {
                 'data-kind': edge.kind,
                 class: `franchise-graph-edge${high ? ' is-highlighted' : ''}${current ? ' is-near-focus' : ''}`,
@@ -241,7 +255,7 @@
             const sameLane = Math.abs(start.left - end.left) < 2;
             const directSequence = edge.kind === 'sequence' && sameLane && end.top >= start.bottom && end.top - start.bottom < 36;
             const shape = directSequence ? { d: `M ${start.x} ${start.bottom} V ${end.top}`, label: null }
-                : positionEdge(start, end, sameLane, index, offset);
+                : positionEdge(start, end, sameLane, index, offset, guideExtra ? 120 : 48);
             const path = svg('path', { d: shape.d });
             if (edge.kind !== 'alternative' && edge.kind !== 'related') {
                 path.setAttribute('marker-end', 'url(#franchise-graph-direction)');
@@ -282,9 +296,9 @@
         const scope = html('label', 'franchise-graph-scope');
         const all = html('input');
         all.type = 'checkbox';
-        scope.append(all, html('span', '', 'Show all releases'));
+        scope.append(all, html('span', '', 'Show all releases and relations'));
         toolbar.append(controls, scope);
-        scope.hidden = [...model.nodes.values()].every(node => Number.isFinite(node.step));
+        scope.hidden = !model.edges.length && [...model.nodes.values()].every(node => Number.isFinite(node.step));
         toolbar.hidden = controls.hidden && scope.hidden;
         const chart = html('div', 'franchise-graph-chart');
         const viewport = html('div', 'franchise-graph-viewport');
@@ -292,7 +306,7 @@
         viewport.setAttribute('aria-label', 'Franchise graph');
         viewport.tabIndex = 0;
         const wires = svg('svg', { class: 'franchise-graph-wires', 'aria-hidden': 'true' });
-        const grid = html('div', 'franchise-graph-rows');
+        const grid = html('div', 'franchise-graph-rails');
         chart.append(wires, grid);
         viewport.append(chart);
         canvas.replaceChildren(toolbar, viewport);
@@ -303,44 +317,39 @@
         const showOrder = ['first-watch', 'story'].includes(root.dataset.graphTimeline);
         const render = () => {
             const query = filterQuery(filters);
-            const { rows, visibleEdges, adjacent } = graphRows(model, focus, filters, all.checked);
-            const cards = new Map();
-            const layout = [];
-            let hasBranches = false;
-            for (const row of rows) {
-                const slot = html('div', 'franchise-graph-row');
-                const relations = (adjacent.get(row.step.id) || []).filter(({ from, to, kind }) =>
-                    kind !== 'sequence' && row.step.id !== focus && (from === focus || to === focus));
-                const node = makeNode(row.step, focus, relations, query, showOrder);
-                cards.set(row.step.id, node);
-                slot.append(node);
-                if (row.branches.length) {
-                    hasBranches = true;
-                    const branches = html('div', 'franchise-graph-branches');
-                    for (const entry of row.branches) {
-                        const card = makeNode(entry.node, focus, entry.relations, query);
-                        cards.set(entry.node.id, card);
-                        branches.append(card);
-                    }
-                    slot.append(branches);
-                }
-                layout.push(slot);
-            }
-            chart.classList.toggle('has-branches', hasBranches);
-            grid.replaceChildren(...layout);
+            const { steps, branches, drawn, optionalLinks } = projectGraph(model, focus, filters, all.checked);
             const nearby = new Map();
-            for (const edge of visibleEdges) {
-                if (!cards.has(edge.from) || !cards.has(edge.to)) continue;
-                for (const [id, other] of [[edge.from, edge.to], [edge.to, edge.from]]) {
+            for (const edge of drawn) {
+                for (const id of [edge.from, edge.to]) {
                     if (!nearby.has(id)) nearby.set(id, []);
-                    nearby.get(id).push(`${edge.label}: ${model.nodes.get(other).title}`);
+                    nearby.get(id).push(edge);
                 }
             }
-            for (const [id, card] of cards) {
-                const connections = nearby.get(id);
-                if (connections) card.setAttribute('aria-description', connections.join('. '));
-            }
-            draw = () => paintEdges(chart, wires, cards, visibleEdges, filters, focus);
+            const cards = new Map();
+            const makeRail = (nodes, guide) => {
+                const rail = html('div', 'franchise-graph-rail');
+                for (const node of nodes) {
+                    const edges = nearby.get(node.id) || [];
+                    const tags = edges.filter(({ from, to, kind }) => !guide || (
+                        kind !== 'sequence' && node.id !== focus && (from === focus || to === focus)
+                    ));
+                    const card = makeNode(node, focus, tags, query, guide && showOrder);
+                    if (edges.length) {
+                        const descriptions = edges.map(edge => {
+                            const other = model.nodes.get(edge.from === node.id ? edge.to : edge.from);
+                            return `${edge.label}: ${other.title}`;
+                        });
+                        card.setAttribute('aria-description', descriptions.join('. '));
+                    }
+                    cards.set(node.id, card);
+                    rail.append(card);
+                }
+                return rail;
+            };
+            grid.replaceChildren(makeRail(steps, true));
+            if (branches.length) grid.append(makeRail(branches.map(({ node }) => node), false));
+            chart.classList.toggle('has-branches', branches.length > 0);
+            draw = () => paintEdges(chart, wires, cards, drawn, filters, focus, optionalLinks);
             draw();
             filterNavigation(root, query);
         };

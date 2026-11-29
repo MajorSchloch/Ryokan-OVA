@@ -2026,20 +2026,19 @@ html:has(.discover-preview-dialog[open]) { overflow: hidden; scrollbar-gutter: s
     pointer-events: none;
 }
 
-.franchise-graph-rows { position: relative; display: grid; gap: 13px; }
-
-.franchise-graph-row {
+.franchise-graph-rails {
+    position: relative;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     align-items: start;
     gap: 0 clamp(20px, 14cqi, 112px);
 }
 
-.franchise-graph-chart.has-branches .franchise-graph-row {
+.franchise-graph-chart.has-branches .franchise-graph-rails {
     grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
 }
 
-.franchise-graph-branches { display: grid; gap: 8px; min-inline-size: 0; }
+.franchise-graph-rail { display: grid; align-content: start; gap: 10px; min-inline-size: 0; }
 
 .franchise-graph-node {
     display: flex;
