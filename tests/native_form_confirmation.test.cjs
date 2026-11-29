@@ -101,3 +101,33 @@ test('a confirmation cannot submit a form removed by navigation', async () => {
     await tick();
     assert.equal(form.submissions, 0);
 });
+
+test('Enter on the focused Cancel button does not approve the modal', async () => {
+    const nodes = new Map();
+    const keyHandlers = [];
+    const window = {};
+    const document = {
+        getElementById(id) {
+            if (!nodes.has(id)) {
+                const listeners = {};
+                nodes.set(id, {
+                    style: {},
+                    classList: { toggle() {} },
+                    addEventListener(type, fn) { listeners[type] = fn; },
+                    focus() { document.activeElement = this; },
+                    click() { listeners.click(); },
+                });
+            }
+            return nodes.get(id);
+        },
+        addEventListener(type, fn) { if (type === 'keydown') keyHandlers.push(fn); },
+    };
+    const modalCode = source.slice(0, source.indexOf('(function () {\n    // In-app replacement for browser alert()'));
+    vm.runInNewContext(modalCode, { window, document, setTimeout(fn) { fn(); } });
+
+    const result = window.ryokanConfirm({ noLabel: 'Cancel' });
+    assert.equal(document.activeElement, document.getElementById('ryokan-confirm-no'));
+    for (const fn of keyHandlers) fn({ key: 'Enter', target: document.activeElement });
+    document.activeElement.click(); // Native button activation after keydown.
+    assert.equal((await result).ok, false);
+});

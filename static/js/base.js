@@ -44,7 +44,7 @@
     document.addEventListener('keydown', function (ev) {
         if (!current) return;
         if (ev.key === 'Escape') close({ok: false, extras: {}});
-        if (ev.key === 'Enter') close({ok: true, extras: collectExtras()});
+        // Confirm or cancel through the focused button's native Enter action.
     });
 
     window.ryokanConfirm = function (opts) {
@@ -864,9 +864,7 @@ function ryokanConfirmFromAttrs(elt) {
 //   1. Forms htmx drives — any hx-* verb, or boosted by the body-wide
 //      `hx-boost:inherited` (every plain form except the
 //      `hx-boost="false"` opt-outs) — are gated through the
-//      `htmx:confirm` bridge below. Not via the submit listener:
-//      htmx's own submit handler runs first, so the request would
-//      already be in flight by the time we prevented anything.
+//      `htmx:confirm` bridge below so htmx owns its request flow.
 //   2. Forms htmx leaves alone (`hx-boost="false"`) — the submit
 //      listener intercepts, shows the modal, and calls
 //      `form.submit()` on confirm.
