@@ -417,7 +417,6 @@ async fn selects_only_untracked_releases_in_the_requested_storyline() {
     seed_series(&db, TRACKED, ORIGINAL).await;
     let root = provider_entry(TRACKED, ORIGINAL);
     let mut first = provider_entry(NEW, "Ada Orbit Red Route");
-    first["idMal"] = json!(NEW);
     first["relations"]["edges"] = json!([{"relationType":"PREQUEL","node":root.clone()}]);
     let mut next = provider_entry(UPCOMING, "Ada Orbit Red Route Finale");
     next["relations"]["edges"] = json!([{"relationType":"PREQUEL","node":first.clone()}]);

@@ -20,7 +20,7 @@ use super::{
 pub(super) struct BranchMap {
     pub choices: Vec<BranchOption>,
     pub focus: i64,
-    pub anisearch_path: Option<String>,
+    pub anisearch_path: String,
     pub stops: Vec<TimelineStop>,
 }
 
@@ -214,14 +214,10 @@ pub(super) fn build(
         })
         .collect();
 
-    let anisearch_path = entries_by_id[&focus]
-        .mal_id
-        .filter(|mal_id| *mal_id > 0)
-        .map(|_| super::detail::anisearch::relations_path(focus));
     Some(BranchMap {
         choices,
         focus,
-        anisearch_path,
+        anisearch_path: super::detail::anisearch::relations_path(focus),
         stops,
     })
 }
