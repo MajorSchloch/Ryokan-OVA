@@ -134,6 +134,14 @@ async fn setup_from_cached_provider_does_not_add_or_monitor() {
     assert!(page.contains(&format!("href=\"/anime/anilist/{NEW}\"")));
     assert!(page.contains("name=\"monitor_mode\""));
     assert!(page.contains("Search after adding"));
+    let document = scraper::Html::parse_document(&page);
+    let choice = scraper::Selector::parse("input[name='configure_follow']").unwrap();
+    assert!(
+        document
+            .select(&choice)
+            .next()
+            .is_some_and(|field| field.value().attr("checked").is_none())
+    );
     assert!(page.contains("Back to search"));
     assert_no_additions(&db).await;
 }
@@ -173,6 +181,83 @@ async fn save_existing_release_redirects_without_changing_monitoring() {
         [2]
     );
     assert_eq!(crate::test_support::count_series(&db).await, 1);
+}
+
+#[tokio::test]
+async fn add_then_follow_uses_the_saved_franchise_and_does_not_start_following() {
+    let db = in_memory_pool().await;
+    sqlx::query("UPDATE library_path_policy SET enabled=1 WHERE id=1")
+        .execute(&db)
+        .await
+        .unwrap();
+    cache(&db, NEW, "New fixture").await;
+    cache(&db, OTHER, UNRELATED).await;
+    let state = build_test_app_state(db.clone(), None);
+    let form = format!(
+        "provider_id={NEW}&franchise_id={OTHER}&q=&source=al&monitor_mode=none&configure_follow=true"
+    );
+
+    let response = request(&state, "/library/add", Some(&form)).await;
+
+    let (page_id, _) = crate::models::library_layout::page_for_provider(&db, NEW)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/franchises/{page_id}?tab=settings#franchise-future-releases")
+    );
+    let row = series::get_by_anilist_id(&db, NEW).await.unwrap().unwrap();
+    assert_eq!(row.monitor_mode_enum(), MonitorMode::None);
+    assert_eq!(crate::test_support::count_series(&db).await, 1);
+    assert!(
+        crate::models::release_follows::list(&db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let grabs: i64 = sqlx::query_scalar("SELECT count(*) FROM grabbed_torrents")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(grabs, 0);
+}
+
+#[tokio::test]
+async fn add_selected_with_follow_setup_supports_flat_libraries() {
+    let db = in_memory_pool().await;
+    sqlx::query("UPDATE library_path_policy SET enabled=0 WHERE id=1")
+        .execute(&db)
+        .await
+        .unwrap();
+    cache(&db, NEW, "New fixture").await;
+    let state = build_test_app_state(db.clone(), None);
+    let form = format!(
+        "franchise_id={NEW}&q=&source=al&monitor_mode=none&configure_follow=true&release={NEW}"
+    );
+
+    let response = request(&state, "/discover/add-releases", Some(&form)).await;
+
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/library/groups/{NEW}/preview?future=1")
+    );
+    let row = series::get_by_anilist_id(&db, NEW).await.unwrap().unwrap();
+    assert_eq!(row.monitor_mode_enum(), MonitorMode::None);
+    assert_eq!(row.folder_name, "New fixture");
+    assert!(
+        crate::models::release_follows::list(&db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let discover =
+        html(request(&state, &format!("/discover?franchise_id={NEW}"), None).await).await;
+    assert!(discover.contains("Franchise follow settings"));
+    assert!(discover.contains(&format!("/library/groups/{NEW}/preview?future=1")));
 }
 
 #[tokio::test]

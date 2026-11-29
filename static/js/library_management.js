@@ -182,7 +182,11 @@
             };
             document.addEventListener('change', change); document.addEventListener('htmx:after:settle', enhance); enhance();
             const previous = read('ryokan.libraryScroll', {})[location.pathname + location.search];
-            if (Number.isFinite(previous)) requestAnimationFrame(() => requestAnimationFrame(() => scrollTo(0, previous)));
+            if (location.hash === '#franchise-future-releases') {
+                requestAnimationFrame(() => document.getElementById('franchise-future-releases')?.scrollIntoView());
+            } else if (Number.isFinite(previous)) {
+                requestAnimationFrame(() => requestAnimationFrame(() => scrollTo(0, previous)));
+            }
             cleanup = () => {
                 mountedRoot = null;
                 controller?.abort(); if (timer !== null) clearInterval(timer);

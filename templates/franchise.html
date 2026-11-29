@@ -140,7 +140,7 @@
 <section data-title-panel="downloads" class="management-panel"><h3>Downloads</h3><div data-scoped-downloads="/library/title-downloads?franchise_id={{ id }}"><p>Open this tab to load its downloads.</p></div></section>
 <section data-title-panel="activity">{% include "partials/library/activity.html" %}</section>
 <section data-title-panel="settings">
-    {% if seed > 0 %}<section class="management-panel"><h3>Automatically add future releases</h3><p class="form-hint">Discovery adds new matching releases. Existing releases keep their monitoring and files.</p>
+    {% if seed > 0 %}<section class="management-panel" id="franchise-future-releases"><h3>Automatically add future releases</h3><p class="form-hint">Discovery adds new matching releases. Existing releases keep their monitoring and files.</p>
         <form method="post" action="/library/groups/{{ seed }}/follow">
             {% for (name,value) in future.fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
             <label class="checkbox-row"><input type="checkbox" name="future_enabled"{% if future.enabled %} checked{% endif %}> Automatically add future releases</label>

@@ -154,6 +154,12 @@ pub async fn save(
     tx.commit().await.map_err(read_error)?;
     SETTINGS_CHANGED.notify_one();
     if future_only {
+        if plan.future_only {
+            return Ok(htmx_aware_redirect(
+                htmx,
+                &format!("/library/groups/{seed}/preview?future=1"),
+            ));
+        }
         let destination = plan.return_to.as_deref().unwrap_or("/");
         return Ok(htmx_aware_redirect(
             htmx,

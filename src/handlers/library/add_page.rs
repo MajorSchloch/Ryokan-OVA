@@ -51,6 +51,8 @@ pub(super) struct Save {
     branch: Option<i64>,
     #[serde(default)]
     search_now: bool,
+    #[serde(default)]
+    configure_follow: bool,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -193,6 +195,7 @@ struct AddPage {
     selection_notice: String,
     selected_releases: HashSet<i64>,
     selection_mode: Choice,
+    configure_follow: bool,
     guide_input: Option<GuideInput>,
     guide: Option<guide::Guide>,
     results: Vec<ResultRow>,
@@ -225,6 +228,7 @@ impl AddPage {
             selection_notice: String::new(),
             selected_releases: HashSet::new(),
             selection_mode: Choice::default(),
+            configure_follow: false,
             guide_input: None,
             guide: None,
             results: Vec::new(),
@@ -425,6 +429,27 @@ fn supported_provider(id: i64) -> bool {
     id != 0 && id != i64::MIN
 }
 
+fn follow_setup_path(provider_id: i64, page_id: Option<&str>) -> String {
+    match page_id {
+        Some(page_id) => format!("/franchises/{page_id}?tab=settings#franchise-future-releases"),
+        None => format!("/library/groups/{provider_id}/preview?future=1"),
+    }
+}
+
+async fn follow_setup_for_provider(state: &AppState, provider_id: i64) -> String {
+    let parent = match super::navigation::parent_for_provider(&state.db, provider_id).await {
+        Ok(parent) => parent,
+        Err(error) => {
+            tracing::warn!(%error, provider_id, "Could not find franchise follow settings");
+            None
+        }
+    };
+    follow_setup_path(
+        provider_id,
+        parent.as_ref().map(|(page_id, _)| page_id.as_str()),
+    )
+}
+
 async fn existing(state: &AppState, id: i64) -> Result<Option<series::Series>, sqlx::Error> {
     let (row, _) = resolve_series_request(&state.db, id, true).await?;
     if let Some(row) = &row
@@ -593,8 +618,16 @@ pub(super) async fn save(
         .unwrap_or_default();
     let mut view = AddPage::new(&cfg, form.q, &form.source, form.franchise_id);
     view.set_order(form.order, form.branch);
+    view.configure_follow = form.configure_follow && form.provider_id > 0;
     match existing(&state, form.provider_id).await {
-        Ok(Some(row)) => return htmx_aware_redirect(htmx, &detail::path(row.anilist_id)),
+        Ok(Some(row)) => {
+            let destination = if view.configure_follow {
+                follow_setup_for_provider(&state, form.provider_id).await
+            } else {
+                detail::path(row.anilist_id)
+            };
+            return htmx_aware_redirect(htmx, &destination);
+        }
         Ok(None) => {}
         Err(_) => {
             view.error = "Could not check the library. Try again.";
@@ -616,7 +649,14 @@ pub(super) async fn save(
     )
     .await
     {
-        Ok((id, _, _)) => htmx_aware_redirect(htmx, &format!("/series/{id}")),
+        Ok((id, _, _)) => {
+            let destination = if view.configure_follow {
+                follow_setup_for_provider(&state, data.id).await
+            } else {
+                format!("/series/{id}")
+            };
+            htmx_aware_redirect(htmx, &destination)
+        }
         Err((_, error)) => {
             tracing::error!(%error, "Could not add release");
             view.error = if error.contains(series::AMBIGUOUS_MAL_ADD) {

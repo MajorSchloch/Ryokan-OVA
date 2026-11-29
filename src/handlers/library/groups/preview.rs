@@ -27,6 +27,7 @@ pub(super) struct Preview {
     back_label: &'static str,
     pub(super) return_to: Option<String>,
     follow_started_on: String,
+    pub(super) future_only: bool,
     advanced_open: bool,
     pub(super) owner: Option<i64>,
     folder: String,
@@ -38,6 +39,16 @@ pub(super) struct Preview {
     pub(super) version: String,
     files_requested: bool,
     file_issues: Vec<String>,
+}
+
+impl Preview {
+    fn future_enabled(&self) -> bool {
+        !self.follows.is_empty() && (self.policy.tv || self.policy.movies || self.policy.ovas)
+    }
+
+    fn future_owner(&self) -> Option<i64> {
+        self.owner.filter(|id| *id > 0)
+    }
 }
 
 #[derive(Default)]
@@ -370,6 +381,9 @@ fn project(
         back_label,
         return_to,
         follow_started_on,
+        future_only: query
+            .iter()
+            .any(|(name, value)| name == "future" && value == "1"),
         advanced_open: query
             .iter()
             .any(|(name, value)| name == "advanced" && value == "1"),
@@ -493,7 +507,10 @@ pub async fn page(
     Query(query): Query<Vec<(String, String)>>,
 ) -> Result<Html<String>, Error> {
     let mut preview = draft(&db, seed, &query).await?;
-    if query.iter().any(|(k, v)| k == "files" && v == "1") && !preview.folder.is_empty() {
+    if !preview.future_only
+        && query.iter().any(|(k, v)| k == "files" && v == "1")
+        && !preview.folder.is_empty()
+    {
         let cfg = crate::models::config::get_config(&db)
             .await
             .map_err(read_error)?

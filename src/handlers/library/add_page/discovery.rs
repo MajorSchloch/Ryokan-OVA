@@ -15,7 +15,7 @@ use crate::{
 
 use super::{
     AddPage, ReleaseOrder, ResultRow, branch_map, detail, exact_detail, existing, facts,
-    poster_genres, storyline_selection_path, supported_provider, upcoming,
+    follow_setup_path, poster_genres, storyline_selection_path, supported_provider, upcoming,
 };
 use crate::handlers::library::{
     availability::premiere_label,
@@ -30,6 +30,7 @@ pub(super) struct Franchise {
     pub alternate_titles: Vec<String>,
     pub cover: String,
     pub library_url: Option<String>,
+    pub future_follow_url: Option<String>,
     pub rating: Option<i32>,
     pub can_select: bool,
     pub has_multiple: bool,
@@ -607,6 +608,17 @@ pub(super) async fn project(
             .unwrap_or_else(|| cover(main)),
         title,
         library_url: group.page_id.as_ref().map(|id| format!("/franchises/{id}")),
+        future_follow_url: group
+            .entries
+            .iter()
+            .find(|entry| entry.provider_id > 0 && entry.series_id.is_some())
+            .map(|entry| {
+                let page_id = group
+                    .page_id
+                    .as_deref()
+                    .filter(|_| group.owner.unwrap_or(entry.provider_id) > 0);
+                follow_setup_path(entry.provider_id, page_id)
+            }),
         rating: main_detail
             .as_ref()
             .and_then(anilist::detail_rating)

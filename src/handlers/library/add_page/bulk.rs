@@ -11,8 +11,8 @@ use axum_htmx::HxRequest;
 
 use super::{
     AddOptions, AddPage, AppState, Choice, GuideInput, ReleaseOrder, add_entry, add_series_form,
-    config, discovery, exact_detail, htmx_aware_redirect, metadata_cache, series,
-    supported_provider,
+    config, discovery, exact_detail, follow_setup_for_provider, htmx_aware_redirect,
+    metadata_cache, series, supported_provider,
 };
 
 struct Selection {
@@ -24,6 +24,7 @@ struct Selection {
     branch: Option<i64>,
     releases: HashSet<i64>,
     guide_input: Option<GuideInput>,
+    configure_follow: bool,
 }
 
 fn provider_id(value: &str) -> Option<i64> {
@@ -42,6 +43,7 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, &'static str> {
     let mut branch = None;
     let mut guide_name = None;
     let mut guide_entries = None;
+    let mut configure_follow = None;
     let mut releases = HashSet::new();
     for (name, value) in fields {
         match name.as_str() {
@@ -56,6 +58,13 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, &'static str> {
             }
             "guide_name" if guide_name.is_none() => guide_name = Some(value),
             "guide_entries" if guide_entries.is_none() => guide_entries = Some(value),
+            "configure_follow" if configure_follow.is_none() => {
+                configure_follow = Some(match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err("Reload the franchise and review your choices."),
+                });
+            }
             "monitor_mode" if mode.is_none() => {
                 mode = Some(match value.as_str() {
                     "all" => Choice::All,
@@ -68,7 +77,7 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, &'static str> {
                 releases.insert(provider_id(&value).ok_or("Choose a valid release.")?);
             }
             "franchise_id" | "q" | "source" | "monitor_mode" | "order" | "branch"
-            | "guide_name" | "guide_entries" => {
+            | "guide_name" | "guide_entries" | "configure_follow" => {
                 return Err("Reload the franchise and review your choices.");
             }
             _ => {}
@@ -89,6 +98,7 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, &'static str> {
         branch,
         releases,
         guide_input,
+        configure_follow: seed > 0 && configure_follow.unwrap_or_default(),
     })
 }
 
@@ -129,6 +139,7 @@ pub(in crate::handlers::library) async fn save(
     let mut view = AddPage::new(&cfg, selection.query, &selection.source, Some(seed));
     view.selected_releases = selection.releases;
     view.selection_mode = selection.mode;
+    view.configure_follow = selection.configure_follow;
     view.set_order(selection.order, selection.branch);
     view.guide_input = selection.guide_input;
     let mut resolved = match discovery::resolve_group(&state, &view, seed).await {
@@ -222,6 +233,16 @@ pub(in crate::handlers::library) async fn save(
 
     let destination = format!("{}#add-anime-releases-title", view.franchise_path(seed));
     if details.is_empty() {
+        if view.configure_follow
+            && let Some(entry) = resolved.group.entries.iter().find(|entry| {
+                entry.provider_id > 0
+                    && entry.series_id.is_some()
+                    && view.selected_releases.contains(&entry.provider_id)
+            })
+        {
+            let destination = follow_setup_for_provider(&state, entry.provider_id).await;
+            return htmx_aware_redirect(htmx, &destination);
+        }
         return htmx_aware_redirect(htmx, &destination);
     }
     // Once the first write starts, finish the selection if the tab disconnects.
@@ -264,7 +285,15 @@ pub(in crate::handlers::library) async fn save(
     .await;
 
     match outcome {
-        Ok(Ok((_, _, failed))) if failed.is_empty() => htmx_aware_redirect(htmx, &destination),
+        Ok(Ok((_, saved, failed))) if failed.is_empty() => {
+            if view.configure_follow
+                && let Some((id, _)) = saved.into_iter().find(|(id, _)| *id > 0)
+            {
+                let destination = follow_setup_for_provider(&state, id).await;
+                return htmx_aware_redirect(htmx, &destination);
+            }
+            htmx_aware_redirect(htmx, &destination)
+        }
         Ok(Ok((added, saved, failed))) => {
             for (provider_id, series_id) in saved {
                 if let Ok(Some(row)) = series::get_by_id(&state.db, series_id).await
