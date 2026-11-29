@@ -1,10 +1,10 @@
 //! On-demand enrichment for an exact cached release.
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use askama::Template;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
 };
@@ -24,12 +24,55 @@ use crate::{
 
 use super::super::availability::premiere_label;
 
+const MAX_EXCLUSIONS: usize = 128;
+const MAX_EXCLUSION_BYTES: usize = MAX_EXCLUSIONS * 20;
+
 pub(in crate::handlers::library) fn path(provider_id: i64) -> String {
     format!("{}/anisearch", super::path(provider_id))
 }
 
-pub(in crate::handlers::library) fn relations_path(provider_id: i64) -> String {
-    format!("{}/relations", path(provider_id))
+pub(in crate::handlers::library) fn relations_path(
+    provider_id: i64,
+    displayed_ids: impl IntoIterator<Item = i64>,
+) -> String {
+    let url = format!("{}/relations", path(provider_id));
+    let exclusions = bounded_exclusions(displayed_ids);
+    if exclusions.is_empty() {
+        return url;
+    }
+    let values: Vec<_> = exclusions.into_iter().map(|id| id.to_string()).collect();
+    format!("{url}?exclude={}", values.join(","))
+}
+
+fn bounded_exclusions(ids: impl IntoIterator<Item = i64>) -> BTreeSet<i64> {
+    let mut exclusions = BTreeSet::new();
+    for id in ids.into_iter().filter(|id| *id > 0) {
+        exclusions.insert(id);
+        if exclusions.len() == MAX_EXCLUSIONS {
+            break;
+        }
+    }
+    exclusions
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct RelationsQuery {
+    #[serde(default)]
+    exclude: String,
+}
+
+impl RelationsQuery {
+    fn exclusions(&self) -> BTreeSet<i64> {
+        if self.exclude.len() > MAX_EXCLUSION_BYTES {
+            return BTreeSet::new();
+        }
+        bounded_exclusions(
+            self.exclude
+                .split(',')
+                .take(MAX_EXCLUSIONS)
+                .filter_map(|id| id.parse().ok()),
+        )
+    }
 }
 
 enum Outcome {
@@ -64,12 +107,14 @@ struct MetadataPage<'a> {
 #[template(path = "partials/library/anisearch_relations.html")]
 struct RelationsPartial<'a> {
     model: &'a MetadataView,
+    exclusions: &'a BTreeSet<i64>,
 }
 
 #[derive(Template)]
 #[template(path = "anisearch_relations.html")]
 struct RelationsPage<'a> {
     model: &'a MetadataView,
+    exclusions: &'a BTreeSet<i64>,
     back_url: String,
     back_label: &'static str,
     page: &'static str,
@@ -78,40 +123,50 @@ struct RelationsPage<'a> {
 
 struct RelationGroup<'a> {
     label: &'static str,
-    relations: &'a [Relation],
+    relations: Vec<&'a Relation>,
 }
 
 struct RelatedReleaseLabel {
     title: String,
-    url: String,
+    provider_id: i64,
+}
+
+impl RelatedReleaseLabel {
+    fn url(&self) -> String {
+        super::path(self.provider_id)
+    }
 }
 
 impl MetadataView {
-    fn relation_groups(&self) -> Vec<RelationGroup<'_>> {
-        let Outcome::Found(metadata, _) = &self.outcome else {
+    fn relation_groups(&self, exclusions: &BTreeSet<i64>) -> Vec<RelationGroup<'_>> {
+        let Outcome::Found(metadata, labels) = &self.outcome else {
             return Vec::new();
         };
         let branches = &metadata.branch_relations;
         [
-            RelationGroup {
-                label: "Side stories",
-                relations: &branches.side_stories,
-            },
-            RelationGroup {
-                label: "Shared universe",
-                relations: &branches.shared_universe,
-            },
+            ("Side stories", &branches.side_stories),
+            ("Shared universe", &branches.shared_universe),
         ]
         .into_iter()
-        .filter(|group| !group.relations.is_empty())
+        .filter_map(|(label, group)| {
+            let relations: Vec<_> = group
+                .iter()
+                .filter(|relation| {
+                    labels
+                        .get(&relation.related_id)
+                        .is_none_or(|label| !exclusions.contains(&label.provider_id))
+                })
+                .collect();
+            (!relations.is_empty()).then_some(RelationGroup { label, relations })
+        })
         .collect()
     }
 
     fn relation_error(&self, error: &LookupError) -> String {
         match error {
-            LookupError::Busy => "A related release lookup is in progress.".to_owned(),
+            LookupError::Busy => "A connection lookup is in progress.".to_owned(),
             LookupError::Cooldown { seconds } => format!("Try again in {seconds} seconds."),
-            LookupError::Unavailable => "Related releases are temporarily unavailable.".to_owned(),
+            LookupError::Unavailable => "More connections are temporarily unavailable.".to_owned(),
         }
     }
 
@@ -227,7 +282,7 @@ async fn resolve_identity(
                     mal,
                     RelatedReleaseLabel {
                         title: title.to_owned(),
-                        url: super::path(related.id),
+                        provider_id: related.id,
                     },
                 )
             })
@@ -301,16 +356,33 @@ pub(super) async fn page(
     headers: HeaderMap,
     HxRequest(is_htmx): HxRequest,
 ) -> Response {
-    render_panel(&state.db, identity, &headers, is_htmx, Panel::Metadata).await
+    render_panel(
+        &state.db,
+        identity,
+        &headers,
+        is_htmx,
+        Panel::Metadata,
+        &BTreeSet::new(),
+    )
+    .await
 }
 
 pub(super) async fn relations(
     State(state): State<AppState>,
     Path(identity): Path<(String, i64)>,
+    Query(query): Query<RelationsQuery>,
     headers: HeaderMap,
     HxRequest(is_htmx): HxRequest,
 ) -> Response {
-    render_panel(&state.db, identity, &headers, is_htmx, Panel::Relations).await
+    render_panel(
+        &state.db,
+        identity,
+        &headers,
+        is_htmx,
+        Panel::Relations,
+        &query.exclusions(),
+    )
+    .await
 }
 
 #[derive(Clone, Copy)]
@@ -325,6 +397,7 @@ async fn render_panel(
     headers: &HeaderMap,
     is_htmx: bool,
     panel: Panel,
+    exclusions: &BTreeSet<i64>,
 ) -> Response {
     if let Some(refused) = refuse_cross_site_get(headers) {
         return refused;
@@ -337,13 +410,17 @@ async fn render_panel(
     let model = MetadataView {
         lookup_url: match panel {
             Panel::Metadata => path(provider_id),
-            Panel::Relations => relations_path(provider_id),
+            Panel::Relations => relations_path(provider_id, exclusions.iter().copied()),
         },
         outcome: load(db, provider_id, panel).await,
     };
     let html = match (panel, is_htmx) {
         (Panel::Metadata, true) => MetadataPartial { model: &model }.render(),
-        (Panel::Relations, true) => RelationsPartial { model: &model }.render(),
+        (Panel::Relations, true) => RelationsPartial {
+            model: &model,
+            exclusions,
+        }
+        .render(),
         (Panel::Metadata, false) => MetadataPage {
             model: &model,
             release_url: super::path(provider_id),
@@ -364,6 +441,7 @@ async fn render_panel(
             };
             RelationsPage {
                 model: &model,
+                exclusions,
                 back_url,
                 back_label,
                 page: "library",
