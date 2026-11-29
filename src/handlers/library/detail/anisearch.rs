@@ -1,5 +1,6 @@
 //! On-demand enrichment for an exact cached release.
 use std::collections::HashMap;
+use std::time::Duration;
 
 use askama::Template;
 use axum::{
@@ -15,8 +16,8 @@ use crate::{
     handlers::{auth::refuse_cross_site_get, library::languages},
     models::{config, metadata_cache, series},
     services::{
-        anilist::{AnimeDetail, RelatedEntry},
-        anisearch::{self, AnimeMetadata, LookupError},
+        anilist::{self, AnimeDetail, RelatedEntry},
+        anisearch::{self, AnimeMetadata, LookupError, Relation},
         library_link,
     },
 };
@@ -27,12 +28,16 @@ pub(in crate::handlers::library) fn path(provider_id: i64) -> String {
     format!("{}/anisearch", super::path(provider_id))
 }
 
+pub(in crate::handlers::library) fn relations_path(provider_id: i64) -> String {
+    format!("{}/relations", path(provider_id))
+}
+
 enum Outcome {
     MissingIdentity,
     NoMatch,
     DifferentEpisodeCount,
     Unavailable(LookupError),
-    Found(Box<AnimeMetadata>, HashMap<u64, String>),
+    Found(Box<AnimeMetadata>, HashMap<u64, RelatedReleaseLabel>),
 }
 
 struct MetadataView {
@@ -55,7 +60,61 @@ struct MetadataPage<'a> {
     title_language: String,
 }
 
+#[derive(Template)]
+#[template(path = "partials/library/anisearch_relations.html")]
+struct RelationsPartial<'a> {
+    model: &'a MetadataView,
+}
+
+#[derive(Template)]
+#[template(path = "anisearch_relations.html")]
+struct RelationsPage<'a> {
+    model: &'a MetadataView,
+    back_url: String,
+    back_label: &'static str,
+    page: &'static str,
+    title_language: String,
+}
+
+struct RelationGroup<'a> {
+    label: &'static str,
+    relations: &'a [Relation],
+}
+
+struct RelatedReleaseLabel {
+    title: String,
+    url: String,
+}
+
 impl MetadataView {
+    fn relation_groups(&self) -> Vec<RelationGroup<'_>> {
+        let Outcome::Found(metadata, _) = &self.outcome else {
+            return Vec::new();
+        };
+        let branches = &metadata.branch_relations;
+        [
+            RelationGroup {
+                label: "Side stories",
+                relations: &branches.side_stories,
+            },
+            RelationGroup {
+                label: "Shared universe",
+                relations: &branches.shared_universe,
+            },
+        ]
+        .into_iter()
+        .filter(|group| !group.relations.is_empty())
+        .collect()
+    }
+
+    fn relation_error(&self, error: &LookupError) -> String {
+        match error {
+            LookupError::Busy => "A related release lookup is in progress.".to_owned(),
+            LookupError::Cooldown { seconds } => format!("Try again in {seconds} seconds."),
+            LookupError::Unavailable => "Related releases are temporarily unavailable.".to_owned(),
+        }
+    }
+
     fn dates(&self, start: &Option<String>, end: &Option<String>) -> Option<String> {
         let label = |date: &str| {
             let label = premiere_label(date);
@@ -83,7 +142,7 @@ impl MetadataView {
 struct CachedIdentity {
     mal_id: i64,
     episodes: Option<u32>,
-    related_titles: HashMap<i64, String>,
+    related_releases: HashMap<i64, RelatedReleaseLabel>,
 }
 
 fn related_candidates(detail: &AnimeDetail) -> HashMap<i64, Option<&RelatedEntry>> {
@@ -107,14 +166,29 @@ fn related_candidates(detail: &AnimeDetail) -> HashMap<i64, Option<&RelatedEntry
     candidates
 }
 
-async fn cached_identity(
+async fn resolve_identity(
     db: &SqlitePool,
     provider_id: i64,
-) -> Result<Option<CachedIdentity>, sqlx::Error> {
-    let mut details = metadata_cache::exact_cached_details(db, &[provider_id]).await?;
-    let Some(detail) = details.remove(&provider_id) else {
-        return Ok(None);
+    panel: Panel,
+) -> Result<Option<CachedIdentity>, String> {
+    let mut details = metadata_cache::exact_cached_details(db, &[provider_id])
+        .await
+        .map_err(|error| error.to_string())?;
+    let detail = match details.remove(&provider_id) {
+        Some(detail) => detail,
+        // Branch Map can show a relation before its own release detail has
+        // been cached. Only this explicit click may fetch that exact entry.
+        None if matches!(panel, Panel::Relations) => tokio::time::timeout(
+            Duration::from_secs(3),
+            anilist::get_anime_detail(provider_id),
+        )
+        .await
+        .map_err(|error| error.to_string())??,
+        None => return Ok(None),
     };
+    if detail.id != provider_id {
+        return Ok(None);
+    }
     let Some(mal_id) = detail
         .id_mal
         .filter(|id| *id > 0 && (provider_id > 0 || provider_id == -*id))
@@ -132,11 +206,13 @@ async fn cached_identity(
                 .filter_map(|(&mal, detail)| detail.map(|detail| (detail.id, mal))),
         )
         .collect();
-    let compatible = series::compatible_cached_mal_pairs(db, &pairs).await?;
+    let compatible = series::compatible_cached_mal_pairs(db, &pairs)
+        .await
+        .map_err(|error| error.to_string())?;
     if !compatible.contains(&(provider_id, mal_id)) {
         return Ok(None);
     }
-    let related_titles = compatible
+    let related_releases = compatible
         .into_iter()
         .filter_map(|(_, mal)| {
             let related = candidates.get(&mal).copied().flatten()?;
@@ -146,7 +222,15 @@ async fn cached_identity(
                 &related.title_romaji,
                 &related.title_native,
             );
-            (!title.is_empty()).then(|| (mal, title.to_owned()))
+            (!title.is_empty()).then(|| {
+                (
+                    mal,
+                    RelatedReleaseLabel {
+                        title: title.to_owned(),
+                        url: super::path(related.id),
+                    },
+                )
+            })
         })
         .collect();
     let episodes = detail
@@ -156,11 +240,14 @@ async fn cached_identity(
     Ok(Some(CachedIdentity {
         mal_id,
         episodes,
-        related_titles,
+        related_releases,
     }))
 }
 
-fn title_overlays(local: HashMap<i64, String>, links: &HashMap<i64, u64>) -> HashMap<u64, String> {
+fn relation_overlays(
+    local: HashMap<i64, RelatedReleaseLabel>,
+    links: &HashMap<i64, u64>,
+) -> HashMap<u64, RelatedReleaseLabel> {
     let mut titles = HashMap::new();
     for (mal, title) in local {
         if let Some(&related_id) = links.get(&mal) {
@@ -176,8 +263,8 @@ fn title_overlays(local: HashMap<i64, String>, links: &HashMap<i64, u64>) -> Has
         .collect()
 }
 
-async fn load(db: &SqlitePool, provider_id: i64) -> Outcome {
-    let identity = match cached_identity(db, provider_id).await {
+async fn load(db: &SqlitePool, provider_id: i64, panel: Panel) -> Outcome {
+    let identity = match resolve_identity(db, provider_id, panel).await {
         Ok(Some(identity)) => identity,
         Ok(None) => return Outcome::MissingIdentity,
         Err(error) => {
@@ -194,10 +281,10 @@ async fn load(db: &SqlitePool, provider_id: i64) -> Outcome {
             {
                 Outcome::DifferentEpisodeCount
             } else {
-                let mal_ids: Vec<_> = identity.related_titles.keys().copied().collect();
+                let mal_ids: Vec<_> = identity.related_releases.keys().copied().collect();
                 let mapped = anisearch::related_link_ids(&mal_ids);
-                let titles = title_overlays(identity.related_titles, &mapped);
-                Outcome::Found(Box::new(metadata), titles)
+                let labels = relation_overlays(identity.related_releases, &mapped);
+                Outcome::Found(Box::new(metadata), labels)
             }
         }
         Ok(None) => Outcome::NoMatch,
@@ -210,11 +297,36 @@ async fn load(db: &SqlitePool, provider_id: i64) -> Outcome {
 
 pub(super) async fn page(
     State(state): State<AppState>,
-    Path((provider, id)): Path<(String, i64)>,
+    Path(identity): Path<(String, i64)>,
     headers: HeaderMap,
     HxRequest(is_htmx): HxRequest,
 ) -> Response {
-    if let Some(refused) = refuse_cross_site_get(&headers) {
+    render_panel(&state.db, identity, &headers, is_htmx, Panel::Metadata).await
+}
+
+pub(super) async fn relations(
+    State(state): State<AppState>,
+    Path(identity): Path<(String, i64)>,
+    headers: HeaderMap,
+    HxRequest(is_htmx): HxRequest,
+) -> Response {
+    render_panel(&state.db, identity, &headers, is_htmx, Panel::Relations).await
+}
+
+#[derive(Clone, Copy)]
+enum Panel {
+    Metadata,
+    Relations,
+}
+
+async fn render_panel(
+    db: &SqlitePool,
+    (provider, id): (String, i64),
+    headers: &HeaderMap,
+    is_htmx: bool,
+    panel: Panel,
+) -> Response {
+    if let Some(refused) = refuse_cross_site_get(headers) {
         return refused;
     }
     let provider_id = match (provider.as_str(), id) {
@@ -223,19 +335,42 @@ pub(super) async fn page(
         _ => return (StatusCode::NOT_FOUND, "Anime not found.").into_response(),
     };
     let model = MetadataView {
-        lookup_url: path(provider_id),
-        outcome: load(&state.db, provider_id).await,
+        lookup_url: match panel {
+            Panel::Metadata => path(provider_id),
+            Panel::Relations => relations_path(provider_id),
+        },
+        outcome: load(db, provider_id, panel).await,
     };
-    let html = if is_htmx {
-        MetadataPartial { model: &model }.render()
-    } else {
-        MetadataPage {
+    let html = match (panel, is_htmx) {
+        (Panel::Metadata, true) => MetadataPartial { model: &model }.render(),
+        (Panel::Relations, true) => RelationsPartial { model: &model }.render(),
+        (Panel::Metadata, false) => MetadataPage {
             model: &model,
             release_url: super::path(provider_id),
             page: "library",
-            title_language: config::get_naming_prefs(&state.db).await.title_language,
+            title_language: config::get_naming_prefs(db).await.title_language,
         }
-        .render()
+        .render(),
+        (Panel::Relations, false) => {
+            let (back_url, back_label) = if provider_id > 0 {
+                (
+                    format!(
+                        "/discover?franchise_id={provider_id}&order=branches&branch={provider_id}#add-anime-releases-title"
+                    ),
+                    "Back to branch map",
+                )
+            } else {
+                (super::path(provider_id), "Back to release")
+            };
+            RelationsPage {
+                model: &model,
+                back_url,
+                back_label,
+                page: "library",
+                title_language: config::get_naming_prefs(db).await.title_language,
+            }
+            .render()
+        }
     };
     match html {
         Ok(html) => Html(html).into_response(),

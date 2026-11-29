@@ -20,6 +20,7 @@ use super::{
 pub(super) struct BranchMap {
     pub choices: Vec<BranchOption>,
     pub focus: i64,
+    pub anisearch_path: String,
     pub stops: Vec<TimelineStop>,
 }
 
@@ -216,6 +217,7 @@ pub(super) fn build(
     Some(BranchMap {
         choices,
         focus,
+        anisearch_path: super::detail::anisearch::relations_path(focus),
         stops,
     })
 }

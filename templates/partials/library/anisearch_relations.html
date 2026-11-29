@@ -1,0 +1,38 @@
+<section class="management-panel anisearch-panel discover-anisearch-panel" aria-labelledby="discover-anisearch-relations-title">
+    <div class="release-panel-heading">
+        <h3 id="discover-anisearch-relations-title">Related releases</h3>
+        {% if let Outcome::Found(metadata, _) = model.outcome %}
+        <a href="{{ metadata.url }}" target="_blank" rel="noopener noreferrer" aria-label="Source on aniSearch">Source</a>
+        {% endif %}
+    </div>
+    {% match model.outcome %}
+    {% when Outcome::Found with (metadata, titles) %}
+    {% if let Some(title) = metadata.title %}<p class="anisearch-title">{{ title }}</p>{% endif %}
+    {% let groups = model.relation_groups() %}
+    {% if groups.is_empty() %}
+    <p class="form-hint">No side stories or shared-universe links are listed for this release.</p>
+    {% else %}
+    <div class="discover-anisearch-groups">
+        {% for group in groups %}
+        <details class="anisearch-details">
+            <summary>{{ group.label }} ({{ group.relations.len() }})</summary>
+            <ul class="anisearch-relations">
+                {% for relation in group.relations %}
+                <li>{% if let Some(label) = titles.get(&relation.related_id) %}<a href="{{ label.url }}">{{ label.title }}</a>{% else %}<a href="{{ relation.url }}" target="_blank" rel="noopener noreferrer">Entry {{ relation.related_id }}</a>{% endif %}</li>
+                {% endfor %}
+            </ul>
+        </details>
+        {% endfor %}
+    </div>
+    {% endif %}
+    {% when Outcome::MissingIdentity %}
+    <p class="form-hint">Ryokan could not verify this release’s identity.</p>
+    {% when Outcome::NoMatch %}
+    <p class="form-hint">No verified match is available for this release.</p>
+    {% when Outcome::DifferentEpisodeCount %}
+    <p class="form-hint">The episode counts differ. Ryokan could not verify the match.</p>
+    {% when Outcome::Unavailable with (error) %}
+    <p class="form-hint">{{ model.relation_error(error) }}</p>
+    <a href="{{ model.lookup_url }}" class="btn btn-secondary anisearch-action" hx-get="{{ model.lookup_url }}" hx-target="#discover-anisearch-relations" hx-sync="#discover-anisearch-relations:drop" hx-push-url="false" aria-controls="discover-anisearch-relations"><span class="anisearch-action-label">Try again</span><span class="anisearch-loading" role="status">Loading related releases…</span></a>
+    {% endmatch %}
+</section>

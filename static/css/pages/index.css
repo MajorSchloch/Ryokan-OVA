@@ -1670,6 +1670,21 @@ html:has(.discover-preview-dialog[open]) { overflow: hidden; scrollbar-gutter: s
 .discover-branch-picker .form-group { margin: 0; min-width: 0; }
 .discover-branch-picker select { width: 100%; }
 
+.discover-anisearch > .anisearch-action { margin-block-end: 8px; }
+.discover-anisearch-panel { border-inline-start: 2px dotted var(--text-dim); }
+.discover-anisearch-groups {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+    gap: 8px 16px;
+    margin-block-start: 12px;
+}
+.discover-anisearch-groups .anisearch-details { margin-block: 0; }
+.discover-anisearch-groups .anisearch-relations {
+    display: grid;
+    gap: 6px;
+    margin-block: 8px 0;
+}
+
 .discover-timeline-spine, .discover-timeline-branches, .discover-timeline-releases {
     margin: 0;
     padding: 0;

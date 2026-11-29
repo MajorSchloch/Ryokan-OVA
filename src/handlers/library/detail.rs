@@ -49,6 +49,10 @@ pub fn routes() -> Router<AppState> {
         .route("/anime/anilist/{id}", get(anilist_detail))
         .route("/anime/mal/{id}", get(mal_detail))
         .route("/anime/{provider}/{id}/anisearch", get(anisearch::page))
+        .route(
+            "/anime/{provider}/{id}/anisearch/relations",
+            get(anisearch::relations),
+        )
         .route("/series/{id}", get(legacy_detail))
 }
 

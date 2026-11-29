@@ -46,6 +46,7 @@ pub struct AnimeMetadata {
     pub aired_to: Option<String>,
     pub locales: Vec<LocalizedRelease>,
     pub relations: Vec<Relation>,
+    pub branch_relations: BranchRelations,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +63,31 @@ pub struct Relation {
     pub related_id: u64,
     pub kind: String,
     pub url: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BranchRelations {
+    pub side_stories: Vec<Relation>,
+    pub shared_universe: Vec<Relation>,
+}
+
+impl FromIterator<Relation> for BranchRelations {
+    fn from_iter<T: IntoIterator<Item = Relation>>(relations: T) -> Self {
+        let mut groups = Self::default();
+        for relation in relations {
+            let group = if relation.kind.eq_ignore_ascii_case("Side Story") {
+                &mut groups.side_stories
+            } else if relation.kind.eq_ignore_ascii_case("Shared Universe") {
+                &mut groups.shared_universe
+            } else {
+                continue;
+            };
+            if group.len() < MAX_RELATIONS {
+                group.push(relation);
+            }
+        }
+        groups
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -500,7 +526,8 @@ struct RawRelease {
 
 impl RawDetail {
     fn project(self) -> AnimeMetadata {
-        let relations = self
+        let mut relations = Vec::new();
+        let branch_relations = self
             .related
             .and_then(|related| related.anime)
             .unwrap_or_default()
@@ -513,7 +540,13 @@ impl RawDetail {
                     url: entry_url(related_id),
                 })
             })
-            .take(MAX_RELATIONS)
+            .inspect(|relation| {
+                // Branch groups have independent bounds so earlier, unrelated
+                // edges cannot consume their space in the Branch Map.
+                if relations.len() < MAX_RELATIONS {
+                    relations.push(relation.clone());
+                }
+            })
             .collect();
         let locales = self
             .releases
@@ -552,6 +585,7 @@ impl RawDetail {
             aired_to: release_date(self.aired_to),
             locales,
             relations,
+            branch_relations,
         }
     }
 }
@@ -697,6 +731,40 @@ mod tests {
             .unwrap(),
         };
         assert!(detail.match_detail(28, 91).is_none());
+    }
+
+    #[test]
+    fn branch_relations_keep_later_matches_without_expanding_the_detail_list() {
+        let raw_relations: BTreeMap<_, _> = (10..45)
+            .map(|id| (id.to_string(), "Sequel"))
+            .chain((100..135).map(|id| (id.to_string(), "Side Story")))
+            .chain((200..235).map(|id| (id.to_string(), "Shared Universe")))
+            .collect();
+        let detail: RawDetail = serde_json::from_value(json!({
+            "id": 1000,
+            "external_ids": {"myanimelist": 91},
+            "related": {"anime": raw_relations},
+        }))
+        .unwrap();
+        let projected = detail.project();
+
+        assert_eq!(projected.relations.len(), MAX_RELATIONS);
+        assert!(
+            projected
+                .relations
+                .iter()
+                .all(|relation| relation.kind == "Sequel")
+        );
+        assert_eq!(projected.branch_relations.side_stories.len(), MAX_RELATIONS);
+        assert_eq!(
+            projected.branch_relations.shared_universe.len(),
+            MAX_RELATIONS
+        );
+        assert_eq!(projected.branch_relations.side_stories[0].related_id, 100);
+        assert_eq!(
+            projected.branch_relations.shared_universe[0].related_id,
+            200
+        );
     }
 
     #[test]

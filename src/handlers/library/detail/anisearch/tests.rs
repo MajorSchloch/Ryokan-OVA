@@ -1,9 +1,6 @@
 use super::*;
 use crate::{
-    services::{
-        anilist,
-        anisearch::{LocalizedRelease, Relation},
-    },
+    services::{anilist, anisearch::LocalizedRelease},
     test_support::{build_test_app_state, in_memory_pool},
 };
 use axum::{body::Body, http::Request};
@@ -48,13 +45,21 @@ async fn exact_cached_identity_rejects_split_mal_records() {
     seed_detail(&db, 11, Some(101)).await;
     seed_detail(&db, -101, Some(101)).await;
     for provider_id in [11, -101] {
-        let identity = cached_identity(&db, provider_id).await.unwrap().unwrap();
+        let identity = resolve_identity(&db, provider_id, Panel::Metadata)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((identity.mal_id, identity.episodes), (101, Some(12)));
     }
 
     seed_detail(&db, 12, Some(101)).await;
     for provider_id in [11, 12, -101] {
-        assert!(cached_identity(&db, provider_id).await.unwrap().is_none());
+        assert!(
+            resolve_identity(&db, provider_id, Panel::Metadata)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     let response =
         html(request(&db, "/anime/anilist/11/anisearch", true, "same-origin").await).await;
@@ -86,7 +91,10 @@ async fn labels_only_use_unique_canonical_crosswalks() {
     metadata_cache::upsert_provider(&db, 11, Some(101), &detail)
         .await
         .unwrap();
-    let identity = cached_identity(&db, 11).await.unwrap().unwrap();
+    let identity = resolve_identity(&db, 11, Panel::Metadata)
+        .await
+        .unwrap()
+        .unwrap();
     let mapped = HashMap::from([
         (202, 2002),
         (303, 3003),
@@ -95,8 +103,10 @@ async fn labels_only_use_unique_canonical_crosswalks() {
         (707, 7007),
         (808, 7007),
     ]);
-    let titles = title_overlays(identity.related_titles, &mapped);
-    assert_eq!(titles, HashMap::from([(2002, "Known sequel".to_owned())]));
+    let labels = relation_overlays(identity.related_releases, &mapped);
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[&2002].title, "Known sequel");
+    assert_eq!(labels[&2002].url, "/anime/anilist/22");
 }
 
 #[tokio::test]
@@ -170,8 +180,15 @@ fn metadata_view_keeps_partial_dates_link_provenance_and_escaped_titles() {
                         url: "https://www.anisearch.com/anime/333".into(),
                     },
                 ],
+                branch_relations: Default::default(),
             }),
-            HashMap::from([(222, "Known sequel".into())]),
+            HashMap::from([(
+                222,
+                RelatedReleaseLabel {
+                    title: "Known sequel".into(),
+                    url: "/anime/anilist/22".into(),
+                },
+            )]),
         ),
     };
     let html = MetadataPartial { model: &model }.render().unwrap();
@@ -190,4 +207,134 @@ fn metadata_view_keeps_partial_dates_link_provenance_and_escaped_titles() {
             .text()
             .any(|text| text.contains("Titel <script>"))
     );
+}
+
+#[tokio::test]
+async fn relations_route_requires_an_exact_identity_and_supports_native_navigation() {
+    let db = in_memory_pool().await;
+    seed_detail(&db, 11, Some(101)).await;
+    seed_detail(&db, 12, Some(101)).await;
+    let uri = "/anime/anilist/11/anisearch/relations?mal_id=999&anisearch_id=123";
+
+    let fragment = html(request(&db, uri, true, "same-origin").await).await;
+    assert!(fragment.contains("could not verify this release"));
+    assert!(!fragment.contains("<!DOCTYPE html>"));
+    assert!(!fragment.contains("Source on aniSearch"));
+
+    let page = html(request(&db, uri, false, "same-origin").await).await;
+    assert!(page.contains("<!DOCTYPE html>"));
+    let document = scraper::Html::parse_document(&page);
+    let back = scraper::Selector::parse(".management-breadcrumb a").unwrap();
+    assert_eq!(
+        document.select(&back).next().unwrap().attr("href"),
+        Some("/discover?franchise_id=11&order=branches&branch=11#add-anime-releases-title")
+    );
+    assert!(page.contains("id=\"discover-anisearch-relations\" aria-live=\"polite\""));
+
+    for site in ["cross-site", "same-site"] {
+        let response = request(&db, uri, true, site).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+fn relation_model(kinds: &[&str]) -> MetadataView {
+    let relations: Vec<_> = kinds
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            let related_id = 222 + index as u64;
+            Relation {
+                related_id,
+                kind: (*kind).to_owned(),
+                url: format!("https://www.anisearch.com/anime/{related_id}"),
+            }
+        })
+        .collect();
+    MetadataView {
+        lookup_url: relations_path(11),
+        outcome: Outcome::Found(
+            Box::new(AnimeMetadata {
+                id: 111,
+                url: "https://www.anisearch.com/anime/111".into(),
+                title: Some("Focused <release>".into()),
+                origin: None,
+                episodes: Some(12),
+                aired_from: None,
+                aired_to: None,
+                locales: Vec::new(),
+                branch_relations: relations.iter().cloned().collect(),
+                relations,
+            }),
+            HashMap::from([(
+                222,
+                RelatedReleaseLabel {
+                    title: "Known <side story>".into(),
+                    url: "/anime/anilist/22".into(),
+                },
+            )]),
+        ),
+    }
+}
+
+#[test]
+fn relations_panel_shows_only_side_stories_and_shared_universe() {
+    let model = relation_model(&[
+        "Side Story",
+        "Shared Universe",
+        "Shared Universe",
+        "Sequel",
+        "Prequel",
+        "Alternative Version",
+        "Character",
+        "Parent Story",
+    ]);
+    let html = RelationsPartial { model: &model }.render().unwrap();
+    let document = scraper::Html::parse_fragment(&html);
+    let groups = scraper::Selector::parse(".discover-anisearch-groups details").unwrap();
+    let summaries = scraper::Selector::parse("summary").unwrap();
+    let labels: Vec<_> = document
+        .select(&groups)
+        .map(|group| {
+            assert_eq!(group.attr("open"), None);
+            group
+                .select(&summaries)
+                .next()
+                .unwrap()
+                .text()
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(labels, ["Side stories (1)", "Shared universe (2)"]);
+    let local_link = scraper::Selector::parse("a[href='/anime/anilist/22']").unwrap();
+    let link = document.select(&local_link).next().unwrap();
+    assert_eq!(link.text().collect::<String>(), "Known <side story>");
+    assert!(
+        document
+            .root_element()
+            .text()
+            .any(|text| text == "Focused <release>")
+    );
+    assert!(!html.contains("<release>"));
+    assert!(!html.contains("<side story>"));
+    assert!(html.contains("href=\"https://www.anisearch.com/anime/111\""));
+    assert!(html.contains("rel=\"noopener noreferrer\">Entry 223</a>"));
+    assert!(html.contains("rel=\"noopener noreferrer\">Entry 224</a>"));
+    for excluded_id in 225..230 {
+        assert!(!html.contains(&format!("https://www.anisearch.com/anime/{excluded_id}")));
+    }
+}
+
+#[test]
+fn relations_panel_explains_an_empty_category_result_and_provider_cooldown() {
+    let mut model = relation_model(&["Prequel", "Sequel"]);
+    let html = RelationsPartial { model: &model }.render().unwrap();
+    assert!(html.contains("No side stories or shared-universe links are listed"));
+    assert!(!html.contains("<details"));
+
+    model.outcome = Outcome::Unavailable(LookupError::Cooldown { seconds: 180 });
+    let html = RelationsPartial { model: &model }.render().unwrap();
+    assert!(html.contains("Try again in 180 seconds."));
+    assert!(html.contains("href=\"/anime/anilist/11/anisearch/relations\""));
+    assert!(html.contains("hx-target=\"#discover-anisearch-relations\""));
+    assert!(!html.contains("<details"));
 }

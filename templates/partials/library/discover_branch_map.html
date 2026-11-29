@@ -47,6 +47,10 @@
         </div>
         <button type="submit" class="btn btn-secondary">Show connections</button>
     </form>
+    <div class="discover-anisearch">
+        <a class="btn btn-secondary anisearch-action" href="{{ map.anisearch_path }}" hx-get="{{ map.anisearch_path }}" hx-target="#discover-anisearch-relations" hx-sync="#discover-anisearch-relations:drop" hx-push-url="false" aria-controls="discover-anisearch-relations"><span class="anisearch-action-label">Show related releases</span><span class="anisearch-loading" role="status">Loading related releases…</span></a>
+        <div id="discover-anisearch-relations" aria-live="polite"></div>
+    </div>
     <ol class="discover-timeline-spine" role="list" aria-label="Storyline sequence">
         {% for stop in map.stops %}
         <li class="discover-timeline-stop">

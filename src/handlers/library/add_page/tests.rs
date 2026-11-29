@@ -491,7 +491,19 @@ async fn selects_only_untracked_releases_in_the_requested_storyline() {
     let map = html(request(&state, &map_path, None).await).await;
     assert!(map.contains("id=\"discover-branch-map\""));
     assert!(map.contains("Storyline timeline"));
+    assert!(!browse.contains("Show related releases"));
     let document = scraper::Html::parse_document(&map);
+    let supplement = scraper::Selector::parse(".discover-anisearch a[hx-get]").unwrap();
+    let lookup = document.select(&supplement).next().unwrap();
+    assert_eq!(
+        lookup.value().attr("hx-get"),
+        Some(format!("/anime/anilist/{NEW}/anisearch/relations").as_str())
+    );
+    assert_eq!(
+        lookup.value().attr("hx-target"),
+        Some("#discover-anisearch-relations")
+    );
+    assert!(lookup.value().attr("hx-trigger").is_none());
     let timeline_stops = scraper::Selector::parse(".discover-timeline-stop").unwrap();
     let stops: Vec<_> = document.select(&timeline_stops).collect();
     assert_eq!(stops.len(), 2);
