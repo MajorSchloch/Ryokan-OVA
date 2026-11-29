@@ -116,6 +116,8 @@
         <input type="hidden" name="source" value="{{ source }}">
         <input type="hidden" name="order" value="{{ self.order.as_str() }}">
         {% if let Some(id) = branch %}<input type="hidden" name="branch" value="{{ id }}">{% endif %}
+        {% if !self.timeline.as_str().is_empty() %}<input type="hidden" name="timeline" value="{{ self.timeline.as_str() }}">{% endif %}
+        {% if !relations.is_empty() %}<input type="hidden" name="relations" value="{{ relations }}">{% endif %}
         <div class="form-group">
             <label for="discover-guide-name">Guide name</label>
             <input id="discover-guide-name" name="guide_name" value="{{ input.name }}" maxlength="80" required>
@@ -159,6 +161,8 @@
             <input type="hidden" name="source" value="{{ source }}">
             <input type="hidden" name="order" value="{{ self.order.as_str() }}">
             {% if let Some(id) = branch %}<input type="hidden" name="branch" value="{{ id }}">{% endif %}
+            {% if !self.timeline.as_str().is_empty() %}<input type="hidden" name="timeline" value="{{ self.timeline.as_str() }}">{% endif %}
+            {% if !relations.is_empty() %}<input type="hidden" name="relations" value="{{ relations }}">{% endif %}
             <fieldset class="add-anime-monitor">
                 <legend>Monitor episodes</legend>
                 <label><input type="radio" name="monitor_mode" value="all"{% if release.monitor_mode == "all" %} checked{% endif %}><span>All episodes <small>Aired and future episodes</small></span></label>
@@ -256,6 +260,8 @@
             <input type="hidden" name="source" value="{{ source }}">
             <input type="hidden" name="order" value="{{ self.order.as_str() }}">
             {% if let Some(id) = branch %}<input type="hidden" name="branch" value="{{ id }}">{% endif %}
+            {% if !self.timeline.as_str().is_empty() %}<input type="hidden" name="timeline" value="{{ self.timeline.as_str() }}">{% endif %}
+            {% if !relations.is_empty() %}<input type="hidden" name="relations" value="{{ relations }}">{% endif %}
             {% if let Some(input) = guide_input %}
             <input type="hidden" name="guide_name" value="{{ input.name }}">
             <textarea hidden name="guide_entries">{{ input.entries }}</textarea>
@@ -350,4 +356,8 @@
     {% endif %}
     {% endif %}
 </section>
+{% endblock %}
+
+{% block page_js %}
+<script src="/static/js/franchise_graph.js?v={{ crate::asset_version() }}" defer></script>
 {% endblock %}
