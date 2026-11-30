@@ -1,5 +1,7 @@
 //! User decisions awaiting resolution. Opening the queue does not probe files or clients.
 
+pub(crate) mod count;
+
 use askama::Template;
 use axum::{
     extract::{Path, Query, State},
@@ -17,6 +19,7 @@ use crate::{
 pub struct Feedback {
     message: Option<String>,
     error: Option<String>,
+    job: Option<String>,
 }
 
 impl Feedback {
@@ -38,6 +41,8 @@ struct Queue {
     misgrabs: Vec<grabbed_torrents::MisgrabEntry>,
     feedback: Feedback,
     partial_error: bool,
+    pending_editions: usize,
+    job: Option<String>,
 }
 
 #[derive(Template)]
@@ -72,6 +77,34 @@ fn render(template: impl Template) -> Response {
     }
 }
 
+pub(super) fn progress_id(input: Option<String>) -> Option<String> {
+    input.filter(|id| {
+        id.strip_prefix("review_").is_some_and(|value| {
+            value.len() == 32 && value.bytes().all(|character| character.is_ascii_hexdigit())
+        })
+    })
+}
+
+pub(super) async fn next_edition_url(state: &AppState, previous: (i64, i32), job: &str) -> String {
+    match edition_review::open_episodes(&state.db).await {
+        Ok(rows) => {
+            if let Some(next) = rows.into_iter().find(|case| {
+                (case.series_id, case.episode) != previous
+                    && !state
+                        .edition_decisions
+                        .is_pending(case.series_id, case.episode)
+            }) {
+                return format!(
+                    "/system/edition-review/{}?return_to=%2Freview&job={job}",
+                    next.id
+                );
+            }
+        }
+        Err(error) => tracing::warn!(%error, "Could not find the next edition review"),
+    }
+    format!("/review?job={job}")
+}
+
 pub async fn page(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -84,6 +117,13 @@ pub async fn page(
     );
     let partial_error = editions.is_err() || misgrabs.is_err();
     let mut editions = editions.unwrap_or_default();
+    editions.retain(|case| {
+        !state
+            .edition_decisions
+            .is_pending(case.series_id, case.episode)
+    });
+    let pending_editions = state.edition_decisions.len();
+    let job = progress_id(feedback.job.clone());
     let mut misgrabs = misgrabs.unwrap_or_default();
     tokio::join!(
         populate_series_cover_urls(
@@ -106,6 +146,8 @@ pub async fn page(
         misgrabs,
         feedback: feedback.for_response(&headers),
         partial_error,
+        pending_editions,
+        job,
     })
 }
 

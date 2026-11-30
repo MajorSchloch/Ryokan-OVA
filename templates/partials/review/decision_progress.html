@@ -1,0 +1,4 @@
+{% if let Some(id) = job %}
+<span hidden data-edition-progress="{{ id }}"></span>
+<noscript><p class="alert alert-info">Decision submitted. Open the review queue to check the result.</p></noscript>
+{% endif %}

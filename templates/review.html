@@ -8,6 +8,8 @@
     <a href="/wanted" class="btn btn-secondary">Back to Wanted</a>
 </div>
 {% include "partials/review/feedback.html" %}
+{% include "partials/review/decision_progress.html" %}
+{% if pending_editions > 0 %}<p class="form-hint" role="status">Decisions in progress: {{ pending_editions }}. <a href="/review">Refresh queue</a></p>{% endif %}
 {% if partial_error %}<p class="alert alert-error" role="alert">Some cases could not be loaded. <a href="/review">Try again</a>.</p>{% endif %}
 {% if editions.is_empty() && misgrabs.is_empty() && !partial_error %}
 <div class="rss-panel review-queue-empty">
@@ -39,4 +41,8 @@
     {% endfor %}
 </ul>
 {% endif %}
+{% endblock %}
+
+{% block page_js %}
+<script src="/static/js/edition_review.js?v={{ crate::asset_version() }}" defer></script>
 {% endblock %}

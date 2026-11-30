@@ -1,6 +1,7 @@
 //! One read-only row per Ryokan entry, plus follows outside the library.
 
 use crate::{
+    AppState,
     models::{config, release_follows, series},
     services::{anilist::plausible_episode_count, library_link::pick_title},
 };
@@ -19,6 +20,7 @@ struct Table {
     page: &'static str,
     title_language: String,
     rows: Vec<Entry>,
+    pending_review_count: Option<usize>,
 }
 
 #[derive(Default)]
@@ -164,14 +166,20 @@ async fn load(db: &SqlitePool) -> Result<Table, sqlx::Error> {
         page: "library",
         title_language: cfg.title_language,
         rows,
+        pending_review_count: None,
     })
 }
 
-pub async fn page(State(db): State<SqlitePool>) -> Result<Response, StatusCode> {
-    let table = load(&db).await.map_err(|err| {
+pub async fn page(State(state): State<AppState>) -> Result<Response, StatusCode> {
+    let (table, pending_review_count) = tokio::join!(
+        load(&state.db),
+        crate::handlers::review::count::pending_count(&state),
+    );
+    let mut table = table.map_err(|err| {
         tracing::error!(%err, "Could not read the library table");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    table.pending_review_count = pending_review_count;
     let html = table
         .render()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

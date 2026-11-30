@@ -13,6 +13,7 @@ fn no_feedback() -> Query<Feedback> {
     Query(Feedback {
         message: None,
         error: None,
+        job: None,
     })
 }
 
@@ -156,4 +157,128 @@ async fn review_queue_distinguishes_a_read_error_from_an_empty_queue() {
     let body = html(page(State(state), HeaderMap::new(), no_feedback()).await).await;
     assert!(body.contains("Some cases could not be loaded"));
     assert!(!body.contains("No cases are waiting for your decision."));
+}
+
+async fn open_case(db: &SqlitePool, grab_id: i64) -> i64 {
+    sqlx::query_scalar("SELECT id FROM episode_edition_reviews WHERE grab_id=?")
+        .bind(grab_id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+async fn post_edition_decision(state: &AppState, id: i64, decision: &str) -> Response {
+    let form = serde_json::from_value(serde_json::json!({
+        "decision": decision,
+        "advance": "yes",
+        "return_to": "/review",
+        "confirmed": "yes",
+    }))
+    .unwrap();
+    crate::handlers::edition_review::decide(
+        State(state.clone()),
+        HxRequest(false),
+        Path(id),
+        axum::Form(form),
+    )
+    .await
+}
+
+async fn terminal_event(state: &AppState, job: &str) -> crate::services::progress::ProgressEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(event) = state
+                .progress
+                .poll(job, 0)
+                .await
+                .unwrap()
+                .events
+                .into_iter()
+                .find(|event| event.terminal)
+            {
+                return event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn queued_decision_opens_next_before_import_locks_release() {
+    use crate::services::post_processing::POST_PROC_LOCK;
+
+    let db = in_memory_pool().await;
+    let owner = seed_series(&db, 10, "Shorter Edition").await;
+    let next = open_case(&db, seed_edition(&db, owner, "next", 2).await).await;
+    let older_grab = seed_edition(&db, owner, "other-baseline", 1).await;
+    sqlx::query("UPDATE episode_edition_reviews SET current_identity='old' WHERE grab_id=?")
+        .bind(older_grab)
+        .execute(&db)
+        .await
+        .unwrap();
+    let selected = open_case(&db, seed_edition(&db, owner, "selected", 1).await).await;
+
+    config::save_config(&db, &config::Config::default())
+        .await
+        .unwrap();
+    let state = build_test_app_state(db, None);
+    let lock = POST_PROC_LOCK.lock().await;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        post_edition_decision(&state, selected, "keep"),
+    )
+    .await
+    .expect("the response must not wait for the importer");
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let destination = response.headers()[header::LOCATION].to_str().unwrap();
+    let prefix = format!("/system/edition-review/{next}?return_to=%2Freview&job=");
+    let job = destination.strip_prefix(&prefix).unwrap();
+    assert!(progress_id(Some(job.into())).is_some());
+    assert!(state.edition_decisions.is_pending(owner, 1));
+    assert!(
+        edition_review::get_open(&state.db, selected)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let page = html(page(State(state.clone()), HeaderMap::new(), no_feedback()).await).await;
+    assert!(page.contains("Decisions in progress: 1"));
+    assert!(page.contains("Shorter Edition · Episode 2"));
+    assert!(!page.contains("Shorter Edition · Episode 1"));
+
+    let duplicate = html(post_edition_decision(&state, selected, "keep").await).await;
+    assert!(duplicate.contains("A decision for this episode is already in progress."));
+    drop(lock);
+
+    assert_eq!(terminal_event(&state, job).await.kind, "success");
+    assert!(!state.edition_decisions.is_pending(owner, 1));
+    let cases = edition_review::open_episodes(&state.db).await.unwrap();
+    assert_eq!(
+        cases.iter().map(|case| case.id).collect::<Vec<_>>(),
+        vec![next]
+    );
+}
+
+#[tokio::test]
+async fn failed_queued_replacement_returns_to_manual_review() {
+    let db = in_memory_pool().await;
+    let owner = seed_series(&db, 10, "Shorter Edition").await;
+    let selected = open_case(&db, seed_edition(&db, owner, "missing-source", 1).await).await;
+    let state = build_test_app_state(db, None);
+
+    let response = post_edition_decision(&state, selected, "use").await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let destination = response.headers()[header::LOCATION].to_str().unwrap();
+    let job = destination.strip_prefix("/review?job=").unwrap();
+    assert_eq!(terminal_event(&state, job).await.kind, "error");
+    assert!(!state.edition_decisions.is_pending(owner, 1));
+    assert!(
+        edition_review::get_open(&state.db, selected)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

@@ -211,18 +211,19 @@ pub(crate) async fn open_episodes(db: &SqlitePool) -> Result<Vec<OpenEpisode>, s
     .await
 }
 
+/// Close one candidate, or all candidates for the same episode and release
+/// identity. Different saved file versions can belong to the same decision.
 pub async fn dismiss(db: &SqlitePool, review: &Review, all: bool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE episode_edition_reviews SET decision = 'kept'
-         WHERE decision IS NULL AND (id = ? OR (? AND series_id = ? AND episode = ?
-                AND current_path = ? AND current_identity = ?))",
+         WHERE decision IS NULL AND (id = ? OR (? AND series_id = ? AND provider_id = ?
+                AND episode = ?))",
     )
     .bind(review.id)
     .bind(all)
     .bind(review.series_id)
+    .bind(review.provider_id)
     .bind(review.episode)
-    .bind(&review.current_path)
-    .bind(&review.current_identity)
     .execute(db)
     .await?;
     Ok(())
@@ -253,18 +254,119 @@ pub(crate) async fn finish(
     }
     sqlx::query(
         "UPDATE episode_edition_reviews SET decision = CASE WHEN id = ? THEN 'used' ELSE 'kept' END
-         WHERE decision IS NULL AND (id = ? OR (? AND series_id = ? AND episode = ?
-                AND current_path = ? AND current_identity = ?))",
+         WHERE decision IS NULL AND (id = ? OR (? AND series_id = ? AND provider_id = ?
+                AND episode = ?))",
     )
     .bind(review.id)
     .bind(review.id)
     .bind(dismiss_others)
     .bind(review.series_id)
+    .bind(review.provider_id)
     .bind(review.episode)
-    .bind(&review.current_path)
-    .bind(&review.current_identity)
     .execute(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        models::grabbed_torrents,
+        test_support::{in_memory_pool, seed_grabbed_torrent, seed_series},
+    };
+
+    #[tokio::test]
+    async fn close_episode_resolves_changed_file_baselines_in_the_same_slot() {
+        let db = in_memory_pool().await;
+        let series = seed_series(&db, 10, "Edition review").await;
+        let other_series = seed_series(&db, 11, "Another release").await;
+        let mut reviews = Vec::new();
+        for (source, series_id, provider_id, episode) in [
+            ("dismissed", series, 10, 1),
+            ("kept", series, 10, 1),
+            ("keep-sibling", series, 10, 1),
+            ("replace-one", series, 10, 2),
+            ("replace-episode", series, 10, 2),
+            ("replace-sibling", series, 10, 2),
+            ("different-episode", series, 10, 3),
+            ("different-provider", series, 12, 2),
+            ("different-series", other_series, 11, 2),
+        ] {
+            let grab_id = seed_grabbed_torrent(&db, series_id, source, source, &[episode]).await;
+            sqlx::query("UPDATE grabbed_torrents SET state='failed' WHERE id=?")
+                .bind(grab_id)
+                .execute(&db)
+                .await
+                .unwrap();
+            let grab = grabbed_torrents::get_by_id(&db, grab_id)
+                .await
+                .unwrap()
+                .unwrap();
+            save(
+                &db,
+                &Review {
+                    id: 0,
+                    grab_id,
+                    grabbed_at: grab.grabbed_at,
+                    series_id,
+                    provider_id,
+                    episode,
+                    source_root: "/downloads".into(),
+                    source_path: format!("/downloads/{source}.mkv"),
+                    source_identity: source.into(),
+                    current_path: format!("/library/{source}.mkv"),
+                    current_identity: format!("library:{source}"),
+                    reason: "Shorter edition".into(),
+                },
+            )
+            .await
+            .unwrap();
+            reviews.push(
+                sqlx::query_as::<_, Review>(
+                    "SELECT * FROM episode_edition_reviews WHERE grab_id=?",
+                )
+                .bind(grab_id)
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            );
+        }
+
+        dismiss(&db, &reviews[0], false).await.unwrap();
+        assert!(get_open(&db, reviews[1].id).await.unwrap().is_some());
+        dismiss(&db, &reviews[1], true).await.unwrap();
+        finish(&db, &reviews[3], false).await.unwrap();
+        assert!(get_open(&db, reviews[4].id).await.unwrap().is_some());
+        finish(&db, &reviews[4], true).await.unwrap();
+
+        let decisions = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT decision FROM episode_edition_reviews ORDER BY id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            decisions.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [
+                Some("kept"),
+                Some("kept"),
+                Some("kept"),
+                Some("used"),
+                Some("used"),
+                Some("kept"),
+                None,
+                None,
+                None,
+            ],
+        );
+        let imported = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM grabbed_torrents WHERE state='imported' ORDER BY id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(imported, [reviews[3].grab_id, reviews[4].grab_id]);
+    }
 }

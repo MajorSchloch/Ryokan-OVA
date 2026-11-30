@@ -167,6 +167,7 @@ pub struct AppState {
     /// `/api/progress/{id}` drains buffered events. See
     /// `services::progress` for the full lifecycle.
     pub progress: ProgressRegistry,
+    pub edition_decisions: services::edition_review::PendingDecisions,
     /// Flip-to-true-once cache of `user::has_users`. The auth middleware
     /// runs on every protected request and was firing a `SELECT COUNT(*)
     /// FROM users` query for each one just to decide whether to redirect
@@ -537,6 +538,7 @@ mod resolve_grab_client_tests {
             custom_formats: Arc::new(RwLock::new(Arc::new(Vec::new()))),
             indexers: Arc::new(RwLock::new(Arc::new(Vec::new()))),
             progress: crate::services::progress::ProgressRegistry::new(),
+            edition_decisions: Default::default(),
             users_exist: Arc::new(AtomicBool::new(true)),
             interactive_search_cache: crate::services::interactive_search_cache::new(),
             oauth_state: crate::services::oauth_state::new(),

@@ -1,5 +1,9 @@
 //! Resolve an exact episode edition hold without accepting paths from the browser.
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 use sha2::{Digest, Sha256};
 
@@ -9,6 +13,55 @@ use crate::{
         config::Config, edition_review::Review, grabbed_torrents::GrabbedTorrent, series::Series,
     },
 };
+
+/// Local reservations for accepted decisions until the owned task finishes.
+#[derive(Clone, Default)]
+pub struct PendingDecisions {
+    slots: Arc<Mutex<HashSet<(i64, i32)>>>,
+}
+
+impl PendingDecisions {
+    pub(crate) fn reserve(&self, series_id: i64, episode: i32) -> Option<PendingDecision> {
+        let slot = (series_id, episode);
+        self.slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(slot)
+            .then(|| PendingDecision {
+                decisions: self.clone(),
+                slot,
+            })
+    }
+
+    pub(crate) fn is_pending(&self, series_id: i64, episode: i32) -> bool {
+        self.slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&(series_id, episode))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
+}
+
+pub(crate) struct PendingDecision {
+    decisions: PendingDecisions,
+    slot: (i64, i32),
+}
+
+impl Drop for PendingDecision {
+    fn drop(&mut self) {
+        self.decisions
+            .slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.slot);
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_hold(

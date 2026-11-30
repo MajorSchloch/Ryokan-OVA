@@ -13,7 +13,9 @@
 </nav>
 <div class="page-header"><h2>{{ title }} · Episode {{ episode }}</h2></div>
 <p>Compare the current file with the shorter editions Ryokan held. Each 12-second sample uses the first audio track.</p>
-{% if !message.is_empty() %}<p class="alert alert-warn" role="alert">{{ message }}</p>{% endif %}
+{% include "partials/review/decision_progress.html" %}
+{% if !message.is_empty() %}<p class="alert alert-warn" role="alert">{{ message }}</p>
+{% else if decision_pending %}<p class="alert alert-info" role="status">A decision for this episode is in progress.</p>{% endif %}
 {% if current_changed %}<p class="alert alert-warn" role="status">The library file changed since this case opened. Compare the new current file before choosing a replacement.</p>{% endif %}
 {% if candidates.is_empty() %}<p class="alert alert-warn">The saved candidates are unavailable or changed. You can close this review and keep the current file.</p>{% endif %}
 <div class="edition-comparison">
@@ -25,7 +27,8 @@
         <form method="post" action="/system/edition-review/{{ file.id }}" hx-boost="false">
             <input type="hidden" name="decision" value="keep">
             <input type="hidden" name="return_to" value="{{ return_to }}">
-            <button class="btn btn-secondary" type="submit">Keep current file and close review</button>
+            {% if return_to == "/review" %}<input type="hidden" name="advance" value="yes">{% endif %}
+            <button class="btn btn-secondary" type="submit"{% if decision_pending %} disabled{% endif %}>Keep current file and close review</button>
         </form>
     </section>
     {% for file in candidates %}
@@ -42,14 +45,16 @@
             <input type="hidden" name="confirmed" value="yes" data-ryokan-confirmed disabled>
             <input type="hidden" name="comparison" value="{{ file.comparison }}">
             <input type="hidden" name="return_to" value="{{ return_to }}">
-            <label class="checkbox-row"><input type="checkbox" name="dismiss_others" value="yes"> Close the other candidate reviews</label>
-            <button class="btn btn-primary" type="submit">Use this file</button>
+            {% if return_to == "/review" %}<input type="hidden" name="advance" value="yes">{% endif %}
+            <label class="checkbox-row"><input type="checkbox" name="dismiss_others" value="yes"{% if return_to == "/review" %} checked{% endif %}> Close the other candidate reviews for this episode</label>
+            <button class="btn btn-primary" type="submit"{% if decision_pending %} disabled{% endif %}>Use this file</button>
         </form>
         {% endif %}
         <form method="post" action="/system/edition-review/{{ file.id }}" hx-boost="false">
             <input type="hidden" name="decision" value="dismiss">
             <input type="hidden" name="return_to" value="{{ return_to }}">
-            <button class="btn btn-secondary" type="submit">Dismiss candidate</button>
+            {% if return_to == "/review" %}<input type="hidden" name="advance" value="yes">{% endif %}
+            <button class="btn btn-secondary" type="submit"{% if decision_pending %} disabled{% endif %}>Dismiss candidate</button>
         </form>
     </section>
     {% endfor %}

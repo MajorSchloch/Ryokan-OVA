@@ -98,8 +98,11 @@ pub async fn index(
     // and each was previously serialized on the other. `get_all` is the
     // larger query of the two so this shaves the smaller query's RTT off
     // the critical path.
-    let (library_res, cfg_res) =
-        tokio::join!(series::get_all(&state.db), config::get_config(&state.db),);
+    let (library_res, cfg_res, pending_review_count) = tokio::join!(
+        series::get_all(&state.db),
+        config::get_config(&state.db),
+        crate::handlers::review::count::pending_count(&state),
+    );
     let mut library = library_res.unwrap_or_default();
     let cfg = cfg_res.ok().flatten();
 
@@ -378,6 +381,7 @@ pub async fn index(
             .unwrap_or_else(|| "english".to_string()),
         recycle_enabled,
         recycle_count,
+        pending_review_count,
         score_format,
         list_counts,
         custom_list_filter,

@@ -206,6 +206,23 @@
     box-sizing: border-box;
 }
 
+.btn.library-review-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    color: var(--orange);
+    background: var(--orange-bg);
+}
+
+.btn.library-review-link:hover,
+.btn.library-review-link:focus-visible {
+    border-color: var(--orange);
+    color: var(--orange);
+}
+
 .library-sort-dir[data-desc="false"] .library-sort-dir-icon {
     transform: rotate(180deg);
 }
