@@ -23,6 +23,7 @@ pub const STARTED: &str = "Automatic episode check started";
 pub const FINISHED: &str = "Automatic episode check finished";
 const RETRY_DISABLED: &str = "Automatic retry of failed downloads is disabled";
 const COOLDOWN_HELD: &str = "Automatic recovery held";
+const PACK_CHECK: &str = "Automatic season pack check started";
 const PASS_LIMIT: usize = 12;
 const PRIORITY_SHARE: usize = 4;
 static RUN_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
@@ -171,57 +172,86 @@ pub(crate) async fn retry_allowed(
     Ok(needs_trial)
 }
 
-/// A fresh, explicit monitor row is required. Unknown monitoring is a hold.
-async fn demand(db: &SqlitePool, cfg: &config::Config, t: &Target) -> Result<(), String> {
-    if !enabled(cfg) {
-        return Err("Automatic new episode recovery is disabled".into());
-    }
-    let wanted: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "{AIRED_TARGETS} SELECT EXISTS(SELECT 1 FROM aired
-         WHERE series_id=? AND provider_id=? AND episode=? AND airing_at=?)"
-    )))
-    .bind(t.series_id)
-    .bind(t.provider_id)
-    .bind(t.episode)
-    .bind(t.airing_at)
-    .fetch_one(db)
-    .await
-    .map_err(|e| e.to_string())?;
-    if !wanted {
-        return Err("Episode identity, airing, or monitoring changed".into());
-    }
-    let tags = crate::models::episode_tags::get_for_series(db, t.series_id)
+/// One current view of the release. Pack selection uses one library scan
+/// for all candidates, then checks pending ownership and retry rules per slot.
+struct DemandSlots {
+    aired: HashMap<i32, i64>,
+    protected: HashSet<i32>,
+    available: HashSet<i32>,
+}
+
+impl DemandSlots {
+    async fn load(db: &SqlitePool, cfg: &config::Config, t: &Target) -> Result<Self, String> {
+        if !enabled(cfg) {
+            return Err("Automatic new episode recovery is disabled".into());
+        }
+        let aired = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{AIRED_TARGETS} SELECT episode,airing_at FROM aired WHERE series_id=? AND provider_id=?"
+        )))
+        .bind(t.series_id)
+        .bind(t.provider_id)
+        .fetch_all(db)
         .await
         .map_err(|e| e.to_string())?;
-    if tags
-        .get(&t.episode)
-        .is_some_and(|tag| tag.manual_override || tag.state == "grabbed")
-    {
-        return Err(
-            "Episode has a manual protection or a recorded download awaiting review".into(),
-        );
-    }
-    let slots = media::library_slots(
-        cfg.media_root.clone(),
-        HashSet::from([t.folder_name.clone()]),
-    )
-    .await;
-    let have = slots
-        .get(&t.folder_name)
-        .ok_or("Library files could not be checked completely")?;
-    if have.contains(&t.episode) {
-        return Err("Episode is already available on disk".into());
-    }
-    let preview: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_grabs WHERE series_id=?)")
-            .bind(t.series_id)
-            .fetch_one(db)
+        let tags = crate::models::episode_tags::get_for_series(db, t.series_id)
             .await
             .map_err(|e| e.to_string())?;
-    if preview || has_pending(db, t.series_id, t.episode).await? {
-        return Err("A download, import, or file selection is already pending".into());
+        let mut slots = media::library_slots(
+            cfg.media_root.clone(),
+            HashSet::from([t.folder_name.clone()]),
+        )
+        .await;
+        let available = slots
+            .remove(&t.folder_name)
+            .ok_or("Library files could not be checked completely")?;
+        let preview: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_grabs WHERE series_id=?)")
+                .bind(t.series_id)
+                .fetch_one(db)
+                .await
+                .map_err(|e| e.to_string())?;
+        if preview {
+            return Err("A download, import, or file selection is already pending".into());
+        }
+        Ok(Self {
+            aired: aired.into_iter().collect(),
+            protected: tags
+                .into_iter()
+                .filter(|(_, tag)| tag.manual_override || tag.state == "grabbed")
+                .map(|(episode, _)| episode)
+                .collect(),
+            available,
+        })
     }
-    retry_allowed(db, cfg, t.series_id, t.episode)
+
+    async fn check(
+        &self,
+        db: &SqlitePool,
+        cfg: &config::Config,
+        t: &Target,
+    ) -> Result<bool, String> {
+        if self.aired.get(&t.episode) != Some(&t.airing_at) {
+            return Err("Episode identity, airing, or monitoring changed".into());
+        }
+        if self.protected.contains(&t.episode) {
+            return Err(
+                "Episode has a manual protection or a recorded download awaiting review".into(),
+            );
+        }
+        if self.available.contains(&t.episode) {
+            return Err("Episode is already available on disk".into());
+        }
+        if has_pending(db, t.series_id, t.episode).await? {
+            return Err("A download, import, or file selection is already pending".into());
+        }
+        retry_allowed(db, cfg, t.series_id, t.episode).await
+    }
+}
+
+async fn demand(db: &SqlitePool, cfg: &config::Config, t: &Target) -> Result<(), String> {
+    DemandSlots::load(db, cfg, t)
+        .await?
+        .check(db, cfg, t)
         .await
         .map(|_| ())
 }
@@ -230,6 +260,7 @@ async fn demand(db: &SqlitePool, cfg: &config::Config, t: &Target) -> Result<(),
 /// A settings or identity change cancels a candidate scored before that change.
 pub(crate) struct Demand {
     target: Target,
+    backfill: Vec<Target>,
     settings: Value,
     identity: Value,
     indexers: Value,
@@ -284,9 +315,85 @@ impl Demand {
                 .map_err(|e| e.to_string())?,
             cfs: state.custom_formats.read().await.clone(),
             target,
+            backfill: Vec::new(),
         })
     }
-    pub(crate) async fn recheck(&self, state: &AppState) -> Result<config::Config, String> {
+    /// Probe packs only for a finished release with most of its episodes
+    /// missing and due. A retry that needs a one-file trial stays a single.
+    pub(crate) async fn admit_backfill(
+        &mut self,
+        state: &AppState,
+        cfg: &config::Config,
+        detail: &crate::services::anilist::AnimeDetail,
+        candidates: Vec<Target>,
+    ) -> Result<Vec<i32>, String> {
+        let total = detail.episodes.unwrap_or_default();
+        let enough = |count: usize| count >= 2 && count > total as usize / 2;
+        let finished = |status: &str| matches!(status, "FINISHED" | "FINISHED_AIRING");
+        if total < 2
+            || !enough(candidates.len())
+            || self.target.provider_id != detail.id
+            || !finished(&detail.status)
+            || !self.identity["status"].as_str().is_some_and(finished)
+            || self.identity["episodes"].as_i64() != Some(i64::from(total))
+        {
+            return Ok(Vec::new());
+        }
+        let recently_checked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM library_activity WHERE series_id=? AND provider_id=?
+             AND action=? AND occurred_at>=datetime('now','-1 hour'))",
+        )
+        .bind(self.target.series_id)
+        .bind(self.target.provider_id)
+        .bind(PACK_CHECK)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
+        if recently_checked {
+            return Ok(Vec::new());
+        }
+        let slots = DemandSlots::load(&state.db, cfg, &self.target).await?;
+        let mut backfill = Vec::new();
+        for t in candidates {
+            if t.series_id == self.target.series_id
+                && t.provider_id == self.target.provider_id
+                && t.folder_name == self.target.folder_name
+                && (1..=total).contains(&t.episode)
+                && matches!(slots.check(&state.db, cfg, &t).await, Ok(false))
+            {
+                backfill.push(t);
+            }
+        }
+        backfill.sort_unstable_by_key(|t| t.episode);
+        backfill.dedup_by_key(|t| t.episode);
+        if !enough(backfill.len()) || !backfill.iter().any(|t| t.episode == self.target.episode) {
+            return Ok(Vec::new());
+        }
+        let episodes: Vec<_> = backfill.iter().map(|t| t.episode).collect();
+        let mut event = library_activity::Event::new(
+            format!("recent:pack:{}:{}", detail.id, rand::random::<u64>()),
+            PACK_CHECK,
+            Some(self.target.series_id),
+            &self.target.title,
+            "Looking for one verified pack for the missing episodes of a finished release",
+        );
+        event.provider_id = Some(detail.id);
+        event.detail = serde_json::json!({"episodes": episodes}).to_string();
+        if !library_activity::try_append(&state.db, event)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err("Could not record automatic season pack check".into());
+        }
+        self.backfill = backfill;
+        Ok(episodes)
+    }
+
+    pub(crate) async fn recheck(
+        &self,
+        state: &AppState,
+        backfill: bool,
+    ) -> Result<config::Config, String> {
         let cfg = config::get_config(&state.db)
             .await
             .map_err(|e| e.to_string())?
@@ -315,7 +422,16 @@ impl Demand {
                     .into(),
             );
         }
-        demand(&state.db, &cfg, &self.target).await?;
+        if backfill {
+            let slots = DemandSlots::load(&state.db, &cfg, &self.target).await?;
+            for t in &self.backfill {
+                if slots.check(&state.db, &cfg, t).await? {
+                    return Err("An episode now needs a single-file retry".into());
+                }
+            }
+        } else {
+            demand(&state.db, &cfg, &self.target).await?;
+        }
         Ok(cfg)
     }
 }
@@ -399,6 +515,7 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
     let mut held = 0;
     let mut errors = 0;
     let mut cooldown_series = HashSet::new();
+    let mut pack_checks = HashSet::new();
     let mut cooldown_episodes = 0;
     // Complete the admitted search and its history before stopping. Always
     // allow one search so a slow discovery scan cannot prevent progress.
@@ -466,8 +583,22 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
         }
         checked += 1;
         turn.0 = (turn.0 + 1) % PRIORITY_SHARE;
+        let backfill = if t.airing_at < recent_cutoff && pack_checks.insert(t.series_id) {
+            std::iter::once(&t)
+                .chain(older.iter().filter(|other| other.series_id == t.series_id))
+                .filter(|candidate| {
+                    !slots
+                        .get(&candidate.folder_name)
+                        .is_some_and(|have| have.contains(&candidate.episode))
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let outcome =
-            crate::handlers::library::search::run_recent_missing_target(state, t.clone()).await;
+            crate::handlers::library::search::run_recent_missing_target(state, t.clone(), backfill)
+                .await;
         let (status, reason) = match outcome {
             Ok(report) if !report.grabbed.is_empty() => {
                 queued += 1;

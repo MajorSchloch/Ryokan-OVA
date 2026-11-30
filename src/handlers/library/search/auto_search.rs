@@ -253,6 +253,7 @@ pub(crate) async fn run_failed_download_search(
 pub(crate) async fn run_recent_missing_target(
     state: &AppState,
     target: crate::services::recent_episodes::Target,
+    backfill_candidates: Vec<crate::services::recent_episodes::Target>,
 ) -> Result<auto_search::AutoSearchReport, String> {
     let sid = target.series_id;
     let ep = target.episode;
@@ -293,6 +294,7 @@ pub(crate) async fn run_recent_missing_target(
         Some(sid),
         UpgradeContext {
             recent_demand: Some(demand),
+            backfill_candidates,
             ..Default::default()
         },
     )
@@ -306,6 +308,7 @@ pub(crate) async fn run_recent_missing_target(
 #[derive(Default)]
 pub(crate) struct UpgradeContext {
     pub recent_demand: Option<crate::services::recent_episodes::Demand>,
+    backfill_candidates: Vec<crate::services::recent_episodes::Target>,
     added_release: Option<(i64, i64)>,
     pub automatic_retry: bool,
     /// The existing classification per upgrade-target episode.
@@ -822,10 +825,11 @@ async fn run_auto_search_targets_with_upgrades(
                 )
                 .is_ok()
             };
+        let in_recovery = upgrades.recent_demand.is_some();
         let primary_eligible =
             |result: &crate::services::nyaa::SearchResult,
              incoming: &crate::services::source::ClassificationResult| {
-                if upgrades.recent_demand.is_some()
+                if in_recovery
                     && result
                         .release_mapping
                         .as_ref()
@@ -835,18 +839,67 @@ async fn run_auto_search_targets_with_upgrades(
                 }
                 eligible(result, incoming)
             };
-        let (mut best_pick, fuzzy_only) = auto_search::find_best_for_target_with_filter(
-            &state.db,
-            &detail,
-            &cfg,
-            &target,
-            allow_whole_batch,
-            is_upgrade,
-            &cfs,
-            &state.indexers,
-            Some(&primary_eligible),
-        )
-        .await;
+        let backfill_episodes = if let Some(demand) = &mut upgrades.recent_demand
+            && trial_sources.is_none()
+            && !upgrades.backfill_candidates.is_empty()
+        {
+            let candidates = std::mem::take(&mut upgrades.backfill_candidates);
+            match demand
+                .admit_backfill(state, &cfg, &detail, candidates)
+                .await
+            {
+                Ok(episodes) => episodes,
+                Err(reason) => {
+                    logger::warn(
+                        &state.db,
+                        LogCategory::AutoSearch,
+                        "Finished release pack check could not start",
+                        &reason,
+                    )
+                    .await;
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let mut best_pick = None;
+        if !backfill_episodes.is_empty() {
+            let (pack, diagnostics) = auto_search::find_finished_backfill_pack(
+                &state.db,
+                &detail,
+                &cfg,
+                &cfs,
+                &state.indexers,
+                &backfill_episodes,
+            )
+            .await;
+            if pack.is_none() {
+                logger::info(
+                    &state.db,
+                    LogCategory::AutoSearch,
+                    "No verified pack for finished release; checking individual episodes",
+                    &diagnostics.join(" | "),
+                )
+                .await;
+            }
+            best_pick = pack;
+        }
+        let mut fuzzy_only = Vec::new();
+        if best_pick.is_none() {
+            (best_pick, fuzzy_only) = auto_search::find_best_for_target_with_filter(
+                &state.db,
+                &detail,
+                &cfg,
+                &target,
+                allow_whole_batch,
+                is_upgrade,
+                &cfs,
+                &state.indexers,
+                Some(&primary_eligible),
+            )
+            .await;
+        }
         let mut used_batch_fallback = false;
         let mut batch_diagnostics = Vec::new();
         if best_pick.is_none() && series_id.is_some() {
@@ -865,7 +918,17 @@ async fn run_auto_search_targets_with_upgrades(
         }
         match best_pick {
             Some(result) => {
-                let used_batch_fallback = used_batch_fallback
+                let is_backfill = result
+                    .release_mapping
+                    .as_ref()
+                    .is_some_and(|mapping| mapping.missing_backfill());
+                let label = if is_backfill {
+                    format!("Season pack ({} missing episodes)", backfill_episodes.len())
+                } else {
+                    label
+                };
+                let used_batch_fallback = is_backfill
+                    || used_batch_fallback
                     || result
                         .release_mapping
                         .as_ref()
@@ -1017,7 +1080,7 @@ async fn run_auto_search_targets_with_upgrades(
                     }
                 }
                 if let Some(demand) = &upgrades.recent_demand {
-                    if let Err(reason) = demand.recheck(state).await {
+                    if let Err(reason) = demand.recheck(state, is_backfill).await {
                         skipped.push(format!("{label}: {reason}"));
                         continue;
                     }
@@ -1323,6 +1386,15 @@ async fn run_auto_search_targets_with_upgrades(
                 }
                 match selective_outcome {
                     Ok((kept, effective_hash)) => {
+                        if is_backfill
+                            && let Some(demand) = &upgrades.recent_demand
+                            && let Err(reason) = demand.recheck(state, true).await
+                        {
+                            skipped.push(format!(
+                                "{label}: pack stayed paused because its episode demand changed: {reason}"
+                            ));
+                            continue;
+                        }
                         if used_batch_fallback
                             && let Some(mapping) = &result.release_mapping
                             && let Err(reason) =
@@ -1939,6 +2011,7 @@ async fn search_series(
     // policy gate reads the revision, group, and score from.
     let upgrades = UpgradeContext {
         recent_demand: None,
+        backfill_candidates: Vec::new(),
         added_release: expected,
         automatic_retry,
         classifications: upgrade_targets

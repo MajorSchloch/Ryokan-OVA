@@ -137,6 +137,12 @@ pub(crate) async fn add_bound(
         .await?
         .iter()
         .any(|item| item.hash.eq_ignore_ascii_case(info_hash));
+    if already_present && mapping.missing_backfill() {
+        return Err(
+            "Batch is already in the client; its file selection and ownership were preserved"
+                .into(),
+        );
+    }
     let (outcome, recovery) = if already_present {
         let files = client.get_files(info_hash).await?;
         let recovery = if files.iter().all(|file| file.wanted && file.progress == 0.0)

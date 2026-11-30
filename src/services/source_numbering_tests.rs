@@ -51,7 +51,12 @@ fn entry(id: i64, title: &str, count: i32) -> DomainEntry {
     }
 }
 
-fn domain(root: i64, title: &str, count: i32, entries: Vec<DomainEntry>) -> SourceDomain {
+pub(crate) fn domain(
+    root: i64,
+    title: &str,
+    count: i32,
+    entries: Vec<DomainEntry>,
+) -> SourceDomain {
     let mut rules = anime_relations::finite_source_rules(root).unwrap();
     rules.push(MappingRule {
         source_first: 1,

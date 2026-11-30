@@ -1323,6 +1323,8 @@ async fn load_series_import_ctx(
 ///   (qBit still finalizing, or the pack is all samples/.nfo). Leave
 ///   the grab pending so the next tick retries, until the #205 stall
 ///   timer (`escalate_if_stalled`) gives up on it.
+/// - `WaitingForManualImport` — retry a backfill when the manual importer
+///   is idle. Lock contention does not count as an import failure.
 /// - `Imported` — every video file landed.
 /// - `PartiallyImported { failed_episodes }` — some files imported,
 ///   some failed (typically transient: disk full mid-copy, source
@@ -1344,6 +1346,7 @@ async fn load_series_import_ctx(
 ///   require review and retain the download.
 enum ImportOutcome {
     NotReady,
+    WaitingForManualImport,
     Imported(Option<nzbget_cleanup::Receipt>),
     PartiallyImported {
         failed_episodes: Vec<i32>,
@@ -1443,6 +1446,19 @@ async fn import_torrent(
     let grouped_upgrade = release_mapping
         .as_ref()
         .is_some_and(|mapping| mapping.grouped_upgrade());
+    let missing_backfill = release_mapping
+        .as_ref()
+        .is_some_and(|mapping| mapping.missing_backfill());
+    // The automatic sweep already holds POST_PROC_LOCK. Do not wait for
+    // the manual importer, which may need that lock to classify its files.
+    let _manual_import = if missing_backfill {
+        match crate::services::manual_import::import::IMPORT_LOCK.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(_) => return Ok(ImportOutcome::WaitingForManualImport),
+        }
+    } else {
+        None
+    };
 
     // Grab-time auto-expand can fail when qBit's metadata wait times
     // out on a slow tracker (see the 180s wait in
@@ -2481,19 +2497,23 @@ async fn import_torrent(
             );
         }
 
-        // A pack chosen to fill missing slots must not replace a present
-        // episode. Permission is tied to the explicit episode request and
-        // the parent entry; it never spreads to another episode or sibling.
+        // Backfill never replaces library files, including one that appeared
+        // after the pack was queued. An upgrade pack still needs the single
+        // existing episode for which it was selected.
+        let manual_override = ctx
+            .existing_tags
+            .get(&ep_num)
+            .is_some_and(|tag| tag.manual_override);
+        let backfill_slot_changed =
+            missing_backfill && (!existing_for_ep.is_empty() || manual_override);
         let upgrade_slot_changed = grouped_upgrade
             && (existing_for_ep.len() != 1
                 || existing_for_ep[0].1.first != ep_num
                 || existing_for_ep[0].1.last != ep_num
                 || ep_num != ep_last
-                || ctx
-                    .existing_tags
-                    .get(&ep_num)
-                    .is_some_and(|tag| tag.manual_override));
-        let protects_existing = upgrade_slot_changed
+                || manual_override);
+        let protects_existing = backfill_slot_changed
+            || upgrade_slot_changed
             || edition_review.is_none()
                 && !ctx.series.allow_upgrades
                 && existing_for_ep.iter().any(|(_, span)| {
@@ -2544,13 +2564,17 @@ async fn import_torrent(
                 .or_default()
                 .extend(kept);
             protected_count += 1;
+            let reason = if backfill_slot_changed {
+                "the episode is already on disk or has a manual protection"
+            } else if upgrade_slot_changed {
+                "the original episode slot changed"
+            } else {
+                "upgrades are off"
+            };
             logger::info(
                 &state.db,
                 LogCategory::PostProcess,
-                &format!(
-                    "Kept existing episodes of '{}': upgrades are off",
-                    ctx.series.title
-                ),
+                &format!("Skipped import for '{}': {reason}", ctx.series.title),
                 &format!("skipped={} slot={slot}", file.name),
             )
             .await;
@@ -4723,6 +4747,7 @@ pub async fn run_once(state: &AppState) {
                 // longer than `cfg.import_stall_hours`.
                 escalate_if_stalled(state, &cfg, grab).await;
             }
+            Ok(ImportOutcome::WaitingForManualImport) => {}
             Err(e) => {
                 // A numbering conflict is not evidence of a bad download.
                 // Keep its source and active grab for review/retry; marking
