@@ -283,8 +283,14 @@ pub(super) async fn prove(
         publication_title: publication.title.clone(),
         episode_titles,
     };
-    let preview =
-        prepare_review_inner(domain, hash, &publication.files, detail.id, Some(&evidence))?;
+    let preview = prepare_review_inner(
+        domain,
+        hash,
+        &publication.files,
+        detail.id,
+        Some(&evidence),
+        false,
+    )?;
     let names = complete_selection(&preview, &evidence)?;
     let mut proof = preview.confirm(&names)?;
     proof.version = 2;

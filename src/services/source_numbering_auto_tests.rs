@@ -105,6 +105,88 @@ fn resolve(domain: SourceDomain, files: &[String]) -> Result<AutomaticInterpreta
 }
 
 #[test]
+fn continuous_pack_can_name_its_exact_ova_destination() {
+    let mut tv = domain(91010, "Winter's Hollow", 26, &[(27, 30, 91011, 1)]);
+    tv.entries[1].title = "Winter's Hollow OVA".into();
+    tv.entries[1].format = "OVA".into();
+    seal(&mut tv);
+    let mut ova = domain(91011, "Winter's Hollow OVA", 4, &[]);
+    ova.entries[0].format = "OVA".into();
+    seal(&mut ova);
+    let candidates = [
+        DomainCandidate {
+            root_anilist_id: 91010,
+            domain: Ok(tv.clone()),
+        },
+        DomainCandidate {
+            root_anilist_id: 91011,
+            domain: Ok(ova),
+        },
+    ];
+    let mut names: Vec<_> = (1..=26)
+        .map(|episode| format!("Winters.Hollow.E{episode:02}.Multi.mkv"))
+        .collect();
+    names.extend((27..=30).map(|episode| format!("Winters.Hollow.Ova. E{episode}.Multi.mkv")));
+    let prove = |manifest: &[String]| resolve_unique(HASH, manifest, &[91010, 91011], &candidates);
+    let proof = prove(&names)
+        .unwrap()
+        .build_proof_for_owner(91011, URL)
+        .unwrap()
+        .unwrap();
+    assert_eq!(proof.episodes(), [1, 2, 3, 4]);
+    let narrowed = proof
+        .narrow_to(&[names[27].clone(), names[29].clone()])
+        .unwrap();
+    assert_eq!(narrowed.episodes(), [2, 4]);
+    assert_eq!(narrowed.selected_indices(&names).unwrap(), [27, 29]);
+
+    let manual = prepare_review(tv.clone(), HASH, &names, 91011).unwrap();
+    assert!(manual.files.iter().all(|file| !file.eligible));
+    for other in [
+        "Winters.Hollow.Second.OVA. E28.Multi.mkv",
+        "Winters.Hollow.Ova. E02.Multi.mkv",
+        "Winters.Hollow.Ova. E31.Multi.mkv",
+        "Winters Hollow OVA - 26-27.mkv",
+    ] {
+        let mut changed = names.clone();
+        changed[27] = other.into();
+        assert!(prove(&changed).is_err(), "{other}");
+    }
+
+    // A root alias shared with the special cannot turn its relative number
+    // into a television episode in a new interpretation.
+    tv.root_aliases.push("Winter's Hollow OVA".into());
+    seal(&mut tv);
+    names[1] = "Winters.Hollow.Ova. E02.Multi.mkv".into();
+    assert!(
+        resolve(tv.clone(), &names)
+            .unwrap_err()
+            .contains("special outside its verified source interval")
+    );
+    let other = domain(91012, "Winter's Hollow OVA", 4, &[]);
+    let reason = resolve_unique(
+        HASH,
+        &names[1..2],
+        &[91010, 91012],
+        &[
+            DomainCandidate {
+                root_anilist_id: 91010,
+                domain: Ok(tv),
+            },
+            DomainCandidate {
+                root_anilist_id: 91012,
+                domain: Ok(other),
+            },
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        reason.contains("relative/reset") && reason.contains("91011"),
+        "{reason}"
+    );
+}
+
+#[test]
 fn continuous_complete_manifest_is_resolved_without_any_requested_owner_or_episode() {
     let names = files("Dr. Stone: Science Future", 1..=37);
     let result = resolve(stone(), &names).unwrap();
