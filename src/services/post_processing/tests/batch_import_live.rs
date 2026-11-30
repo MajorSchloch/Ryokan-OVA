@@ -791,9 +791,13 @@ async fn finished_backfill_keeps_a_file_that_appeared_after_the_grab() {
     seed_config(&db, &media).await;
     let provider_id = 9_000_123;
     let sid = seed_series(&db, provider_id, "Quiet Horizon").await;
-    crate::models::series::update_allow_upgrades(&db, sid, true)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE series SET format='TV', status='FINISHED', episodes=3, allow_upgrades=1 WHERE id=?",
+    )
+    .bind(sid)
+    .execute(&db)
+    .await
+    .unwrap();
     let domain = domain(
         provider_id,
         "Quiet Horizon",
