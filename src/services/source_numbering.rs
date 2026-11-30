@@ -292,7 +292,30 @@ pub fn prepare_review(
     published_files: &[String],
     target_anilist_id: i64,
 ) -> Result<ReviewPreview, String> {
-    prepare_review_inner(domain, info_hash, published_files, target_anilist_id, None)
+    prepare_review_inner(
+        domain,
+        info_hash,
+        published_files,
+        target_anilist_id,
+        None,
+        false,
+    )
+}
+
+fn prepare_unique_review(
+    domain: SourceDomain,
+    info_hash: &str,
+    published_files: &[String],
+    target_anilist_id: i64,
+) -> Result<ReviewPreview, String> {
+    prepare_review_inner(
+        domain,
+        info_hash,
+        published_files,
+        target_anilist_id,
+        None,
+        true,
+    )
 }
 
 fn prepare_review_inner(
@@ -301,6 +324,7 @@ fn prepare_review_inner(
     published_files: &[String],
     target_anilist_id: i64,
     named: Option<&NamedPackEvidence>,
+    automatic_unique: bool,
 ) -> Result<ReviewPreview, String> {
     domain.validate()?;
     let info_hash = normalized_hash(info_hash)?;
@@ -335,7 +359,7 @@ fn prepare_review_inner(
     };
     let files = published_files
         .iter()
-        .map(|name| review_file(&domain, name, target_anilist_id, named))
+        .map(|name| review_file(&domain, name, target_anilist_id, named, automatic_unique))
         .collect();
     Ok(ReviewPreview {
         info_hash,
@@ -421,11 +445,45 @@ impl SourceDomain {
     }
 }
 
-pub(crate) fn validate_source_file_identity(
+#[derive(Clone, Copy)]
+enum SourceTitleCheck {
+    Legacy,
+    ResolveUnique,
+    ConsiderReset,
+    ValidateUniqueReceipt,
+}
+
+fn mapped_special_title(
+    domain: &SourceDomain,
+    span: media::EpisodeSpan,
+    heading: &str,
+) -> Option<bool> {
+    let names_entry = |entry: &DomainEntry| {
+        crate::services::release_numbering::source_identity_name(&entry.title, false).as_deref()
+            == Ok(heading)
+    };
+    let owner = domain.entries.iter().find(|entry| {
+        entry.anilist_id != domain.root_anilist_id
+            && matches!(entry.format.as_str(), "OVA" | "SPECIAL")
+            && names_entry(entry)
+    })?;
+    Some(
+        owner.episodes.is_some_and(|count| span.first > count)
+            && !domain
+                .entries
+                .iter()
+                .any(|entry| entry.anilist_id != owner.anilist_id && names_entry(entry))
+            && episode_mapping::resolve_file(&domain.rules, span.first, span.last)
+                .is_ok_and(|mapped| mapped.entry == owner.anilist_id),
+    )
+}
+
+fn validate_source_file_identity(
     domain: &SourceDomain,
     name: &str,
     span: media::EpisodeSpan,
     season: Option<i32>,
+    title_check: SourceTitleCheck,
 ) -> Result<(), String> {
     let basename = Path::new(name)
         .file_name()
@@ -469,15 +527,51 @@ pub(crate) fn validate_source_file_identity(
     {
         return Err(fail("extra or special outside the main source domain"));
     }
-    let title = library_link::extract_anime_title(basename)
-        .map(|title| auto_search::normalize_title(&title))
-        .ok_or_else(|| fail("file has no verifiable source title"))?;
-    if !domain
-        .root_aliases
-        .iter()
-        .any(|alias| auto_search::normalize_title(alias) == title)
-    {
-        return Err(fail("file does not name the full canonical source root"));
+    let strict_heading = match title_check {
+        SourceTitleCheck::Legacy => None,
+        SourceTitleCheck::ResolveUnique | SourceTitleCheck::ConsiderReset => Some(
+            crate::services::release_numbering::source_identity_name(basename, true)?,
+        ),
+        SourceTitleCheck::ValidateUniqueReceipt => {
+            crate::services::release_numbering::source_identity_name(basename, true).ok()
+        }
+    };
+    // Continuously numbered files can name the exact special they map to.
+    // A local episode number cannot use that heading to claim a TV slot.
+    let mapped_special = strict_heading
+        .as_deref()
+        .and_then(|heading| mapped_special_title(domain, span, heading));
+    if mapped_special == Some(false) && matches!(title_check, SourceTitleCheck::ResolveUnique) {
+        return Err(fail(
+            "file names a special outside its verified source interval",
+        ));
+    }
+    // Previously saved selections still validate against their original root
+    // alias. A new acquisition must establish uniqueness again.
+    if mapped_special != Some(true) {
+        let title = library_link::extract_anime_title(basename)
+            .map(|title| auto_search::normalize_title(&title))
+            .ok_or_else(|| fail("file has no verifiable source title"))?;
+        if !domain
+            .root_aliases
+            .iter()
+            .any(|alias| auto_search::normalize_title(alias) == title)
+        {
+            return Err(fail("file does not name the full canonical source root"));
+        }
+        if matches!(
+            title_check,
+            SourceTitleCheck::ResolveUnique | SourceTitleCheck::ConsiderReset
+        ) && let Some(heading) = strict_heading
+            && !domain.root_aliases.iter().any(|alias| {
+                crate::services::release_numbering::source_identity_name(alias, false).as_ref()
+                    == Ok(&heading)
+            })
+        {
+            return Err(fail(
+                "full source title does not match the canonical root identity",
+            ));
+        }
     }
     let source_parts = auto_search::part_cour_numbers(basename);
     let root_parts: HashSet<_> = domain
@@ -496,6 +590,7 @@ fn review_file(
     name: &str,
     target: i64,
     named: Option<&NamedPackEvidence>,
+    automatic_unique: bool,
 ) -> ReviewFile {
     let mut row = ReviewFile {
         name: name.into(),
@@ -522,7 +617,12 @@ fn review_file(
         if let Some(evidence) = named {
             named_pack::verify_filename(domain, name, span, season, evidence)?;
         } else {
-            validate_source_file_identity(domain, name, span, season)?;
+            let title_check = if automatic_unique {
+                SourceTitleCheck::ValidateUniqueReceipt
+            } else {
+                SourceTitleCheck::Legacy
+            };
+            validate_source_file_identity(domain, name, span, season, title_check)?;
         }
         let mapped = episode_mapping::resolve_file(&domain.rules, span.first, span.last)
             .map_err(|error| error.to_string())?;
@@ -758,6 +858,7 @@ impl BoundSourceProof {
             &self.published_files,
             self.target_anilist_id,
             named,
+            origin == ProofOrigin::AutomaticUnique,
         )?;
         if let Some(evidence) = named {
             named_pack::complete_selection(&preview, evidence)?;

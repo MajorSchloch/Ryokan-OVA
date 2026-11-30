@@ -318,7 +318,7 @@ impl Demand {
             backfill: Vec::new(),
         })
     }
-    /// Probe packs only for a finished release with most of its episodes
+    /// Probe packs when at least two episodes of a finished release are
     /// missing and due. A retry that needs a one-file trial stays a single.
     pub(crate) async fn admit_backfill(
         &mut self,
@@ -328,10 +328,9 @@ impl Demand {
         candidates: Vec<Target>,
     ) -> Result<Vec<i32>, String> {
         let total = detail.episodes.unwrap_or_default();
-        let enough = |count: usize| count >= 2 && count > total as usize / 2;
         let finished = |status: &str| matches!(status, "FINISHED" | "FINISHED_AIRING");
         if total < 2
-            || !enough(candidates.len())
+            || candidates.len() < 2
             || self.target.provider_id != detail.id
             || !finished(&detail.status)
             || !self.identity["status"].as_str().is_some_and(finished)
@@ -366,7 +365,7 @@ impl Demand {
         }
         backfill.sort_unstable_by_key(|t| t.episode);
         backfill.dedup_by_key(|t| t.episode);
-        if !enough(backfill.len()) || !backfill.iter().any(|t| t.episode == self.target.episode) {
+        if backfill.len() < 2 || !backfill.iter().any(|t| t.episode == self.target.episode) {
             return Ok(Vec::new());
         }
         let episodes: Vec<_> = backfill.iter().map(|t| t.episode).collect();

@@ -591,19 +591,19 @@ async fn ordinary_episode_batch_fallback_checks_tracks_and_resolution_before_imp
 }
 
 #[tokio::test]
-async fn scheduled_finished_backfill_selects_only_the_missing_monitored_episodes() {
+async fn scheduled_finished_backfill_selects_two_of_four_missing_monitored_episodes() {
     let _gate = ENV_LOCK.lock().await;
     let id = 99_837;
     let title = "Harbor Lanterns";
     let source = Source {
         hash: "8383838383838383838383838383838383838383".into(),
         view: 99_837,
-        title: format!("[Fixture] {title} (01-08) [BD 1080p] [Batch]"),
-        files: (1..=8)
+        title: format!("[Fixture] {title} (01-04) [BD 1080p] [Batch]"),
+        files: (1..=4)
             .map(|ep| format!("[Fixture] {title} - {ep:02} [1080p].mkv"))
             .chain(std::iter::once("NCOP.mkv".into()))
             .collect(),
-        entries: vec![(id, title.into(), 8, 0)],
+        entries: vec![(id, title.into(), 4, 0)],
         root: id,
         description: "Blu-ray with Japanese audio and English subtitles",
     };
@@ -614,8 +614,8 @@ async fn scheduled_finished_backfill_selects_only_the_missing_monitored_episodes
         Some(published_page(&source, &source.hash, &source.files)),
     )
     .await;
-    let wanted = [2, 3, 4, 5, 6, 7];
-    let (temp, state, sid, client) = fixture(&source, id, &wanted, &[2, 3, 4, 5, 6, 7]).await;
+    let wanted = [2, 4];
+    let (temp, state, sid, client) = fixture(&source, id, &wanted, &[2, 4]).await;
     let mut cfg = ryokan::models::config::get_config(&state.db)
         .await
         .unwrap()
@@ -634,7 +634,7 @@ async fn scheduled_finished_backfill_selects_only_the_missing_monitored_episodes
     ryokan::models::monitoring::set_episode_monitored(&state.db, sid, 1, true)
         .await
         .unwrap();
-    ryokan::models::monitoring::set_episode_monitored(&state.db, sid, 8, false)
+    ryokan::models::monitoring::set_episode_monitored(&state.db, sid, 3, false)
         .await
         .unwrap();
     let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id=?")
@@ -687,7 +687,7 @@ async fn scheduled_finished_backfill_selects_only_the_missing_monitored_episodes
                 .any(|path| path.to_string_lossy().contains(&format!("S01E{ep:02}")))
         );
     }
-    assert!(!tags.contains_key(&8));
+    assert!(!tags.contains_key(&3));
     let imported: i64 =
         sqlx::query_scalar("SELECT id FROM grabbed_torrents WHERE hash=? AND state='imported'")
             .bind(&source.hash)

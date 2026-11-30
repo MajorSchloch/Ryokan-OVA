@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{AutomaticEvidence, BoundSourceProof, ProofProvenance, SourceDomain};
+use super::{AutomaticEvidence, BoundSourceProof, ProofProvenance, SourceDomain, SourceTitleCheck};
 use crate::services::anilist::MAX_PLAUSIBLE_EPISODES;
 use crate::services::episode_mapping::{self, MappingError};
 use crate::services::{media, post_processing, release_numbering};
@@ -109,7 +109,7 @@ impl AutomaticInterpretation {
         {
             return Err(hold("scope evidence changed before proof construction"));
         }
-        let preview = super::prepare_review(
+        let preview = super::prepare_unique_review(
             self.domain.clone(),
             &self.info_hash,
             &self.published_files,
@@ -172,7 +172,7 @@ pub fn resolve_unique(
     let mut witnessed = BTreeSet::new();
     for domain in &domains {
         witnessed.extend(
-            super::prepare_review(domain.clone(), &hash, &files, domain.root_anilist_id)?
+            super::prepare_unique_review(domain.clone(), &hash, &files, domain.root_anilist_id)?
                 .files
                 .into_iter()
                 .filter(|file| file.target_anilist_id.is_some())
@@ -353,8 +353,13 @@ fn interpret(
             .and_then(|name| name.to_str())
             .ok_or_else(|| hold("has an invalid video filename"))?;
         let (span, season) = release_numbering::validated_source_file_span(basename)?;
-        super::validate_source_file_identity(domain, name, span, season)?;
-        validate_automatic_source_identity(domain, basename)?;
+        super::validate_source_file_identity(
+            domain,
+            name,
+            span,
+            season,
+            SourceTitleCheck::ResolveUnique,
+        )?;
         let mapped: Vec<_> = (span.first..=span.last)
             .map(|number| episode_mapping::resolve_episode(&domain.rules, number))
             .collect();
@@ -402,29 +407,13 @@ fn interpret(
             .filter(|file| file.target_anilist_id == owner)
             .map(|file| file.name.clone())
             .collect();
-        super::prepare_review(domain.clone(), hash, files, owner)?
-            .confirm(&selected)?
-            .validate()?;
+        super::prepare_unique_review(domain.clone(), hash, files, owner)?.confirm(&selected)?;
     }
     Ok(Interpretation {
         domain: domain.clone(),
         assignments,
         excluded_files,
     })
-}
-
-fn validate_automatic_source_identity(domain: &SourceDomain, name: &str) -> Result<(), String> {
-    let source = release_numbering::source_identity_name(name, true)?;
-    if domain.root_aliases.iter().any(|alias| {
-        release_numbering::source_identity_name(alias, false)
-            .is_ok_and(|canonical| canonical == source)
-    }) {
-        Ok(())
-    } else {
-        Err(hold(
-            "full source title does not match the canonical root identity",
-        ))
-    }
 }
 
 fn known_exclusion(name: &str, tv: bool) -> Option<ExclusionKind> {
@@ -483,8 +472,16 @@ fn reset_alternatives(
         let Ok((span, season)) = release_numbering::validated_source_file_span(basename) else {
             return Vec::new();
         };
-        if super::validate_source_file_identity(domain, name, span, season).is_err()
-            || validate_automatic_source_identity(domain, basename).is_err()
+        // A title can rule out continuous numbering and still be evidence
+        // for a competing relative numbering scheme.
+        if super::validate_source_file_identity(
+            domain,
+            name,
+            span,
+            season,
+            SourceTitleCheck::ConsiderReset,
+        )
+        .is_err()
         {
             // A fresh different canonical namespace is a genuine negative
             // match. It cannot claim a reset interpretation of these files.
