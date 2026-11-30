@@ -621,54 +621,84 @@ async fn special_import_holds_other_release_files_even_with_a_qualified_listing(
     let main = "Darker than Black: Kuro no Keiyakusha";
     let wolf_ova = "Wolf's Rain OVA";
     let wolf_main = "Wolf's Rain";
-    let cases: &[(&str, &str, &str, &str, &[&str], bool)] = &[
-        (
-            gaiden,
-            "SPECIAL",
-            main,
-            gaiden,
-            &["[Group] Darker than Black Kuro no Keiyakusha - 02 (1080p).mkv"],
-            false,
-        ),
-        (
-            wolf_ova,
-            "OVA",
-            wolf_main,
-            wolf_ova,
-            &["[Group] Wolf's Rain - 02 (1080p).mkv"],
-            false,
-        ),
-        (
-            gaiden,
-            "SPECIAL",
-            main,
-            gaiden,
-            &[
+    struct ImportCase<'a> {
+        target: &'a str,
+        format: &'a str,
+        other: &'a str,
+        listing: &'a str,
+        names: &'a [&'a str],
+        should_import: bool,
+    }
+    let cases = [
+        ImportCase {
+            target: gaiden,
+            format: "SPECIAL",
+            other: main,
+            listing: gaiden,
+            names: &["[Group] Darker than Black Kuro no Keiyakusha - 02 (1080p).mkv"],
+            should_import: false,
+        },
+        ImportCase {
+            target: wolf_ova,
+            format: "OVA",
+            other: wolf_main,
+            listing: wolf_ova,
+            names: &["[Group] Wolf's Rain - 02 (1080p).mkv"],
+            should_import: false,
+        },
+        ImportCase {
+            target: gaiden,
+            format: "SPECIAL",
+            other: main,
+            listing: gaiden,
+            names: &[
                 "[Group] Darker than Black Gaiden - 01.mkv",
                 "[Group] Darker than Black Kuro no Keiyakusha - 02.mkv",
             ],
-            false,
-        ),
-        (
-            gaiden,
-            "SPECIAL",
-            "Another Tracked Show",
-            gaiden,
-            &["[Group] Another Tracked Show - 02.mkv"],
-            false,
-        ),
-        (
-            gaiden,
-            "SPECIAL",
-            main,
-            gaiden,
-            &["[Group] Darker than Black Gaiden - 02 (1080p).mkv"],
-            true,
-        ),
-        (wolf_ova, "OVA", wolf_main, wolf_ova, &["02.mkv"], true),
-        (wolf_ova, "OVA", wolf_main, wolf_main, &["02.mkv"], false),
+            should_import: false,
+        },
+        ImportCase {
+            target: gaiden,
+            format: "SPECIAL",
+            other: "Another Tracked Show",
+            listing: gaiden,
+            names: &["[Group] Another Tracked Show - 02.mkv"],
+            should_import: false,
+        },
+        ImportCase {
+            target: gaiden,
+            format: "SPECIAL",
+            other: main,
+            listing: gaiden,
+            names: &["[Group] Darker than Black Gaiden - 02 (1080p).mkv"],
+            should_import: true,
+        },
+        ImportCase {
+            target: wolf_ova,
+            format: "OVA",
+            other: wolf_main,
+            listing: wolf_ova,
+            names: &["02.mkv"],
+            should_import: true,
+        },
+        ImportCase {
+            target: wolf_ova,
+            format: "OVA",
+            other: wolf_main,
+            listing: wolf_main,
+            names: &["02.mkv"],
+            should_import: false,
+        },
     ];
-    for &(target, format, other, listing, names, should_import) in cases {
+    for ImportCase {
+        target,
+        format,
+        other,
+        listing,
+        names,
+        should_import,
+    } in cases
+    {
         let temp = tempfile::tempdir().unwrap();
         let downloads = temp.path().join("downloads");
         let media = temp.path().join("media");
