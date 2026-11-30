@@ -21,6 +21,7 @@ pub mod extras;
 mod nzbget_cleanup;
 mod nzbget_cleanup_files;
 mod single_source;
+mod special_source;
 mod state;
 pub(crate) mod subtitle_guard;
 pub mod temp_sweep;
@@ -1953,6 +1954,29 @@ async fn import_torrent(
     } else {
         BatchPlan::default()
     };
+    if migration_replay.is_none()
+        && release_mapping
+            .as_ref()
+            .is_none_or(|mapping| mapping.bound_source().is_none())
+    {
+        special_source::validate(
+            &state.db,
+            video_files.iter().filter_map(|(index, file)| {
+                if batch_episode_plan.superseded.contains_key(index)
+                    || (preflight_ran && !batch_episode_plan.slots.contains_key(index))
+                {
+                    return None;
+                }
+                let route = routes_by_file.get(index);
+                let target = route.map_or(grab.series_id, |(id, _)| *id);
+                // A pack listing can name its parent. Only the file itself
+                // can contradict the owner of a separately routed file.
+                let listing = (target == grab.series_id).then_some(grab.torrent_name.as_str());
+                Some((target, file.name.as_str(), listing))
+            }),
+        )
+        .await?;
+    }
     // Specials of a TV series imported into (or already in) the
     // Specials folder; they carry no episode rows, so they count apart
     // from `imported_count`. `specials_written` dedupes the S00 names

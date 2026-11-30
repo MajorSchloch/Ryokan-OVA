@@ -614,6 +614,242 @@ async fn grab_state(db: &sqlx::SqlitePool, id: i64) -> String {
         .expect("fetch grab state")
 }
 
+#[tokio::test]
+async fn special_import_holds_other_release_files_even_with_a_qualified_listing() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let gaiden = "Darker than Black: Origins";
+    let main = "Darker than Black: Kuro no Keiyakusha";
+    let wolf_ova = "Wolf's Rain OVA";
+    let wolf_main = "Wolf's Rain";
+    struct ImportCase<'a> {
+        target: &'a str,
+        format: &'a str,
+        other: &'a str,
+        listing: &'a str,
+        names: &'a [&'a str],
+        should_import: bool,
+    }
+    let cases = [
+        ImportCase {
+            target: gaiden,
+            format: "SPECIAL",
+            other: main,
+            listing: gaiden,
+            names: &["[Group] Darker than Black Kuro no Keiyakusha - 02 (1080p).mkv"],
+            should_import: false,
+        },
+        ImportCase {
+            target: wolf_ova,
+            format: "OVA",
+            other: wolf_main,
+            listing: wolf_ova,
+            names: &["[Group] Wolf's Rain - 02 (1080p).mkv"],
+            should_import: false,
+        },
+        ImportCase {
+            target: gaiden,
+            format: "SPECIAL",
+            other: main,
+            listing: gaiden,
+            names: &[
+                "[Group] Darker than Black Gaiden - 01.mkv",
+                "[Group] Darker than Black Kuro no Keiyakusha - 02.mkv",
+            ],
+            should_import: false,
+        },
+        ImportCase {
+            target: gaiden,
+            format: "SPECIAL",
+            other: "Another Tracked Show",
+            listing: gaiden,
+            names: &["[Group] Another Tracked Show - 02.mkv"],
+            should_import: false,
+        },
+        ImportCase {
+            target: gaiden,
+            format: "SPECIAL",
+            other: main,
+            listing: gaiden,
+            names: &["[Group] Darker than Black Gaiden - 02 (1080p).mkv"],
+            should_import: true,
+        },
+        ImportCase {
+            target: wolf_ova,
+            format: "OVA",
+            other: wolf_main,
+            listing: wolf_ova,
+            names: &["02.mkv"],
+            should_import: true,
+        },
+        ImportCase {
+            target: wolf_ova,
+            format: "OVA",
+            other: wolf_main,
+            listing: wolf_main,
+            names: &["02.mkv"],
+            should_import: false,
+        },
+    ];
+    for ImportCase {
+        target,
+        format,
+        other,
+        listing,
+        names,
+        should_import,
+    } in cases
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let downloads = temp.path().join("downloads");
+        let media = temp.path().join("media");
+        std::fs::create_dir(&downloads).unwrap();
+        std::fs::create_dir(&media).unwrap();
+        for name in names {
+            std::fs::write(downloads.join(name), [0; 100]).unwrap();
+        }
+        let db = in_memory_pool().await;
+        seed_config(&db, &media).await;
+        seed_series(&db, 9301, other).await;
+        let sid = seed_series(&db, 9302, target).await;
+        sqlx::query("UPDATE series SET format=?, episodes=4 WHERE id=?")
+            .bind(format)
+            .bind(sid)
+            .execute(&db)
+            .await
+            .unwrap();
+        let hash = "1111111111111111111111111111111111111111";
+        let episodes: &[i32] = if names.len() > 1 { &[1, 2] } else { &[2] };
+        let gid = grabbed_torrents::record_grab(
+            &db,
+            hash,
+            &format!("[Group] {listing} - 02 (1080p)"),
+            sid,
+            episodes,
+            names.len() > 1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // A grab's existing verdict can accept a sibling's title.
+        // The placement check must examine the actual selected file.
+        grabbed_torrents::stamp_verification(&db, gid, "verified", "{}")
+            .await
+            .unwrap();
+
+        let client = Arc::new(BatchClient::new(
+            complete_torrent(hash, &downloads),
+            names.iter().map(|name| complete_file(name)).collect(),
+        ));
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        post_processing::run_once(&state).await;
+        let expected = if should_import { "imported" } else { "pending" };
+        assert_eq!(grab_state(&db, gid).await, expected, "{names:?}");
+        assert_eq!(
+            collect_files(&media, "mkv").len(),
+            usize::from(should_import),
+            "{names:?}"
+        );
+        if !should_import {
+            assert!(names.iter().all(|name| downloads.join(name).is_file()));
+            assert_eq!(client.deleted.load(Ordering::SeqCst), 0);
+            let reason: String = sqlx::query_scalar(
+                "SELECT reason FROM library_activity WHERE grab_id=? AND action='Held'",
+            )
+            .bind(gid)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert!(reason.contains("names a different release"), "{reason}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn resolved_wolf_ova_source_keeps_its_verified_continuous_numbers() {
+    use crate::services::release_numbering::ReleaseMapping;
+    use crate::services::source_numbering::{DomainEntry, prepare_review, tests::domain};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let downloads = temp.path().join("downloads");
+    let media = temp.path().join("media");
+    std::fs::create_dir(&downloads).unwrap();
+    std::fs::create_dir(&media).unwrap();
+    let db = in_memory_pool().await;
+    seed_config(&db, &media).await;
+    let root = "Wolf's Rain";
+    let target = "Wolf's Rain OVA";
+    seed_series(&db, 202, root).await;
+    let sid = seed_series(&db, 1023, target).await;
+    sqlx::query("UPDATE series SET format='OVA', episodes=4 WHERE id=?")
+        .bind(sid)
+        .execute(&db)
+        .await
+        .unwrap();
+    let source_domain = domain(
+        202,
+        root,
+        26,
+        [(202, root, "TV", 26), (1023, target, "OVA", 4)]
+            .into_iter()
+            .map(|(anilist_id, title, format, count)| DomainEntry {
+                anilist_id,
+                title: title.into(),
+                format: format.into(),
+                episodes: Some(count),
+                provider_episodes: None,
+            })
+            .collect(),
+    );
+    let hash = "2222222222222222222222222222222222222222";
+    let names: Vec<_> = [1, 27, 29]
+        .into_iter()
+        .map(|episode| format!("[Group] {root} - {episode:02}.mkv"))
+        .collect();
+    let proof = prepare_review(source_domain, hash, &names, 1023)
+        .unwrap()
+        .confirm(&names[1..])
+        .unwrap();
+    crate::models::source_numbering::save_reviewed(&db, &proof)
+        .await
+        .unwrap();
+    let mapping = ReleaseMapping::from_bound_source(&proof).unwrap();
+    let gid = grabbed_torrents::record_grab_with_release_mapping(
+        &db,
+        hash,
+        root,
+        sid,
+        &[1, 3],
+        true,
+        Some(&mapping),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for name in &names[1..] {
+        std::fs::write(downloads.join(name), [0; 100]).unwrap();
+    }
+    let client = Arc::new(BatchClient::new(
+        complete_torrent(hash, &downloads),
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| DownloadFile {
+                wanted: i > 0,
+                ..complete_file(name)
+            })
+            .collect(),
+    ));
+    let state = build_test_app_state(db.clone(), Some(client));
+    post_processing::run_once(&state).await;
+    assert_eq!(grab_state(&db, gid).await, "imported");
+    let placed = collect_files(&media, "mkv");
+    assert_eq!(placed.len(), 2, "{placed:?}");
+    for ep in ["S01E01", "S01E03"] {
+        assert!(placed.iter().any(|name| name.contains(ep)), "{placed:?}");
+    }
+}
+
 /// A pack fills E02 but must leave the Tdarr result and its companions at E01.
 /// Exercise all file-operation modes, including a prior folder template.
 #[tokio::test]
