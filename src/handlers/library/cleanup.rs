@@ -15,8 +15,6 @@
 
 use std::path::Path;
 
-use tokio::sync::MutexGuard;
-
 use crate::AppState;
 use crate::models::{grabbed_torrents, series};
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
@@ -107,21 +105,7 @@ pub struct SeriesCleanupFailure {
 
 /// Keep Ryokan importers out until the caller finishes the catalog removal.
 /// The recycle copy still verifies changes from external writers such as Tdarr.
-pub(super) async fn lock_media_removal() -> (MutexGuard<'static, ()>, MutexGuard<'static, ()>) {
-    use crate::services::manual_import::import::IMPORT_LOCK;
-    use crate::services::post_processing::POST_PROC_LOCK;
-
-    loop {
-        let post_processing = POST_PROC_LOCK.lock().await;
-        if let Ok(manual_import) = IMPORT_LOCK.try_lock() {
-            return (post_processing, manual_import);
-        }
-        // A manual import takes the post-processing lock when classifying
-        // files. Release it before waiting for that import to finish.
-        drop(post_processing);
-        drop(IMPORT_LOCK.lock().await);
-    }
-}
+pub(super) use crate::services::post_processing::lock_importers as lock_media_removal;
 
 /// Per-series cleanup pass shared by [`crud::remove_series`] and
 /// [`bulk::delete_one_series`]. Runs whenever the user asked for

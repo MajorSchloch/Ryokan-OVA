@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
+use tokio::sync::MutexGuard;
+
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{
@@ -49,6 +51,21 @@ pub const IMPORT_STALL_BOOT_GRACE_SECS: i64 = 15 * 60;
 
 pub(crate) static POST_PROC_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Keep both Ryokan import paths out of an owned media operation.
+pub(crate) async fn lock_importers() -> (MutexGuard<'static, ()>, MutexGuard<'static, ()>) {
+    use crate::services::manual_import::import::IMPORT_LOCK;
+
+    loop {
+        let post_processing = POST_PROC_LOCK.lock().await;
+        if let Ok(manual_import) = IMPORT_LOCK.try_lock() {
+            return (post_processing, manual_import);
+        }
+        // Manual import needs the post-processing lock to classify files.
+        drop(post_processing);
+        drop(IMPORT_LOCK.lock().await);
+    }
+}
 
 /// Process-wide lock for `scan_library_for_unclassified`. Mirrors the
 /// `RSS_SYNC_LOCK` / `EXTERNAL_SYNC_LOCK` shape — the supervised 6h
@@ -3813,6 +3830,28 @@ pub(crate) async fn resolve_edition(
     ) else {
         return Err("An import is running. Try again in a moment.".into());
     };
+    resolve_edition_locked(state, review_id, use_candidate, dismiss_others, comparison).await
+}
+
+/// Wait for both import paths before replaying a queued edition decision.
+pub(crate) async fn resolve_queued_edition(
+    state: &AppState,
+    review_id: i64,
+    use_candidate: bool,
+    dismiss_others: bool,
+    comparison: Option<&str>,
+) -> Result<(), String> {
+    let _importers = lock_importers().await;
+    resolve_edition_locked(state, review_id, use_candidate, dismiss_others, comparison).await
+}
+
+async fn resolve_edition_locked(
+    state: &AppState,
+    review_id: i64,
+    use_candidate: bool,
+    dismiss_others: bool,
+    comparison: Option<&str>,
+) -> Result<(), String> {
     let db_error = |e: sqlx::Error| e.to_string();
     let review = crate::models::edition_review::get_open(&state.db, review_id)
         .await

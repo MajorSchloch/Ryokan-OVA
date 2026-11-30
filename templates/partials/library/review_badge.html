@@ -1,0 +1,12 @@
+{% if let Some(count) = pending_review_count %}
+{% if *count > 0 %}
+<a href="/review" class="btn btn-secondary btn-sm library-review-link"
+   aria-label="Review queue, {{ count }} case{% if *count != 1 %}s{% endif %} awaiting your decision"
+   title="{{ count }} case{% if *count != 1 %}s{% endif %} awaiting your decision">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+        <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9m-8 12a2 2 0 0 0 4 0"/>
+    </svg>
+    <span aria-hidden="true">{{ count }}</span>
+</a>
+{% endif %}
+{% endif %}

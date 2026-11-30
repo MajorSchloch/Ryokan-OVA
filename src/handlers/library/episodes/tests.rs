@@ -1154,6 +1154,7 @@ mod cancel_pending_sab_e2e {
             custom_formats: Arc::new(RwLock::new(Arc::new(Vec::new()))),
             indexers: Arc::new(RwLock::new(Arc::new(Vec::new()))),
             progress: crate::services::progress::ProgressRegistry::new(),
+            edition_decisions: Default::default(),
             users_exist: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             interactive_search_cache: crate::services::interactive_search_cache::new(),
             oauth_state: crate::services::oauth_state::new(),

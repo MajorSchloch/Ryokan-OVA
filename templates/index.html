@@ -81,6 +81,7 @@
                 <label class="checkbox-row"><input id="library-individual" type="checkbox"{% if individual %} checked{% endif %} onchange="this.form.requestSubmit()"> Show individual releases</label>
                 <noscript><button class="btn btn-secondary btn-sm" type="submit">Change view</button></noscript>
             </form>
+            {% include "partials/library/review_badge.html" %}
             <a class="btn btn-secondary" href="/library/activity">Activity</a><a href="/library/follows" class="btn btn-secondary btn-sm">Release follows</a>
             {# Two-part sort: key select + direction toggle. Option
                values are each key's DEFAULT direction (recent =

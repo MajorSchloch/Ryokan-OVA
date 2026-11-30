@@ -2536,8 +2536,27 @@ async fn edition_review_revalidates_tracks_quality_and_exact_files_before_replac
             .is_some()
     );
 
-    let confirmed = submit("&confirmed=yes").await.unwrap();
+    let confirmed = submit("&confirmed=yes&return_to=%2Freview&advance=yes&dismiss_others=yes")
+        .await
+        .unwrap();
     assert_eq!(confirmed.status(), reqwest::StatusCode::SEE_OTHER);
+    let job = confirmed.headers()[reqwest::header::LOCATION]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/review?job=")
+        .unwrap();
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let result = state.progress.poll(job, 0).await.unwrap();
+            if let Some(event) = result.events.into_iter().find(|event| event.terminal) {
+                return event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(terminal.kind, "success", "{terminal:?}");
     assert_eq!(grab_state(&db, gid).await, "imported");
     assert!(
         edition_review::get_open(&db, review.id)

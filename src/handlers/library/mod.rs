@@ -145,6 +145,7 @@ struct IndexTemplate {
     /// a badge, so the control exists exactly when there is something to
     /// get back.
     recycle_count: u64,
+    pending_review_count: Option<usize>,
 }
 
 /// Issue #219 — an adult title (AniList `isAdult`) can only be found

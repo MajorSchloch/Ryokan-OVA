@@ -713,6 +713,7 @@ async fn main() {
         custom_formats: cf_cache,
         indexers,
         progress: ProgressRegistry::new(),
+        edition_decisions: Default::default(),
         users_exist,
         interactive_search_cache: services::interactive_search_cache::new(),
         oauth_state: services::oauth_state::new(),

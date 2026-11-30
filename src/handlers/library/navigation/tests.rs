@@ -466,12 +466,72 @@ async fn library_ratings_use_the_main_release_and_omit_unknown_scores() {
         ["84%", "97%"]
     );
 
-    let response = super::super::table::page(State(db)).await.unwrap();
+    let response = super::super::table::page(State(build_test_app_state(db, None)))
+        .await
+        .unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
     let table = std::str::from_utf8(&bytes).unwrap();
     assert_eq!(badges(table, "tbody .provider-rating"), ["84%", "97%"]);
+}
+
+#[tokio::test]
+async fn library_review_links_count_cases_instead_of_candidates() {
+    let db = in_memory_pool().await;
+    let owner = release(&db, 100, "First show", "Franchise").await;
+    let first = seed_review(&db, owner.id, 100, 1).await;
+    let second = seed_review(&db, owner.id, 100, 1).await;
+    let wrong_title =
+        seed_grabbed_torrent(&db, owner.id, "wrong-title", "Another show", &[3]).await;
+    crate::models::grabbed_torrents::stamp_verification(&db, wrong_title, "misgrab", "{}")
+        .await
+        .unwrap();
+    crate::models::grabbed_torrents::set_misgrab_action(&db, wrong_title, "flagged")
+        .await
+        .unwrap();
+
+    let label = "Review queue, 2 cases awaiting your decision";
+    assert!(index_html(&db, Some("0"), None).await.contains(label));
+    assert!(index_html(&db, Some("1"), None).await.contains(label));
+    let response = super::super::table::page(State(build_test_app_state(db.clone(), None)))
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&bytes).unwrap().contains(label));
+
+    let state = build_test_app_state(db.clone(), None);
+    let processing = state.edition_decisions.reserve(owner.id, 1).unwrap();
+    assert_eq!(
+        crate::handlers::review::count::pending_count(&state).await,
+        Some(1)
+    );
+    drop(processing);
+
+    sqlx::query("UPDATE episode_edition_reviews SET decision='kept' WHERE id IN (?, ?)")
+        .bind(first)
+        .bind(second)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        index_html(&db, Some("0"), None)
+            .await
+            .contains("Review queue, 1 case awaiting your decision")
+    );
+
+    sqlx::query("UPDATE grabbed_torrents SET reviewed_at=CURRENT_TIMESTAMP WHERE id=?")
+        .bind(wrong_title)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        !index_html(&db, Some("0"), None)
+            .await
+            .contains("library-review-link")
+    );
 }
 
 #[tokio::test]

@@ -39,6 +39,8 @@ struct Page {
     current_changed: bool,
     message: String,
     return_to: String,
+    job: Option<String>,
+    decision_pending: bool,
 }
 
 struct Candidate {
@@ -170,6 +172,7 @@ fn unavailable(status: StatusCode, reason: &str) -> Response {
 #[derive(serde::Deserialize)]
 pub struct Navigation {
     return_to: Option<String>,
+    job: Option<String>,
 }
 
 fn review_return(value: Option<String>) -> Option<String> {
@@ -221,11 +224,18 @@ pub async fn page(
         id,
         String::new(),
         review_return(navigation.return_to),
+        super::review::progress_id(navigation.job),
     )
     .await
 }
 
-async fn show(state: &AppState, id: i64, message: String, return_to: Option<String>) -> Response {
+async fn show(
+    state: &AppState,
+    id: i64,
+    message: String,
+    return_to: Option<String>,
+    job: Option<String>,
+) -> Response {
     let Ok(Some(review)) = reviews::get_open(&state.db, id).await else {
         return unavailable(
             StatusCode::NOT_FOUND,
@@ -265,10 +275,20 @@ async fn show(state: &AppState, id: i64, message: String, return_to: Option<Stri
         let rows = reviews::for_episode(&state.db, series.id, review.episode)
             .await
             .unwrap_or_default();
-        for receipt in rows.into_iter().filter(|other| {
-            other.current_path == review.current_path
-                && other.current_identity == review.current_identity
-        }) {
+        for receipt in rows
+            .into_iter()
+            .filter(|other| other.current_path == review.current_path)
+        {
+            // The first receipt already established this path and identity.
+            // Older baselines still need to prove the current file's episode.
+            if receipt.current_identity != identity
+                && receipt.current_identity != review.current_identity
+                && !checked_current(&receipt, &cfg, &series).await.is_ok_and(
+                    |(other_path, other_identity)| other_path == path && other_identity == identity,
+                )
+            {
+                continue;
+            }
             let Ok(source) = checked_source(&receipt, &cfg, &identity).await else {
                 continue;
             };
@@ -303,6 +323,10 @@ async fn show(state: &AppState, id: i64, message: String, return_to: Option<Stri
         current_changed,
         message,
         return_to: return_to.unwrap_or_default(),
+        job,
+        decision_pending: state
+            .edition_decisions
+            .is_pending(review.series_id, review.episode),
     };
     match view.render() {
         Ok(html) => Html(html).into_response(),
@@ -323,6 +347,7 @@ pub struct Decision {
     comparison: Option<String>,
     dismiss_others: Option<String>,
     return_to: Option<String>,
+    advance: Option<String>,
 }
 
 pub async fn decide(
@@ -344,11 +369,124 @@ pub async fn decide(
             id,
             "Confirm the replacement before using this file.".into(),
             return_to,
+            None,
         )
         .await;
     }
+    let review = match reviews::get_open(&state.db, id).await {
+        Ok(Some(review)) => review,
+        Ok(None) => {
+            return unavailable(
+                StatusCode::NOT_FOUND,
+                "This edition review is closed or unavailable.",
+            );
+        }
+        Err(error) => {
+            tracing::error!(%error, id, "Could not read the edition review");
+            return unavailable(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Could not load the edition review.",
+            );
+        }
+    };
+    let Some(reservation) = state
+        .edition_decisions
+        .reserve(review.series_id, review.episode)
+    else {
+        return show(
+            &state,
+            id,
+            "A decision for this episode is already in progress.".into(),
+            return_to,
+            None,
+        )
+        .await;
+    };
+
+    if return_to.as_deref() == Some("/review") && form.advance.as_deref() == Some("yes") {
+        let slot = (review.series_id, review.episode);
+        let job = format!("review_{:032x}", rand::random::<u128>());
+        let handle = state.progress.register(job.clone()).await;
+        let owned_state = state.clone();
+        tokio::spawn(async move {
+            let target = series::get_by_id(&owned_state.db, review.series_id)
+                .await
+                .ok()
+                .flatten()
+                .map_or_else(
+                    || format!("Episode {}", review.episode),
+                    |series| format!("{} · Episode {}", series.title, review.episode),
+                );
+            handle
+                .emit(
+                    "queued",
+                    "info",
+                    "Review decision queued",
+                    Some(target.clone()),
+                    false,
+                )
+                .await;
+            let result = tokio::spawn(async move {
+                crate::services::post_processing::resolve_queued_edition(
+                    &owned_state,
+                    id,
+                    use_candidate,
+                    dismiss_others,
+                    form.comparison.as_deref(),
+                )
+                .await
+            })
+            .await;
+            drop(reservation);
+            match result {
+                Ok(Ok(())) => {
+                    let title = match (use_candidate, dismiss_others) {
+                        (true, _) => "Replacement installed",
+                        (false, true) => "Current file kept",
+                        (false, false) => "Candidate dismissed",
+                    };
+                    let message = if dismiss_others {
+                        target
+                    } else {
+                        format!("{target}. Any other candidates stay in review.")
+                    };
+                    handle
+                        .emit("done", "success", title, Some(message), true)
+                        .await;
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, id, "Queued edition review could not be applied");
+                    handle
+                        .emit(
+                            "error",
+                            "error",
+                            "Review needs attention",
+                            Some(format!("{target}. {error}")),
+                            true,
+                        )
+                        .await;
+                }
+                Err(error) => {
+                    tracing::error!(%error, id, "Queued edition review task failed");
+                    handle
+                        .emit(
+                            "error",
+                            "error",
+                            "Review decision could not finish",
+                            Some(format!("{target}. Check the review queue and Activity.")),
+                            true,
+                        )
+                        .await;
+                }
+            }
+        });
+        let next = super::review::next_edition_url(&state, slot, &job).await;
+        return crate::handlers::responses::htmx_aware_redirect(is_htmx, &next);
+    }
+
     let owned_state = state.clone();
     match tokio::spawn(async move {
+        let _reservation = reservation;
         crate::services::post_processing::resolve_edition(
             &owned_state,
             id,
@@ -364,7 +502,7 @@ pub async fn decide(
             is_htmx,
             return_to.as_deref().unwrap_or("/system?tab=review"),
         ),
-        Ok(Err(error)) => show(&state, id, error, return_to).await,
+        Ok(Err(error)) => show(&state, id, error, return_to, None).await,
         Err(error) => {
             tracing::error!(%error, "Edition review task failed");
             unavailable(

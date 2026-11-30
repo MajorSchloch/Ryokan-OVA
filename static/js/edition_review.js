@@ -62,3 +62,25 @@ ryokanRegisterPageInit('episode-edition-review', (() => {
         },
     };
 })());
+
+// Native decision forms redirect immediately. Attach the existing progress
+// toast on the next page while the owned task applies the decision.
+ryokanRegisterPageInit('edition-review-progress', {
+    check: () => !!document.querySelector('[data-edition-progress]'),
+    mount() {
+        const marker = document.querySelector('[data-edition-progress]');
+        const progressId = marker.dataset.editionProgress;
+        marker.remove();
+        const url = new URL(location.href);
+        if (url.searchParams.get('job') === progressId) {
+            url.searchParams.delete('job');
+            history.replaceState(history.state, '', url);
+        }
+        window.ryokanProgressToast({
+            progressId,
+            title: 'Review decision queued',
+            category: 'system',
+        });
+    },
+    unmount() {},
+});

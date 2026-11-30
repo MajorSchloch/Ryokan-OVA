@@ -106,6 +106,7 @@ pub fn build_test_app_state(
         custom_formats: cf_cache,
         indexers,
         progress: ProgressRegistry::new(),
+        edition_decisions: Default::default(),
         users_exist: Arc::new(AtomicBool::new(true)),
         interactive_search_cache: crate::services::interactive_search_cache::new(),
         oauth_state: crate::services::oauth_state::new(),
