@@ -16,6 +16,123 @@ const PUBLICATION_LIMIT: usize = 3;
 pub(crate) type AdditionalPackEpisodes<'a> =
     &'a (dyn Fn(i32, &SearchResult, &source::ClassificationResult) -> bool + Sync);
 
+/// Search once for a complete, proven release and keep only the missing
+/// episodes. A range in a listing or a proof for just part of the entry
+/// cannot make a candidate eligible.
+pub(crate) async fn find_finished_backfill_pack(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+    config: &Config,
+    cfs: &[CompiledCustomFormat],
+    indexers_cache: &crate::IndexerCache,
+    wanted: &[i32],
+) -> (Option<SearchResult>, Vec<String>) {
+    let count = detail.episodes.unwrap_or_default();
+    let mut wanted = wanted.to_vec();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if !detail.is_finished()
+        || !published_packs::supports(detail)
+        || wanted.len() < 2
+        || wanted.iter().any(|episode| !(1..=count).contains(episode))
+    {
+        return (None, Vec::new());
+    }
+    let lookups = BatchLookups::default();
+    let (candidates, mut diagnostics) = collect_scored_batches_for_target_filtered(
+        db,
+        detail,
+        config,
+        &SearchTarget::Single,
+        cfs,
+        indexers_cache,
+        BatchSearchMode::UpgradeFallback,
+        None,
+        Some(&lookups),
+    )
+    .await;
+
+    for mut candidate in candidates {
+        if candidate.replay_episodes.is_some() {
+            continue;
+        }
+        let Some(proof) = candidate
+            .release_mapping
+            .as_ref()
+            .and_then(ReleaseMapping::bound_source)
+        else {
+            continue;
+        };
+        let mapping = match finished_backfill_selection(proof, detail.id, count, &wanted)
+            .and_then(|selection| ReleaseMapping::from_bound_source(&selection))
+            .and_then(ReleaseMapping::into_missing_backfill)
+        {
+            Ok(mapping) => mapping,
+            Err(reason) => {
+                diagnostics.push(reason);
+                continue;
+            }
+        };
+        if let Err(reason) = grabbed_torrents::ensure_automatic_compatibility(
+            db,
+            &candidate.info_hash,
+            detail.id,
+            Some(&mapping),
+        )
+        .await
+        {
+            diagnostics.push(reason);
+            continue;
+        }
+        let phase = candidate
+            .match_provenance
+            .as_ref()
+            .map_or(MatchPhase::BatchProbe, |provenance| provenance.phase);
+        candidate.match_provenance = Some(
+            if proof.origin().is_ok_and(|origin| origin.is_automatic()) {
+                MatchProvenance::automatic_source(phase)
+            } else {
+                MatchProvenance::reviewed_source(phase)
+            },
+        );
+        candidate.is_batch = true;
+        candidate.release_mapping = Some(mapping);
+        return (Some(candidate), super::dedupe_strings(diagnostics));
+    }
+    (None, super::dedupe_strings(diagnostics))
+}
+
+fn finished_backfill_selection(
+    proof: &BoundSourceProof,
+    owner: i64,
+    count: i32,
+    wanted: &[i32],
+) -> Result<BoundSourceProof, String> {
+    if proof.target_anilist_id != owner
+        || proof
+            .selected_files
+            .iter()
+            .any(|file| file.target_first != file.target_last)
+        || proof.episodes().into_iter().ne(1..=count)
+    {
+        return Err(
+            "Episode mapping: pack does not prove one file for every episode of this release"
+                .into(),
+        );
+    }
+    let names: Vec<_> = proof
+        .selected_files
+        .iter()
+        .filter(|file| wanted.binary_search(&file.target_first).is_ok())
+        .map(|file| file.name.clone())
+        .collect();
+    let selection = proof.narrow_to(&names)?;
+    if selection.selected_files.len() != wanted.len() || selection.episodes() != wanted {
+        return Err("Episode mapping: pack does not identify the exact missing files".into());
+    }
+    Ok(selection)
+}
+
 /// Search with the batch query shape but return only one proven video.
 /// Call after the eligible standalone search misses. The returned mapping
 /// requires the strict metadata-only torrent dispatch and import checks.
@@ -214,4 +331,25 @@ fn exact_wanted_file(proof: &BoundSourceProof, owner: i64, episode: i32) -> bool
     proof.target_anilist_id == owner
         && proof.selected_files.len() == 1
         && proof.episodes() == [episode]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::source_numbering::tests::lagoon_proof;
+
+    #[test]
+    fn finished_backfill_keeps_the_full_manifest_and_only_wanted_owner_files() {
+        let proof = lagoon_proof();
+        let selection = finished_backfill_selection(&proof, 1519, 12, &[2, 4]).unwrap();
+
+        assert_eq!(selection.episodes(), [2, 4]);
+        assert_eq!(selection.published_files, proof.published_files);
+        assert_eq!(
+            selection.selected_indices(&proof.published_files).unwrap(),
+            [13, 15]
+        );
+        assert!(finished_backfill_selection(&selection, 1519, 12, &[2, 4]).is_err());
+        assert!(finished_backfill_selection(&proof, 889, 12, &[2, 4]).is_err());
+    }
 }

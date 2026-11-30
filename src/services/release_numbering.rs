@@ -327,6 +327,8 @@ pub struct ReleaseMapping {
     bound_source: Option<crate::services::source_numbering::BoundSourceProof>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     grouped_upgrade: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    missing_backfill: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -365,6 +367,7 @@ impl ReleaseMapping {
             provider_heading: Some(heading),
             bound_source: None,
             grouped_upgrade: false,
+            missing_backfill: false,
         };
         mapping.validate()?;
         Ok(mapping)
@@ -427,7 +430,8 @@ impl ReleaseMapping {
                 || self.tv_series != media::is_tv_format(&owner.format)
                 || (self.source_first, self.source_last, self.target_first) != (first, last, target)
                 || self.source_season != season
-                || (self.grouped_upgrade
+                || (self.grouped_upgrade && self.missing_backfill)
+                || ((self.grouped_upgrade || self.missing_backfill)
                     && (proof.selected_files.len() < 2
                         || proof
                             .selected_files
@@ -441,6 +445,7 @@ impl ReleaseMapping {
         if self.version != 1
             || self.bound_source.is_some()
             || self.grouped_upgrade
+            || self.missing_backfill
             || self.anilist_id == 0
             || self.source_season.is_none_or(|season| season <= 0)
         {
@@ -578,6 +583,7 @@ impl ReleaseMapping {
             provider_heading: None,
             bound_source: Some(proof.clone()),
             grouped_upgrade: false,
+            missing_backfill: false,
         };
         mapping.validate()?;
         Ok(mapping)
@@ -592,7 +598,11 @@ impl ReleaseMapping {
         self.bound_source
             .as_ref()
             .ok_or_else(|| "Episode mapping: no exact source proof is saved".to_string())?
-            .validate_files_with_selection(info_hash, files, self.grouped_upgrade)
+            .validate_files_with_selection(
+                info_hash,
+                files,
+                self.grouped_upgrade || self.missing_backfill,
+            )
     }
 
     pub(crate) fn grouped_upgrade(&self) -> bool {
@@ -601,6 +611,16 @@ impl ReleaseMapping {
 
     pub(crate) fn into_grouped_upgrade(mut self) -> Result<Self, String> {
         self.grouped_upgrade = true;
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub(crate) fn missing_backfill(&self) -> bool {
+        self.missing_backfill
+    }
+
+    pub(crate) fn into_missing_backfill(mut self) -> Result<Self, String> {
+        self.missing_backfill = true;
         self.validate()?;
         Ok(self)
     }
@@ -811,6 +831,7 @@ impl NumberingContext {
             provider_heading: None,
             bound_source: None,
             grouped_upgrade: false,
+            missing_backfill: false,
         };
         mapping.validate()?;
         Ok(mapping)
@@ -868,6 +889,7 @@ impl NumberingContext {
             provider_heading: None,
             bound_source: None,
             grouped_upgrade: false,
+            missing_backfill: false,
         };
         mapping.validate()?;
         Ok(mapping)

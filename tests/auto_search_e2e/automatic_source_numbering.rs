@@ -591,6 +591,119 @@ async fn ordinary_episode_batch_fallback_checks_tracks_and_resolution_before_imp
 }
 
 #[tokio::test]
+async fn scheduled_finished_backfill_selects_only_the_missing_monitored_episodes() {
+    let _gate = ENV_LOCK.lock().await;
+    let id = 99_837;
+    let title = "Harbor Lanterns";
+    let source = Source {
+        hash: "8383838383838383838383838383838383838383".into(),
+        view: 99_837,
+        title: format!("[Fixture] {title} (01-08) [BD 1080p] [Batch]"),
+        files: (1..=8)
+            .map(|ep| format!("[Fixture] {title} - {ep:02} [1080p].mkv"))
+            .chain(std::iter::once("NCOP.mkv".into()))
+            .collect(),
+        entries: vec![(id, title.into(), 8, 0)],
+        root: id,
+        description: "Blu-ray with Japanese audio and English subtitles",
+    };
+    let server = MockServer::start().await;
+    serve(
+        &server,
+        &source,
+        Some(published_page(&source, &source.hash, &source.files)),
+    )
+    .await;
+    let wanted = [2, 3, 4, 5, 6, 7];
+    let (temp, state, sid, client) = fixture(&source, id, &wanted, &[2, 3, 4, 5, 6, 7]).await;
+    let mut cfg = ryokan::models::config::get_config(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    cfg.rss_master_enabled = true;
+    cfg.recent_episode_search_enabled = true;
+    cfg.media_requirements_enabled = true;
+    cfg.minimum_resolution = "720".into();
+    cfg.target_resolution = "1080".into();
+    cfg.required_audio_languages = "ja".into();
+    cfg.required_subtitle_languages = "en".into();
+    cfg.minimum_subtitle_check = true;
+    ryokan::models::config::save_config(&state.db, &cfg)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, sid, 1, true)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, sid, 8, false)
+        .await
+        .unwrap();
+    let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id=?")
+        .bind(sid)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let incumbent = temp
+        .path()
+        .join("library")
+        .join(folder)
+        .join(format!("Season 01/{title} - S01E01.mkv"));
+    std::fs::create_dir_all(incumbent.parent().unwrap()).unwrap();
+    std::fs::write(&incumbent, b"existing episode").unwrap();
+
+    let mut turn = ryokan::services::recent_episodes::SearchTurn::default();
+    let summary = ryokan::services::recent_episodes::run_once(&state, &mut turn)
+        .await
+        .unwrap();
+    assert!(summary.contains("1 queued, 0 held, 0 errors"), "{summary}");
+    assert_eq!(client.adds.load(Ordering::SeqCst), 1);
+    assert_eq!(client.resumes.load(Ordering::SeqCst), 1);
+    let mapping = saved(&state, &source, &wanted).await;
+    let tags = episode_tags::get_for_series(&state.db, sid).await.unwrap();
+    assert_eq!(tags.len(), wanted.len());
+    for ep in wanted {
+        assert_eq!(tags[&ep].state, "grabbed");
+    }
+
+    let probe = serde_json::json!({"format":{"duration":"1440"},"streams":[
+        {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080},
+        {"index":1,"codec_type":"audio","codec_name":"aac","tags":{"language":"jpn"}},
+        {"index":2,"codec_type":"subtitle","codec_name":"ass","tags":{"language":"eng","title":"Full subtitles"},"disposition":{"forced":0}}
+    ]});
+    finish_with_probe(&state, &client, Some(&probe)).await;
+    assert_eq!(std::fs::read(&incumbent).unwrap(), b"existing episode");
+    let videos = structural_season_numbering::library_videos(&temp.path().join("library"));
+    assert_eq!(
+        videos.len(),
+        wanted.len() + 1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    let tags = episode_tags::get_for_series(&state.db, sid).await.unwrap();
+    for ep in wanted {
+        assert_eq!(tags[&ep].state, "completed");
+        assert!(
+            videos
+                .iter()
+                .any(|path| path.to_string_lossy().contains(&format!("S01E{ep:02}")))
+        );
+    }
+    assert!(!tags.contains_key(&8));
+    let imported: i64 =
+        sqlx::query_scalar("SELECT id FROM grabbed_torrents WHERE hash=? AND state='imported'")
+            .bind(&source.hash)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        grabbed_torrents::get_release_mapping(&state.db, imported)
+            .await
+            .unwrap(),
+        Some(mapping)
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
 async fn automatic_source_numbering_dr_continuity_pack_selects_twelve_without_review() {
     let _gate = ENV_LOCK.lock().await;
     let source = dr_source();

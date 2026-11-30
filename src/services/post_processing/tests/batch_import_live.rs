@@ -781,6 +781,139 @@ async fn protected_pack_keeps_files_and_records_in_every_mode() {
 }
 
 #[tokio::test]
+async fn finished_backfill_keeps_a_file_that_appeared_after_the_grab() {
+    use crate::services::release_numbering::ReleaseMapping;
+    use crate::services::source_numbering::{DomainEntry, prepare_review, tests::domain};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (root, downloads, media) = temp_dirs("finished-backfill");
+    let db = in_memory_pool().await;
+    seed_config(&db, &media).await;
+    let provider_id = 9_000_123;
+    let sid = seed_series(&db, provider_id, "Quiet Horizon").await;
+    sqlx::query(
+        "UPDATE series SET format='TV', status='FINISHED', episodes=3, allow_upgrades=1 WHERE id=?",
+    )
+    .bind(sid)
+    .execute(&db)
+    .await
+    .unwrap();
+    let domain = domain(
+        provider_id,
+        "Quiet Horizon",
+        3,
+        vec![DomainEntry {
+            anilist_id: provider_id,
+            title: "Quiet Horizon".into(),
+            format: "TV".into(),
+            episodes: Some(3),
+            provider_episodes: None,
+        }],
+    );
+    let hash = "84e45958ef207c4d12b513c9c325d4e5787a0761";
+    let names: Vec<String> = [
+        "Quiet Horizon - 01.mkv",
+        "Quiet Horizon - 02.mkv",
+        "Quiet Horizon - 03.mkv",
+        "cover.png",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let proof = prepare_review(domain, hash, &names, provider_id)
+        .unwrap()
+        .confirm(&names[..3])
+        .unwrap();
+    crate::models::source_numbering::save_reviewed(&db, &proof)
+        .await
+        .unwrap();
+    let mapping = ReleaseMapping::from_bound_source(&proof)
+        .unwrap()
+        .into_missing_backfill()
+        .unwrap();
+    let mut unexpected_selection: Vec<_> = names.iter().map(|name| (name.as_str(), true)).collect();
+    assert!(
+        mapping
+            .validate_bound_files(hash, &unexpected_selection)
+            .is_err()
+    );
+    unexpected_selection[3].1 = false;
+    mapping
+        .validate_bound_files(hash, &unexpected_selection)
+        .unwrap();
+    let grab_id = grabbed_torrents::record_grab_with_release_mapping(
+        &db,
+        hash,
+        "Quiet Horizon Complete",
+        sid,
+        &[1, 2, 3],
+        true,
+        Some(&mapping),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let persisted = grabbed_torrents::get_release_mapping(&db, grab_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(persisted.missing_backfill());
+
+    let season = media.join("Quiet Horizon/Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    let appeared = season.join("Quiet Horizon - S01E01-E02.mkv");
+    std::fs::write(&appeared, "keep existing range").unwrap();
+    for (n, name) in names[..3].iter().enumerate() {
+        std::fs::write(downloads.join(name), format!("source {n}")).unwrap();
+    }
+    let client = Arc::new(BatchClient::new(
+        complete_torrent(hash, &downloads),
+        unexpected_selection
+            .into_iter()
+            .map(|(name, wanted)| DownloadFile {
+                wanted,
+                ..complete_file(name)
+            })
+            .collect(),
+    ));
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+    let manual_import = crate::services::manual_import::import::IMPORT_LOCK
+        .lock()
+        .await;
+    post_processing::run_once(&state).await;
+    assert_eq!(grab_state(&db, grab_id).await, "pending");
+    assert_eq!(collect_files(&season, "mkv").len(), 1);
+    drop(manual_import);
+    post_processing::run_once(&state).await;
+
+    assert_eq!(grab_state(&db, grab_id).await, "imported");
+    let files = collect_files(&season, "mkv");
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert_eq!(
+        std::fs::read_to_string(appeared).unwrap(),
+        "keep existing range"
+    );
+    assert!(files.iter().any(|name| name.contains("S01E03")));
+    for episode in [1, 2] {
+        assert!(
+            grabbed_torrents::find_imported_for_episode(&db, sid, episode)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        grabbed_torrents::find_imported_for_episode(&db, sid, 3)
+            .await
+            .unwrap()[0]
+            .id,
+        grab_id
+    );
+    assert_eq!(client.deleted.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn protected_overlap_keeps_the_whole_video_and_does_not_claim_missing_slots() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     for (existing, incoming) in [

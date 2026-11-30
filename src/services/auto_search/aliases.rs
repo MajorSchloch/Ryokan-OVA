@@ -761,9 +761,10 @@ pub fn collect_extended_aliases(detail: &AnimeDetail) -> Vec<String> {
     // Decompose all titles (primary + synonyms) into sub-phrases.
     // Nyaa releases often use just the subtitle portion
     // (e.g. "Steel Ball Run" from "JoJo's Bizarre Adventure: Part 7–Steel Ball Run").
+    let is_special = matches!(detail.format.as_str(), "OVA" | "SPECIAL");
     let all_titles: Vec<String> = primary.iter().chain(extra.iter()).cloned().collect();
     for title in &all_titles {
-        for segment in split_title_segments(title, &related) {
+        for segment in split_title_segments(title, &related, is_special) {
             extra.push(segment);
         }
     }
@@ -805,6 +806,11 @@ fn related_anime_titles(detail: &AnimeDetail) -> HashSet<String> {
 /// ALCHEMIST" is Brotherhood's romaji, and its tail is the English
 /// title of the 2003 series.
 ///
+/// When an OVA or special starts with a shared franchise name, earlier
+/// fragments can identify another release. Keep the final subtitle in
+/// its synthetic aliases. "Darker than Black: Kuro no Keiyakusha - Gaiden"
+/// can shorten to "Darker than Black Gaiden".
+///
 /// Segments are used both as Nyaa search queries AND as matching aliases
 /// inside `matches_target`, which means an over-generic segment can
 /// substring-match unrelated shows on Nyaa and cause a completely wrong
@@ -819,20 +825,50 @@ fn related_anime_titles(detail: &AnimeDetail) -> HashSet<String> {
 /// they can't be trusted to uniquely identify a show. Segments with 2+
 /// tokens remain — those are specific enough that substring-matching them
 /// against an unrelated release is vanishingly unlikely.
-fn split_title_segments(title: &str, related_titles: &HashSet<String>) -> Vec<String> {
+fn split_title_segments(
+    title: &str,
+    related_titles: &HashSet<String>,
+    is_special: bool,
+) -> Vec<String> {
     // Normalize various dash types to a common delimiter for splitting.
     let normalized = title
         .replace(['–', '—'], "|") // en dash and em dash
         .replace(": ", "|") // colon+space (keep "Re:Zero" intact)
         .replace(" - ", "|");
     let parts: Vec<&str> = normalized.split('|').map(str::trim).collect();
-    let related_head = (1..parts.len())
-        .rev()
-        .find(|&k| related_titles.contains(&normalize_title(&parts[..k].join(" "))))
-        .unwrap_or(0);
-
+    let require_qualifier = is_special && parts.len() > 1 && {
+        let head = normalize_title(parts[0]);
+        !head.is_empty()
+            && related_titles.iter().any(|related| {
+                related
+                    .strip_prefix(head.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            })
+    };
     let mut segments = Vec::new();
-    for &trimmed in &parts[related_head..] {
+    let candidates = match parts.as_slice() {
+        [head, middle @ .., tail] if require_qualifier => {
+            let qualifier = normalize_title(tail);
+            if qualifier.split_whitespace().all(is_generic_title_token) {
+                return segments;
+            }
+            if !middle.is_empty() && !head.is_empty() {
+                let shortened = format!("{head} {tail}");
+                if !related_titles.contains(&normalize_title(&shortened)) {
+                    segments.push(shortened);
+                }
+            }
+            std::slice::from_ref(tail)
+        }
+        _ => {
+            let related_head = (1..parts.len())
+                .rev()
+                .find(|&k| related_titles.contains(&normalize_title(&parts[..k].join(" "))))
+                .unwrap_or(0);
+            &parts[related_head..]
+        }
+    };
+    for &trimmed in candidates {
         // Skip segments that are too short or just "Part N" / "Season N".
         if trimmed.len() < 5 {
             continue;
@@ -1753,7 +1789,8 @@ mod tests {
 
     #[test]
     fn split_segments_keeps_three_token_subtitle() {
-        let segments = split_title_segments("Main Title: Sub One Two Three", &HashSet::new());
+        let segments =
+            split_title_segments("Main Title: Sub One Two Three", &HashSet::new(), false);
         assert!(
             segments.iter().any(|s| s == "Sub One Two Three"),
             "multi-word subtitle should be kept as a segment, got {:?}",
@@ -1764,7 +1801,7 @@ mod tests {
     #[test]
     fn split_segments_keeps_two_token_subtitle() {
         // Two whitespace-separated tokens is the minimum.
-        let segments = split_title_segments("Main Title: Alpha Beta", &HashSet::new());
+        let segments = split_title_segments("Main Title: Alpha Beta", &HashSet::new(), false);
         assert!(
             segments.iter().any(|s| s == "Alpha Beta"),
             "two-token subtitle should be kept, got {:?}",
@@ -1773,8 +1810,19 @@ mod tests {
     }
 
     #[test]
+    fn split_segments_keeps_a_specials_distinct_title() {
+        let related = HashSet::from(["initial d".into()]);
+        let segments = split_title_segments("Initial D Extra Stage: Impact Blue", &related, true);
+        assert!(
+            segments
+                .iter()
+                .any(|title| title == "Initial D Extra Stage")
+        );
+    }
+
+    #[test]
     fn split_segments_rejects_single_word_subtitle() {
-        let segments = split_title_segments("Main Title: Singleword", &HashSet::new());
+        let segments = split_title_segments("Main Title: Singleword", &HashSet::new(), false);
         assert!(
             !segments.iter().any(|s| s == "Singleword"),
             "single-word subtitle should be rejected, got {:?}",
@@ -1788,7 +1836,7 @@ mod tests {
         // under the rule — important because hyphenated English phrases
         // like "Iron-Blooded" are common enough to substring-match many
         // unrelated titles.
-        let segments = split_title_segments("Main Title: Hyphen-Word", &HashSet::new());
+        let segments = split_title_segments("Main Title: Hyphen-Word", &HashSet::new(), false);
         assert!(
             !segments.iter().any(|s| s == "Hyphen-Word"),
             "hyphenated single-word segment should be rejected, got {:?}",
@@ -1800,7 +1848,7 @@ mod tests {
     fn split_segments_keeps_multi_word_main_portion() {
         // Even when the subtitle is rejected, the leading multi-word
         // portion of a compound title remains usable.
-        let segments = split_title_segments("Main Title Two: Singleword", &HashSet::new());
+        let segments = split_title_segments("Main Title Two: Singleword", &HashSet::new(), false);
         assert!(
             segments.iter().any(|s| s == "Main Title Two"),
             "multi-word leading portion should be kept, got {:?}",
@@ -2410,7 +2458,8 @@ mod tests {
         // segment). `the` + `animation` used to be 2 of the segment's
         // 3 tokens, clearing the 0.6 gate for every "The Animation"
         // release an indexer returned.
-        let segments = split_title_segments("Kowaremono: Risa THE ANIMATION", &HashSet::new());
+        let segments =
+            split_title_segments("Kowaremono: Risa THE ANIMATION", &HashSet::new(), false);
         assert_eq!(segments, vec!["Risa THE ANIMATION".to_string()]);
         let aliases = vec![
             "Kowaremono: Risa THE ANIMATION".to_string(),
