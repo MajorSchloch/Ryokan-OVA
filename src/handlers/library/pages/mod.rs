@@ -946,7 +946,13 @@ pub(super) async fn build_episodes(
     // fallback provider whose positive numeric id belongs to another namespace.
     let (library_folder, detail_id) = if let Some(sid) = db_id {
         match series::get_by_id(db, sid).await.ok().flatten() {
-            Some(row) => (media::LibraryFolder::from(&row), row.anilist_id),
+            Some(row) => {
+                let mut folder = media::LibraryFolder::from(&row);
+                if folder.name != folder_name {
+                    folder.name = folder_name.to_owned();
+                }
+                (folder, row.anilist_id)
+            }
             None => (folder_name.into(), 0),
         }
     } else {

@@ -1255,6 +1255,11 @@ async fn load_series_import_ctx(
     if !media::valid_library_location(Path::new(&cfg.media_root), &folder_name) {
         return Err("The franchise release path contains a linked or invalid directory".into());
     }
+    // The first import can initialize the configured root. The release
+    // and season folders are created only when a file is placed.
+    tokio::fs::create_dir_all(&cfg.media_root)
+        .await
+        .map_err(|e| format!("Could not create media root: {e}"))?;
 
     // `series_title` flows into `<showtitle>` in every episode NFO and
     // into the renamed filename stem, so it respects the user's
