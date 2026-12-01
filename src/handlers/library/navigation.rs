@@ -1,5 +1,6 @@
 //! Franchise navigation is a cached projection. Browsing never adds releases,
 //! follows, or paths; storage membership is the saved grouping boundary.
+use super::add_page::{branch_map, graph_view};
 use super::groups::storylines::StorylineKind;
 use super::{CardProgress, availability, groups, reconcile::populate_series_cover_urls};
 use crate::{
@@ -382,12 +383,16 @@ impl Release {
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 pub struct FranchiseFilters {
+    tab: String,
     f_q: String,
     f_monitor: String,
     f_type: String,
     f_status: String,
     f_order: String,
     f_hide_unfollowed: String,
+    branch: Option<i64>,
+    timeline: graph_view::Timeline,
+    relations: String,
 }
 
 impl FranchiseFilters {
@@ -417,6 +422,23 @@ impl FranchiseFilters {
             && (self.f_type.is_empty() || self.f_type == release.format_filter())
             && release.matches_status(&self.f_status)
             && (self.f_hide_unfollowed.is_empty() || release.followed)
+    }
+
+    fn tab_path(&self, id: &str, tab: &str) -> String {
+        let mut path = format!("/franchises/{id}?tab={tab}");
+        for (name, value) in [
+            ("f_q", &self.f_q),
+            ("f_monitor", &self.f_monitor),
+            ("f_type", &self.f_type),
+            ("f_status", &self.f_status),
+            ("f_order", &self.f_order),
+            ("f_hide_unfollowed", &self.f_hide_unfollowed),
+        ] {
+            if !value.is_empty() {
+                path.push_str(&format!("&{name}={}", urlencoding::encode(value)));
+            }
+        }
+        path
     }
 }
 
@@ -547,7 +569,9 @@ struct FranchisePage {
     cover_url: String,
     provider_rating: Option<i32>,
     release_sections: Vec<ReleaseSection>,
-    branch_map_path: Option<String>,
+    watch_path: Option<String>,
+    releases_path: String,
+    watch_map: Option<branch_map::BranchMap>,
     watch_fallback: bool,
     filters: FranchiseFilters,
     total_releases: usize,
@@ -562,6 +586,12 @@ struct FranchisePage {
     activity: Vec<crate::models::library_activity::Activity>,
     future: super::groups::FutureFollowView,
     search_on_monitoring_change: bool,
+}
+
+impl FranchisePage {
+    fn watch_active(&self) -> bool {
+        self.watch_map.is_some()
+    }
 }
 
 pub async fn page(
@@ -768,9 +798,38 @@ pub async fn page(
         .filter(|release| release.matches_filter)
         .count();
     let storylines = groups::storylines::sections(&group.entries);
-    let branch_map_path = (seed != 0
-        && !groups::storylines::branches::timeline_edges(&group.entries, &storylines).is_empty())
-    .then(|| format!("/discover?franchise_id={seed}&order=branches#discover-branch-map"));
+    let watch_path = (group.entries.len() > 1).then(|| filters.tab_path(&id, "watch"));
+    let releases_path = filters.tab_path(&id, "releases");
+    let watch_map = watch_path
+        .as_ref()
+        .filter(|_| filters.tab == "watch")
+        .and_then(|path| {
+            let edges = groups::storylines::branches::timeline_edges(&group.entries, &storylines);
+            let relations = graph_view::relation_filters(&filters.relations);
+            branch_map::build(
+                &group.entries,
+                &storylines,
+                &edges,
+                &branch_map::Navigation {
+                    base: path.clone(),
+                    branch: filters.branch,
+                    timeline: filters.timeline,
+                    relations: &relations,
+                },
+                seed,
+                |entry| super::detail::path(entry.library_provider_id.unwrap_or(entry.provider_id)),
+                |entry| {
+                    entry
+                        .series_id
+                        .and_then(|id| by_id.get(&id))
+                        .map(|row| &row.cover_url)
+                        .filter(|url| !url.is_empty())
+                        .or_else(|| entry.related.as_ref().map(|related| &related.cover_url))
+                        .cloned()
+                        .unwrap_or_default()
+                },
+            )
+        });
     let release_sections =
         release_sections(&group.entries, storylines, releases, &filters.f_order, seed);
     let watch_fallback = filters.f_order == "watch"
@@ -789,7 +848,9 @@ pub async fn page(
         cover_url,
         provider_rating,
         release_sections,
-        branch_map_path,
+        watch_path,
+        releases_path,
+        watch_map,
         watch_fallback,
         filters,
         total_releases: group.entries.len(),

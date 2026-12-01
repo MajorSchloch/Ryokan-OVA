@@ -1,0 +1,121 @@
+{% macro release_node(release) %}
+<a class="discover-map-release" href="{{ release.focus_href }}"{% if release.active %} aria-current="true"{% endif %} hx-boost="false">
+    {% if !release.cover.is_empty() %}<img src="{{ release.cover }}" alt="" width="28" height="42" loading="lazy" decoding="async">{% endif %}
+    <span class="discover-map-release-copy">
+        <strong>{{ release.title }}</strong>
+        {% if !release.facts.is_empty() || !release.date.is_empty() %}<small>{{ release.facts }}{% if !release.facts.is_empty() && !release.date.is_empty() %} · {% endif %}{{ release.date }}</small>{% endif %}
+    </span>
+    {% if release.active %}<span class="discover-map-active">Selected</span>{% endif %}
+</a>
+{% endmacro %}
+
+{% macro guidance(map) %}
+    {% if map.graph.lenses.len() > 1 %}
+    <nav class="discover-release-order" aria-label="Timeline order">
+        {% for lens in map.graph.lenses %}
+        <a class="btn btn-secondary" href="{{ lens.href }}" hx-boost="false" data-graph-timeline-link{% if lens.active %} aria-current="true"{% endif %}>{{ lens.label }}</a>
+        {% endfor %}
+    </nav>
+    {% else %}
+    <h5 class="discover-graph-order">Premiere dates</h5>
+    {% endif %}
+    {% if let Some(guide) = map.graph.guidance %}
+    <section class="discover-graph-guidance" aria-label="Watch guidance">
+        {% if let Some(start) = guide.start %}
+        <div class="discover-graph-guide-links">
+            <span><strong>Start here</strong> <a href="{{ start.href }}" hx-boost="false" data-graph-pick>{{ start.title }}</a></span>
+            <span data-graph-next{% if guide.next.is_none() %} hidden{% endif %}><strong>Watch next</strong> {% if let Some(next) = guide.next %}<a href="{{ next.href }}" hx-boost="false" data-graph-pick>{{ next.title }}</a>{% else %}<a hx-boost="false" data-graph-pick></a>{% endif %}</span>
+        </div>
+        {% endif %}
+        {% if !guide.note.is_empty() || !guide.source_url.is_empty() %}
+        <details class="discover-graph-about"{% if guide.start.is_none() %} open{% endif %}>
+            <summary>About this order</summary>
+            {% if !guide.note.is_empty() %}<p>{{ guide.note }}</p>{% endif %}
+            {% if !guide.source_url.is_empty() %}<a class="discover-graph-source" href="{{ guide.source_url }}" hx-boost="false">Guide reference · {{ guide.source_name }}</a>{% endif %}
+        </details>
+        {% endif %}
+    </section>
+    {% else if !map.graph.has_guide %}
+    <p class="form-hint">No first-watch guide for this franchise. Select a release to see its known connections.</p>
+    {% endif %}
+{% endmacro %}
+
+{% macro diagram(map) %}
+    <div class="franchise-graph-workspace" data-graph-workspace>
+        <div class="franchise-graph-canvas" data-graph-canvas hidden></div>
+        <aside class="franchise-graph-inspector" id="graph-selected-release" aria-labelledby="graph-selected-title" data-graph-inspector>
+            <div class="franchise-graph-inspector-main">
+                <span class="franchise-graph-inspector-label">Selected release</span>
+                <h5 id="graph-selected-title" data-graph-focus-title aria-live="polite">{{ map.focused.title }}</h5>
+                <p class="franchise-graph-inspector-position" data-graph-position hidden></p>
+                <p data-graph-focus-date{% if map.focused.date.is_empty() %} hidden{% endif %}>{% if !map.focused.date.is_empty() %}Premiere · {{ map.focused.date }}{% endif %}</p>
+                {% if let Some(guide) = map.graph.guidance %}<p data-graph-note{% if guide.focus_note.is_empty() %} hidden{% endif %}>{{ guide.focus_note }}</p>{% else %}<p data-graph-note hidden></p>{% endif %}
+                <a class="btn btn-secondary" href="{{ map.focused.href }}" hx-boost="false" data-graph-focus-link>Open release</a>
+            </div>
+            <section class="franchise-graph-inspector-connections" aria-labelledby="graph-direct-title" data-graph-direct hidden>
+                <h5 id="graph-direct-title">Direct connections</h5>
+                <ul data-graph-direct-list></ul>
+                <p class="form-hint" data-graph-direct-empty>No connections match the current filters.</p>
+            </section>
+        </aside>
+    </div>
+    <div hidden>
+        {% for node in map.graph.nodes %}
+        <span data-graph-node="{{ node.release.id }}" data-graph-title="{{ node.release.title }}"
+              data-graph-url="{{ node.release.focus_href }}" data-graph-open="{{ node.release.href }}"
+              data-graph-date="{{ node.release.date }}" data-graph-cover="{{ node.release.cover }}"
+              {% if let Some(step) = node.step %}data-graph-step="{{ step }}"{% endif %}
+              {% if let Some(next) = node.next %}data-graph-next-id="{{ next }}"{% endif %}
+              {% if !node.role.is_empty() %}data-graph-role="{{ node.role }}"{% endif %}
+              {% if !node.note.is_empty() %}data-graph-step-note="{{ node.note }}"{% endif %}></span>
+        {% endfor %}
+        {% for edge in map.graph.edges %}
+        <span data-graph-edge data-graph-from="{{ edge.from }}" data-graph-to="{{ edge.to }}"
+              data-graph-kind="{{ edge.slug() }}" data-graph-label="{{ edge.label() }}"></span>
+        {% endfor %}
+    </div>
+    <details class="discover-map-release-list" data-graph-fallback>
+        <summary>Release list and connections</summary>
+        <div class="discover-map-layout">
+            <section class="discover-map-route" aria-labelledby="discover-map-route-title">
+                <h5 id="discover-map-route-title">{% if map.sequence.len() > 1 %}Storyline sequence{% else %}Selected release{% endif %}</h5>
+                <ol class="discover-map-sequence" role="list" aria-labelledby="discover-map-route-title">
+                    {% for release in map.sequence %}
+                    <li class="discover-map-stop">{% call release_node(release) %}{% endcall %}</li>
+                    {% endfor %}
+                </ol>
+            </section>
+            {% if !map.groups.is_empty() %}
+            <section class="discover-map-neighborhood" aria-labelledby="discover-map-connections-title">
+                <h5 id="discover-map-connections-title">Connections</h5>
+                <div class="discover-map-groups">
+                    {% for group in map.groups %}
+                    <details class="storyline-outline discover-map-group">
+                        <summary class="storyline-outline__summary">
+                            <span class="storyline-outline__heading">{{ group.label }}</span>
+                            <span class="storyline-outline__count">{{ group.cards.len() }} release{% if group.cards.len() != 1 %}s{% endif %}</span>
+                        </summary>
+                        <ul class="discover-map-cards" role="list">
+                            {% for card in group.cards %}
+                            <li class="discover-map-card">
+                                {% call release_node(card.release) %}{% endcall %}
+                                <ul class="discover-map-edges" role="list" aria-label="Relationships">
+                                    {% for edge in card.edges %}
+                                    <li class="discover-map-edge{% if edge.solid %} is-sequence{% endif %}"><span>{{ edge.label }}</span><a href="{{ edge.target_href }}" hx-boost="false">{{ edge.target_title }}</a></li>
+                                    {% endfor %}
+                                </ul>
+                            </li>
+                            {% endfor %}
+                        </ul>
+                    </details>
+                    {% endfor %}
+                </div>
+            </section>
+            {% endif %}
+        </div>
+    </details>
+    <div class="discover-map-more">
+        <a class="btn btn-ghost anisearch-action" href="{{ map.anisearch_path }}" hx-get="{{ map.anisearch_path }}" hx-target="#discover-anisearch-relations" hx-sync="#discover-anisearch-relations:drop" hx-push-url="false" aria-controls="discover-anisearch-relations" data-graph-external><span class="anisearch-action-label">Find more connections</span><span class="anisearch-loading" role="status">Loading connections…</span></a>
+        <div id="discover-anisearch-relations" aria-live="polite"></div>
+    </div>
+{% endmacro %}

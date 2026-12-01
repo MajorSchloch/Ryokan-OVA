@@ -43,7 +43,7 @@
                 const path = safePath(a.getAttribute('href'));
                 if (!path) return;
                 if (!titlePage) write('ryokan.libraryContext', {url: location.pathname + location.search});
-                if (!a.hasAttribute('data-title-tab') && /^\/(franchises|anime)\//.test(path) && !a.hasAttribute('data-franchise-back')) {
+                if (!a.matches('[data-title-tab], [data-franchise-back], [data-graph-pick], [data-graph-timeline-link]') && /^\/(franchises|anime)\//.test(path)) {
                     const u = new URL(path, location.origin);
                     u.searchParams.set('return_to', titlePage ? library : location.pathname + location.search);
                     if (location.pathname.startsWith('/franchises/')) u.searchParams.set('franchise_return', location.pathname + location.search);

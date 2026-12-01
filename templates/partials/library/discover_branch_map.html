@@ -1,20 +1,10 @@
-{% macro release_node(release) %}
-<a class="discover-map-release" href="{{ release.focus_href }}" data-graph-lens-link{% if release.active %} aria-current="true"{% endif %} hx-boost="false">
-    {% if !release.cover.is_empty() %}<img src="{{ release.cover }}" alt="" width="28" height="42" loading="lazy" decoding="async">{% endif %}
-    <span class="discover-map-release-copy">
-        <strong>{{ release.title }}</strong>
-        {% if !release.facts.is_empty() || !release.date.is_empty() %}
-        <small>{{ release.facts }}{% if !release.facts.is_empty() && !release.date.is_empty() %} · {% endif %}{{ release.date }}</small>
-        {% endif %}
-    </span>
-    {% if release.active %}<span class="discover-map-active">Focused</span>{% endif %}
-</a>
-{% endmacro %}
-
-<section class="discover-branch-map" id="discover-branch-map" aria-labelledby="discover-branch-title" tabindex="-1" data-franchise-graph data-graph-focus="{{ map.focus }}" data-graph-timeline="{{ map.graph.timeline.as_str() }}">
+{% import "partials/library/watch_map.html" as watch_map %}
+<section class="discover-branch-map" id="discover-branch-map" aria-labelledby="discover-branch-title" tabindex="-1" data-franchise-graph data-graph-focus="{{ map.focus }}" data-graph-timeline="{{ map.graph.timeline.as_str() }}" data-graph-has-guide="{{ map.graph.has_guide }}">
     <header class="discover-map-header">
-        <h4 id="discover-branch-title">Branch map</h4>
-        <form class="discover-branch-picker" action="/discover#discover-branch-map" method="get" hx-boost="false" data-graph-focus-form>
+        <h4 id="discover-branch-title">Watch guide and connections</h4>
+        <details class="discover-map-picker-panel">
+            <summary>Find a release</summary>
+        <form class="discover-branch-picker" action="/discover#discover-branch-map" method="get" hx-boost="false" data-graph-focus-form data-graph-picker>
             {% if let Some(id) = franchise_id %}<input type="hidden" name="franchise_id" value="{{ id }}">{% endif %}
             <input type="hidden" name="q" value="{{ q }}">
             <input type="hidden" name="source" value="{{ source }}">
@@ -29,31 +19,11 @@
             </div>
             <button type="submit" class="btn btn-secondary">Show connections</button>
         </form>
+        </details>
     </header>
-    {% if map.graph.lenses.len() > 1 %}
-    <nav class="discover-release-order" aria-label="Timeline order">
-        {% for lens in map.graph.lenses %}
-        <a class="btn btn-secondary" href="{{ lens.href }}" hx-boost="false" data-graph-lens-link{% if lens.active %} aria-current="true"{% endif %}>{{ lens.label }}</a>
-        {% endfor %}
-    </nav>
-    {% else %}
-    <h5 class="discover-graph-order">Premiere dates</h5>
-    {% endif %}
-
+    {% call watch_map::guidance(map) %}{% endcall %}
     {% if let Some(guidance) = map.graph.guidance %}
-    <section class="discover-graph-guidance" aria-label="Watch guidance">
-        <p>{{ guidance.note }}</p>
-        {% if let Some(start) = guidance.start %}
-        <div class="discover-graph-guide-links">
-            <span><strong>Start here</strong> <a href="{{ start.href }}" hx-boost="false" data-graph-lens-link>{{ start.title }}</a></span>
-            {% if let Some(next) = guidance.next %}
-            <span><strong>Watch next</strong> <a href="{{ next.href }}" hx-boost="false" data-graph-lens-link>{{ next.title }}</a></span>
-            {% endif %}
-        </div>
-        {% endif %}
-        <div class="discover-graph-guide-actions">
-            <a href="{{ guidance.source_url }}" hx-boost="false">Guide reference · {{ guidance.source_name }}</a>
-            {% if !guidance.preview_entries.is_empty() && self.can_preview_guide() %}
+    {% if !guidance.preview_entries.is_empty() && self.can_preview_guide() %}
             <form action="/discover/guide#add-anime-releases-title" method="post" hx-boost="false" data-graph-focus-form>
                 {% if let Some(id) = franchise_id %}<input type="hidden" name="franchise_id" value="{{ id }}">{% endif %}
                 <input type="hidden" name="q" value="{{ q }}">
@@ -66,91 +36,7 @@
                 <textarea name="guide_entries" hidden>{{ guidance.preview_entries }}</textarea>
                 <button type="submit" class="btn btn-primary">Review this route</button>
             </form>
-            {% endif %}
-        </div>
-    </section>
-    {% else if !map.graph.has_guide %}
-    <p class="form-hint">No first-watch guide for this franchise.</p>
     {% endif %}
-
-    <div class="discover-map-context discover-graph-current">
-        <div>
-            <h5>{{ map.focused.title }}</h5>
-            {% if !map.focused.date.is_empty() %}<p>Premiere · {{ map.focused.date }}</p>{% endif %}
-            {% if let Some(guidance) = map.graph.guidance %}
-            {% if !guidance.focus_note.is_empty() %}<p>{{ guidance.focus_note }}</p>{% endif %}
-            {% endif %}
-        </div>
-        <a class="btn btn-secondary" href="{{ map.focused.href }}" hx-boost="false" data-graph-focus-link>Open release</a>
-    </div>
-    <div data-graph-canvas hidden></div>
-    <div hidden>
-        {% for node in map.graph.nodes %}
-        <span data-graph-node="{{ node.release.id }}" data-graph-title="{{ node.release.title }}"
-              data-graph-url="{{ node.release.focus_href }}" data-graph-date="{{ node.release.date }}"
-              data-graph-cover="{{ node.release.cover }}"{% if let Some(step) = node.step %} data-graph-step="{{ step }}"{% endif %}
-              {% if !node.role.is_empty() %} data-graph-role="{{ node.role }}"{% endif %}></span>
-        {% endfor %}
-        {% for edge in map.graph.edges %}
-        <span data-graph-edge data-graph-from="{{ edge.from }}" data-graph-to="{{ edge.to }}"
-              data-graph-kind="{{ edge.slug() }}" data-graph-label="{{ edge.label() }}"></span>
-        {% endfor %}
-    </div>
-
-    <details class="discover-map-release-list">
-    <summary>Release list and connections</summary>
-    <div class="discover-map-layout">
-        <section class="discover-map-route" aria-labelledby="discover-map-route-title">
-            <header class="discover-map-route-header">
-                <h5 id="discover-map-route-title">{% if map.sequence.len() > 1 %}Storyline sequence{% else %}Selected release{% endif %}</h5>
-                <a class="discover-map-jump" href="#discover-map-connections" hx-boost="false">Jump to connections</a>
-            </header>
-            <ol class="discover-map-sequence" role="list" aria-labelledby="discover-map-route-title">
-                {% for release in map.sequence %}
-                <li class="discover-map-stop" id="discover-branch-node-{{ release.id }}">
-                    {% call release_node(release) %}{% endcall %}
-                </li>
-                {% endfor %}
-            </ol>
-        </section>
-        <section class="discover-map-neighborhood" id="discover-map-connections" aria-labelledby="discover-map-connections-title" tabindex="-1">
-            <header class="discover-map-context">
-                <h5 id="discover-map-connections-title">Connections</h5>
-            </header>
-            {% if map.groups.is_empty() %}
-            <p class="form-hint">No other connections are listed for this release.</p>
-            {% else %}
-            <div class="discover-map-groups">
-                {% for group in map.groups %}
-                <details class="storyline-outline discover-map-group">
-                    <summary class="storyline-outline__summary">
-                        <span class="storyline-outline__heading">{{ group.label }}</span>
-                        <span class="storyline-outline__count">{{ group.cards.len() }} release{% if group.cards.len() != 1 %}s{% endif %}</span>
-                    </summary>
-                    <ul class="discover-map-cards" role="list">
-                        {% for card in group.cards %}
-                        <li class="discover-map-card" id="discover-branch-node-{{ card.release.id }}">
-                            {% call release_node(card.release) %}{% endcall %}
-                            <ul class="discover-map-edges" role="list" aria-label="Relationships">
-                                {% for edge in card.edges %}
-                                <li class="discover-map-edge{% if edge.solid %} is-sequence{% endif %}">
-                                    <span>{{ edge.label }}</span>
-                                    <a href="{{ edge.target_href }}" hx-boost="false" data-graph-lens-link>{{ edge.target_title }}</a>
-                                </li>
-                                {% endfor %}
-                            </ul>
-                        </li>
-                        {% endfor %}
-                    </ul>
-                </details>
-                {% endfor %}
-            </div>
-            {% endif %}
-            <div class="discover-map-more">
-                <a class="btn btn-ghost anisearch-action" href="{{ map.anisearch_path }}" hx-get="{{ map.anisearch_path }}" hx-target="#discover-anisearch-relations" hx-sync="#discover-anisearch-relations:drop" hx-push-url="false" aria-controls="discover-anisearch-relations"><span class="anisearch-action-label">Find more connections</span><span class="anisearch-loading" role="status">Loading connections…</span></a>
-                <div id="discover-anisearch-relations" aria-live="polite"></div>
-            </div>
-        </section>
-    </div>
-    </details>
+    {% endif %}
+    {% call watch_map::diagram(map) %}{% endcall %}
 </section>

@@ -152,11 +152,11 @@ struct Setup {
     search_hint: &'static str,
 }
 
-mod branch_map;
+pub(super) mod branch_map;
 pub(super) mod bulk;
 mod curated_guides;
 mod discovery;
-mod graph_view;
+pub(super) mod graph_view;
 use graph_view::Timeline;
 mod guide;
 pub(super) mod preview;
@@ -277,26 +277,20 @@ impl AddPage {
     }
 
     fn branch_path(&self, seed: i64, branch: i64) -> String {
-        self.branch_path_with_timeline(seed, branch, self.timeline)
+        self.branch_navigation(seed).path(branch, self.timeline)
     }
 
-    fn branch_path_with_timeline(&self, seed: i64, branch: i64, timeline: Timeline) -> String {
-        format!(
-            "{}&franchise_id={seed}&order=branches&branch={branch}{}",
-            self.back,
-            self.graph_query(timeline)
-        )
+    fn branch_navigation(&self, seed: i64) -> branch_map::Navigation<'_> {
+        branch_map::Navigation {
+            base: format!("{}&franchise_id={seed}&order=branches", self.back),
+            branch: self.branch,
+            timeline: self.timeline,
+            relations: &self.relations,
+        }
     }
 
     fn graph_query(&self, timeline: Timeline) -> String {
-        let mut query = timeline.query();
-        if !self.relations.is_empty() {
-            query.push_str(&format!(
-                "&relations={}",
-                urlencoding::encode(&self.relations)
-            ));
-        }
-        query
+        graph_view::graph_query(timeline, &self.relations)
     }
 
     fn visible_branch_map(&self) -> Option<&branch_map::BranchMap> {
