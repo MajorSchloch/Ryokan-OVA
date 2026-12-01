@@ -79,12 +79,16 @@ pub(crate) async fn prepare(
     span: Option<EpisodeSpan>,
     videos_in_download: usize,
 ) -> Result<Option<RequiredSubtitleImport>, String> {
-    let required = required_languages(cfg);
     if !self::required(cfg) {
         return Ok(None);
     }
     let policy = crate::services::media_requirements::Policy::from_config(cfg);
     let enforce_subtitles = !policy.enabled || policy.minimum_subtitle_check;
+    let required = if enforce_subtitles || policy.target_subtitle_check {
+        required_languages(cfg)
+    } else {
+        Vec::new()
+    };
     let info = media_info::inspect_with_sidecars(db, source, candidates, span, videos_in_download)
         .await
         .map_err(|e| format!("Subtitle requirement: {e}"))?;
@@ -976,6 +980,47 @@ mod tests {
             assert!(dest.with_extension("en.srt").exists());
             assert_eq!(source.exists(), mode != "move");
             assert_eq!(subtitle.exists(), mode != "move");
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_subtitle_gates_leave_sidecars_to_optional_import() {
+        let db = crate::test_support::in_memory_pool().await;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("download/Show - 06.mkv");
+        let subtitle = source.with_extension("eng.srt");
+        let dest = temp.path().join("library/Show - S01E06.mkv");
+        tokio::fs::create_dir_all(source.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&source, "new video").await.unwrap();
+        tokio::fs::write(&subtitle, "1\n00:00:01,000 --> 00:00:02,000\nHello\n")
+            .await
+            .unwrap();
+        seed_probe(&db, &source, false).await;
+        let mut cfg = Config {
+            media_requirements_enabled: true,
+            minimum_subtitle_check: false,
+            required_subtitle_languages: "en".into(),
+            import_extra_files: false,
+            ..Config::default()
+        };
+
+        for target in [false, true] {
+            cfg.target_subtitle_check = target;
+            let guard = prepare(
+                &db,
+                &cfg,
+                &source,
+                &dest,
+                std::slice::from_ref(&subtitle),
+                Some(EpisodeSpan::single(None, 6)),
+                1,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(guard.sidecars.len(), usize::from(target));
         }
     }
 

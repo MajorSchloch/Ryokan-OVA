@@ -417,7 +417,8 @@ impl Policy {
         }
         if new.resolution == Resolution::Unknown
             || new.resolution.rank() < old.resolution.rank()
-            || (old.subtitles_satisfied
+            || ((self.minimum_subtitle_check || self.target_subtitle_check)
+                && old.subtitles_satisfied
                 && !new.subtitles_satisfied
                 && !self.required_languages.is_empty())
             || (old.audio_satisfied
@@ -673,6 +674,21 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn stored_subtitle_languages_only_protect_active_gates() {
+        let mut p = policy();
+        let old = observed(Resolution::R720p, true);
+        let new = observed(Resolution::R1080p, false);
+        for (minimum, target) in [(false, false), (true, false), (false, true)] {
+            p.minimum_subtitle_check = minimum;
+            p.target_subtitle_check = target;
+            assert_eq!(
+                p.validate_replacement(&old, &new).is_ok(),
+                !minimum && !target
+            );
+        }
     }
 
     #[test]
