@@ -267,6 +267,8 @@ pub fn handler_router(state: AppState) -> Router {
                 .post(handlers::settings::setup_library::setup_library_submit),
         )
         .route("/logout", axum::routing::post(handlers::auth::logout))
+        .route("/settings", get(handlers::settings::settings_page))
+        .merge(handlers::auth::password::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             handlers::auth::require_auth,

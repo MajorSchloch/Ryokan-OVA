@@ -1,0 +1,27 @@
+{% if let Some(msg) = message %}
+<div class="alert alert-success" role="status">{{ msg }}</div>
+{% endif %}
+{% if let Some(err) = error %}
+<div class="alert alert-error" role="alert">{{ err }}</div>
+{% endif %}
+
+<form method="post" action="/settings/password" class="settings-form" hx-boost="false">
+    <div class="cf-section">
+        <h3>Change password</h3>
+        <div class="form-group">
+            <label for="account-current-password">Current password</label>
+            <input type="password" id="account-current-password" name="current_password" autocomplete="current-password" required>
+        </div>
+        <div class="form-group">
+            <label for="account-new-password">New password</label>
+            <input type="password" id="account-new-password" name="new_password" autocomplete="new-password" aria-describedby="account-password-limits" required>
+            <span class="form-hint" id="account-password-limits">Use at least {{ crate::handlers::auth::MIN_PASSWORD_CHARS }} characters. The limit is {{ crate::handlers::auth::MAX_PASSWORD_BYTES }} bytes.</span>
+        </div>
+        <div class="form-group">
+            <label for="account-confirm-password">Confirm new password</label>
+            <input type="password" id="account-confirm-password" name="confirm_password" autocomplete="new-password" required>
+        </div>
+        <p class="form-hint">Other Ryokan sessions will be signed out.</p>
+    </div>
+    <button type="submit" class="btn btn-primary">Change password</button>
+</form>

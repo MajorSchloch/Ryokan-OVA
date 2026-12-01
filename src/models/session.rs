@@ -1,5 +1,5 @@
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::{Executor, Sqlite, SqlitePool};
 
 /// What the `sessions.token` column holds: the SHA-256 of the cookie
 /// value, never the value itself. A copy of the database (a leftover
@@ -11,7 +11,10 @@ fn token_hash(token: &str) -> String {
 }
 
 /// Create a new session token for a user.
-pub async fn create_session(db: &SqlitePool, user_id: i64) -> Result<String, sqlx::Error> {
+pub async fn create_session<'e>(
+    db: impl Executor<'e, Database = Sqlite>,
+    user_id: i64,
+) -> Result<String, sqlx::Error> {
     let token = generate_token();
 
     sqlx::query("INSERT INTO sessions (token, user_id) VALUES (?, ?)")
@@ -23,12 +26,35 @@ pub async fn create_session(db: &SqlitePool, user_id: i64) -> Result<String, sql
     Ok(token)
 }
 
+/// Issue a login session only if the password hash verified by the login is
+/// still current. A password change can finish while bcrypt is running.
+pub async fn create_verified_session(
+    db: &SqlitePool,
+    user: &super::user::User,
+) -> Result<Option<String>, sqlx::Error> {
+    let token = generate_token();
+    let result = sqlx::query(
+        "INSERT INTO sessions (token, user_id) \
+         SELECT ?, id FROM users WHERE id = ? AND password_hash = ?",
+    )
+    .bind(token_hash(&token))
+    .bind(user.id)
+    .bind(&user.password_hash)
+    .execute(db)
+    .await?;
+
+    Ok((result.rows_affected() == 1).then_some(token))
+}
+
 /// Validate a session token and return the user_id if valid. Sessions older
 /// than 7 days are treated as invalid to match the 604800-second Max-Age
 /// sent on the cookie itself — without this the server-side row was valid
 /// forever and a stolen token never expired. Expired rows are swept by
 /// [`cleanup`] from the hourly background task.
-pub async fn validate_session(db: &SqlitePool, token: &str) -> Result<Option<i64>, sqlx::Error> {
+pub async fn validate_session<'e>(
+    db: impl Executor<'e, Database = Sqlite>,
+    token: &str,
+) -> Result<Option<i64>, sqlx::Error> {
     let row: Option<(i64,)> = sqlx::query_as(
         "SELECT user_id FROM sessions WHERE token = ? AND created_at > datetime('now', '-7 days')",
     )

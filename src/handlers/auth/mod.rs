@@ -18,6 +18,8 @@ use crate::models::log::LogCategory;
 use crate::models::{config, login_device, session, user};
 use crate::services::logger;
 
+pub mod password;
+
 // ---------- Login rate limiting ----------
 //
 // In-process throttle: reject once a given key has accumulated 5 failed
@@ -675,9 +677,15 @@ fn csrf_forbidden(reason: &str) -> Response {
 
 // ---------- Auth middleware ----------
 
+#[derive(Clone)]
+struct AuthenticatedSession {
+    user_id: i64,
+    token: String,
+}
+
 pub async fn require_auth(
     State(state): State<AppState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     // If no users exist, redirect to setup. Once a user has been created
@@ -722,7 +730,7 @@ pub async fn require_auth(
     };
 
     match session::validate_session(&state.db, &token).await {
-        Ok(Some(_user_id)) => {
+        Ok(Some(user_id)) => {
             // Session is valid. Enforce same-origin on state-changing
             // requests to block CSRF — a malicious page at evil.com cannot
             // forge either Origin or Referer from cross-origin JS, so even
@@ -733,6 +741,8 @@ pub async fn require_auth(
             if let Err(reason) = verify_same_origin(&req) {
                 return csrf_forbidden(reason);
             }
+            req.extensions_mut()
+                .insert(AuthenticatedSession { user_id, token });
             next.run(req).await
         }
         _ => crate::handlers::responses::htmx_aware_redirect_from_req(&req, "/login"),
@@ -785,6 +795,20 @@ pub(crate) const MIN_PASSWORD_CHARS: usize = 8;
 /// Longest: bcrypt ignores everything past byte 72.
 pub(crate) const MAX_PASSWORD_BYTES: usize = 72;
 
+fn new_password_error(password: &str) -> Option<String> {
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        Some(format!(
+            "Use a password of at least {MIN_PASSWORD_CHARS} characters."
+        ))
+    } else if password.len() > MAX_PASSWORD_BYTES {
+        Some(format!(
+            "Use a password of at most {MAX_PASSWORD_BYTES} bytes."
+        ))
+    } else {
+        None
+    }
+}
+
 pub async fn setup_page(State(state): State<AppState>) -> impl IntoResponse {
     // If users already exist, redirect to login.
     if let Ok(true) = user::has_users(&state.db).await {
@@ -832,23 +856,8 @@ pub async fn setup_submit(
         return Html(template.render().unwrap_or_default()).into_response();
     }
 
-    // bcrypt reads only the first 72 bytes, so anything after them was
-    // silently not part of the password; and nothing stopped a
-    // one-character admin password.
-    if form.password.chars().count() < MIN_PASSWORD_CHARS {
-        let template = SetupTemplate {
-            error: Some(format!(
-                "Use a password of at least {MIN_PASSWORD_CHARS} characters."
-            )),
-        };
-        return Html(template.render().unwrap_or_default()).into_response();
-    }
-    if form.password.len() > MAX_PASSWORD_BYTES {
-        let template = SetupTemplate {
-            error: Some(format!(
-                "Use a password of at most {MAX_PASSWORD_BYTES} bytes; longer ones are cut there."
-            )),
-        };
+    if let Some(error) = new_password_error(&form.password) {
+        let template = SetupTemplate { error: Some(error) };
         return Html(template.render().unwrap_or_default()).into_response();
     }
 
@@ -1073,8 +1082,23 @@ pub async fn login_submit(
         return Html(template.render().unwrap_or_default()).into_response();
     }
 
-    match verify_result {
-        Ok(Some(u)) => {
+    let verified_session = if let Ok(Some(user)) = verify_result {
+        match session::create_verified_session(&state.db, &user).await {
+            Ok(token) => token.map(|token| (user.id, token)),
+            Err(error) => {
+                tracing::error!(%error, "Could not create login session");
+                let template = LoginTemplate {
+                    error: Some("Could not sign in. Please try again.".into()),
+                };
+                return Html(template.render().unwrap_or_default()).into_response();
+            }
+        }
+    } else {
+        None
+    };
+
+    match verified_session {
+        Some((user_id, token)) => {
             // Successful login — clear the counters so an honest user who
             // mistyped a few times isn't punished for their own typos.
             for key in &buckets {
@@ -1087,10 +1111,6 @@ pub async fn login_submit(
                 "",
             )
             .await;
-            let token = session::create_session(&state.db, u.id)
-                .await
-                .unwrap_or_default();
-
             let mut response = Response::builder()
                 .status(StatusCode::SEE_OTHER)
                 .header(header::LOCATION, "/")
@@ -1100,7 +1120,7 @@ pub async fn login_submit(
                 // worked, never on an attempt.
                 (Some(_), Some(token)) => login_device::touch(&state.db, token).await,
                 _ => {
-                    if let Some(device) = new_device_cookie(&state.db, u.id, &headers).await {
+                    if let Some(device) = new_device_cookie(&state.db, user_id, &headers).await {
                         response = response.header(header::SET_COOKIE, device);
                     }
                 }
@@ -1110,7 +1130,7 @@ pub async fn login_submit(
                 .expect("login-redirect response uses only static headers, should always build")
                 .into_response()
         }
-        _ => {
+        None => {
             logger::warn(
                 &state.db,
                 LogCategory::Auth,

@@ -812,6 +812,7 @@ fn normalize_settings_tab(tab: Option<String>) -> String {
         Some("custom_formats") => "custom_formats".to_string(),
         Some("groups") => "groups".to_string(),
         Some("general") => "general".to_string(),
+        Some("account") => "account".to_string(),
         // Issue #28 — torznab/newznab indexer registry. Tab
         // surface scaffolded; CRUD form lands alongside
         // the TorznabIndexer impl that needs caps probing on save.
@@ -1089,6 +1090,20 @@ pub async fn settings_page(
     };
     let template =
         build_settings_template(&state, params.tab, params.edit_id, msg, err, None, None).await;
+    Html(template.render().unwrap_or_default())
+}
+
+pub(crate) async fn account_error(state: &AppState, error: String) -> Html<String> {
+    let template = build_settings_template(
+        state,
+        Some("account".into()),
+        None,
+        None,
+        Some(error),
+        None,
+        None,
+    )
+    .await;
     Html(template.render().unwrap_or_default())
 }
 
