@@ -11,13 +11,9 @@ use crate::handlers::library::{
     },
 };
 
-use super::{
-    AddPage,
-    discovery::{cover, release_href},
-    facts, graph_view,
-};
+use super::{facts, graph_view};
 
-pub(super) struct BranchMap {
+pub(in crate::handlers::library) struct BranchMap {
     pub graph: graph_view::GraphView,
     pub choices: Vec<BranchOption>,
     pub focus: i64,
@@ -28,12 +24,33 @@ pub(super) struct BranchMap {
     pub anisearch_path: String,
 }
 
-pub(super) struct BranchOption {
+pub(in crate::handlers::library) struct Navigation<'a> {
+    pub base: String,
+    pub branch: Option<i64>,
+    pub timeline: graph_view::Timeline,
+    pub relations: &'a str,
+}
+
+impl Navigation<'_> {
+    pub(super) fn path(&self, branch: i64, timeline: graph_view::Timeline) -> String {
+        format!(
+            "{}&branch={branch}{}",
+            self.base,
+            graph_view::graph_query(timeline, self.relations)
+        )
+    }
+
+    pub(super) fn focus_path(&self, branch: i64, timeline: graph_view::Timeline) -> String {
+        format!("{}#discover-branch-map", self.path(branch, timeline))
+    }
+}
+
+pub(in crate::handlers::library) struct BranchOption {
     pub id: i64,
     pub title: String,
 }
 
-pub(super) struct TimelineRelease {
+pub(in crate::handlers::library) struct TimelineRelease {
     pub id: i64,
     pub title: String,
     pub cover: String,
@@ -44,17 +61,17 @@ pub(super) struct TimelineRelease {
     pub active: bool,
 }
 
-pub(super) struct ConnectionGroup {
+pub(in crate::handlers::library) struct ConnectionGroup {
     pub label: &'static str,
     pub cards: Vec<ConnectionCard>,
 }
 
-pub(super) struct ConnectionCard {
+pub(in crate::handlers::library) struct ConnectionCard {
     pub release: TimelineRelease,
     pub edges: Vec<ConnectionEdge>,
 }
 
-pub(super) struct ConnectionEdge {
+pub(in crate::handlers::library) struct ConnectionEdge {
     pub label: &'static str,
     pub target_title: String,
     pub target_href: String,
@@ -150,13 +167,14 @@ fn exact_neighbors(edges: &[TimelineEdge]) -> HashMap<i64, Vec<Neighbor>> {
     neighbors
 }
 
-pub(super) fn build(
+pub(in crate::handlers::library) fn build(
     entries: &[Entry],
     sections: &[Storyline],
     edges: &[TimelineEdge],
-    view: &AddPage,
-    seed: i64,
+    navigation: &Navigation<'_>,
     representative: i64,
+    release_href: impl Fn(&Entry) -> String,
+    cover: impl Fn(&Entry) -> String,
 ) -> Option<BranchMap> {
     let connected_heads: HashSet<_> = edges
         .iter()
@@ -175,10 +193,10 @@ pub(super) fn build(
             title: entry.title.clone(),
         })
         .collect();
-    let focus = view
+    let focus = navigation
         .branch
         .filter(|id| choices.iter().any(|choice| choice.id == *id))
-        .or_else(|| graph_view::recommended_start(entries, view.timeline))
+        .or_else(|| graph_view::recommended_start(entries, navigation.timeline))
         .or_else(|| {
             storylines
                 .get(&representative)
@@ -218,7 +236,7 @@ pub(super) fn build(
         .iter()
         .map(|entry| (entry.provider_id, entry))
         .collect();
-    let focus_href = |id| format!("{}#discover-branch-map", view.branch_path(seed, id));
+    let focus_href = |id| navigation.focus_path(id, navigation.timeline);
     let release = |id| {
         let entry = entries_by_id[&id];
         let date = premiere_label(&entry.date);
@@ -228,7 +246,7 @@ pub(super) fn build(
             cover: cover(entry),
             facts: facts(&entry.format, entry.episodes, None),
             date: if date == "TBA" { String::new() } else { date },
-            href: release_href(view, seed, entry),
+            href: release_href(entry),
             focus_href: focus_href(id),
             active: id == focus,
         }
@@ -294,7 +312,7 @@ pub(super) fn build(
     );
 
     Some(BranchMap {
-        graph: graph_view::GraphView::build(entries, sections, edges, view, seed, focus, release),
+        graph: graph_view::GraphView::build(entries, sections, edges, navigation, focus, release),
         choices,
         focus,
         storyline_head,

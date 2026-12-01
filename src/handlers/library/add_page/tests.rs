@@ -466,8 +466,20 @@ async fn branch_map_keeps_exact_focus_and_deduplicates_direct_connections() {
     let sections = storylines::sections(entries);
     let edges = storylines::branches::timeline_edges(entries, &sections);
     let mut view = AddPage::new(&config::Config::default(), String::new(), "al", Some(101));
+    let build = |view: &AddPage, representative| {
+        branch_map::build(
+            entries,
+            &sections,
+            &edges,
+            &view.branch_navigation(101),
+            representative,
+            |entry| discovery::release_href(view, 101, entry),
+            discovery::cover,
+        )
+        .unwrap()
+    };
     view.set_order(ReleaseOrder::Branches, None);
-    let default = branch_map::build(entries, &sections, &edges, &view, 101, 102).unwrap();
+    let default = build(&view, 102);
     assert_eq!(default.focus, 101);
     assert_eq!(
         default
@@ -479,7 +491,7 @@ async fn branch_map_keeps_exact_focus_and_deduplicates_direct_connections() {
     );
 
     view.set_order(ReleaseOrder::Branches, Some(102));
-    let map = branch_map::build(entries, &sections, &edges, &view, 101, 101).unwrap();
+    let map = build(&view, 101);
     assert_eq!(map.focus, 102);
     assert_eq!(map.focused.id, 102);
     assert_eq!(map.storyline_head, 101);
@@ -526,11 +538,13 @@ async fn branch_map_keeps_exact_focus_and_deduplicates_direct_connections() {
     );
 
     view.set_order(ReleaseOrder::Branches, Some(103));
-    let fork = branch_map::build(entries, &sections, &edges, &view, 101, 101).unwrap();
+    let fork = build(&view, 101);
     assert_eq!(
         fork.sequence.iter().map(|item| item.id).collect::<Vec<_>>(),
         [101, 102, 103]
     );
+    assert_eq!(fork.graph.timeline, Timeline::Sequence);
+    assert!(fork.graph.guidance.as_ref().unwrap().next.is_none());
     let continuation = &fork.groups[0];
     assert_eq!(continuation.label, "Prequels and sequels");
     assert_eq!(
@@ -552,7 +566,7 @@ async fn branch_map_keeps_exact_focus_and_deduplicates_direct_connections() {
     }
 
     view.set_order(ReleaseOrder::Branches, Some(104));
-    let recap = branch_map::build(entries, &sections, &edges, &view, 101, 101).unwrap();
+    let recap = build(&view, 101);
     assert!(recap.groups.iter().all(|group| group.label != "Recaps"));
     let originals = recap
         .groups
@@ -583,7 +597,7 @@ async fn branch_map_keeps_exact_focus_and_deduplicates_direct_connections() {
     assert_eq!(edge.label, "Related to");
 
     view.set_order(ReleaseOrder::Branches, Some(109));
-    let spin_off = branch_map::build(entries, &sections, &edges, &view, 101, 101).unwrap();
+    let spin_off = build(&view, 101);
     let [parents] = spin_off.groups.as_slice() else {
         panic!("Expected the spin-off's parent group");
     };
@@ -883,7 +897,13 @@ async fn guided_graph_defaults_to_first_watch_and_reviews_the_same_route() {
     assert_eq!(ordered_graph_nodes(&document), first_watch);
     let optional =
         scraper::Selector::parse("[data-graph-node='21318'][data-graph-role='Optional']").unwrap();
-    assert_eq!(document.select(&optional).count(), 1);
+    let [alternate_ending] = document.select(&optional).collect::<Vec<_>>()[..] else {
+        panic!("The alternate ending must appear once");
+    };
+    assert_eq!(
+        alternate_ending.value().attr("data-graph-next-id"),
+        Some("20791")
+    );
 
     let form = scraper::Selector::parse("form[action^='/discover/guide']").unwrap();
     let form = document.select(&form).next().expect("Review route form");

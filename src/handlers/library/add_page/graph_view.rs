@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use serde::Deserialize;
 
 use crate::handlers::library::groups::{
-    Entry,
+    self, Entry,
     storylines::{
         Storyline,
         branches::{BranchKind, TimelineEdge},
@@ -12,16 +12,16 @@ use crate::handlers::library::groups::{
 };
 
 use super::{
-    AddPage,
-    branch_map::TimelineRelease,
+    branch_map::{Navigation, TimelineRelease},
     curated_guides::{self, CuratedGuide, CuratedRoute},
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub(super) enum Timeline {
+pub(in crate::handlers::library) enum Timeline {
     FirstWatch,
     Story,
+    Sequence,
     Premiere,
     #[default]
     #[serde(other)]
@@ -33,6 +33,7 @@ impl Timeline {
         match value {
             "first-watch" => Self::FirstWatch,
             "story" => Self::Story,
+            "sequence" => Self::Sequence,
             "premiere" => Self::Premiere,
             _ => Self::Auto,
         }
@@ -42,6 +43,7 @@ impl Timeline {
         match self {
             Self::FirstWatch => "first-watch",
             Self::Story => "story",
+            Self::Sequence => "sequence",
             Self::Premiere => "premiere",
             Self::Auto => "",
         }
@@ -51,6 +53,7 @@ impl Timeline {
         match self {
             Self::FirstWatch => "First watch",
             Self::Story => "Story chronology",
+            Self::Sequence => "Known sequence",
             Self::Premiere | Self::Auto => "Premiere dates",
         }
     }
@@ -64,7 +67,7 @@ impl Timeline {
     }
 }
 
-pub(super) fn relation_filters(raw: &str) -> String {
+pub(in crate::handlers::library) fn relation_filters(raw: &str) -> String {
     raw.split(',')
         .filter(|filter| {
             let Some((kind, mode)) = filter.split_once(':') else {
@@ -80,29 +83,40 @@ pub(super) fn relation_filters(raw: &str) -> String {
         .join(",")
 }
 
-pub(super) struct GraphView {
+pub(super) fn graph_query(timeline: Timeline, relations: &str) -> String {
+    let mut query = timeline.query();
+    if !relations.is_empty() {
+        query.push_str(&format!("&relations={}", urlencoding::encode(relations)));
+    }
+    query
+}
+
+pub(in crate::handlers::library) struct GraphView {
     pub timeline: Timeline,
     pub lenses: Vec<LensLink>,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
     pub guidance: Option<Guidance>,
     pub has_guide: bool,
+    pub relations: String,
 }
 
-pub(super) struct LensLink {
+pub(in crate::handlers::library) struct LensLink {
     pub label: &'static str,
     pub href: String,
     pub active: bool,
 }
 
-pub(super) struct GraphNode {
+pub(in crate::handlers::library) struct GraphNode {
     pub release: TimelineRelease,
     pub step: Option<usize>,
+    pub next: Option<i64>,
     pub role: &'static str,
+    pub note: &'static str,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct GraphEdge {
+pub(in crate::handlers::library) struct GraphEdge {
     pub from: i64,
     pub to: i64,
     kind: BranchKind,
@@ -136,7 +150,7 @@ impl GraphEdge {
     }
 }
 
-pub(super) struct Guidance {
+pub(in crate::handlers::library) struct Guidance {
     pub note: &'static str,
     pub source_name: &'static str,
     pub source_url: &'static str,
@@ -146,7 +160,7 @@ pub(super) struct Guidance {
     pub preview_entries: String,
 }
 
-pub(super) struct GuideLink {
+pub(in crate::handlers::library) struct GuideLink {
     pub title: String,
     pub href: String,
 }
@@ -165,13 +179,17 @@ fn available_guide(entries: &[Entry]) -> Option<&'static CuratedGuide> {
 }
 
 pub(super) fn recommended_start(entries: &[Entry], timeline: Timeline) -> Option<i64> {
-    let guide = available_guide(entries)?;
+    let guide = available_guide(entries);
     let route = match timeline {
-        Timeline::Auto | Timeline::FirstWatch => &guide.first_watch,
-        Timeline::Story => guide
+        Timeline::Auto if guide.is_none() => {
+            return groups::watch_sequence(entries)?.first().copied();
+        }
+        Timeline::Auto | Timeline::FirstWatch => &guide?.first_watch,
+        Timeline::Story => guide?
             .chronology
             .as_ref()
             .filter(|route| verified_route(entries, route))?,
+        Timeline::Sequence => return groups::watch_sequence(entries)?.first().copied(),
         Timeline::Premiere => return None,
     };
     route
@@ -179,6 +197,19 @@ pub(super) fn recommended_start(entries: &[Entry], timeline: Timeline) -> Option
         .iter()
         .find(|step| !step.optional)
         .map(|step| step.id)
+}
+
+fn confirmed_sequence(entries: &[Entry], sections: &[Storyline], focus: i64) -> Option<Vec<i64>> {
+    groups::watch_sequence(entries).or_else(|| {
+        sections
+            .iter()
+            .find(|section| {
+                section.kind.can_select()
+                    && section.releases.len() > 1
+                    && section.releases.contains(&focus)
+            })
+            .map(|section| section.releases.clone())
+    })
 }
 
 fn graph_edges(sections: &[Storyline], edges: &[TimelineEdge]) -> Vec<GraphEdge> {
@@ -207,12 +238,11 @@ fn graph_edges(sections: &[Storyline], edges: &[TimelineEdge]) -> Vec<GraphEdge>
 }
 
 impl GraphView {
-    pub fn build(
+    pub(super) fn build(
         entries: &[Entry],
         sections: &[Storyline],
         edges: &[TimelineEdge],
-        view: &AddPage,
-        seed: i64,
+        navigation: &Navigation<'_>,
         focus: i64,
         release: impl Fn(i64) -> TimelineRelease,
     ) -> Self {
@@ -221,26 +251,28 @@ impl GraphView {
         let story = guide
             .and_then(|guide| guide.chronology.as_ref())
             .filter(|route| verified_route(entries, route));
-        let (timeline, route) = match view.timeline {
+        let sequence = (first.is_none() || navigation.timeline == Timeline::Sequence)
+            .then(|| confirmed_sequence(entries, sections, focus))
+            .flatten();
+        let (timeline, route) = match navigation.timeline {
             Timeline::Story if story.is_some() => (Timeline::Story, story),
             Timeline::Auto | Timeline::FirstWatch if first.is_some() => {
                 (Timeline::FirstWatch, first)
             }
+            Timeline::Auto | Timeline::Sequence if sequence.is_some() => (Timeline::Sequence, None),
             _ => (Timeline::Premiere, None),
         };
         let lenses = [
             (Timeline::FirstWatch, first.is_some()),
             (Timeline::Story, story.is_some()),
+            (Timeline::Sequence, sequence.is_some()),
             (Timeline::Premiere, true),
         ]
         .into_iter()
         .filter(|&(_, available)| available)
         .map(|(lens, _)| LensLink {
             label: lens.label(),
-            href: format!(
-                "{}#discover-branch-map",
-                view.branch_path_with_timeline(seed, focus, lens)
-            ),
+            href: navigation.focus_path(focus, lens),
             active: lens == timeline,
         })
         .collect();
@@ -252,6 +284,12 @@ impl GraphView {
                 .filter(|step| !step.optional)
                 .enumerate()
                 .map(|(index, step)| (step.id, index + 1))
+                .collect(),
+            None if timeline == Timeline::Sequence => sequence
+                .iter()
+                .flatten()
+                .enumerate()
+                .map(|(index, id)| (*id, index + 1))
                 .collect(),
             None => {
                 let mut dated: Vec<_> = entries
@@ -270,83 +308,102 @@ impl GraphView {
                     .collect()
             }
         };
+        let next_for = |id| {
+            if let Some(route) = route.filter(|_| timeline == Timeline::FirstWatch) {
+                let position = route.steps.iter().position(|step| step.id == id)?;
+                return route.steps[position + 1..]
+                    .iter()
+                    .find(|step| !step.optional)
+                    .map(|step| step.id);
+            }
+            let sequence = sequence
+                .as_ref()
+                .filter(|_| timeline == Timeline::Sequence)?;
+            let position = sequence.iter().position(|step| *step == id)?;
+            sequence.get(position + 1).copied()
+        };
         let nodes = entries
             .iter()
             .map(|entry| {
                 let id = entry.provider_id;
                 let step = positions.get(&id).copied();
-                let optional = route.is_some_and(|route| {
-                    route
-                        .steps
-                        .iter()
-                        .any(|item| item.id == id && item.optional)
-                });
+                let item = route.and_then(|route| route.steps.iter().find(|item| item.id == id));
+                let optional = item.is_some_and(|item| item.optional);
                 let role = match (timeline, step, optional) {
-                    (Timeline::FirstWatch, Some(1), _) => "Start here",
+                    (Timeline::FirstWatch | Timeline::Sequence, Some(1), _) => "Start here",
                     (_, _, true) => "Optional",
                     _ => "",
                 };
                 GraphNode {
                     release: release(id),
                     step,
+                    next: next_for(id),
                     role,
+                    note: item.map_or("", |item| item.note),
                 }
             })
             .collect();
 
-        let guidance = guide.zip(route).map(|(guide, route)| {
-            let is_first_watch = timeline == Timeline::FirstWatch;
-            let guide_link = |id| {
-                let item = release(id);
-                GuideLink {
-                    title: item.title,
-                    href: item.focus_href,
-                }
-            };
-            let start = is_first_watch
-                .then(|| {
-                    route
+        let guide_link = |id| {
+            let item = release(id);
+            GuideLink {
+                title: item.title,
+                href: item.focus_href,
+            }
+        };
+        let guidance = guide
+            .zip(route)
+            .map(|(guide, route)| {
+                let is_first_watch = timeline == Timeline::FirstWatch;
+                let start = is_first_watch
+                    .then(|| {
+                        route
+                            .steps
+                            .iter()
+                            .find(|step| !step.optional)
+                            .map(|step| guide_link(step.id))
+                    })
+                    .flatten();
+                let mut preview_entries = String::new();
+                if is_first_watch {
+                    use std::fmt::Write;
+                    for step in route
                         .steps
                         .iter()
-                        .find(|step| !step.optional)
-                        .map(|step| guide_link(step.id))
-                })
-                .flatten();
-            let next = is_first_watch
-                .then(|| {
-                    let position = route.steps.iter().position(|step| step.id == focus)?;
-                    route.steps[position + 1..]
-                        .iter()
-                        .find(|step| !step.optional)
-                        .map(|step| guide_link(step.id))
-                })
-                .flatten();
-            let mut preview_entries = String::new();
-            if is_first_watch {
-                use std::fmt::Write;
-                for step in route
-                    .steps
-                    .iter()
-                    .filter(|step| entries.iter().any(|entry| entry.provider_id == step.id))
-                {
-                    let prefix = if step.optional { "?" } else { "" };
-                    writeln!(preview_entries, "{prefix}{}", step.id).expect("write to String");
+                        .filter(|step| entries.iter().any(|entry| entry.provider_id == step.id))
+                    {
+                        let prefix = if step.optional { "?" } else { "" };
+                        writeln!(preview_entries, "{prefix}{}", step.id).expect("write to String");
+                    }
                 }
-            }
-            Guidance {
-                note: route.note,
-                source_name: guide.source_name,
-                source_url: guide.source_url,
-                start,
-                next,
-                focus_note: route
-                    .steps
-                    .iter()
-                    .find(|step| step.id == focus)
-                    .map_or("", |step| step.note),
-                preview_entries,
-            }
-        });
+                Guidance {
+                    note: route.note,
+                    source_name: guide.source_name,
+                    source_url: guide.source_url,
+                    start,
+                    next: next_for(focus).map(guide_link),
+                    focus_note: route
+                        .steps
+                        .iter()
+                        .find(|step| step.id == focus)
+                        .map_or("", |step| step.note),
+                    preview_entries,
+                }
+            })
+            .or_else(|| {
+                let sequence = sequence
+                    .as_ref()
+                    .filter(|_| timeline == Timeline::Sequence)?;
+                Some(Guidance {
+                    note: "This sequence follows confirmed prequel and sequel links.",
+                    source_name: "",
+                    source_url: "",
+                    start: sequence.first().copied().map(guide_link),
+                    next: next_for(focus).map(guide_link),
+                    focus_note: "",
+                    preview_entries: String::new(),
+                })
+            });
 
         Self {
             timeline,
@@ -355,6 +412,7 @@ impl GraphView {
             edges: graph_edges(sections, edges),
             guidance,
             has_guide: guide.is_some(),
+            relations: navigation.relations.to_owned(),
         }
     }
 }

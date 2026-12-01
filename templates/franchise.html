@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "partials/provider_rating.html" as provider_rating %}
+{% import "partials/library/watch_map.html" as watch %}
 {% block title %} - {{ title }}{% endblock %}
 {% macro release_list(releases, label) %}
 <ol class="franchise-release-list" data-franchise-list role="list" aria-label="{% if label.is_empty() %}Franchise releases{% else %}{{ label }}{% endif %}">
@@ -76,12 +77,11 @@
     </div>
 </section>
 
-<nav class="management-tabs" aria-label="Franchise sections"><a href="?tab=releases" data-title-tab="releases">Releases</a><a href="?tab=downloads" data-title-tab="downloads">Downloads</a><a href="?tab=activity" data-title-tab="activity">Activity</a><a href="?tab=settings" data-title-tab="settings">Settings</a></nav>
-<section data-title-panel="releases" aria-labelledby="franchise-releases-title">
+<nav class="management-tabs" aria-label="Franchise sections"><a href="{{ releases_path }}" data-title-tab="releases">Releases</a>{% if let Some(path) = watch_path %}<a href="{{ path }}" data-title-tab="watch" hx-boost="false"{% if self.watch_active() %} aria-current="page"{% endif %}>Watch guide</a>{% endif %}<a href="?tab=downloads" data-title-tab="downloads">Downloads</a><a href="?tab=activity" data-title-tab="activity">Activity</a><a href="?tab=settings" data-title-tab="settings">Settings</a></nav>
+<section data-title-panel="releases" aria-labelledby="franchise-releases-title"{% if self.watch_active() %} hidden{% endif %}>
     <div class="franchise-section-heading library-franchise-release-heading">
         <h3 id="franchise-releases-title">Releases</h3>
         <div class="library-franchise-release-actions">
-            {% if let Some(path) = branch_map_path %}<a class="btn btn-secondary btn-sm" href="{{ path }}">Branch map</a>{% endif %}
             {% if seed > 0 %}<a class="btn btn-secondary btn-sm" href="/discover?source=al&amp;franchise_id={{ seed }}&amp;order=storylines&amp;guide=true">Preview watch guide</a>{% endif %}
         </div>
     </div>
@@ -137,6 +137,35 @@
     {% endfor %}
     <p data-franchise-empty{% if visible_releases > 0 %} hidden{% endif %}>No releases match these filters.</p>
 </section>
+{% if let Some(map) = watch_map %}
+<section data-title-panel="watch" class="discover-branch-map" id="discover-branch-map" aria-labelledby="discover-branch-title" data-franchise-graph data-graph-focus="{{ map.focus }}" data-graph-timeline="{{ map.graph.timeline.as_str() }}" data-graph-has-guide="{{ map.graph.has_guide }}">
+    <header class="discover-map-header">
+        <h3 id="discover-branch-title">Watch guide and connections</h3>
+        <details class="discover-map-picker-panel">
+            <summary>Find a release</summary>
+        <form class="discover-branch-picker" action="/franchises/{{ id }}#discover-branch-map" method="get" hx-boost="false" data-graph-focus-form data-graph-picker>
+            <input type="hidden" name="tab" value="watch">
+            <input type="hidden" name="timeline" value="{{ map.graph.timeline.as_str() }}">
+            {% if !filters.f_q.is_empty() %}<input type="hidden" name="f_q" value="{{ filters.f_q }}">{% endif %}
+            {% if !filters.f_type.is_empty() %}<input type="hidden" name="f_type" value="{{ filters.f_type }}">{% endif %}
+            {% if !filters.f_monitor.is_empty() %}<input type="hidden" name="f_monitor" value="{{ filters.f_monitor }}">{% endif %}
+            {% if !filters.f_status.is_empty() %}<input type="hidden" name="f_status" value="{{ filters.f_status }}">{% endif %}
+            {% if !filters.f_order.is_empty() %}<input type="hidden" name="f_order" value="{{ filters.f_order }}">{% endif %}
+            {% if !filters.f_hide_unfollowed.is_empty() %}<input type="hidden" name="f_hide_unfollowed" value="{{ filters.f_hide_unfollowed }}">{% endif %}
+            {% if !map.graph.relations.is_empty() %}<input type="hidden" name="relations" value="{{ map.graph.relations }}">{% endif %}
+            <div class="form-group">
+                <label for="discover-branch-focus">Focus on a release</label>
+                <select id="discover-branch-focus" name="branch">{% for choice in map.choices %}<option value="{{ choice.id }}"{% if choice.id == map.focus %} selected{% endif %}>{{ choice.title }}</option>{% endfor %}</select>
+            </div>
+            <button type="submit" class="btn btn-secondary">Show connections</button>
+        </form>
+        </details>
+    </header>
+    {% call watch::guidance(map) %}{% endcall %}
+    {% if seed > 0 %}<a class="btn btn-secondary franchise-graph-explore" href="/discover?franchise_id={{ seed }}&amp;order=branches&amp;branch={{ map.focus }}#discover-branch-map" hx-boost="false" data-graph-explore>Explore releases in Discover</a>{% endif %}
+    {% call watch::diagram(map) %}{% endcall %}
+</section>
+{% endif %}
 <section data-title-panel="downloads" class="management-panel"><h3>Downloads</h3><div data-scoped-downloads="/library/title-downloads?franchise_id={{ id }}"><p>Open this tab to load its downloads.</p></div></section>
 <section data-title-panel="activity">{% include "partials/library/activity.html" %}</section>
 <section data-title-panel="settings">
@@ -153,3 +182,5 @@
 </section>
 </div>
 {% endblock %}
+
+{% block page_js %}{% if watch_map.is_some() %}<script src="/static/js/franchise_graph.js?v={{ crate::asset_version() }}" defer></script>{% endif %}{% endblock %}

@@ -142,6 +142,110 @@ async fn parent_page_is_read_only_and_links_releases_by_provider_identity() {
 }
 
 #[tokio::test]
+async fn library_watch_guide_keeps_simple_sequence_and_branch_in_the_franchise() {
+    let db = in_memory_pool().await;
+    const FIRST: i64 = 5680;
+    const SECOND: i64 = 7791;
+    const MOVIE: i64 = 9617;
+    release(&db, FIRST, "K-ON!", "K-ON").await;
+    release(&db, SECOND, "K-ON! Season 2", "K-ON").await;
+    // Use the public identities and relationships with a local metadata fixture.
+    let detail = anilist::parse_media_node(&json!({
+        "id": SECOND, "type": "ANIME", "title": {"english": "K-ON! Season 2"},
+        "format": "TV", "episodes": 26, "startDate": {"year": 2010, "month": 4, "day": 7},
+        "relations": {"edges": [
+            {"relationType": "PREQUEL", "node": {"id": FIRST, "type": "ANIME",
+                "title": {"english": "K-ON!"}, "format": "TV", "startDate": {"year": 2009}}},
+            {"relationType": "SIDE_STORY", "node": {"id": MOVIE, "type": "ANIME",
+                "title": {"english": "K-ON! Movie"}, "format": "MOVIE", "startDate": {"year": 2011}}}
+        ]}
+    })).unwrap();
+    metadata_cache::upsert_provider(&db, SECOND, None, &detail)
+        .await
+        .unwrap();
+    let (page_id, _) = library_layout::page_for_provider(&db, FIRST)
+        .await
+        .unwrap()
+        .unwrap();
+    let render = |filters| {
+        page(
+            State(build_test_app_state(db.clone(), None)),
+            Path(page_id.clone()),
+            Query(filters),
+        )
+    };
+    let releases = render(FranchiseFilters::default()).await.unwrap().0;
+    assert!(!releases.contains("data-franchise-graph"));
+    assert!(releases.contains(&format!("/franchises/{page_id}?tab=watch")));
+    let watch = render(FranchiseFilters {
+        tab: "watch".into(),
+        f_q: "K-ON & bonus".into(),
+        f_type: "tv".into(),
+        branch: Some(SECOND),
+        timeline: graph_view::Timeline::Sequence,
+        relations: "side-story:highlight,unknown:hide".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .0;
+    let doc = scraper::Html::parse_document(&watch);
+    let root = scraper::Selector::parse("[data-franchise-graph]").unwrap();
+    let map = doc.select(&root).next().unwrap();
+    assert_eq!(map.attr("data-graph-timeline"), Some("sequence"));
+    assert_eq!(map.attr("data-graph-focus"), Some("7791"));
+    let node = scraper::Selector::parse("[data-graph-node='9617']").unwrap();
+    let movie = map.select(&node).next().unwrap();
+    assert!(movie.attr("data-graph-step").is_none());
+    let url = reqwest::Url::parse(&format!(
+        "http://localhost{}",
+        movie.attr("data-graph-url").unwrap()
+    ))
+    .unwrap();
+    assert_eq!(url.path(), format!("/franchises/{page_id}"));
+    let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    for (key, value) in [
+        ("tab", "watch"),
+        ("f_q", "K-ON & bonus"),
+        ("f_type", "tv"),
+        ("branch", "9617"),
+        ("timeline", "sequence"),
+        ("relations", "side-story:highlight"),
+    ] {
+        assert_eq!(query[key], value);
+    }
+    let relation = scraper::Selector::parse(
+        "[data-graph-from='7791'][data-graph-to='9617'][data-graph-kind='side-story']",
+    )
+    .unwrap();
+    assert_eq!(map.select(&relation).count(), 1);
+    let unfiltered = render(FranchiseFilters {
+        tab: "watch".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .0;
+    assert!(unfiltered.contains("data-graph-focus=\"5680\""));
+    assert!(unfiltered.contains("Start here"));
+    assert!(unfiltered.contains("Watch next"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM series")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM release_follows")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn release_rows_support_watch_order_and_hiding_unfollowed() {
     let db = in_memory_pool().await;
     let original = release(&db, 100, "Original", "Franchise").await;
@@ -272,13 +376,19 @@ async fn release_rows_support_watch_order_and_hiding_unfollowed() {
     .unwrap()
     .0;
     let document = scraper::Html::parse_document(&storylines);
+    let watch_link = document
+        .select(&selector("a[data-title-tab='watch']"))
+        .next()
+        .and_then(|link| link.attr("href"))
+        .unwrap();
+    assert_eq!(
+        watch_link,
+        format!("/franchises/{page_id}?tab=watch&f_q=original&f_order=storylines")
+    );
     let discover_links: Vec<_> = document
         .select(&selector("a[href^='/discover']"))
         .filter_map(|link| link.attr("href"))
         .collect();
-    assert!(
-        discover_links.contains(&"/discover?franchise_id=100&order=branches#discover-branch-map")
-    );
     assert!(
         discover_links
             .contains(&"/discover?source=al&franchise_id=100&order=storylines&guide=true")

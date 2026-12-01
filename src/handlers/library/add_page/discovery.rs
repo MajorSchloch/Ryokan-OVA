@@ -576,9 +576,10 @@ pub(super) async fn project(
             &group.entries,
             &storylines,
             &edges,
-            view,
-            seed,
+            &view.branch_navigation(seed),
             main.provider_id,
+            |entry| release_href(view, seed, entry),
+            cover,
         )
     } else {
         None
