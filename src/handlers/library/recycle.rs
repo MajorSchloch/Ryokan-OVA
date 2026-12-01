@@ -16,7 +16,7 @@ use chrono::{Duration, NaiveDate, Utc};
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::models::{config, log::LogCategory};
+use crate::models::{config, log::LogCategory, series};
 use crate::services::recycle::{self, RecycleEntry, RecycleKind, RestoreOutcome};
 use crate::services::{logger, media};
 
@@ -251,12 +251,36 @@ async fn bin_path(state: &AppState) -> Result<(String, String), Box<Response>> {
 /// and records a fresh `completed` history row; a pinned (manual
 /// override) row just gets its state back. Best-effort: the restore
 /// itself already succeeded, so failures here only log.
-async fn retag_restored_episode(state: &AppState, series_id: i64, final_path: &std::path::Path) {
-    let name = final_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let Some(span) = media::parse_episode_span(&name.to_lowercase()) else {
+async fn retag_restored_episode(
+    state: &AppState,
+    release: &series::Series,
+    media_root: &str,
+    final_path: &std::path::Path,
+) {
+    let series_id = release.id;
+    let span = if release.format.eq_ignore_ascii_case("MOVIE") {
+        let root = std::path::Path::new(media_root);
+        if !media::valid_library_location(root, &release.folder_name) {
+            return;
+        }
+        let Ok(root) = tokio::fs::canonicalize(root.join(&release.folder_name)).await else {
+            return;
+        };
+        let path = final_path.to_owned();
+        let folder = media::LibraryFolder::from(release);
+        tokio::task::spawn_blocking(move || {
+            media::parse_tracked_episode_file(&path, &root, &folder).map(|f| f.span())
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        final_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| media::parse_episode_span(&name.to_lowercase()))
+    };
+    let Some(span) = span else {
         return;
     };
     let episode_number = span.first;
@@ -360,10 +384,38 @@ async fn restore_owned(state: AppState, entry_id: String) -> Response {
             "An import is running right now. Restore again in a moment.",
         );
     };
+    let tracked = if let Some(series_id) = series_id {
+        match series::get_by_id(&state.db, series_id).await {
+            Ok(release) => release,
+            Err(e) => {
+                return json_err(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    &e.to_string(),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(release) = tracked
+        .as_ref()
+        .filter(|r| r.format.eq_ignore_ascii_case("MOVIE"))
+    {
+        match media::scan_series_folder_checked(&media_root, release).await {
+            Ok(files) if files.iter().any(|file| file.holds(1)) => {
+                return json_err(
+                    axum::http::StatusCode::CONFLICT,
+                    "A movie file already occupies this release. Keep or remove it before restoring another copy.",
+                );
+            }
+            Ok(_) => {}
+            Err(error) => return json_err(axum::http::StatusCode::CONFLICT, &error),
+        }
+    }
     match recycle::restore(&bin, &entry_id, &media_root).await {
         Ok(RestoreOutcome::Restored { final_path }) => {
-            if let Some(series_id) = series_id {
-                retag_restored_episode(&state, series_id, &final_path).await;
+            if let Some(release) = tracked.as_ref() {
+                retag_restored_episode(&state, release, &media_root, &final_path).await;
             }
             logger::info(
                 &state.db,
@@ -535,6 +587,65 @@ mod tests {
         let resp = restore(State(state), Path("0123abcd".to_string())).await;
         assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
         assert!(body_string(resp).await.contains("import is running"));
+    }
+
+    #[tokio::test]
+    async fn restore_holds_a_numbered_movie_when_its_canonical_slot_is_occupied() {
+        let db = in_memory_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("media");
+        let bin = tmp.path().join("recycle");
+        let sid = crate::test_support::seed_series(&db, 9101, "Example Film").await;
+        sqlx::query("UPDATE series SET format='MOVIE', season_year=2022 WHERE id=?")
+            .bind(sid)
+            .execute(&db)
+            .await
+            .unwrap();
+        let season = root.join("Example Film").join("Season 01");
+        std::fs::create_dir_all(&season).unwrap();
+        let old = season.join("Example Film - S01E01.mkv");
+        let current = season.join("Example Film (2022).mkv");
+        std::fs::write(&old, b"older cut").unwrap();
+        std::fs::write(&current, b"current film").unwrap();
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: root.display().to_string(),
+                recycle_bin_path: bin.display().to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let outcome = recycle::recycle(
+            &db,
+            bin.to_str().unwrap(),
+            RecycleKind::Episode,
+            Some(sid),
+            "Example Film",
+            &old,
+        )
+        .await
+        .unwrap();
+        let recycle::RecycleOutcome::Recycled { entry_id } = outcome else {
+            panic!("expected recovered entry");
+        };
+        let state = build_test_app_state(db, None);
+        let denied = restore(State(state.clone()), Path(entry_id.clone())).await;
+        assert_eq!(denied.status(), axum::http::StatusCode::CONFLICT);
+        assert!(
+            body_string(denied)
+                .await
+                .contains("already occupies this release")
+        );
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(&current).unwrap(), b"current film");
+        assert!(
+            recycle::find_entry(bin.to_str().unwrap(), &entry_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

@@ -515,12 +515,11 @@ pub async fn page(
             .await
             .map_err(read_error)?
             .unwrap_or_default();
-        let owners = crate::models::series::get_all(&db)
+        let library = crate::models::series::get_all(&db)
             .await
-            .map_err(read_error)?
-            .into_iter()
-            .map(|s| s.folder_name)
-            .collect::<Vec<_>>();
+            .map_err(read_error)?;
+        let owners: Vec<_> = library.iter().map(|s| s.folder_name.clone()).collect();
+        let library: HashMap<_, _> = library.into_iter().map(|s| (s.id, s)).collect();
         let pending: HashSet<i64> = sqlx::query_scalar(
             "SELECT series_id FROM grabbed_torrents WHERE state='pending'
              UNION SELECT r.series_id FROM grabbed_torrent_series r
@@ -546,6 +545,7 @@ pub async fn page(
                     source: r.entry.series_id.map(|_| r.entry.folder_name.clone()),
                     destination: r.destination.clone(),
                     episodes: r.entry.episodes,
+                    library_folder: r.entry.series_id.and_then(|id| library.get(&id)).map(Into::into),
                 })
                 .collect::<Vec<_>>();
             let report = franchise_files::inspect(

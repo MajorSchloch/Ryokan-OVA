@@ -5,6 +5,70 @@ use crate::{
     test_support::{build_test_app_state, in_memory_pool, seed_series},
 };
 
+#[tokio::test]
+async fn movie_scan_reads_canonical_and_legacy_names_without_guessing_an_edition() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_str().unwrap();
+    let folder = LibraryFolder {
+        name: "Franchise/Film".into(),
+        movie: Some(MovieIdentity {
+            anilist_id: 1234,
+            titles: vec!["Film 3.33 - 13".into()],
+            year: Some(2022),
+        }),
+    };
+    let season = temp.path().join(&folder.name).join("Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    let canonical = season.join("Film 3.33 - 13 (2022).mkv");
+    let legacy = season.join("Film - S01E01.mkv");
+    std::fs::write(&canonical, b"example").unwrap();
+    std::fs::write(&legacy, b"legacy").unwrap();
+    let files = scan_series_folder_checked(root, folder.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        files.iter().map(|f| f.episode_number).collect::<Vec<_>>(),
+        [1, 1]
+    );
+    assert_eq!(
+        library_slots(root.into(), vec![folder.clone()]).await[&folder.name],
+        HashSet::from([1])
+    );
+
+    // A provider update changed both title and year. The movie episode
+    // NFO retains the exact older path's identity for this release.
+    let entry = nfo::EpisodeNfoEntry {
+        episode: 1,
+        title: String::new(),
+        aired: String::new(),
+    };
+    let sidecar = canonical.with_extension("nfo");
+    nfo::write_movie_episode_nfo(&sidecar, "Film", &entry, None, 1234)
+        .await
+        .unwrap();
+    let xml = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(
+        xml.contains("<episodedetails>")
+            && xml.contains("<season>1</season>")
+            && xml.contains("<episode>1</episode>")
+    );
+    let mut renamed = folder.clone();
+    renamed.movie.as_mut().unwrap().titles = vec!["New Film Title".into()];
+    renamed.movie.as_mut().unwrap().year = Some(2023);
+    std::fs::remove_file(&legacy).unwrap();
+    let files = scan_series_folder(root, renamed.clone()).await;
+    assert_eq!(files.len(), 1);
+    assert!(files[0].holds(1));
+
+    std::fs::write(season.join("Unrecognized edition.mkv"), b"do not retire").unwrap();
+    assert!(
+        scan_series_folder_checked(root, renamed.clone())
+            .await
+            .is_err()
+    );
+    assert!(library_slots(root.into(), vec![renamed]).await.is_empty());
+}
+
 #[test]
 fn library_paths_keep_components_and_refuse_traversal() {
     for path in [
@@ -91,10 +155,10 @@ async fn nested_scans_keep_release_and_special_episode_boundaries() {
     );
     let slots = library_slots(
         root.into(),
-        HashSet::from([
+        vec![
             "Monogatari/Bakemonogatari".into(),
             "Monogatari/Nisemonogatari".into(),
-        ]),
+        ],
     )
     .await;
     assert_eq!(slots["Monogatari/Bakemonogatari"], HashSet::from([1]));

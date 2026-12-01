@@ -1470,7 +1470,7 @@ pub(crate) async fn reclassify_on_disk_episode(
         ));
     }
 
-    let disk_files = media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await;
+    let disk_files = media::scan_series_folder(&cfg.media_root, &series_row).await;
     let file = disk_files
         .iter()
         .find(|f| {

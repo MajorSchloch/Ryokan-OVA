@@ -89,7 +89,7 @@ async fn current_movie(
     cfg: &config::Config,
     release: &series::Series,
 ) -> Option<CurrentMovie> {
-    let files = media::scan_series_folder_checked(&cfg.media_root, &release.folder_name)
+    let files = media::scan_series_folder_checked(&cfg.media_root, release)
         .await
         .ok()?;
     let [file] = files.as_slice() else {
@@ -255,7 +255,7 @@ async fn proposal(state: &AppState, id: i64) -> Result<Proposal, String> {
     related.sort_by_key(|r| r.id);
     let slots = media::library_slots(
         cfg.media_root.clone(),
-        related.iter().map(|r| r.folder_name.clone()).collect(),
+        related.iter().map(media::LibraryFolder::from).collect(),
     )
     .await;
     let mut releases = Vec::with_capacity(related.len());

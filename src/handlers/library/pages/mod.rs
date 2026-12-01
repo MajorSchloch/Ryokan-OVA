@@ -942,20 +942,23 @@ pub(super) async fn build_episodes(
     //   4. monitored-episode set (DB, only when the series is tracked)
     //   5. per-episode quality tags (DB, only when the series is tracked)
     //   6. pending acquisition coverage (DB, only when tracked)
-    let disk_files_fut = media::scan_series_folder(media_root, folder_name);
-
     // The series remains the identity authority when detail came from a
     // fallback provider whose positive numeric id belongs to another namespace.
-    let detail_id = if let Some(sid) = db_id {
-        series::get_by_id(db, sid)
-            .await
-            .ok()
-            .flatten()
-            .map(|row| row.anilist_id)
-            .unwrap_or(0)
+    let (library_folder, detail_id) = if let Some(sid) = db_id {
+        match series::get_by_id(db, sid).await.ok().flatten() {
+            Some(row) => {
+                let mut folder = media::LibraryFolder::from(&row);
+                if folder.name != folder_name {
+                    folder.name = folder_name.to_owned();
+                }
+                (folder, row.anilist_id)
+            }
+            None => (folder_name.into(), 0),
+        }
     } else {
-        detail.id
+        (folder_name.into(), detail.id)
     };
+    let disk_files_fut = media::scan_series_folder(media_root, library_folder);
     let cached_eps_fut = async move {
         if let Some(sid) = db_id {
             let rows = local_metadata::get_episode_map_for_series(db, sid)

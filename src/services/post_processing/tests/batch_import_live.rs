@@ -2605,6 +2605,52 @@ async fn live_import_names_files_from_the_templates() {
 }
 
 #[tokio::test]
+async fn live_movie_import_has_a_clean_name_and_reads_back_as_slot_one() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (root, downloads, media) = temp_dirs("movie-naming");
+    let name = "Example Film - 01 (1080p).mkv";
+    std::fs::write(downloads.join(name), b"movie bytes").unwrap();
+    let db = in_memory_pool().await;
+    seed_config(&db, &media).await;
+    let sid = seed_series(&db, 9025, "Example Film").await;
+    sqlx::query("UPDATE series SET format='MOVIE', episodes=1, season_year=2022 WHERE id=?")
+        .bind(sid)
+        .execute(&db)
+        .await
+        .unwrap();
+    let hash = "livehash-movie-naming";
+    let grab_id = grabbed_torrents::record_grab(&db, hash, name, sid, &[1], false)
+        .await
+        .unwrap()
+        .unwrap();
+    let client = Arc::new(BatchClient::new(
+        complete_torrent(hash, &downloads),
+        vec![complete_file(name)],
+    ));
+    let state = build_test_app_state(db.clone(), Some(client));
+    post_processing::run_once(&state).await;
+    assert_eq!(grab_state(&db, grab_id).await, "imported");
+
+    let row = crate::models::series::get_by_id(&db, sid)
+        .await
+        .unwrap()
+        .unwrap();
+    let files = crate::services::media::scan_series_folder(media.to_str().unwrap(), &row).await;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].filename, "Season 01/Example Film (2022).mkv");
+    assert!(files[0].holds(1));
+    let nfo = std::fs::read_to_string(
+        media
+            .join(row.folder_name)
+            .join(&files[0].filename)
+            .with_extension("nfo"),
+    )
+    .unwrap();
+    assert!(nfo.contains("<episodedetails>") && nfo.contains("<episode>1</episode>"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn live_upgrade_finds_the_old_file_named_under_another_template() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (root, downloads, media) = temp_dirs("naming-upgrade");

@@ -77,11 +77,7 @@ pub(super) async fn preflight(
     let mut episodes: Vec<_> = identities.keys().copied().collect();
     episodes.sort_by_key(|index| bound[index].first);
     let parent_release = &owners[&parent];
-    let library = media::library_slots(
-        cfg.media_root.clone(),
-        [parent_release.folder_name.clone()].into(),
-    )
-    .await;
+    let library = media::library_slots(cfg.media_root.clone(), vec![parent_release.into()]).await;
     let present = library
         .get(&parent_release.folder_name)
         .ok_or("Import protection: the reviewed TV library folder could not be checked")?;

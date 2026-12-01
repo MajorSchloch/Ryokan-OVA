@@ -300,7 +300,7 @@ async fn delete_episode_file_owned(
         None => return json_err(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "No config"),
     };
 
-    let files = media::scan_series_folder(&cfg.media_root, &tracked.folder_name).await;
+    let files = media::scan_series_folder(&cfg.media_root, &tracked).await;
     // `holds`: a multi-episode file (issue #246) is the file for every
     // episode in its span, and deleting it clears all of them.
     // The own-season file first, so a merged folder's `S02E05` is not

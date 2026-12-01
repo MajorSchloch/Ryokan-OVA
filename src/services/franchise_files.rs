@@ -14,6 +14,7 @@ pub struct Release {
     pub source: Option<String>,
     pub destination: String,
     pub episodes: Option<i32>,
+    pub library_folder: Option<media::LibraryFolder>,
 }
 
 #[derive(Default, Serialize)]
@@ -208,7 +209,9 @@ pub fn inspect(root: &Path, franchise: &Path, releases: &[Release], owners: &[St
                         } else if metadata.is_file() {
                             if media::is_library_file(&path) {
                                 found.media_files += 1;
-                                match media::parse_episode_file(&path, &source) {
+                                let episodic = media::LibraryFolder::from("");
+                                let folder = release.library_folder.as_ref().unwrap_or(&episodic);
+                                match media::parse_tracked_episode_file(&path, &source, folder) {
                                     Some(ep)
                                         if !ep.is_special
                                             && ep.is_own_season()
@@ -270,6 +273,7 @@ mod tests {
             source: Some(source.into()),
             destination: "2000 - TV - Show [AniList 1]".into(),
             episodes: Some(4),
+            library_folder: None,
         }
     }
 

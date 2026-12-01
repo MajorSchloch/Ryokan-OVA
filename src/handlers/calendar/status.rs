@@ -91,7 +91,7 @@ pub(super) async fn load(
         .fetch_all(db).await.map_err(|e|e.to_string())?.into_iter().rev().map(|(id,at,r)|(id,format!("Last import held {at} UTC: {r}"))).collect();
     let slots = media::library_slots(
         cfg.media_root.clone(),
-        library.values().map(|s| s.folder_name.clone()).collect(),
+        library.values().map(media::LibraryFolder::from).collect(),
     )
     .await;
     let mut out = HashMap::new();

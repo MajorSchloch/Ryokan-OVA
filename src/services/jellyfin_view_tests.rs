@@ -200,9 +200,11 @@ async fn view_recovers_an_interrupted_link_update() {
     save(&view, &state).unwrap();
     std::os::unix::fs::symlink(source.join("Franchise/Release"), view.join(TEMP_LINK)).unwrap();
     fs::rename(view.join(TEMP_LINK), view.join("Original release (2020)")).unwrap();
-    sync_with_paths(&db, root, view.clone(), source)
-        .await
-        .unwrap();
+    assert!(
+        !sync_with_paths(&db, root, view.clone(), source)
+            .await
+            .unwrap()
+    );
     let final_state: State = serde_json::from_slice(&fs::read(view.join(STATE)).unwrap()).unwrap();
     assert!(final_state.pending.is_none());
     assert_eq!(
@@ -316,5 +318,184 @@ async fn view_does_not_treat_a_missing_retained_release_as_an_existing_franchise
     assert_eq!(
         fs::read(view.join(title).join("untracked.mkv")).unwrap(),
         b"remaining media"
+    );
+}
+
+#[tokio::test]
+async fn view_excludes_metadata_only_folders_until_playable_media_appears() {
+    let (temp, db, root, view, source, id) = setup().await;
+    let title = "Original release (2020)";
+    let tracked_relative = "Franchise/Upcoming";
+    let tracked_folder = root.join(tracked_relative);
+    fs::create_dir_all(tracked_folder.join("Season 01")).unwrap();
+    fs::write(tracked_folder.join("tvshow.nfo"), b"<tvshow/>").unwrap();
+    fs::write(tracked_folder.join("poster.jpg"), b"artwork").unwrap();
+    fs::write(tracked_folder.join("Season 01/S01E01.mkv"), []).unwrap();
+    fs::remove_dir_all(root.join(title)).unwrap();
+    series::update_folder(&db, id, tracked_relative)
+        .await
+        .unwrap();
+    let passthrough = root.join("Movie");
+    fs::create_dir(&passthrough).unwrap();
+    fs::write(passthrough.join("movie.nfo"), b"<movie/>").unwrap();
+    fs::create_dir(passthrough.join(".ryokan-staging")).unwrap();
+    fs::write(passthrough.join(".ryokan-staging/Movie.mkv"), b"staged").unwrap();
+
+    sync_with_paths(&db, root.clone(), view.clone(), source.clone())
+        .await
+        .unwrap();
+    let alias: String =
+        sqlx::query_scalar("SELECT folder_name FROM series_library_aliases WHERE series_id=?")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(view.join(&alias).symlink_metadata().is_err());
+    assert!(view.join("Movie").symlink_metadata().is_err());
+    assert_eq!(
+        fs::read(tracked_folder.join("poster.jpg")).unwrap(),
+        b"artwork"
+    );
+    assert!(tracked_folder.join("Season 01").is_dir());
+
+    let external_season = temp.path().join("other-drive");
+    fs::create_dir(&external_season).unwrap();
+    fs::write(
+        external_season.join("S02E01.STRM"),
+        b"https://example.org/video",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(external_season, tracked_folder.join("Season 02")).unwrap();
+    fs::write(passthrough.join("Movie.MKV"), b"movie").unwrap();
+    sync_with_paths(&db, root, view.clone(), source.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_link(view.join(&alias)).unwrap(),
+        source.join(tracked_relative)
+    );
+    assert_eq!(
+        fs::read_link(view.join("Movie")).unwrap(),
+        source.join("Movie")
+    );
+    assert!(!view.join("Franchise").exists());
+    let state: State = serde_json::from_slice(&fs::read(view.join(STATE)).unwrap()).unwrap();
+    assert_eq!(state.links.len(), 2);
+    assert!(state.reserved.is_empty());
+}
+
+#[tokio::test]
+async fn view_hides_an_emptied_kept_release_and_preserves_its_alias() {
+    let (_temp, db, root, view, source, id) = setup().await;
+    let title = "Original release (2020)";
+    let container = root.join("Franchise");
+    fs::create_dir(&container).unwrap();
+    let relative = format!("Franchise/{title}");
+    let kept = root.join(&relative);
+    fs::rename(root.join(title), &kept).unwrap();
+    series::update_folder(&db, id, &relative).await.unwrap();
+    sync_with_paths(&db, root.clone(), view.clone(), source.clone())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM series WHERE id=?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    fs::remove_file(kept.join("Season 01/S01E01.mkv")).unwrap();
+    fs::write(kept.join("tvshow.nfo"), b"<tvshow/>").unwrap();
+    fs::write(
+        container.join("Unassigned.mkv"),
+        b"retained but outside release",
+    )
+    .unwrap();
+
+    for expected_change in [true, false] {
+        assert_eq!(
+            sync_with_paths(&db, root.clone(), view.clone(), source.clone())
+                .await
+                .unwrap(),
+            expected_change
+        );
+        let state: State = serde_json::from_slice(&fs::read(view.join(STATE)).unwrap()).unwrap();
+        assert!(state.links.is_empty());
+        assert!(state.pending.is_none());
+        assert_eq!(state.reserved[title], relative);
+        assert!(view.join(title).symlink_metadata().is_err());
+        assert!(view.join("Franchise").symlink_metadata().is_err());
+    }
+
+    let new_id = seed_series(&db, 2, "Another").await;
+    series::update_folder(&db, new_id, &format!("Other/{title}"))
+        .await
+        .unwrap();
+    fs::write(kept.join("Season 01/S01E02.mkv"), b"returned media").unwrap();
+    sync_with_paths(&db, root, view.clone(), source.clone())
+        .await
+        .unwrap();
+    let new_alias: String =
+        sqlx::query_scalar("SELECT folder_name FROM series_library_aliases WHERE series_id=?")
+            .bind(new_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_ne!(new_alias, title);
+    assert_eq!(
+        fs::read_link(view.join(title)).unwrap(),
+        source.join(&relative)
+    );
+    assert_eq!(fs::read(kept.join("tvshow.nfo")).unwrap(), b"<tvshow/>");
+    let state: State = serde_json::from_slice(&fs::read(view.join(STATE)).unwrap()).unwrap();
+    assert_eq!(state.links[title], relative);
+    assert!(state.reserved.is_empty());
+}
+
+#[tokio::test]
+async fn view_keeps_active_links_if_a_bounded_scan_cannot_confirm_a_release_is_empty() {
+    let (_temp, db, root, view, source, _id) = setup().await;
+    let title = "Original release (2020)";
+    sync_with_paths(&db, root.clone(), view.clone(), source.clone())
+        .await
+        .unwrap();
+    let alias = fs::read_link(view.join(title)).unwrap();
+    let original = root.join(title).join("Season 01/S01E01.mkv");
+    let mut deep = root.join(title);
+    for _ in 0..=RELEASE_SCAN_DEPTH {
+        deep.push("subfolder");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::rename(original, deep.join("S01E01.mkv")).unwrap();
+
+    let sibling = "Ready sibling";
+    fs::create_dir(root.join(sibling)).unwrap();
+    fs::write(root.join(sibling).join("S01E01.mkv"), b"sibling media").unwrap();
+    let uncertain = "Uncertain new release";
+    fs::create_dir(root.join(uncertain)).unwrap();
+    std::os::unix::fs::symlink(
+        root.join("No such season"),
+        root.join(uncertain).join("Season 01"),
+    )
+    .unwrap();
+
+    for expected_change in [true, false] {
+        assert_eq!(
+            sync_with_paths(&db, root.clone(), view.clone(), source.clone())
+                .await
+                .unwrap(),
+            expected_change
+        );
+        assert_eq!(fs::read_link(view.join(title)).unwrap(), alias);
+        assert_eq!(
+            fs::read_link(view.join(sibling)).unwrap(),
+            source.join(sibling)
+        );
+        assert!(view.join(uncertain).symlink_metadata().is_err());
+        let state: State = serde_json::from_slice(&fs::read(view.join(STATE)).unwrap()).unwrap();
+        assert_eq!(state.links.len(), 2);
+        assert!(state.pending.is_none());
+    }
+    assert_eq!(
+        fs::read(deep.join("S01E01.mkv")).unwrap(),
+        b"original media"
     );
 }

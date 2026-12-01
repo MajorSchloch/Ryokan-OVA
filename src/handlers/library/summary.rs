@@ -104,7 +104,7 @@ pub async fn load(
     let mut result = HashMap::new();
     for row in library {
         let mut summary = FileSummary::default();
-        let files = match media::scan_series_folder_checked(root, &row.folder_name).await {
+        let files = match media::scan_series_folder_checked(root, row).await {
             Ok(files) => files,
             Err(_)
                 if !root.is_empty()

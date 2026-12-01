@@ -196,11 +196,12 @@ impl DemandSlots {
         let tags = crate::models::episode_tags::get_for_series(db, t.series_id)
             .await
             .map_err(|e| e.to_string())?;
-        let mut slots = media::library_slots(
-            cfg.media_root.clone(),
-            HashSet::from([t.folder_name.clone()]),
-        )
-        .await;
+        let release = series::get_by_id(db, t.series_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .filter(|row| row.anilist_id == t.provider_id && row.folder_name == t.folder_name)
+            .ok_or("Release identity or folder changed")?;
+        let mut slots = media::library_slots(cfg.media_root.clone(), vec![(&release).into()]).await;
         let available = slots
             .remove(&t.folder_name)
             .ok_or("Library files could not be checked completely")?;
@@ -500,9 +501,18 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
     let cooldowns = retry::failure_cooldowns(&state.db, &series_ids, now)
         .await
         .map_err(|e| e.to_string())?;
+    let provider_ids: Vec<_> = candidates
+        .iter()
+        .map(|target| target.provider_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let releases = series::get_by_anilist_ids(&state.db, &provider_ids)
+        .await
+        .map_err(|e| e.to_string())?;
     let slots = media::library_slots(
         cfg.media_root.clone(),
-        candidates.iter().map(|t| t.folder_name.clone()).collect(),
+        releases.values().map(media::LibraryFolder::from).collect(),
     )
     .await;
     let recent_cutoff = now - i64::from(cfg.recent_episode_search_days.clamp(1, 30)) * 86400;

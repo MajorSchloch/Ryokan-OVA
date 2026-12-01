@@ -216,11 +216,7 @@ async fn recheck_add_search(
     if !live_config.auto_grab_on_add || live_config.media_root != media_root {
         return Err("Automatic search or library settings changed");
     }
-    let slots = media::library_slots(
-        live_config.media_root,
-        std::collections::HashSet::from([release.folder_name.clone()]),
-    )
-    .await;
+    let slots = media::library_slots(live_config.media_root, vec![(&release).into()]).await;
     match slots.get(&release.folder_name) {
         Some(have) if !have.contains(&episode) => Ok(()),
         Some(_) => Err("Episode is already on disk"),
@@ -536,8 +532,7 @@ async fn run_auto_search_targets_with_upgrades(
         && let Some(tracked) = &tracked
     {
         if !upgrades.requirements_loaded {
-            upgrades.disk_files =
-                media::scan_series_folder(&cfg.media_root, &tracked.folder_name).await;
+            upgrades.disk_files = media::scan_series_folder(&cfg.media_root, tracked).await;
             upgrades.quality_tags = episode_tags::get_for_series(&state.db, tracked.id)
                 .await
                 .unwrap_or_default();
@@ -1885,9 +1880,13 @@ async fn search_series(
     };
     let folder_name = tracked
         .as_ref()
-        .map(|s| s.folder_name.clone())
+        .map(|s| s.folder_name.as_str())
         .unwrap_or_default();
-    let existing_files = media::scan_series_folder(&cfg.media_root, &folder_name).await;
+    let existing_files = if let Some(series) = tracked.as_ref() {
+        media::scan_series_folder(&cfg.media_root, series).await
+    } else {
+        Vec::new()
+    };
     let existing_eps: Vec<i32> = existing_files.iter().flat_map(|f| f.episodes()).collect();
 
     let monitored_eps = if let Some((id, provider_id)) = expected {
@@ -1935,7 +1934,7 @@ async fn search_series(
         crate::services::media_requirements::observe_files(
             &state.db,
             &cfg,
-            &folder_name,
+            folder_name,
             &existing_files,
         )
         .await

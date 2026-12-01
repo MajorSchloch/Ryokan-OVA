@@ -359,7 +359,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             continue;
         }
 
-        let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
+        let disk_files = media::scan_series_folder(&cfg.media_root, row).await;
         if disk_files.is_empty() {
             continue;
         }
@@ -1206,7 +1206,7 @@ async fn pack_selection_is_current(
     {
         return Ok(false);
     }
-    let files = media::scan_series_folder_checked(&cfg.media_root, &current.folder_name).await?;
+    let files = media::scan_series_folder_checked(&cfg.media_root, &current).await?;
     let tags = episode_tags::get_for_series(db, release.id)
         .await
         .map_err(|error| error.to_string())?;
