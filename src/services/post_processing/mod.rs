@@ -2560,7 +2560,7 @@ async fn import_torrent(
             library_folder.name.clone_from(&ctx.folder_name);
         }
         let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> =
-            media::scan_series_folder_checked(&cfg.media_root, library_folder)
+            media::scan_series_folder_for_import(&cfg.media_root, library_folder)
                 .await?
                 .into_iter()
                 .filter(|file| file.episode_number <= ep_last && file.episode_last >= ep_num)

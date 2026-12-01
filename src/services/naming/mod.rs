@@ -8,6 +8,7 @@
 //! * `season_folder_format`, applied on every import.
 //! * `episode_file_format`, applied on every import. Must end with
 //!   `{ext}` and must carry `{episode.number}`.
+//!
 //! Movies use a title and optional premiere year in the existing season folder.
 //!
 //! The default layout is `<title>/Season 01/<title> - S01E07 - <episode title>.mkv`.

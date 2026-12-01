@@ -514,21 +514,39 @@ pub async fn scan_series_folder(
 }
 
 /// Import protection must distinguish an empty folder from an unreadable one.
-/// Use the same parser and Specials rules as the normal scan. A release
-/// with no directory yet is empty only while its media root is accessible.
+/// Checks that rely on an existing directory also reject a missing directory.
 pub async fn scan_series_folder_checked(
     media_root: &str,
     folder: impl Into<LibraryFolder>,
 ) -> Result<Vec<EpisodeFile>, String> {
-    let folder = folder.into();
+    scan_release_checked(media_root, folder.into(), false).await
+}
+
+/// A first import can create its own release directory after verification.
+pub(crate) async fn scan_series_folder_for_import(
+    media_root: &str,
+    folder: LibraryFolder,
+) -> Result<Vec<EpisodeFile>, String> {
+    scan_release_checked(media_root, folder, true).await
+}
+
+async fn scan_release_checked(
+    media_root: &str,
+    folder: LibraryFolder,
+    allow_missing_release: bool,
+) -> Result<Vec<EpisodeFile>, String> {
     if media_root.is_empty() || !valid_library_location(Path::new(media_root), &folder.name) {
         return Err("Import protection: invalid library folder".into());
     }
     let root = PathBuf::from(media_root);
     let release = root.join(&folder.name);
     tokio::task::spawn_blocking(move || {
-        scan_if_present(&root, &release, &folder)
-            .map_err(|e| format!("Import protection: cannot scan {}: {e}", release.display()))
+        let scan = if allow_missing_release {
+            scan_if_present(&root, &release, &folder)
+        } else {
+            scan_checked(&release, &folder)
+        };
+        scan.map_err(|e| format!("Import protection: cannot scan {}: {e}", release.display()))
     })
     .await
     .map_err(|e| format!("Import protection: library scan failed: {e}"))?
@@ -559,10 +577,15 @@ async fn checked_scan_of_unimported_release_requires_accessible_media_root() {
     let root_str = root.to_str().unwrap();
     let release = "Franchise/Upcoming Season";
 
-    assert!(scan_series_folder_checked(root_str, release).await.is_err());
-    std::fs::create_dir(&root).unwrap();
     assert!(
-        scan_series_folder_checked(root_str, release)
+        scan_series_folder_for_import(root_str, release.into())
+            .await
+            .is_err()
+    );
+    std::fs::create_dir(&root).unwrap();
+    assert!(scan_series_folder_checked(root_str, release).await.is_err());
+    assert!(
+        scan_series_folder_for_import(root_str, release.into())
             .await
             .unwrap()
             .is_empty()
