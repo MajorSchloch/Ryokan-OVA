@@ -247,6 +247,18 @@ async fn record_grab_in_connection(
     mapping: Option<&crate::services::release_numbering::ReleaseMapping>,
     replacement_episode: Option<i32>,
 ) -> Result<Option<i64>, sqlx::Error> {
+    let has_pack_review: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM reviewed_pack_plans p JOIN grabbed_torrents g
+         ON g.id=p.grab_id WHERE g.hash=? COLLATE NOCASE AND g.hash!='')",
+    )
+    .bind(hash)
+    .fetch_one(&mut *db)
+    .await?;
+    if has_pack_review {
+        return Err(sqlx::Error::Decode(
+            "Episode mapping: use the saved pack review for this source".into(),
+        ));
+    }
     let source_reviewed =
         crate::models::source_numbering::has_bound_history_in_connection(db, hash).await?;
     if source_reviewed && mapping.is_none_or(|mapping| mapping.bound_source().is_none()) {

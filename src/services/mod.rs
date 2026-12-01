@@ -88,5 +88,6 @@ pub mod user_score;
 
 pub mod release_availability;
 pub mod release_follows;
+pub mod reviewed_pack;
 
 pub mod seed_policy;

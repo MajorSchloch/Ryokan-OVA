@@ -53,6 +53,8 @@ pub const IMPORT_STALL_BOOT_GRACE_SECS: i64 = 15 * 60;
 pub(crate) static POST_PROC_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+mod pack_review;
+
 /// Keep both Ryokan import paths out of an owned media operation.
 pub(crate) async fn lock_importers() -> (MutexGuard<'static, ()>, MutexGuard<'static, ()>) {
     use crate::services::manual_import::import::IMPORT_LOCK;
@@ -1389,6 +1391,17 @@ async fn import_torrent(
     edition_review: Option<&crate::models::edition_review::Review>,
 ) -> Result<ImportOutcome, String> {
     let migration_replay = grabbed_torrents::get_migration_replay(&state.db, grab.id).await?;
+    let reviewed_pack = crate::models::reviewed_pack::get(&state.db, grab.id).await?;
+    if let Some(plan) = &reviewed_pack
+        && (migration_replay.is_some()
+            || grab.download_client_id != Some(plan.client_id)
+            || grab.series_id != plan.parent
+            || grab.grabbed_at != plan.grabbed_at
+            || !plan.hash.eq_ignore_ascii_case(torrent_hash)
+            || client.sonarr_impl_name() != "QBittorrent")
+    {
+        return Err("Episode mapping: the reviewed pack owner changed".into());
+    }
     let prior_coverage: std::collections::BTreeMap<i64, Vec<i32>> = if migration_replay.is_some() {
         let raw: Option<String> =
             sqlx::query_scalar("SELECT imported_episode_coverage FROM grabbed_torrents WHERE id=?")
@@ -1418,21 +1431,22 @@ async fn import_torrent(
     // belongs to; an empty result is the legacy path where every file
     // routes to `grab.series_id` (pre-Phase-2 grabs, or Phase-2 grabs
     // where sibling detection returned nothing).
-    let (release_mapping, mut numbering_snapshot, mut routes) = if migration_replay.is_some() {
-        // The reviewed source files supersede old offsets for execution only.
-        // Historical claims, routes and numbering snapshots remain unchanged.
-        (None, None, Vec::new())
-    } else {
-        (
-            grabbed_torrents::get_release_mapping(&state.db, grab.id).await?,
-            grabbed_torrents::get_numbering_snapshot(&state.db, grab.id)
-                .await
-                .map_err(|e| format!("Episode mapping: cannot read saved mapping: {e}"))?,
-            grabbed_torrents::get_series_routes(&state.db, grab.id)
-                .await
-                .map_err(|e| format!("Episode mapping: cannot read saved routes: {e}"))?,
-        )
-    };
+    let (release_mapping, mut numbering_snapshot, mut routes) =
+        if migration_replay.is_some() || reviewed_pack.is_some() {
+            // The reviewed source files supersede old offsets for execution only.
+            // Historical claims, routes and numbering snapshots remain unchanged.
+            (None, None, Vec::new())
+        } else {
+            (
+                grabbed_torrents::get_release_mapping(&state.db, grab.id).await?,
+                grabbed_torrents::get_numbering_snapshot(&state.db, grab.id)
+                    .await
+                    .map_err(|e| format!("Episode mapping: cannot read saved mapping: {e}"))?,
+                grabbed_torrents::get_series_routes(&state.db, grab.id)
+                    .await
+                    .map_err(|e| format!("Episode mapping: cannot read saved routes: {e}"))?,
+            )
+        };
 
     if let Some(mapping) = release_mapping
         .as_ref()
@@ -1452,7 +1466,7 @@ async fn import_torrent(
         .is_some_and(|mapping| mapping.missing_backfill());
     // The automatic sweep already holds POST_PROC_LOCK. Do not wait for
     // the manual importer, which may need that lock to classify its files.
-    let _manual_import = if missing_backfill {
+    let _manual_import = if missing_backfill || reviewed_pack.is_some() {
         match crate::services::manual_import::import::IMPORT_LOCK.try_lock() {
             Ok(guard) => Some(guard),
             Err(_) => return Ok(ImportOutcome::WaitingForManualImport),
@@ -1471,6 +1485,7 @@ async fn import_torrent(
     // HorribleSubs JoJo P3 48-ep pack, where the grab-time wait timed
     // out and Egypt-hen never got auto-added.
     if migration_replay.is_none()
+        && reviewed_pack.is_none()
         && release_mapping.is_none()
         && numbering_snapshot.is_none()
         && routes.is_empty()
@@ -1719,21 +1734,37 @@ async fn import_torrent(
         return Err("The download no longer contains one verified episode.".into());
     }
 
-    let replay_files = migration_replay
-        .as_ref()
-        .map(|plan| {
-            let current: Vec<_> = files
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| is_video_file(&f.name))
-                .map(|(i, f)| (i, f.name.as_str(), f.wanted))
-                .collect();
-            plan.bind_files(&current)
-        })
-        .transpose()?;
+    let replay_files = if let Some(plan) = &reviewed_pack {
+        Some(plan.bind(&files)?)
+    } else {
+        migration_replay
+            .as_ref()
+            .map(|plan| {
+                let current: Vec<_> = files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| is_video_file(&f.name))
+                    .map(|(i, f)| (i, f.name.as_str(), f.wanted))
+                    .collect();
+                plan.bind_files(&current)
+            })
+            .transpose()?
+    };
     if let Some(bound) = &replay_files {
         routes_by_file = bound.iter().map(|(&i, f)| (i, (f.series_id, 0))).collect();
     }
+    let reviewed_tv = if let Some(plan) = &reviewed_pack {
+        let bound = replay_files
+            .as_ref()
+            .ok_or("Episode mapping: no reviewed pack assignments")?;
+        let identities =
+            pack_review::preflight(state, cfg, plan, bound, &files, Path::new(&source_base))
+                .await?;
+        plan.bind(&client.get_files(torrent_hash).await?)?;
+        identities
+    } else {
+        HashMap::new()
+    };
 
     // Misgrab guardrails: a fast download can finish before the sweep's
     // first look. Judge the file list now if nobody has; a misgrab is
@@ -1955,6 +1986,7 @@ async fn import_torrent(
         BatchPlan::default()
     };
     if migration_replay.is_none()
+        && reviewed_pack.is_none()
         && release_mapping
             .as_ref()
             .is_none_or(|mapping| mapping.bound_source().is_none())
@@ -2047,6 +2079,7 @@ async fn import_torrent(
     // those paths already log their own warning and aren't retryable
     // by re-running the file op.
     let mut failed_episodes: Vec<i32> = Vec::new();
+    let mut subtitle_holds: Vec<(i64, Vec<i32>, String)> = Vec::new();
     let mut requirements_rejected_episode_count = 0_usize;
     let mut retry_immediately = false;
 
@@ -2126,6 +2159,21 @@ async fn import_torrent(
         }
 
         let src: PathBuf = Path::new(&source_base).join(&file.name);
+        if let Some(expected) = reviewed_tv.get(file_idx)
+            && !pack_review::same_file(&src, expected).await
+        {
+            return Err("Import protection: a verified TV source changed before placement".into());
+        }
+        if reviewed_pack.is_some()
+            && !reviewed_tv.contains_key(file_idx)
+            && (!resolves_to_file_inside(&src, Path::new(&source_base))
+                || !tokio::fs::metadata(&src)
+                    .await
+                    .is_ok_and(|m| m.len() == file.size as u64))
+        {
+            protected_count += 1;
+            continue;
+        }
 
         // Defense-in-depth: after the join, canonicalize both sides and
         // confirm the resolved source still lives under the resolved
@@ -2283,6 +2331,10 @@ async fn import_torrent(
                     special_claims.push(grab.episode_numbers.clone());
                 }
                 Ok(SpecialOutcome::Occupied) => {
+                    specials_refused += 1;
+                }
+                Err(reason) if subtitle_guard::is_unlabelled_hold(&reason) => {
+                    subtitle_holds.push((target_series_id, Vec::new(), reason));
                     specials_refused += 1;
                 }
                 Err(e) => {
@@ -2530,15 +2582,36 @@ async fn import_torrent(
             .is_some_and(|tag| tag.manual_override);
         let backfill_slot_changed =
             missing_backfill && (!existing_for_ep.is_empty() || manual_override);
+        let mut approved_pack_movie = false;
+        let mut reviewed_slot_changed = false;
+        if let Some(plan) = &reviewed_pack {
+            reviewed_slot_changed = if target_series_id == plan.parent {
+                !existing_for_ep.is_empty() || manual_override
+            } else if let (Some(expected), [(current, span)]) =
+                (plan.incumbents.get(&file.name), existing_for_ep.as_slice())
+            {
+                let valid = !manual_override
+                    && span.first == ep_num
+                    && span.last == ep_last
+                    && resolves_to_file_inside(current, &series_root)
+                    && pack_review::current_movie_matches(current, expected).await;
+                approved_pack_movie = valid && plan.approved_movies.contains(&file.name);
+                !valid
+            } else {
+                true
+            };
+        }
         let upgrade_slot_changed = grouped_upgrade
             && (existing_for_ep.len() != 1
                 || existing_for_ep[0].1.first != ep_num
                 || existing_for_ep[0].1.last != ep_num
                 || ep_num != ep_last
                 || manual_override);
-        let protects_existing = backfill_slot_changed
+        let protects_existing = reviewed_slot_changed
+            || backfill_slot_changed
             || upgrade_slot_changed
             || edition_review.is_none()
+                && !approved_pack_movie
                 && !ctx.series.allow_upgrades
                 && existing_for_ep.iter().any(|(_, span)| {
                     (span.first..=span.last).any(|ep| {
@@ -2588,7 +2661,9 @@ async fn import_torrent(
                 .or_default()
                 .extend(kept);
             protected_count += 1;
-            let reason = if backfill_slot_changed {
+            let reason = if reviewed_slot_changed {
+                "the reviewed pack slot or current file changed"
+            } else if backfill_slot_changed {
                 "the episode is already on disk or has a manual protection"
             } else if upgrade_slot_changed {
                 "the original episode slot changed"
@@ -2702,7 +2777,7 @@ async fn import_torrent(
         )
         .await?;
         let required_transaction = subtitle_guard::required(&import_cfg);
-        if (edition_review.is_some() || grouped_upgrade)
+        if (edition_review.is_some() || grouped_upgrade || reviewed_pack.is_some())
             && (!required_transaction || !import_cfg.media_requirements_enabled)
         {
             return Err("Media requirements changed. The existing file was kept.".into());
@@ -2742,6 +2817,16 @@ async fn import_torrent(
                 .collect();
             let edition = match edition_review {
                 Some(review) => subtitle_guard::EditionReview::Confirm(review),
+                None if reviewed_tv.contains_key(file_idx) => {
+                    subtitle_guard::EditionReview::PackBackfill
+                }
+                None if reviewed_pack.is_some() => subtitle_guard::EditionReview::PackMovie {
+                    current_identity: reviewed_pack
+                        .as_ref()
+                        .and_then(|plan| plan.incumbents.get(&file.name))
+                        .ok_or("Import protection: missing reviewed movie identity")?,
+                    allow_equal: approved_pack_movie,
+                },
                 None if edition_scope => subtitle_guard::EditionReview::Capture(&mut edition_hold),
                 None => subtitle_guard::EditionReview::None,
             };
@@ -2773,6 +2858,13 @@ async fn import_torrent(
             .await
             {
                 Ok(()) => Ok(None),
+                Err(reason) if subtitle_guard::is_unlabelled_hold(&reason) => {
+                    if edition_review.is_some() {
+                        return Err(reason);
+                    }
+                    subtitle_holds.push((target_series_id, resolved.episodes().collect(), reason));
+                    continue;
+                }
                 Err(reason) => {
                     if let Some(hold) = edition_hold.take() {
                         crate::services::edition_review::record_hold(
@@ -3088,7 +3180,8 @@ async fn import_torrent(
                 {
                     continue;
                 }
-                if edition_review.is_none() && !old_grab.hash.is_empty() {
+                if edition_review.is_none() && reviewed_pack.is_none() && !old_grab.hash.is_empty()
+                {
                     // Issue #28 — preserve PT seed rules
                     // across upgrade-replace. The old torrent has
                     // imported and is seeding to its per-tracker
@@ -3127,7 +3220,7 @@ async fn import_torrent(
                         }
                     }
                 }
-                if edition_review.is_none()
+                if (edition_review.is_none() && reviewed_pack.is_none())
                     || (!old_grab.is_batch && old_grab.episode_numbers.as_slice() == [ep_num])
                 {
                     grabs_to_mark_replaced.insert(old_grab.id);
@@ -3359,7 +3452,14 @@ async fn import_torrent(
                     // refreshing per-file is unnecessary.
                     let existing_row = ctx.existing_tags.get(&ep);
                     let pre_source = existing_row.map(|t| t.source.clone()).unwrap_or_default();
-                    let row_exists = existing_row.is_some();
+                    // A reviewed pack can claim a slot the original picker
+                    // did not recognize. Record its verified import even if
+                    // a failed grab left a classification for that slot.
+                    let row_exists = existing_row.is_some_and(|tag| {
+                        reviewed_pack.is_none()
+                            || tag.manual_override
+                            || (tag.state == "grabbed" && tag.release_title == grab.torrent_name)
+                    });
                     // Issue #118 — fire `ClassifierNeedsReview` when the
                     // post-download classifier flips this row into
                     // needs-review. Default-off in the per-event matrix
@@ -3572,6 +3672,41 @@ async fn import_torrent(
                 failed_episodes.extend(resolved.episodes());
             }
         }
+    }
+
+    // An inconclusive subtitle check is a hold rather than a failed source.
+    // When other files landed, commit their partial coverage and leave the
+    // held files in the client. Do not reserve their episode slots indefinitely.
+    if imported_count == 0
+        && protected_count == 0
+        && specials_imported == 0
+        && let Some((_, _, reason)) = subtitle_holds.first()
+    {
+        return Err(reason.clone());
+    }
+    for (series_id, episodes, reason) in subtitle_holds {
+        let mut event = crate::models::library_activity::Event::new(
+            format!(
+                "subtitle-hold:{}:{}:{series_id}:{episodes:?}",
+                grab.id, grab.grabbed_at
+            ),
+            "Held",
+            Some(series_id),
+            "",
+            &reason,
+        );
+        event.grab_id = Some(grab.id);
+        event.detail =
+            serde_json::json!({"release": grab.torrent_name, "episodes": episodes}).to_string();
+        crate::models::library_activity::append(&state.db, event).await;
+        let _ = episode_tags::mark_grab_failed_for_episodes(
+            &state.db,
+            series_id,
+            &grab.torrent_name,
+            &episodes,
+        )
+        .await;
+        failed_episodes.extend(episodes);
     }
 
     // The picker (and auto-expand's backfill) wrote `grabbed` tag rows

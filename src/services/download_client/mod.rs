@@ -224,6 +224,11 @@ pub trait DownloadClient: Send + Sync {
     /// save-path prefix; rtorrent the `custom1` field convention.
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String>;
 
+    /// Read current state before a reviewed file-selection mutation.
+    async fn list_scoped_fresh(&self) -> Result<Vec<DownloadItem>, String> {
+        self.list_scoped().await
+    }
+
     /// Files inside a torrent. Returns an empty `Vec` while metadata
     /// is still being fetched (each impl signals "not ready"
     /// differently — qBit returns 404; Transmission reports empty

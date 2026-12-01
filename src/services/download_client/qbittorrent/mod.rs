@@ -144,6 +144,8 @@ fn no_limit_i64() -> i64 {
 /// to [`DownloadFile`] on read (qBit `priority == 0` → `wanted=false`).
 #[derive(Debug, Deserialize)]
 struct QbitRawFile {
+    #[serde(default)]
+    index: Option<usize>,
     name: String,
     size: i64,
     progress: f64,
@@ -693,9 +695,25 @@ impl DownloadClient for QbitClient {
         // _flight_guard drops here: clears flag + notifies waiters.
     }
 
+    async fn list_scoped_fresh(&self) -> Result<Vec<DownloadItem>, String> {
+        self.list_scoped_uncached().await
+    }
+
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {
         super::check_info_hash(info_hash)?;
-        let raw = self.get_torrent_files_raw(info_hash).await?;
+        let mut raw = self.get_torrent_files_raw(info_hash).await?;
+        if raw.iter().any(|file| file.index.is_some()) {
+            raw.sort_by_key(|file| file.index);
+            if raw
+                .iter()
+                .enumerate()
+                .any(|(index, file)| file.index != Some(index))
+            {
+                return Err(
+                    "qBittorrent returned an incomplete or conflicting file index list".into(),
+                );
+            }
+        }
         Ok(raw
             .into_iter()
             .map(|f| DownloadFile {

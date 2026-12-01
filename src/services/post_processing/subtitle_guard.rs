@@ -14,13 +14,20 @@ use crate::services::recycle;
 
 use super::{do_file_op, extras};
 
+mod unlabelled;
+
 /// A readable source that cannot meet the configured content rules gets this
 /// tag, including absent required language declarations. Probe, configuration,
 /// staging and rollback errors remain reviewable import failures.
 const CONTENT_REJECTION_PREFIX: &str = "Media rejected: ";
+const UNLABELLED_HOLD_PREFIX: &str = "Import protection: unlabelled English subtitle review: ";
 
 pub(crate) fn is_content_rejection(reason: &str) -> bool {
     reason.starts_with(CONTENT_REJECTION_PREFIX)
+}
+
+pub(super) fn is_unlabelled_hold(reason: &str) -> bool {
+    reason.starts_with(UNLABELLED_HOLD_PREFIX)
 }
 
 pub(super) fn is_target_audio_rejection(reason: &str) -> bool {
@@ -45,6 +52,11 @@ pub(super) enum EditionReview<'a> {
     None,
     Capture(&'a mut Option<EditionEvidence>),
     Confirm(&'a crate::models::edition_review::Review),
+    PackMovie {
+        current_identity: &'a str,
+        allow_equal: bool,
+    },
+    PackBackfill,
 }
 
 pub(super) struct EditionEvidence {
@@ -92,16 +104,45 @@ pub(crate) async fn prepare(
     let info = media_info::inspect_with_sidecars(db, source, candidates, span, videos_in_download)
         .await
         .map_err(|e| format!("Subtitle requirement: {e}"))?;
-    policy.validate_minimum(&info).map_err(|reason| {
+    let reject_minimum = |reason: &str| {
         if policy.minimum_failure_allows_retry(&info) {
             format!("{CONTENT_REJECTION_PREFIX}{reason}")
         } else {
-            reason
+            reason.to_string()
         }
-    })?;
+    };
+    let minimum_failure = policy.validate_minimum(&info).err();
+    if let Some(reason) = minimum_failure.as_deref()
+        && reason != crate::services::media_requirements::MINIMUM_SUBTITLE_REJECTION
+    {
+        return Err(reject_minimum(reason));
+    }
     let verdict =
         media_info::evaluate_subtitle_requirements(&info, &required, &cfg.subtitle_language_match);
-    if enforce_subtitles && !verdict.satisfied {
+    let recovered = if !verdict.satisfied
+        && verdict.missing_languages.iter().any(|lang| lang == "en")
+        && (verdict.match_mode == "any" || verdict.missing_languages.len() == 1)
+    {
+        match unlabelled::verify(source, &info).await {
+            Ok(result) => result,
+            Err(reason) if enforce_subtitles => {
+                return Err(format!("{UNLABELLED_HOLD_PREFIX}{reason}."));
+            }
+            Err(reason) => {
+                tracing::debug!(
+                    reason,
+                    "Could not verify an unlabelled English subtitle target"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(reason) = minimum_failure.as_deref().filter(|_| recovered.is_none()) {
+        return Err(reject_minimum(reason));
+    }
+    if enforce_subtitles && !verdict.satisfied && recovered.is_none() {
         return Err(format!(
             "Subtitle requirement: {}",
             verdict.reasons.join("; ")
@@ -148,7 +189,7 @@ pub(crate) async fn prepare(
     .map_err(|e| format!("Subtitle requirement: cannot prepare staging: {e}"))?
     .map_err(|e| format!("Subtitle requirement: cannot prepare staging: {e}"))?;
     let staged_video = dir.path().join(dest_video.file_name().unwrap_or_default());
-    let report = extras::import_subtitles(
+    let mut report = extras::import_subtitles(
         "copy",
         source,
         &staged_video,
@@ -163,11 +204,32 @@ pub(crate) async fn prepare(
             report.errors.join("; ")
         ));
     }
+    if let Some(track) = recovered {
+        let mut name = staged_video.file_stem().unwrap_or_default().to_os_string();
+        name.push(".en.srt");
+        let path = dir.path().join(name);
+        if report.imported.contains(&path) {
+            return Err(
+                "Subtitle requirement: verified English subtitle name is already in use".into(),
+            );
+        }
+        tokio::fs::write(&path, track.srt).await.map_err(|error| {
+            format!("Subtitle requirement: cannot stage verified English dialogue: {error}")
+        })?;
+        tracing::info!(
+            stream_index = track.stream_index,
+            "Verified English dialogue in an unlabelled subtitle track"
+        );
+        report.imported.push(path);
+    }
     // Stage names can differ after renumbering. This explicit, isolated
     // list belongs only to this video, so single-video fallback is safe.
     let staged = media_info::inspect_with_sidecars(db, source, &report.imported, None, 1)
         .await
         .map_err(|e| format!("Subtitle requirement: {e}"))?;
+    if staged.identity != info.identity {
+        return Err("Subtitle requirement: source video changed during staging".into());
+    }
     let verdict = media_info::evaluate_subtitle_requirements(
         &staged,
         &required,
@@ -438,15 +500,29 @@ pub(super) async fn import_required_with_edition(
                     "Media requirement: {reason}; existing media was kept"
                 ));
             }
-            policy
-                .validate_replacement_with_edition(&before, after, reviewed)
-                .map_err(|reason| {
-                    if reason == crate::services::media_requirements::TARGET_AUDIO_REJECTION {
-                        format!("{CONTENT_REJECTION_PREFIX}{reason}")
-                    } else {
-                        format!("Media requirement: {reason}; existing media was kept")
-                    }
-                })?;
+            let comparison = if let EditionReview::PackMovie {
+                current_identity,
+                allow_equal,
+            } = &edition
+            {
+                if info.identity.cache_key() != *current_identity {
+                    return Err("The current movie changed after the pack review.".into());
+                }
+                if *allow_equal {
+                    policy.validate_pack_replacement(&before, after)
+                } else {
+                    policy.validate_replacement(&before, after)
+                }
+            } else {
+                policy.validate_replacement_with_edition(&before, after, reviewed)
+            };
+            comparison.map_err(|reason| {
+                if reason == crate::services::media_requirements::TARGET_AUDIO_REJECTION {
+                    format!("{CONTENT_REJECTION_PREFIX}{reason}")
+                } else {
+                    format!("Media requirement: {reason}; existing media was kept")
+                }
+            })?;
         }
     }
     transaction.snapshot(old_videos).await?;
@@ -469,6 +545,23 @@ pub(super) async fn import_required_with_edition(
                 return Err("The replacement destination is occupied. Reload the review.".into());
             }
         }
+        if let EditionReview::PackMovie {
+            current_identity, ..
+        } = &edition
+        {
+            let [old] = old_videos else {
+                return Err("The current movie changed after the pack review.".into());
+            };
+            if !super::pack_review::current_movie_matches(old, current_identity).await
+                || (tokio::fs::symlink_metadata(dest).await.is_ok()
+                    && tokio::fs::canonicalize(dest).await.ok()
+                        != tokio::fs::canonicalize(old).await.ok())
+            {
+                return Err(
+                    "The current movie or its destination changed after the pack review.".into(),
+                );
+            }
+        }
         Ok::<_, String>(())
     }
     .await;
@@ -489,9 +582,18 @@ pub(super) async fn import_required_with_edition(
             .await
             .map_err(|e| format!("Subtitle requirement: could not retire existing media: {e}"))?;
         }
-        tokio::fs::rename(&landing, dest).await.map_err(|e| {
-            format!("Subtitle requirement: could not install replacement video: {e}")
-        })?;
+        if matches!(&edition, EditionReview::PackBackfill) {
+            tokio::fs::hard_link(&landing, dest).await.map_err(|e| {
+                format!("Subtitle requirement: could not install the missing pack file: {e}")
+            })?;
+            if let Err(error) = tokio::fs::remove_file(&landing).await {
+                tracing::warn!(%error, path=%landing.display(), "Could not remove pack staging link");
+            }
+        } else {
+            tokio::fs::rename(&landing, dest).await.map_err(|e| {
+                format!("Subtitle requirement: could not install replacement video: {e}")
+            })?;
+        }
         Ok::<_, String>(())
     }
     .await;
