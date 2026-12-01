@@ -44,6 +44,7 @@ struct QueueTorrentView {
     link_from_hold: bool,
     protocol_label: String,
     detail: String,
+    pack_review_id: Option<i64>,
 }
 
 fn format_size(bytes: i64) -> String {
@@ -120,6 +121,7 @@ fn state_badge_class(kind: DownloadItemState) -> &'static str {
 
 fn torrent_to_view(t: &crate::services::download_client::DownloadItem) -> QueueTorrentView {
     QueueTorrentView {
+        pack_review_id: None,
         key: format!("download-job-{}", hex::encode(t.hash.as_bytes())),
         hash: t.hash.clone(),
         name: t.name.clone(),
@@ -207,6 +209,7 @@ struct ImportStatus {
     state: String,
     failure_reason: String,
     completed: bool,
+    pack_review_id: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -342,15 +345,20 @@ pub async fn downloads_page(
     let mut source_jobs = Vec::new();
     let mut usenet_history = Vec::new();
     let mut current_sources = HashSet::new();
-    let import_result = sqlx::query_as::<_, (Option<i64>, String, String, String, bool)>(
-        "SELECT download_client_id,hash,state,COALESCE(failure_reason,''),datetime(imported_at) IS NOT NULL FROM grabbed_torrents",
+    let import_result = sqlx::query_as::<_, (Option<i64>, String, String, String, bool, Option<i64>)>(
+        "SELECT download_client_id,hash,state,COALESCE(failure_reason,''),datetime(imported_at) IS NOT NULL,
+         CASE WHEN is_batch=1 AND state='pending' AND verification='verified'
+             AND client_removed_at IS NULL AND release_mapping IS NULL AND library_migration_bridge IS NULL
+             THEN id END FROM grabbed_torrents",
     )
     .fetch_all(&state.db)
     .await;
     let import_known = import_result.is_ok();
     let mut imports = HashMap::new();
     let mut source_owners = HashMap::new();
-    for (client, hash, state, failure_reason, completed) in import_result.unwrap_or_default() {
+    for (client, hash, state, failure_reason, completed, pack_review_id) in
+        import_result.unwrap_or_default()
+    {
         let normalized = hash.to_ascii_lowercase();
         source_owners
             .entry(normalized.clone())
@@ -365,6 +373,7 @@ pub async fn downloads_page(
                     state,
                     failure_reason,
                     completed,
+                    pack_review_id,
                 }));
         }
     }
@@ -422,13 +431,19 @@ pub async fn downloads_page(
             let views = torrents
                 .iter()
                 .filter_map(|(id, protocol, item)| {
-                    let (location, mut view) = job_view(
-                        item,
-                        protocol,
-                        imports
-                            .get(&(*id, item.hash.to_ascii_lowercase()))
-                            .and_then(Option::as_ref),
-                    );
+                    let import = imports
+                        .get(&(*id, item.hash.to_ascii_lowercase()))
+                        .and_then(Option::as_ref);
+                    let (location, mut view) = job_view(item, protocol, import);
+                    if (item.state_kind == DownloadItemState::Paused
+                        || item.state_kind.is_complete())
+                        && pool
+                            .clients
+                            .get(id)
+                            .is_some_and(|c| c.sonarr_impl_name() == "QBittorrent")
+                    {
+                        view.pack_review_id = import.and_then(|s| s.pack_review_id);
+                    }
                     view.key = format!("download-job-{id}-{}", hex::encode(item.hash.as_bytes()));
                     match location {
                         JobLocation::Work => Some(view),
@@ -840,6 +855,7 @@ mod tests {
 
     fn imported(state: &str) -> ImportStatus {
         ImportStatus {
+            pack_review_id: None,
             state: state.into(),
             failure_reason: String::new(),
             completed: state == "imported" || state == "replaced",

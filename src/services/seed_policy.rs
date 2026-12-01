@@ -456,7 +456,33 @@ async fn evaluate_inner(
         .iter()
         .filter(|f| post_processing::is_video_file(&f.name))
         .count();
-    let Some(slots) = bind_slots(&state.db, owner, &item.hash, &manifest).await? else {
+    let slots = if let Some(plan) = crate::models::reviewed_pack::get(&state.db, owner.id).await? {
+        if owner.grabbed_at != plan.grabbed_at
+            || owner.download_client_id != Some(plan.client_id)
+            || !plan.hash.eq_ignore_ascii_case(&item.hash)
+        {
+            return Err("Reviewed pack source identity changed".into());
+        }
+        Some(
+            plan.bind(&files)?
+                .into_iter()
+                .map(|(index, file)| {
+                    (
+                        index,
+                        Slot {
+                            series_id: file.series_id,
+                            anilist_id: file.anilist_id,
+                            first: file.first,
+                            last: file.last,
+                        },
+                    )
+                })
+                .collect(),
+        )
+    } else {
+        bind_slots(&state.db, owner, &item.hash, &manifest).await?
+    };
+    let Some(slots) = slots else {
         return Ok(Evaluation::stable(unknown(
             "No saved source-file mapping; source cannot be certified",
         )));

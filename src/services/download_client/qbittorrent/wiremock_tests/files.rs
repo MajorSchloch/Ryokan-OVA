@@ -66,6 +66,30 @@ async fn get_files_preserves_other_fields_through_conversion() {
 }
 
 #[tokio::test]
+async fn get_files_sorts_native_indices_before_priority_selection() {
+    let (server, client) = new_fixture().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"index": 1, "name": "movie.mkv", "size": 100, "progress": 0.0},
+            {"index": 0, "name": "episode.mkv", "size": 200, "progress": 0.5}
+        ])))
+        .mount(&server)
+        .await;
+    let files = client
+        .get_files("aabbccddeeff00112233445566778899aabbccdd")
+        .await
+        .unwrap();
+    assert_eq!(
+        files
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect::<Vec<_>>(),
+        ["episode.mkv", "movie.mkv"]
+    );
+}
+
+#[tokio::test]
 async fn get_files_missing_priority_defaults_to_wanted_true() {
     // Safety net per the `default_file_priority = 1` fn-level
     // rationale: a missing field must not default to 0 (skip),

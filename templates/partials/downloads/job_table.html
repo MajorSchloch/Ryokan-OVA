@@ -11,6 +11,9 @@
     {% endif %}
     <td><span class="log-badge {{ t.state_badge_class }}">{{ t.state_label }}</span></td>
     <td class="dl-actions">
+        {% if let Some(id) = t.pack_review_id %}
+        <a class="btn btn-ghost btn-sm" href="/downloads/pack-review/{{ id }}">Review pack</a>
+        {% endif %}
         {% if t.is_paused && t.can_resume %}
         <button class="btn btn-ghost btn-sm" data-dl-action="resume" title="Resume"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg></button>
         {% else if t.can_pause %}

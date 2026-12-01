@@ -7,6 +7,7 @@ pub mod host_check;
 pub mod library;
 pub mod notifications;
 pub mod oauth;
+pub mod pack_review;
 pub mod progress;
 pub mod responses;
 pub mod review;

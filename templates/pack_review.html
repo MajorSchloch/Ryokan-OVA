@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+
+{% block title %} - Review download pack{% endblock %}
+
+{% macro file_row(row) %}
+<li class="pack-review-file">
+    <div class="pack-review-destination">
+        {% if !row.target.is_empty() %}
+            {% if !row.release_url.is_empty() %}<a href="{{ row.release_url }}">{{ row.target }}</a>
+            {% else %}<strong>{{ row.target }}</strong>{% endif %}
+            {% if !row.slot.is_empty() %}<p>{{ row.slot }}</p>{% endif %}
+        {% else %}
+            <strong>No confirmed destination</strong>
+        {% endif %}
+        {% if !row.current.is_empty() %}
+            <p class="pack-review-current"><span>On disk</span> {{ row.current }}</p>
+        {% endif %}
+    </div>
+    <div class="pack-review-source">
+        <span>Pack file</span>
+        <p>{{ row.name }}</p>
+    </div>
+    <div class="pack-review-outcome">
+        {% if !row.status.is_empty() %}
+            <span class="tag {% if row.tv_selected %}tag-trusted{% endif %}">{{ row.status }}</span>
+        {% endif %}
+        {% if !row.reason.is_empty() %}<p>{{ row.reason }}</p>{% endif %}
+        {% if row.can_approve && can_apply %}
+            <label class="checkbox-row pack-review-approve">
+                <input type="checkbox" name="movie_{{ row.index }}" value="on"
+                       aria-label="Approve the pack copy for {{ row.target }}"{% if row.checked %} checked{% endif %}>
+                Approve pack copy if checks pass
+            </label>
+        {% else if row.checked && !row.tv_selected %}
+            <p class="pack-review-approved">Approved if checks pass</p>
+        {% endif %}
+    </div>
+</li>
+{% endmacro %}
+
+{% block content %}
+<div class="pack-review">
+    <nav class="detail-breadcrumb" aria-label="Breadcrumb"><a href="/downloads">Back to Downloads</a></nav>
+    <header class="pack-review-header">
+        <h1>Review download pack</h1>
+        <p class="pack-review-title">{{ title }}</p>
+        {% if tv_total > 0 %}
+            <p class="pack-review-coverage{% if tv_ready %} pack-review-coverage-complete{% endif %}">
+                <strong>{{ tv_slots }} of {{ tv_total }}</strong> TV episodes mapped{% if !parent_title.is_empty() %} · {{ parent_title }}{% endif %}
+            </p>
+        {% endif %}
+    </header>
+
+    {% if !error.is_empty() %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+    {% if !message.is_empty() %}<p class="alert pack-review-note" role="status">{{ message }}</p>{% endif %}
+
+    {% if !rows.is_empty() %}
+    <p class="pack-review-explanation">Ryokan maps files from the pack manifest. It checks audio, selectable subtitles, and video quality before import.</p>
+    <form method="post" action="/downloads/pack-review/{{ grab_id }}" hx-boost="false"
+          {% if can_apply %}data-ryokan-confirm-title="Apply this selection?"
+          data-ryokan-confirm-body="Ryokan will resume the selected files. Approved movie replacements still need to pass the file checks before import."
+          data-ryokan-confirm-yes="Apply and resume"{% endif %}>
+        <input type="hidden" name="fingerprint" value="{{ fingerprint }}">
+        {% if can_apply %}<input type="hidden" name="action" value="apply">
+        {% else if can_run %}<input type="hidden" name="action" value="resume">{% endif %}
+
+        <section class="pack-review-section" aria-labelledby="pack-review-other-heading">
+            <h2 id="pack-review-other-heading">Movies and other files</h2>
+            <p class="form-hint">Ryokan keeps current movies by default. Approve a mapped copy only if you want to consider it for replacement.</p>
+            <ul class="pack-review-list">
+            {% for row in rows %}
+                {% if !row.tv_selected %}{% call file_row(row) %}{% endcall %}{% endif %}
+            {% endfor %}
+            </ul>
+        </section>
+
+        {% if tv_slots > 0 %}
+        <details class="pack-review-assignments"{% if !tv_ready %} open{% endif %}>
+            <summary>TV files to download</summary>
+            <ul class="pack-review-list">
+            {% for row in rows %}
+                {% if row.tv_selected %}{% call file_row(row) %}{% endcall %}{% endif %}
+            {% endfor %}
+            </ul>
+        </details>
+        {% endif %}
+
+        {% if can_apply || can_run %}
+        <div class="pack-review-actions">
+            <a class="btn btn-secondary" href="/downloads">Back to Downloads</a>
+            {% if can_apply %}<button class="btn btn-primary" type="submit">Apply and resume</button>
+            {% else %}<button class="btn btn-primary" type="submit">Resume saved selection</button>{% endif %}
+        </div>
+        {% endif %}
+    </form>
+    {% else if error.is_empty() %}
+    <p class="alert alert-warn" role="status">No files are available for review.</p>
+    {% endif %}
+</div>
+{% endblock %}

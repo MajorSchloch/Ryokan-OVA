@@ -1043,6 +1043,10 @@ async fn main() {
         .route("/api/torrents", get(handlers::search::get_torrents))
         .route("/downloads", get(handlers::downloads::downloads_page))
         .route(
+            "/downloads/pack-review/{grab_id}",
+            get(handlers::pack_review::page).post(handlers::pack_review::apply),
+        )
+        .route(
             "/downloads/seeding/settings",
             post(handlers::downloads::seeding_settings),
         )

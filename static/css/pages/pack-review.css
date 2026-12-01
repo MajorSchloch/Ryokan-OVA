@@ -1,0 +1,144 @@
+.pack-review {
+    max-width: 1100px;
+    margin: 0 auto;
+}
+
+.pack-review-header {
+    margin: 1.25rem 0;
+}
+
+.pack-review-header h1,
+.pack-review-header p {
+    margin: 0;
+}
+
+.pack-review-title {
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
+}
+
+.pack-review-header .pack-review-coverage {
+    margin-top: .75rem;
+}
+
+.pack-review-coverage strong {
+    font-variant-numeric: tabular-nums;
+}
+
+.pack-review-coverage-complete strong {
+    color: var(--green);
+}
+
+.pack-review-approved {
+    font-weight: 600;
+}
+
+.pack-review-explanation {
+    max-width: 68ch;
+}
+
+.pack-review-note {
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+}
+
+.pack-review-section {
+    margin-top: 1.5rem;
+}
+
+.pack-review-section h2 {
+    margin: 0;
+    font-size: 1.15rem;
+}
+
+.pack-review-assignments {
+    margin-top: 1rem;
+}
+
+.pack-review-assignments > summary {
+    min-height: 44px;
+    padding: .65rem .85rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.pack-review-list {
+    display: grid;
+    gap: .5rem;
+    padding: 0;
+    margin: .65rem 0 0;
+    list-style: none;
+}
+
+.pack-review-file {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1fr);
+    gap: .65rem 1.15rem;
+    align-items: start;
+    padding: .8rem .9rem;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow-wrap: anywhere;
+}
+
+.pack-review-file p {
+    margin: .2rem 0 0;
+}
+
+.pack-review-destination > a {
+    font-weight: 600;
+}
+
+.pack-review-destination p,
+.pack-review-source,
+.pack-review-outcome p {
+    color: var(--text-dim);
+    font-size: .875rem;
+}
+
+.pack-review-source span,
+.pack-review-current span {
+    font-weight: 600;
+    color: var(--text);
+}
+
+.pack-review-current span {
+    display: block;
+    margin-top: .4rem;
+}
+
+.pack-review-approve {
+    min-height: 44px;
+    margin-top: .35rem;
+    align-items: center;
+}
+
+.pack-review-actions {
+    display: flex;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: .75rem;
+    margin: 1rem 0 1.5rem;
+}
+
+@media (max-width: 720px) {
+    .pack-review-file {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .pack-review-source,
+    .pack-review-outcome {
+        padding-top: .55rem;
+        border-top: 1px solid var(--border);
+    }
+}
+
+@media (max-width: 420px) {
+    .pack-review-actions > * {
+        flex: 1 1 100%;
+    }
+}

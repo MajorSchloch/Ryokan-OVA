@@ -398,13 +398,33 @@ impl Policy {
         new: &Observed,
         edition_reviewed: bool,
     ) -> Result<(), String> {
+        self.compare_replacement(old, new, edition_reviewed, false)
+    }
+
+    /// A user may prefer a reviewed pack movie of equal quality. The
+    /// approval still protects the current media requirements and cut.
+    pub(crate) fn validate_pack_replacement(
+        &self,
+        old: &Observed,
+        new: &Observed,
+    ) -> Result<(), String> {
+        self.compare_replacement(old, new, false, true)
+    }
+
+    fn compare_replacement(
+        &self,
+        old: &Observed,
+        new: &Observed,
+        edition_reviewed: bool,
+        allow_equal: bool,
+    ) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
         }
         if old.resolution == Resolution::Unknown {
             return Err(UpgradeRejection::RequirementsUnverified.message());
         }
-        if self.target_met(old) {
+        if self.target_met(old) && !allow_equal {
             return Err(UpgradeRejection::RequirementsTargetMet.message());
         }
         // A resolution/language improvement cannot establish that a much
@@ -439,7 +459,7 @@ impl Policy {
             && !old.audio_satisfied
             && new.audio_satisfied)
             || old.present_target_audio != new.present_target_audio;
-        if !resolution_gain && !subtitle_gain && !audio_gain {
+        if !allow_equal && !resolution_gain && !subtitle_gain && !audio_gain {
             return Err(if self.target_audio_met(old) {
                 UpgradeRejection::RequirementsNoImprovement.message()
             } else {
@@ -636,6 +656,30 @@ mod tests {
             Err(UpgradeRejection::RequirementsTargetMet)
         );
     }
+    #[test]
+    fn reviewed_pack_movie_approval_allows_equal_quality_and_preserves_the_cut() {
+        let p = policy();
+        let mut existing = observed(Resolution::R1080p, true);
+        existing.duration_seconds = Some(6000.0);
+        assert!(p.validate_replacement(&existing, &existing).is_err());
+        assert!(p.validate_pack_replacement(&existing, &existing).is_ok());
+        let mut short = existing;
+        short.duration_seconds = Some(2500.0);
+        assert!(p.validate_pack_replacement(&existing, &short).is_err());
+        let mut missing_subtitle = existing;
+        missing_subtitle.subtitles_satisfied = false;
+        assert!(
+            p.validate_pack_replacement(&existing, &missing_subtitle)
+                .is_err()
+        );
+        let mut lower_resolution = existing;
+        lower_resolution.resolution = Resolution::R720p;
+        assert!(
+            p.validate_pack_replacement(&existing, &lower_resolution)
+                .is_err()
+        );
+    }
+
     #[test]
     fn actual_replacement_must_improve_without_losing_capabilities() {
         let p = policy();

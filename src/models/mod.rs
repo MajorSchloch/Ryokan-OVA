@@ -38,5 +38,6 @@ pub mod edition_review;
 pub mod library_activity;
 pub mod release_follows;
 pub mod requirement_preferences;
+pub mod reviewed_pack;
 
 pub mod seed_policy;
