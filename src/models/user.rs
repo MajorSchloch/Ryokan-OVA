@@ -53,6 +53,78 @@ async fn hash_password(password: &str) -> Result<String, String> {
         .map_err(|e| format!("Hash error: {}", e))
 }
 
+async fn verify_password(password: &str, hash: String) -> Result<bool, String> {
+    let password = password.to_owned();
+    tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
+        .await
+        .map_err(|e| format!("verify spawn_blocking failed: {e}"))
+}
+
+pub enum PasswordChange {
+    IncorrectPassword,
+    SessionChanged,
+    Changed { session_token: String },
+}
+
+pub async fn change_password(
+    db: &SqlitePool,
+    user_id: i64,
+    session_token: &str,
+    current: &str,
+    replacement: &str,
+) -> Result<PasswordChange, String> {
+    use super::session;
+
+    let Some(hash): Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| e.to_string())?
+    else {
+        return Ok(PasswordChange::SessionChanged);
+    };
+    if !verify_password(current, hash.clone()).await? {
+        return Ok(PasswordChange::IncorrectPassword);
+    }
+    let replacement_hash = hash_password(replacement).await?;
+
+    // Acquire the writer lock only after bcrypt. An intervening logout or
+    // password change must not let this request write with a stale session.
+    let mut tx = db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
+    if session::validate_session(&mut *tx, session_token)
+        .await
+        .map_err(|e| e.to_string())?
+        != Some(user_id)
+    {
+        return Ok(PasswordChange::SessionChanged);
+    }
+    let updated =
+        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?")
+            .bind(replacement_hash)
+            .bind(user_id)
+            .bind(hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    if updated.rows_affected() != 1 {
+        return Ok(PasswordChange::SessionChanged);
+    }
+    sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let session_token = session::create_session(&mut *tx, user_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(PasswordChange::Changed { session_token })
+}
+
 /// Create a new user with a bcrypt-hashed password.
 pub async fn create_user(db: &SqlitePool, username: &str, password: &str) -> Result<i64, String> {
     let hash = hash_password(password).await?;
@@ -142,43 +214,17 @@ pub async fn verify_user(
     // take the same wall time as the wrong-password branch) is
     // preserved — both branches still go through one bcrypt::verify
     // and one spawn_blocking trip.
-    let password_owned = password.to_string();
-    match row {
-        Some((id, uname, hash)) => {
-            let hash_for_verify = hash.clone();
-            let valid = tokio::task::spawn_blocking(move || {
-                bcrypt::verify(&password_owned, &hash_for_verify).unwrap_or(false)
-            })
-            .await
-            .map_err(|e| format!("verify spawn_blocking failed: {}", e))?;
-            if valid {
-                Ok(Some(User {
-                    id,
-                    username: uname,
-                    password_hash: hash,
-                }))
-            } else {
-                Ok(None)
-            }
-        }
-        None => {
-            // Burn equivalent CPU time against the dummy hash and
-            // discard the result. DUMMY_BCRYPT_HASH is a
-            // `static LazyLock<String>` so the closure can reference it
-            // without capturing. Propagate JoinError with `?` to match
-            // the Some branch — without parity, an extremely-rare
-            // spawn_blocking panic would distinguish the two branches
-            // by both wall time AND result shape, defeating the
-            // username-enumeration timing equaliser the function
-            // exists to provide.
-            let _ = tokio::task::spawn_blocking(move || {
-                bcrypt::verify(&password_owned, &DUMMY_BCRYPT_HASH).unwrap_or(false)
-            })
-            .await
-            .map_err(|e| format!("verify spawn_blocking failed: {}", e))?;
-            Ok(None)
-        }
-    }
+    let hash = row
+        .as_ref()
+        .map_or(&*DUMMY_BCRYPT_HASH, |(_, _, hash)| hash);
+    let valid = verify_password(password, hash.clone()).await?;
+    Ok(row
+        .filter(|_| valid)
+        .map(|(id, username, password_hash)| User {
+            id,
+            username,
+            password_hash,
+        }))
 }
 
 #[cfg(test)]

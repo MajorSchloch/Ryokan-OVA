@@ -33,6 +33,7 @@
 
 mod csrf;
 mod forgot_password;
+mod password;
 mod proxy_headers;
 mod sanitize;
 mod sessions;

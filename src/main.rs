@@ -1105,6 +1105,7 @@ async fn main() {
             "/settings/general",
             post(handlers::settings::settings_general_submit),
         )
+        .merge(handlers::auth::password::routes())
         // Issue #124: live preview for the naming templates on the
         // General tab. JSON in, JSON out, saves nothing.
         .route(
