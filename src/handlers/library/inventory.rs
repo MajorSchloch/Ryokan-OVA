@@ -31,7 +31,7 @@ pub(super) async fn load(
     library: &[Series],
 ) -> Result<HashMap<i64, Inventory>, sqlx::Error> {
     let now = chrono::Utc::now().timestamp();
-    let folders = library.iter().map(|s| s.folder_name.clone()).collect();
+    let folders = library.iter().map(media::LibraryFolder::from).collect();
     // Prefer the calendar's exact timestamp over a date for the same slot.
     // A date without a time establishes that it aired once that UTC day ends.
     let dates = sqlx::query_as::<_, (i64, i32, i64, bool, bool)>(

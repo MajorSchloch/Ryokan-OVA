@@ -138,6 +138,7 @@ pub struct FileView {
     /// Projected destination under the media root. Empty when nothing
     /// would be written.
     pub dest: String,
+    pub movie_name: bool,
     pub selected: bool,
     pub size: String,
     pub size_bytes: u64,
@@ -292,6 +293,65 @@ pub fn import_file_name(
     naming::episode_file(episode_file_format, &ctx).file_name
 }
 
+pub(super) fn movie_file_name(
+    f: &CandidateFile,
+    names: &naming::SeriesNames<'_>,
+    title_pref: &str,
+) -> Option<naming::EpisodeName> {
+    let extension = std::path::Path::new(&f.file_name).extension()?.to_str()?;
+    let mut context = naming::NameContext::for_series(names, title_pref);
+    context.ext = extension.to_owned();
+    naming::movie_file(&context)
+}
+
+pub(super) fn movie_destination_name(
+    f: &CandidateFile,
+    names: &naming::SeriesNames<'_>,
+    title_pref: &str,
+    episode_template: &str,
+    season_folder: &std::path::Path,
+) -> Option<naming::EpisodeName> {
+    if media::movie_filename_folder(season_folder) {
+        return movie_file_name(f, names, title_pref);
+    }
+    let mut context = naming::NameContext::for_series(names, title_pref);
+    context.ext = std::path::Path::new(&f.file_name)
+        .extension()?
+        .to_str()?
+        .to_owned();
+    context.episode_number = 1;
+    context.episode_last = 1;
+    Some(naming::episode_file(episode_template, &context))
+}
+
+/// Map a single selected, already canonical film, or a legacy episode 1
+/// of an explicitly identified Movie. Unrelated names still require review.
+fn selected_movie(group: &SeriesGroup, names: &naming::SeriesNames<'_>) -> Option<usize> {
+    if !group.picked()?.format.eq_ignore_ascii_case("MOVIE") {
+        return None;
+    }
+    let mut selected = group.files.iter().enumerate().filter(|(_, f)| f.selected);
+    let (idx, file) = selected.next()?;
+    if selected.next().is_some() || file.special || file.episode_count != 1 {
+        return None;
+    }
+    let canonical = ["english", "romaji", "native"].into_iter().any(|language| {
+        [
+            *names,
+            naming::SeriesNames {
+                year: None,
+                ..*names
+            },
+        ]
+        .iter()
+        .any(|names| {
+            movie_file_name(file, names, language)
+                .is_some_and(|name| name.file_name == file.file_name)
+        })
+    });
+    (canonical || file.episode == Some(1)).then_some(idx)
+}
+
 /// A folder name that collides with nothing: the plain name when it is
 /// free (or owned by a series row, which is a merge not a collision),
 /// otherwise ` (2)`, ` (3)`, ... Returns whether a suffix was needed.
@@ -382,6 +442,9 @@ fn dest_for(media_root: &str, folder: &str, season_folder: &str, file_name: &str
 
 pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupView {
     let picked = group.picked();
+    let series_names = group_names(group);
+    let is_movie = picked.is_some_and(|entry| entry.format.eq_ignore_ascii_case("MOVIE"));
+    let movie_idx = selected_movie(group, &series_names);
     let mut kind = if group.skipped {
         GroupKind::Skipped
     } else if picked.is_none() {
@@ -397,10 +460,11 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
         (None, Some(entry)) => new_series_folder_name(
             entry,
             ctx,
-            group
-                .files
-                .iter()
-                .any(|f| f.selected && f.episode.is_some()),
+            movie_idx.is_some()
+                || group
+                    .files
+                    .iter()
+                    .any(|f| f.selected && f.episode.is_some()),
         ),
         (None, None) => Ok((String::new(), false)),
     };
@@ -418,13 +482,30 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
     // Destination-keyed: a special goes to the Specials folder and an
     // episode to the season folder, and one name is free in each.
     let mut names_taken: HashSet<(&str, String)> = HashSet::new();
-    let series_names = group_names(group);
     let mut counts = GroupCounts::default();
     let files = group
         .files
         .iter()
         .enumerate()
         .map(|(idx, f)| {
+            let movie_name = (movie_idx == Some(idx))
+                .then(|| {
+                    movie_destination_name(
+                        f,
+                        &series_names,
+                        ctx.title_pref,
+                        ctx.episode_file_format,
+                        std::path::Path::new(&season_folder),
+                    )
+                })
+                .flatten();
+            let ep = if movie_name.is_some() {
+                Some(1)
+            } else if is_movie {
+                None
+            } else {
+                f.episode
+            };
             let mut existing_quality = String::new();
             let mut status = match kind {
                 GroupKind::Skipped => FileStatus::Skipped,
@@ -432,7 +513,7 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
                 GroupKind::New | GroupKind::Merge => {
                     if !f.selected {
                         FileStatus::Deselected
-                    } else if f.episode.is_none() {
+                    } else if ep.is_none() {
                         FileStatus::NoEpisodeNumber
                     } else if f.special && picked.is_some_and(|e| media::is_tv_format(&e.format)) {
                         // An OVA / SP file for a TV entry: not one of its
@@ -440,7 +521,7 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
                         // decision; it lands in the Specials folder.
                         FileStatus::Special
                     } else {
-                        let first = f.episode.unwrap_or_default();
+                        let first = ep.unwrap_or_default();
                         let tags = group.existing.as_ref().map(|e| &e.tags);
                         // A pin on any episode the file holds (issue #246)
                         // pins the file.
@@ -495,6 +576,8 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
             // Specials keep their own name; an episode may be renamed.
             let dest_name = if status == FileStatus::Special {
                 f.file_name.clone()
+            } else if let Some(name) = &movie_name {
+                name.file_name.clone()
             } else {
                 import_file_name(f, &series_names, ctx.title_pref, ctx.episode_file_format)
             };
@@ -542,7 +625,11 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
                 idx,
                 rel_path: f.rel_path.clone(),
                 file_name: f.file_name.clone(),
-                episode_label: episode_label(f.episode, f.episode_count),
+                episode_label: if movie_name.is_some() {
+                    "Movie".into()
+                } else {
+                    episode_label(ep, f.episode_count)
+                },
                 episode_note: f
                     .source_episode
                     .map(|e| format!("was E{e:02}"))
@@ -553,6 +640,7 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
                 status_class: status.as_str(),
                 status_label: status.label(),
                 dest,
+                movie_name: movie_name.is_some(),
                 selected: f.selected,
                 size: human_bytes(f.size_bytes),
                 size_bytes: f.size_bytes,
@@ -760,6 +848,45 @@ mod tests {
             season_folder_format: naming::DEFAULT_SEASON_FOLDER_FORMAT,
             episode_file_format: naming::DEFAULT_EPISODE_FILE_FORMAT,
         }
+    }
+
+    #[test]
+    fn manual_preview_recognizes_one_canonical_movie_and_holds_multiple_choices() {
+        let mut film = entry(1, "Movie 3.33", "Movie 3.33");
+        film.format = "MOVIE".into();
+        film.episodes = Some(1);
+        let mut group = group(
+            vec![file("Movie 3.33 (2020).mkv", Some(33))],
+            vec![film],
+            Some(0),
+        );
+        let owned = HashSet::new();
+        let disk = HashSet::new();
+        let mut ctx = ctx(&owned, &disk);
+        let preview = project_group(&group, &ctx);
+        assert_eq!(preview.files[0].status, FileStatus::Import);
+        assert_eq!(preview.files[0].episode_label, "Movie");
+        assert!(
+            preview.files[0]
+                .dest
+                .ends_with("/Season 01/Movie 3.33 (2020).mkv")
+        );
+        ctx.season_folder_format = "Extras";
+        let preview = project_group(&group, &ctx);
+        assert!(
+            preview.files[0]
+                .dest
+                .ends_with("/Extras/Movie 3.33 - S01E01.mkv")
+        );
+
+        group.files.push(file("Another cut - S01E01.mkv", Some(1)));
+        let preview = project_group(&group, &ctx);
+        assert!(
+            preview
+                .files
+                .iter()
+                .all(|file| file.status == FileStatus::NoEpisodeNumber)
+        );
     }
 
     #[test]

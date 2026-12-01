@@ -91,7 +91,7 @@ pub async fn episode_file_info(
             );
         }
     };
-    let files = media::scan_series_folder(&cfg.media_root, &tracked.folder_name).await;
+    let files = media::scan_series_folder(&cfg.media_root, &tracked).await;
     let file = files
         .iter()
         .find(|file| file.holds(episode_number) && file.is_own_season())

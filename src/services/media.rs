@@ -2,8 +2,12 @@ use anitomy::{Anitomy, ElementCategory};
 use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+
+use crate::models::series::Series;
+use crate::services::{naming, nfo};
 
 #[cfg(test)]
 #[path = "library_paths_tests.rs"]
@@ -431,47 +435,146 @@ impl EpisodeFile {
     }
 }
 
+/// Identity for a tracked release's library folder. Only movies need the
+/// extra naming context. The download-side parser still requires its usual
+/// independent title and numbering evidence.
+#[derive(Clone, Debug)]
+pub struct LibraryFolder {
+    pub name: String,
+    movie: Option<MovieIdentity>,
+}
+
+#[derive(Clone, Debug)]
+struct MovieIdentity {
+    anilist_id: i64,
+    titles: Vec<String>,
+    year: Option<i32>,
+}
+
+impl From<&str> for LibraryFolder {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            movie: None,
+        }
+    }
+}
+
+impl From<&String> for LibraryFolder {
+    fn from(name: &String) -> Self {
+        Self::from(name.as_str())
+    }
+}
+
+impl From<&Series> for LibraryFolder {
+    fn from(series: &Series) -> Self {
+        let movie = series.format.eq_ignore_ascii_case("MOVIE").then(|| {
+            let mut titles = vec![
+                series.title.clone(),
+                series.title_english.clone(),
+                series.title_romaji.clone(),
+                series.title_native.clone(),
+            ];
+            titles.extend(series.alternate_title_list());
+            titles.retain(|title| !title.trim().is_empty());
+            titles.sort_unstable();
+            titles.dedup();
+            MovieIdentity {
+                anilist_id: series.anilist_id,
+                titles,
+                year: series.season_year,
+            }
+        });
+        Self {
+            name: series.folder_name.clone(),
+            movie,
+        }
+    }
+}
+
 /// Scan a series folder for video files and parse episode info from
 /// filenames. The recursive `std::fs::read_dir` walk runs inside
 /// `spawn_blocking` so a deep multi-season tree on a slow / network-
 /// mounted media root can't stall a Tokio worker — Sonarr/Radarr poll
 /// the compat handlers aggressively and the RSS/upgrade/post-processing
 /// background tasks share the same runtime.
-pub async fn scan_series_folder(media_root: &str, folder_name: &str) -> Vec<EpisodeFile> {
-    if media_root.is_empty() || folder_name.is_empty() {
+pub async fn scan_series_folder(
+    media_root: &str,
+    folder: impl Into<LibraryFolder>,
+) -> Vec<EpisodeFile> {
+    let folder = folder.into();
+    if media_root.is_empty() || folder.name.is_empty() {
         return Vec::new();
     }
 
     let media_root = media_root.to_string();
-    let folder_name = folder_name.to_string();
-    tokio::task::spawn_blocking(move || scan_series_folder_blocking(&media_root, &folder_name))
+    tokio::task::spawn_blocking(move || scan_series_folder_blocking(&media_root, folder))
         .await
         .unwrap_or_default()
 }
 
 /// Import protection must distinguish an empty folder from an unreadable one.
-/// Use the same parser and Specials rules as the normal scan, but stop on an
-/// incomplete walk instead of authorizing a replacement from an empty result.
+/// Use the same parser and Specials rules as the normal scan. A release
+/// with no directory yet is empty only while its media root is accessible.
 pub async fn scan_series_folder_checked(
     media_root: &str,
-    folder_name: &str,
+    folder: impl Into<LibraryFolder>,
 ) -> Result<Vec<EpisodeFile>, String> {
-    if media_root.is_empty() || !valid_library_location(Path::new(media_root), folder_name) {
+    let folder = folder.into();
+    if media_root.is_empty() || !valid_library_location(Path::new(media_root), &folder.name) {
         return Err("Import protection: invalid library folder".into());
     }
-    let root = Path::new(media_root).join(folder_name);
+    let root = PathBuf::from(media_root);
+    let release = root.join(&folder.name);
     tokio::task::spawn_blocking(move || {
-        scan_checked(&root)
-            .map_err(|e| format!("Import protection: cannot scan {}: {e}", root.display()))
+        scan_if_present(&root, &release, &folder)
+            .map_err(|e| format!("Import protection: cannot scan {}: {e}", release.display()))
     })
     .await
     .map_err(|e| format!("Import protection: library scan failed: {e}"))?
 }
 
-fn scan_checked(root: &Path) -> std::io::Result<Vec<EpisodeFile>> {
+/// A tracked release can exist in the database before it has a folder.
+/// Only a missing release below an accessible media root counts as empty.
+fn scan_if_present(
+    root: &Path,
+    release: &Path,
+    folder: &LibraryFolder,
+) -> std::io::Result<Vec<EpisodeFile>> {
+    match release.symlink_metadata() {
+        Ok(_) => scan_checked(release, folder),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::read_dir(root)?;
+            Ok(Vec::new())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn checked_scan_of_unimported_release_requires_accessible_media_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("anime");
+    let root_str = root.to_str().unwrap();
+    let release = "Franchise/Upcoming Season";
+
+    assert!(scan_series_folder_checked(root_str, release).await.is_err());
+    std::fs::create_dir(&root).unwrap();
+    assert!(
+        scan_series_folder_checked(root_str, release)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!root.join("Franchise").exists());
+}
+
+fn scan_checked(root: &Path, folder: &LibraryFolder) -> std::io::Result<Vec<EpisodeFile>> {
     fn walk(
         dir: &Path,
         root: &Path,
+        folder: &LibraryFolder,
         depth: usize,
         visited: &mut HashSet<PathBuf>,
         files: &mut Vec<EpisodeFile>,
@@ -486,19 +589,24 @@ fn scan_checked(root: &Path) -> std::io::Result<Vec<EpisodeFile>> {
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
             if path.metadata()?.is_dir() {
-                walk(&path, root, depth + 1, visited, files)?;
-            } else if is_library_file(&path)
-                && let Some(ep) = parse_episode_file(&path, root)
-                && !ep.is_special
-                && ep.is_own_season()
-            {
-                files.push(ep);
+                walk(&path, root, folder, depth + 1, visited, files)?;
+            } else if is_library_file(&path) {
+                match parse_tracked_episode_file(&path, root, folder) {
+                    Some(ep) if !ep.is_special && ep.is_own_season() => files.push(ep),
+                    None if folder.movie.is_some() && movie_location(&path, root) => {
+                        return Err(std::io::Error::other(format!(
+                            "movie file needs review: {}",
+                            path.display()
+                        )));
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(())
     }
     let mut files = Vec::new();
-    walk(root, root, 0, &mut HashSet::new(), &mut files)?;
+    walk(root, root, folder, 0, &mut HashSet::new(), &mut files)?;
     Ok(files)
 }
 
@@ -506,7 +614,7 @@ fn scan_checked(root: &Path) -> std::io::Result<Vec<EpisodeFile>> {
 /// is empty. An incomplete directory listing leaves its slot count unknown.
 pub(crate) async fn library_slots(
     root: String,
-    folders: HashSet<String>,
+    folders: Vec<LibraryFolder>,
 ) -> std::collections::HashMap<String, HashSet<i32>> {
     tokio::task::spawn_blocking(move || {
         let mut slots = std::collections::HashMap::new();
@@ -514,24 +622,20 @@ pub(crate) async fn library_slots(
         if std::fs::read_dir(root).is_err() {
             return slots;
         }
-        for folder in folders.into_iter().filter(|f| usable_library_path(f)) {
-            if !valid_library_location(root, &folder) {
+        for folder in folders {
+            if slots.contains_key(&folder.name) || !valid_library_location(root, &folder.name) {
                 continue;
             }
-            let path = root.join(&folder);
-            let episodes = match path.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
-                Ok(_) => match scan_checked(&path) {
-                    Ok(files) => files
-                        .iter()
-                        .flat_map(EpisodeFile::episodes)
-                        .filter(|n| *n > 0)
-                        .collect(),
-                    Err(_) => continue,
-                },
-                Err(_) => continue,
+            let path = root.join(&folder.name);
+            let Ok(files) = scan_if_present(root, &path, &folder) else {
+                continue;
             };
-            slots.insert(folder, episodes);
+            let episodes = files
+                .iter()
+                .flat_map(EpisodeFile::episodes)
+                .filter(|n| *n > 0)
+                .collect();
+            slots.insert(folder.name, episodes);
         }
         slots
     })
@@ -547,7 +651,7 @@ pub(crate) async fn library_slots(
 /// library on local disk), but N spawn_blocking hops wouldn't be.
 pub async fn scan_series_folders_batch(
     media_root: &str,
-    folders: Vec<(i64, String)>,
+    folders: Vec<(i64, LibraryFolder)>,
 ) -> std::collections::HashMap<i64, Vec<EpisodeFile>> {
     if media_root.is_empty() || folders.is_empty() {
         return std::collections::HashMap::new();
@@ -556,15 +660,15 @@ pub async fn scan_series_folders_batch(
     tokio::task::spawn_blocking(move || {
         folders
             .into_iter()
-            .map(|(id, folder)| (id, scan_series_folder_blocking(&media_root, &folder)))
+            .map(|(id, folder)| (id, scan_series_folder_blocking(&media_root, folder)))
             .collect()
     })
     .await
     .unwrap_or_default()
 }
 
-fn scan_series_folder_blocking(media_root: &str, folder_name: &str) -> Vec<EpisodeFile> {
-    scan_series_folder_split(media_root, folder_name).0
+fn scan_series_folder_blocking(media_root: &str, folder: LibraryFolder) -> Vec<EpisodeFile> {
+    scan_series_folder_split(media_root, folder).0
 }
 
 /// Every video in a series folder: `(episodes, specials)`. Specials
@@ -572,12 +676,13 @@ fn scan_series_folder_blocking(media_root: &str, folder_name: &str) -> Vec<Episo
 /// have-set counts an OVA's `01` as episode 1.
 pub fn scan_series_folder_split(
     media_root: &str,
-    folder_name: &str,
+    folder: impl Into<LibraryFolder>,
 ) -> (Vec<EpisodeFile>, Vec<EpisodeFile>) {
-    if !valid_library_location(Path::new(media_root), folder_name) {
+    let folder = folder.into();
+    if !valid_library_location(Path::new(media_root), &folder.name) {
         return (Vec::new(), Vec::new());
     }
-    let series_path = Path::new(media_root).join(folder_name);
+    let series_path = Path::new(media_root).join(&folder.name);
     if !series_path.is_dir() {
         return (Vec::new(), Vec::new());
     }
@@ -586,6 +691,7 @@ pub fn scan_series_folder_split(
     scan_dir_recursive(
         &series_path,
         &series_path,
+        &folder,
         &mut files,
         0,
         &mut HashSet::new(),
@@ -652,6 +758,7 @@ const MAX_SCAN_DEPTH: usize = 6;
 fn scan_dir_recursive(
     dir: &Path,
     series_root: &Path,
+    folder: &LibraryFolder,
     files: &mut Vec<EpisodeFile>,
     depth: usize,
     visited: &mut HashSet<PathBuf>,
@@ -673,9 +780,9 @@ fn scan_dir_recursive(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            scan_dir_recursive(&path, series_root, files, depth + 1, visited);
+            scan_dir_recursive(&path, series_root, folder, files, depth + 1, visited);
         } else if is_library_file(&path)
-            && let Some(ep) = parse_episode_file(&path, series_root)
+            && let Some(ep) = parse_tracked_episode_file(&path, series_root, folder)
         {
             files.push(ep);
         }
@@ -707,11 +814,23 @@ pub fn is_stream_stub(name: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
 }
 
-pub(crate) fn parse_episode_file(path: &Path, series_root: &Path) -> Option<EpisodeFile> {
+pub(crate) fn parse_tracked_episode_file(
+    path: &Path,
+    series_root: &Path,
+    folder: &LibraryFolder,
+) -> Option<EpisodeFile> {
     let basename = path.file_name()?.to_str()?.to_string();
     let lower = basename.to_lowercase();
 
-    let span = parse_episode_span(&lower)?;
+    let span = match &folder.movie {
+        Some(movie) if movie_location(path, series_root) => {
+            movie_span(path, movie).or_else(|| {
+                parse_episode_span(&lower)
+                    .filter(|span| span.season == Some(0) || (span.first == 1 && span.last == 1))
+            })?
+        }
+        _ => parse_episode_span(&lower)?,
+    };
 
     let quality = parse_quality(&lower);
 
@@ -748,6 +867,73 @@ pub(crate) fn parse_episode_file(path: &Path, series_root: &Path) -> Option<Epis
         size_display,
         modified_secs,
         is_special,
+    })
+}
+
+fn movie_location(path: &Path, root: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    relative.components().count() <= 2 && relative.parent().is_some_and(movie_filename_folder)
+}
+
+/// A custom season folder may be named like a folder for bonus media.
+/// Keep numbered names in those folders so the existing scanner can
+/// distinguish their files without expanding movie matching to extras.
+pub(crate) fn movie_filename_folder(folder: &Path) -> bool {
+    let name = folder
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    !path_names_specials(folder)
+        && ![
+            "specials",
+            "extras",
+            "samples",
+            "trailers",
+            "featurettes",
+            "behind the scenes",
+        ]
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+}
+
+fn movie_span(path: &Path, movie: &MovieIdentity) -> Option<EpisodeSpan> {
+    let basename = path.file_name()?.to_str()?;
+    let extension = path.extension()?.to_str()?;
+    let matches = movie.titles.iter().any(|title| {
+        [movie.year, None].into_iter().any(|series_year| {
+            let context = naming::NameContext {
+                series_title: title.clone(),
+                series_year,
+                ext: extension.to_owned(),
+                ..Default::default()
+            };
+            naming::movie_file(&context).is_some_and(|name| name.file_name == basename)
+        })
+    });
+    if !matches {
+        // The export also stamps a same-stem NFO. This keeps a previously
+        // canonical file readable after the provider changes its title/year.
+        let sidecar = path.with_extension("nfo");
+        if !sidecar.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut excerpt = Vec::new();
+        std::fs::File::open(sidecar)
+            .ok()?
+            .take(512)
+            .read_to_end(&mut excerpt)
+            .ok()?;
+        if !nfo::movie_episode_marker_matches(&excerpt, movie.anilist_id) {
+            return None;
+        }
+    }
+    Some(EpisodeSpan {
+        season: Some(1),
+        first: 1,
+        last: 1,
+        special: false,
     })
 }
 

@@ -389,12 +389,76 @@ pub async fn write_multi_episode_nfo(
     entries: &[EpisodeNfoEntry],
     runtime_minutes: Option<i32>,
 ) -> std::io::Result<()> {
+    let xml = episode_nfo(showtitle, season, entries, runtime_minutes, None);
+    tokio::fs::write(path, xml).await
+}
+
+pub async fn write_movie_episode_nfo(
+    path: &Path,
+    showtitle: &str,
+    entry: &EpisodeNfoEntry,
+    runtime_minutes: Option<i32>,
+    anilist_id: i64,
+) -> std::io::Result<()> {
+    let xml = episode_nfo(
+        showtitle,
+        1,
+        std::slice::from_ref(entry),
+        runtime_minutes,
+        Some(anilist_id),
+    );
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o644));
+        }
+        let mut file = builder.prefix(".ryokan-movie-nfo-").tempfile_in(
+            path.parent()
+                .ok_or_else(|| std::io::Error::other("Movie NFO has no parent folder"))?,
+        )?;
+        file.write_all(xml.as_bytes())?;
+        file.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+fn movie_episode_marker(anilist_id: i64) -> String {
+    format!("<!-- Ryokan movie {anilist_id} -->")
+}
+
+pub(crate) fn movie_episode_marker_matches(excerpt: &[u8], anilist_id: i64) -> bool {
+    let marker = movie_episode_marker(anilist_id);
+    let mut lines = excerpt.split(|&byte| byte == b'\n');
+    lines.next().is_some_and(|line| line.starts_with(b"<?xml "))
+        && lines.next() == Some(marker.as_bytes())
+        && lines.next() == Some(b"<episodedetails>".as_slice())
+}
+
+fn episode_nfo(
+    showtitle: &str,
+    season: i32,
+    entries: &[EpisodeNfoEntry],
+    runtime_minutes: Option<i32>,
+    movie: Option<i64>,
+) -> String {
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
+    if let Some(id) = movie {
+        xml.push_str(&movie_episode_marker(id));
+        xml.push('\n');
+    }
     for entry in entries {
-        let display_title = if entry.title.trim().is_empty() {
-            format!("Episode {}", entry.episode)
-        } else {
+        let display_title = if !entry.title.trim().is_empty() {
             entry.title.clone()
+        } else if movie.is_some() {
+            showtitle.to_string()
+        } else {
+            format!("Episode {}", entry.episode)
         };
         xml.push_str(&format!(
             "<episodedetails>\n\
@@ -417,7 +481,7 @@ pub async fn write_multi_episode_nfo(
         xml.push_str("</episodedetails>\n");
     }
 
-    tokio::fs::write(path, xml).await
+    xml
 }
 
 #[cfg(test)]

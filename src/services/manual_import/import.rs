@@ -172,10 +172,12 @@ pub async fn start_import(
 /// named file (`Show - 07.mkv`) is found too.
 async fn existing_files_for_episode(
     media_root: &str,
-    folder: &str,
+    folder: impl Into<media::LibraryFolder>,
     episode: i32,
     count: i32,
 ) -> Vec<(PathBuf, media::EpisodeSpan)> {
+    let folder = folder.into();
+    let release_root = Path::new(media_root).join(&folder.name);
     let last = episode + count.max(1) - 1;
     let mut matching: Vec<media::EpisodeFile> = media::scan_series_folder(media_root, folder)
         .await
@@ -191,7 +193,7 @@ async fn existing_files_for_episode(
         .into_iter()
         .map(|f| {
             let span = f.span();
-            (Path::new(media_root).join(folder).join(f.filename), span)
+            (release_root.join(f.filename), span)
         })
         .collect()
 }
@@ -476,7 +478,7 @@ pub async fn run_import(
                 report.cancelled = true;
                 break;
             }
-            let replacing = match fv.status {
+            let mut replacing = match fv.status {
                 FileStatus::Import => false,
                 FileStatus::WouldReplace => true,
                 FileStatus::Special => {
@@ -556,7 +558,7 @@ pub async fn run_import(
                     continue;
                 }
             };
-            let Some(ep) = file.episode else {
+            let Some(ep) = (if fv.movie_name { Some(1) } else { file.episode }) else {
                 gr.skipped += 1;
                 report.files_skipped += 1;
                 continue;
@@ -570,16 +572,77 @@ pub async fn run_import(
             )
             .await;
 
-            let dest = season_dir.join(preview::import_file_name(
-                file,
-                &naming::SeriesNames::from_series(&row),
-                &cfg.title_language,
-                &cfg.episode_file_format,
-            ));
+            let names = naming::SeriesNames::from_series(&row);
+            let dest_name = if fv.movie_name {
+                let season_folder = season_dir
+                    .file_name()
+                    .map(Path::new)
+                    .unwrap_or(Path::new(""));
+                match preview::movie_destination_name(
+                    file,
+                    &names,
+                    &cfg.title_language,
+                    &cfg.episode_file_format,
+                    season_folder,
+                ) {
+                    Some(name) if row.format.eq_ignore_ascii_case("MOVIE") => name.file_name,
+                    _ => {
+                        gr.errors.push(format!(
+                            "{}: movie identity changed, left alone",
+                            file.rel_path
+                        ));
+                        report.files_failed += 1;
+                        done_files += 1;
+                        continue;
+                    }
+                }
+            } else {
+                preview::import_file_name(
+                    file,
+                    &names,
+                    &cfg.title_language,
+                    &cfg.episode_file_format,
+                )
+            };
+            let dest = season_dir.join(dest_name);
             let required_transaction = subtitle_guard::required(&cfg);
-            let old = if replacing {
-                existing_files_for_episode(&media_root, &row.folder_name, ep, file.episode_count)
-                    .await
+            let old = if fv.movie_name {
+                let files = match media::scan_series_folder_checked(&media_root, &row).await {
+                    Ok(files) => files,
+                    Err(error) => {
+                        gr.errors.push(error);
+                        report.files_failed += 1;
+                        done_files += 1;
+                        continue;
+                    }
+                };
+                let root = Path::new(&media_root).join(&row.folder_name);
+                let existing: Vec<_> = files
+                    .into_iter()
+                    .filter(|f| f.holds(1))
+                    .map(|f| (root.join(&f.filename), f.span()))
+                    .collect();
+                let same_source = existing
+                    .iter()
+                    .find(|(name, _)| post_processing::files_share_inode(&file.path, name));
+                if existing.len() > 1
+                    || same_source.is_some_and(|(name, _)| *name != dest)
+                    || (!replacing && !existing.is_empty() && same_source.is_none())
+                {
+                    gr.errors.push(format!(
+                        "{}: existing movie needs review, left alone",
+                        file.rel_path
+                    ));
+                    report.files_failed += 1;
+                    done_files += 1;
+                    continue;
+                }
+                if same_source.is_some() {
+                    replacing = false;
+                }
+                if replacing { existing } else { Vec::new() }
+            } else if replacing {
+                existing_files_for_episode(&media_root, &row, ep, file.episode_count).await
             } else {
                 Vec::new()
             };
@@ -816,14 +879,28 @@ pub async fn run_import(
                     }
                 })
                 .collect();
-            let _ = nfo::write_multi_episode_nfo(
-                &dest.with_extension("nfo"),
-                &series_title,
-                1,
-                &entries,
-                runtime_minutes,
-            )
-            .await;
+            if t.row.format.eq_ignore_ascii_case("MOVIE") && *ep == 1 && *count == 1 {
+                if let Err(error) = nfo::write_movie_episode_nfo(
+                    &dest.with_extension("nfo"),
+                    &series_title,
+                    &entries[0],
+                    runtime_minutes,
+                    t.row.anilist_id,
+                )
+                .await
+                {
+                    tracing::warn!(path=%dest.display(), %error, "Movie imported but its Jellyfin episode NFO could not be written");
+                }
+            } else {
+                let _ = nfo::write_multi_episode_nfo(
+                    &dest.with_extension("nfo"),
+                    &series_title,
+                    1,
+                    &entries,
+                    runtime_minutes,
+                )
+                .await;
+            }
         }
 
         progress::emit(

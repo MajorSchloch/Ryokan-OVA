@@ -760,16 +760,20 @@ async fn main() {
         });
     }
     if let Ok(Some(config)) = models::config::get_config(&db).await {
-        services::jellyfin_view::sync(&db, &config.media_root)
+        let view_changed = services::jellyfin_view::sync(&db, &config.media_root)
             .await
             .expect("Jellyfin library view is not ready");
-    }
-    if let Ok(Some(config)) = models::config::get_config(&db).await
-        && !config.jellyfin_url.is_empty()
-        && !config.jellyfin_api_key.is_empty()
-    {
-        let client = JellyfinClient::new(&config.jellyfin_url, &config.jellyfin_api_key);
-        *state.jellyfin.write().await = Some(client);
+        if !config.jellyfin_url.is_empty() && !config.jellyfin_api_key.is_empty() {
+            let client = JellyfinClient::new(&config.jellyfin_url, &config.jellyfin_api_key);
+            *state.jellyfin.write().await = Some(client.clone());
+            if view_changed {
+                tokio::spawn(async move {
+                    if let Err(error) = client.refresh_library().await {
+                        tracing::warn!(%error, "Jellyfin refresh failed after reconciling the library view");
+                    }
+                });
+            }
+        }
     }
 
     // Routes that don't require auth. The CSRF layer applies to POSTs here

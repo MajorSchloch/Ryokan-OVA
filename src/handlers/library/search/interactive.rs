@@ -485,8 +485,7 @@ pub async fn search_batch_releases(
     if cfg.media_requirements_enabled
         && let Some(tracked) = &tracked_row
     {
-        let files =
-            crate::services::media::scan_series_folder(&cfg.media_root, &tracked.folder_name).await;
+        let files = crate::services::media::scan_series_folder(&cfg.media_root, tracked).await;
         if files
             .iter()
             .any(|file| file.is_own_season() && !file.is_special)

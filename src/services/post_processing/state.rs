@@ -195,7 +195,7 @@ async fn scan_for_unclassified(
             if row.folder_name.is_empty() {
                 continue;
             }
-            let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
+            let disk_files = media::scan_series_folder(&cfg.media_root, row).await;
             if disk_files.is_empty() {
                 continue;
             }

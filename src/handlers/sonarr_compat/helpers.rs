@@ -292,7 +292,6 @@ pub(super) async fn build_sonarr_series_from_search(
     cfg: &config::Config,
 ) -> Result<SonarrSeries, sqlx::Error> {
     let total_eps = r.episodes.unwrap_or(0).max(0);
-    let is_in_library = db_series.is_some();
     let internal_id = db_series.map(|s| s.id).unwrap_or(0);
 
     let folder_name = if let Some(s) = db_series {
@@ -318,8 +317,8 @@ pub(super) async fn build_sonarr_series_from_search(
         .await?
     };
 
-    let disk_files = if is_in_library {
-        media::scan_series_folder(&cfg.media_root, &folder_name).await
+    let disk_files = if let Some(s) = db_series {
+        media::scan_series_folder(&cfg.media_root, s).await
     } else {
         Vec::new()
     };
@@ -413,7 +412,7 @@ pub(super) async fn build_sonarr_series_from_tracked(
     cfg: &config::Config,
 ) -> SonarrSeries {
     let total_eps = s.episodes.unwrap_or(0).max(0);
-    let disk_files = media::scan_series_folder(&cfg.media_root, &s.folder_name).await;
+    let disk_files = media::scan_series_folder(&cfg.media_root, s).await;
     // Episodes, not files: a multi-episode file counts for each
     // episode it holds (issue #246).
     let on_disk: i32 = disk_files.iter().map(|f| f.span().count()).sum();

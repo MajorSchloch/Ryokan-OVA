@@ -13,6 +13,8 @@ use std::{
 
 const STATE: &str = ".ryokan-library-view.json";
 const TEMP_LINK: &str = ".ryokan-library-view-link";
+const RELEASE_SCAN_DEPTH: usize = 8;
+const RELEASE_SCAN_ENTRIES: usize = 10_000;
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type Links = BTreeMap<String, String>;
 
@@ -24,6 +26,9 @@ struct State {
     source_root: PathBuf,
     links: Links,
     pending: Option<Links>,
+    /// Empty kept releases whose tracking rows no longer reserve their alias.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reserved: Links,
 }
 
 fn error(e: impl std::fmt::Display) -> String {
@@ -110,6 +115,7 @@ async fn aliases(
             .links
             .keys()
             .chain(previous.pending.iter().flat_map(|p| p.keys()))
+            .chain(previous.reserved.keys())
             .map(|name| name.to_ascii_lowercase()),
     );
     for row in rows {
@@ -136,6 +142,7 @@ async fn aliases(
             .links
             .iter()
             .chain(previous.pending.iter().flat_map(|p| p.iter()))
+            .chain(previous.reserved.iter())
             .find(|(name, relative)| {
                 **relative == path && !registered.contains(&name.to_ascii_lowercase())
             });
@@ -186,13 +193,88 @@ fn available(root: &Path, relative: &str) -> Result<bool, String> {
     }
 }
 
+fn has_playable_media(path: &Path) -> Result<bool, String> {
+    let mut walker = walkdir::WalkDir::new(path)
+        // Release roots must be real directories. A season can be linked to
+        // another drive, as in Ryokan's ordinary library scan.
+        .follow_links(true)
+        .max_depth(RELEASE_SCAN_DEPTH)
+        .into_iter();
+    let mut incomplete = false;
+    for index in 0.. {
+        let Some(entry) = walker.next() else { break };
+        if index >= RELEASE_SCAN_ENTRIES {
+            return Err(format!(
+                "Too many entries to check for media in {}",
+                path.display()
+            ));
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            // A linked ancestor is already part of this scan.
+            Err(e) if e.loop_ancestor().is_some() => continue,
+            Err(e) => return Err(format!("Cannot check for media in {}: {e}", path.display())),
+        };
+        if entry.depth() > 0 && entry.file_name().as_encoded_bytes().starts_with(b".") {
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
+            continue;
+        }
+        if entry.file_type().is_dir() && entry.depth() == RELEASE_SCAN_DEPTH {
+            incomplete = true;
+        }
+        if entry.file_type().is_file() && playable_extension(entry.path()) {
+            let metadata = entry.metadata().map_err(error)?;
+            if metadata.len() > 0 {
+                return Ok(true);
+            }
+        }
+    }
+    if incomplete {
+        return Err(format!(
+            "Media directory is too deep to verify: {}",
+            path.display()
+        ));
+    }
+    Ok(false)
+}
+
+fn playable_extension(path: &Path) -> bool {
+    // The view also serves untracked files that Ryokan does not import.
+    let jellyfin_video = |ext: &str| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mov" | "mpeg" | "mpg" | "m2ts" | "mts" | "vob" | "iso" | "asf" | "ogv" | "rmvb"
+        )
+    };
+    media::is_library_file(path)
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(jellyfin_video)
+}
+
+fn checked_visibility(path: &Path) -> Option<bool> {
+    match has_playable_media(path) {
+        Ok(visible) => Some(visible),
+        Err(error) => {
+            let key = format!("jellyfin-view-scan:{}", path.display());
+            if super::logger::first_in_window(&key, std::time::Duration::from_secs(3600)) {
+                tracing::warn!(%error, "Could not check a Jellyfin view source; its visibility is unchanged");
+            }
+            None
+        }
+    }
+}
+
 fn sync_files(
     root: &Path,
     view: &Path,
     source: &Path,
     aliases: Links,
     mut parents: HashSet<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let root = root.canonicalize().map_err(error)?;
     if !view.is_absolute()
         || !source.is_absolute()
@@ -231,54 +313,18 @@ fn sync_files(
             ..State::default()
         }
     };
-    for links in std::iter::once(&old.links).chain(old.pending.iter()) {
+    for links in std::iter::once(&old.links)
+        .chain(old.pending.iter())
+        .chain(std::iter::once(&old.reserved))
+    {
         for (name, relative) in links {
             if !media::usable_folder_name(name) || !media::usable_library_path(relative) {
                 return Err("Invalid path in the Jellyfin view state".into());
             }
         }
     }
-    let mut desired = Links::new();
-    for (name, relative) in aliases {
-        if available(&root, &relative)? {
-            desired.insert(name, relative);
-        }
-    }
-    // Retain untracked files, including a title removed from Ryokan with files kept.
-    for (name, relative) in old
-        .links
-        .iter()
-        .chain(old.pending.iter().flat_map(|p| p.iter()))
-    {
-        if available(&root, relative)? {
-            desired
-                .entry(name.clone())
-                .or_insert_with(|| relative.clone());
-        }
-    }
-    // A kept nested release still owns its franchise parent after its
-    // tracking row is removed. Do not expose that parent as another release
-    // or let it displace the retained alias with the same name.
-    parents.extend(desired.values().filter_map(|relative| {
-        relative
-            .split_once('/')
-            .map(|(parent, _)| parent.to_string())
-    }));
-    for name in directories(&root)? {
-        if parents.contains(&name) || !media::usable_folder_name(&name) {
-            continue;
-        }
-        if desired
-            .iter()
-            .any(|(alias, relative)| alias.eq_ignore_ascii_case(&name) && relative != &name)
-        {
-            return Err(format!(
-                "An untracked folder conflicts with Jellyfin alias {name}"
-            ));
-        }
-        desired.insert(name.clone(), name);
-    }
     let mut current = Links::new();
+    let mut interrupted_link = false;
     for entry in fs::read_dir(view).map_err(error)? {
         let entry = entry.map_err(error)?;
         let name = entry
@@ -303,7 +349,7 @@ fn sync_files(
             ));
         }
         if name == TEMP_LINK {
-            fs::remove_file(entry.path()).map_err(error)?;
+            interrupted_link = true;
             continue;
         }
         let relative = target
@@ -313,8 +359,81 @@ fn sync_files(
             .into_owned();
         current.insert(name, relative);
     }
-    if old.pending.is_none() && current == desired && old.links == desired {
-        return Ok(());
+    let mut owners = Links::new();
+    let mut tracked = HashSet::new();
+    for (name, relative) in aliases {
+        if available(&root, &relative)? {
+            tracked.insert(name.clone());
+            owners.insert(name, relative);
+        }
+    }
+    // Retain untracked files, including a title removed from Ryokan with files kept.
+    for (name, relative) in old
+        .links
+        .iter()
+        .chain(old.pending.iter().flat_map(|p| p.iter()))
+        .chain(old.reserved.iter())
+    {
+        if available(&root, relative)? {
+            owners
+                .entry(name.clone())
+                .or_insert_with(|| relative.clone());
+        }
+    }
+    // A kept nested release still owns its franchise parent after its
+    // tracking row is removed. Do not expose that parent as another release
+    // or let it displace the retained alias with the same name.
+    parents.extend(owners.values().filter_map(|relative| {
+        relative
+            .split_once('/')
+            .map(|(parent, _)| parent.to_string())
+    }));
+    let mut desired = Links::new();
+    let mut reserved = Links::new();
+    for (name, relative) in &owners {
+        let target = match checked_visibility(&root.join(relative)) {
+            Some(true) => Some(relative),
+            Some(false) => None,
+            // An incomplete scan cannot prove an existing link should be
+            // removed. Keep only a link that was verified in the view above.
+            None => current.get(name),
+        };
+        if let Some(target) = target {
+            if target != relative
+                && let Some((parent, _)) = target.split_once('/')
+            {
+                parents.insert(parent.to_string());
+            }
+            desired.insert(name.clone(), target.clone());
+        } else if !tracked.contains(name) && name != relative {
+            // A flat passthrough folder reserves its own name on disk.
+            reserved.insert(name.clone(), relative.clone());
+        }
+    }
+    for name in directories(&root)? {
+        if parents.contains(&name)
+            || !media::usable_folder_name(&name)
+            || owners.get(&name) == Some(&name)
+            || checked_visibility(&root.join(&name)) != Some(true)
+        {
+            continue;
+        }
+        if owners
+            .iter()
+            .any(|(alias, relative)| alias.eq_ignore_ascii_case(&name) && relative != &name)
+        {
+            return Err(format!(
+                "An untracked folder conflicts with Jellyfin alias {name}"
+            ));
+        }
+        desired.insert(name.clone(), name);
+    }
+    if interrupted_link {
+        fs::remove_file(view.join(TEMP_LINK)).map_err(error)?;
+    }
+    let changed = current != desired;
+    if old.pending.is_none() && !changed && old.links == desired && old.reserved == reserved {
+        return Ok(false);
     }
     let state = State {
         version: 1,
@@ -322,6 +441,7 @@ fn sync_files(
         source_root: source.into(),
         links: current.clone(),
         pending: Some(desired.clone()),
+        reserved,
     };
     save(view, &state)?;
     for (name, relative) in &desired {
@@ -342,7 +462,8 @@ fn sync_files(
             pending: None,
             ..state
         },
-    )
+    )?;
+    Ok(changed)
 }
 
 pub async fn sync_with_paths(
@@ -350,7 +471,7 @@ pub async fn sync_with_paths(
     root: PathBuf,
     view: PathBuf,
     source: PathBuf,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let _lock = LOCK.lock().await;
     let (aliases, parents) = aliases(db, &root, &view).await?;
     tokio::task::spawn_blocking(move || sync_files(&root, &view, &source, aliases, parents))
@@ -359,12 +480,13 @@ pub async fn sync_with_paths(
 }
 
 /// Both variables are required. The source root names the real-media mount
-/// inside Jellyfin; it can differ from the media root inside Ryokan.
-pub async fn sync(db: &SqlitePool, media_root: &str) -> Result<(), String> {
+/// inside Jellyfin; it can differ from the media root inside Ryokan. Report
+/// a change only when the visible links have changed.
+pub async fn sync(db: &SqlitePool, media_root: &str) -> Result<bool, String> {
     let view = super::paths::env_nonblank("RYOKAN_JELLYFIN_VIEW_ROOT");
     let source = super::paths::env_nonblank("RYOKAN_JELLYFIN_VIEW_SOURCE");
     match (view, source) {
-        (None, None) => Ok(()),
+        (None, None) => Ok(false),
         (Some(view), Some(source)) if !media_root.is_empty() => {
             sync_with_paths(db, media_root.into(), view.into(), source.into()).await
         }

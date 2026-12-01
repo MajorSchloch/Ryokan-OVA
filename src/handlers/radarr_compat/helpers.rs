@@ -188,8 +188,8 @@ pub(super) async fn build_radarr_movie_from_search(
         .await?
     };
 
-    let has_file = if is_in_library {
-        !media::scan_series_folder(&cfg.media_root, &folder_name)
+    let has_file = if let Some(s) = db_series {
+        !media::scan_series_folder(&cfg.media_root, s)
             .await
             .is_empty()
     } else {
@@ -253,7 +253,7 @@ pub(super) async fn build_radarr_movie_from_tracked(
     tmdb_id: i64,
     cfg: &config::Config,
 ) -> RadarrMovie {
-    let disk_files = media::scan_series_folder(&cfg.media_root, &s.folder_name).await;
+    let disk_files = media::scan_series_folder(&cfg.media_root, s).await;
     let has_file = !disk_files.is_empty();
     let monitored = s.monitor_mode_enum() != monitoring::MonitorMode::None;
 

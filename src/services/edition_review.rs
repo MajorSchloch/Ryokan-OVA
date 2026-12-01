@@ -150,8 +150,7 @@ pub(crate) async fn checked_current(
         return Err("The current file location changed. Reload the review.".into());
     }
     if identity != review.current_identity {
-        let files =
-            super::media::scan_series_folder_checked(&cfg.media_root, &series.folder_name).await?;
+        let files = super::media::scan_series_folder_checked(&cfg.media_root, series).await?;
         let mut matches = files.iter().filter(|file| file.holds(review.episode));
         let exact_slot = matches.next().is_some_and(|file| {
             !file.is_multi_episode()

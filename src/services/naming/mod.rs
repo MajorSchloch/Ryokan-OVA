@@ -8,6 +8,7 @@
 //! * `season_folder_format`, applied on every import.
 //! * `episode_file_format`, applied on every import. Must end with
 //!   `{ext}` and must carry `{episode.number}`.
+//! Movies use a title and optional premiere year in the existing season folder.
 //!
 //! The default layout is `<title>/Season 01/<title> - S01E07 - <episode title>.mkv`.
 //!
@@ -699,12 +700,30 @@ pub fn season_folder(
 /// The episode file name plus the stem its `.nfo` shares.
 pub fn episode_file(template: &str, ctx: &NameContext) -> EpisodeName {
     let rendered = render_or_default(TemplateKind::EpisodeFile, template, ctx);
-    let stem = if ctx.ext.is_empty() {
+    file_and_stem(rendered, &ctx.ext)
+}
+
+/// Use the same sanitization and length budget as episode naming.
+pub fn movie_file(ctx: &NameContext) -> Option<EpisodeName> {
+    if sanitize_folder_name(&ctx.series_title).is_empty() {
+        return None;
+    }
+    let template = if ctx.series_year.is_some() {
+        "{series.title} ({series.year}){ext}"
+    } else {
+        "{series.title}{ext}"
+    };
+    let rendered = render(TemplateKind::EpisodeFile, template, ctx).ok()?;
+    Some(file_and_stem(rendered, &ctx.ext))
+}
+
+fn file_and_stem(rendered: Rendered, ext: &str) -> EpisodeName {
+    let stem = if ext.is_empty() {
         rendered.name.clone()
     } else {
         rendered
             .name
-            .strip_suffix(&format!(".{}", ctx.ext))
+            .strip_suffix(&format!(".{ext}"))
             .unwrap_or(&rendered.name)
             .to_string()
     };

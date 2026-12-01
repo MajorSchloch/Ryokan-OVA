@@ -122,11 +122,8 @@ async fn requirements_gate(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err("The release folder is unreadable.".into()),
     }
-    let inventory = media::library_slots(
-        root.to_string_lossy().into_owned(),
-        std::collections::HashSet::from([tracked.folder_name.clone()]),
-    )
-    .await;
+    let inventory =
+        media::library_slots(root.to_string_lossy().into_owned(), vec![tracked.into()]).await;
     let have = inventory
         .get(&tracked.folder_name)
         .ok_or("Existing files could not be checked; use manual search to review this release.")?;

@@ -1271,14 +1271,6 @@ async fn load_series_import_ctx(
             1,
         ));
 
-    {
-        let season_dir = season_dir.clone();
-        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&season_dir))
-            .await
-            .map_err(|e| format!("create season dir join: {}", e))?
-            .map_err(|e| format!("create season dir: {}", e))?;
-    }
-
     let ep_meta = local_metadata::get_episode_map_for_series(&state.db, series.id)
         .await
         .unwrap_or_default();
@@ -2523,7 +2515,22 @@ async fn import_torrent(
             }
             name_ctx.release_group = file.release_group.clone();
         }
-        let episode_name = naming::episode_file(&cfg.episode_file_format, &name_ctx);
+        let movie_name = if ctx.series.format.eq_ignore_ascii_case("MOVIE")
+            && season == 1
+            && ep_num == 1
+            && ep_last == 1
+            && ctx
+                .season_dir
+                .file_name()
+                .is_some_and(|name| media::movie_filename_folder(Path::new(name)))
+        {
+            naming::movie_file(&name_ctx)
+        } else {
+            None
+        };
+        let uses_movie_name = movie_name.is_some();
+        let episode_name =
+            movie_name.unwrap_or_else(|| naming::episode_file(&cfg.episode_file_format, &name_ctx));
         if episode_name.truncated {
             logger::info(
                 &state.db,
@@ -2543,13 +2550,20 @@ async fn import_torrent(
         // includes old season templates and stream stubs. A failed scan is a
         // hold, never proof that the episode is missing.
         let series_root = Path::new(&cfg.media_root).join(&ctx.folder_name);
+        let mut library_folder = media::LibraryFolder::from(&ctx.series);
+        if library_folder.name != ctx.folder_name {
+            library_folder.name.clone_from(&ctx.folder_name);
+        }
         let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> =
-            media::scan_series_folder_checked(&cfg.media_root, &ctx.folder_name)
+            media::scan_series_folder_checked(&cfg.media_root, library_folder)
                 .await?
                 .into_iter()
                 .filter(|file| file.episode_number <= ep_last && file.episode_last >= ep_num)
                 .map(|file| (series_root.join(&file.filename), file.span()))
                 .collect();
+        if uses_movie_name && existing_for_ep.len() > 1 {
+            return Err("Import protection: more than one existing movie file needs review".into());
+        }
         let edition_scope = exact_single
             && target_series_id == grab.series_id
             && grab.episode_numbers.as_slice() == [ep_num]
@@ -3244,14 +3258,28 @@ async fn import_torrent(
 
         match placed {
             Ok(link_error) => {
-                let _ = nfo::write_multi_episode_nfo(
-                    &dest_nfo,
-                    &ctx.series_title,
-                    season,
-                    &nfo_entries,
-                    ctx.runtime_minutes,
-                )
-                .await;
+                if uses_movie_name {
+                    if let Err(error) = nfo::write_movie_episode_nfo(
+                        &dest_nfo,
+                        &ctx.series_title,
+                        &nfo_entries[0],
+                        ctx.runtime_minutes,
+                        ctx.series.anilist_id,
+                    )
+                    .await
+                    {
+                        tracing::warn!(path=%dest_nfo.display(), %error, "Movie imported but its Jellyfin episode NFO could not be written");
+                    }
+                } else {
+                    let _ = nfo::write_multi_episode_nfo(
+                        &dest_nfo,
+                        &ctx.series_title,
+                        season,
+                        &nfo_entries,
+                        ctx.runtime_minutes,
+                    )
+                    .await;
+                }
                 imported_count += 1;
                 // Subtitles that travel with the video (Sonarr's "Import
                 // Extra Files"): named after the episode file so the
@@ -4238,15 +4266,24 @@ pub async fn run_once(state: &AppState) {
         _ => return,
     };
 
-    if let Err(e) = super::jellyfin_view::sync(&state.db, &cfg.media_root).await {
-        logger::error(
-            &state.db,
-            LogCategory::PostProcess,
-            "Jellyfin view synchronization failed",
-            &e,
-        )
-        .await;
-        return;
+    let view_changed = match super::jellyfin_view::sync(&state.db, &cfg.media_root).await {
+        Ok(changed) => changed,
+        Err(e) => {
+            logger::error(
+                &state.db,
+                LogCategory::PostProcess,
+                "Jellyfin view synchronization failed",
+                &e,
+            )
+            .await;
+            return;
+        }
+    };
+    if view_changed
+        && let Some(jellyfin) = state.jellyfin.read().await.clone()
+        && let Err(error) = jellyfin.refresh_library().await
+    {
+        tracing::warn!(%error, "Jellyfin refresh failed after reconciling the library view");
     }
 
     // When post-processing is disabled, we still want the UI checkmark to

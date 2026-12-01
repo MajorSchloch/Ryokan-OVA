@@ -128,8 +128,7 @@ pub async fn after_requirements_rejected(state: &AppState, grab: &GrabbedTorrent
     if selecting_replacement {
         return false;
     }
-    let Ok(files) = media::scan_series_folder_checked(&cfg.media_root, &series.folder_name).await
-    else {
+    let Ok(files) = media::scan_series_folder_checked(&cfg.media_root, &series).await else {
         return false;
     };
     let on_disk = files

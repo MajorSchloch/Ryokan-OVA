@@ -1630,7 +1630,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         let disk_files = if let Some(cached) = disk_cache.get(&found.series.folder_name) {
             cached
         } else {
-            let files = media::scan_series_folder(&cfg.media_root, &found.series.folder_name).await;
+            let files = media::scan_series_folder(&cfg.media_root, &found.series).await;
             disk_cache
                 .entry(found.series.folder_name.clone())
                 .or_insert(files)
@@ -2156,11 +2156,9 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     }
                 }
             }
-            let slots = media::library_slots(
-                cfg.media_root.clone(),
-                HashSet::from([cand.found.series.folder_name.clone()]),
-            )
-            .await;
+            let slots =
+                media::library_slots(cfg.media_root.clone(), vec![(&cand.found.series).into()])
+                    .await;
             match slots.get(&cand.found.series.folder_name) {
                 None => hold = Some("Library files could not be checked completely".into()),
                 Some(have) if cand.found.resolved_eps.iter().any(|ep| have.contains(ep)) => {
