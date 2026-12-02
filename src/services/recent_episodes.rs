@@ -10,7 +10,7 @@ use sqlx::SqlitePool;
 use tokio::time::Instant;
 
 use crate::AppState;
-use crate::models::{config, download_clients, library_activity, series};
+use crate::models::{config, download_clients, library_activity, pending_grabs, series};
 use crate::services::{custom_formats::CompiledCustomFormat, media};
 
 mod pacing;
@@ -133,27 +133,54 @@ pub(crate) async fn retry_allowed(
     sid: i64,
     ep: i32,
 ) -> Result<bool, String> {
-    let last: Option<(String, String)> = sqlx::query_as(
-        "SELECT g.state,COALESCE(g.failure_reason,'') FROM grabbed_torrents g WHERE (
+    let last: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT g.state,COALESCE(g.failure_reason,''),
+         CASE WHEN g.failure_reason=?3 AND g.client_removed_at IS NOT NULL
+           AND g.replacement_episode IS NULL AND COALESCE(g.verification,'')!='misgrab'
+         THEN EXISTS(SELECT 1 FROM torrent_seed_reviews r
+           WHERE r.client_id=g.download_client_id AND r.hash=lower(g.hash)
+             AND r.retirement_owner=g.id AND r.retirement_attempt=g.grabbed_at
+             AND r.retired_at IS NOT NULL AND r.blocked_at IS NOT NULL AND r.unblocked_at IS NULL)
+         ELSE 0 END
+         FROM grabbed_torrents g WHERE (
          (g.series_id=?1 AND NOT EXISTS(SELECT 1 FROM grabbed_torrent_series r WHERE r.grab_id=g.id)
           AND EXISTS(SELECT 1 FROM json_each(g.episode_numbers) WHERE value=?2)) OR
          EXISTS(SELECT 1 FROM grabbed_torrent_series r WHERE r.grab_id=g.id AND r.series_id=?1
           AND EXISTS(SELECT 1 FROM json_each(r.episode_numbers) WHERE value=?2))) ORDER BY g.grabbed_at DESC,g.id DESC LIMIT 1",
-    ).bind(sid).bind(ep).fetch_optional(db).await.map_err(|e| e.to_string())?;
-    if let Some((state, reason)) = last.as_ref().filter(|(state, _)| state != "pending") {
-        if state != "failed"
-            || !matches!(
+    ).bind(sid).bind(ep).bind(crate::services::post_processing::IMPORT_STALLED_REASON)
+        .fetch_optional(db).await.map_err(|e| e.to_string())?;
+    if let Some((state, reason, retired_stall)) =
+        last.as_ref().filter(|(state, ..)| state != "pending")
+    {
+        let retryable = *retired_stall
+            || matches!(
                 reason.as_str(),
                 crate::services::redownload::CLIENT_ERROR_REASON
                     | crate::services::post_processing::REQUIREMENTS_REJECTED_REASON
-            )
-        {
+            );
+        if state != "failed" || !retryable {
             return Err(format!(
                 "Previous attempt is {state}; review it before another automatic download"
             ));
         }
         if !cfg.auto_redownload_failed {
             return Err(RETRY_DISABLED.into());
+        }
+        if *retired_stall {
+            if has_pending(db, sid, ep).await?
+                || pending_grabs::has_selection_for_series(db, sid)
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                return Err("A download, import, or file selection is already pending".into());
+            }
+            if !crate::models::edition_review::for_episode(db, sid, ep)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_empty()
+            {
+                return Err("Compare the files in Review before retrying this episode".into());
+            }
         }
     }
     let now = chrono::Utc::now().timestamp();
@@ -162,7 +189,7 @@ pub(crate) async fn retry_allowed(
         .map_err(|error| error.to_string())?;
     // The existing RSS queue-revision path still owns pending jobs. The
     // episode's hourly rate limit applies even to a revised source.
-    if last.is_some_and(|(state, _)| state == "pending") {
+    if last.is_some_and(|(state, ..)| state == "pending") {
         cooldowns.releases.remove(&sid);
     }
     let needs_trial = cooldowns.needs_trial(sid, ep, now)?;
@@ -205,13 +232,10 @@ impl DemandSlots {
         let available = slots
             .remove(&t.folder_name)
             .ok_or("Library files could not be checked completely")?;
-        let preview: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_grabs WHERE series_id=?)")
-                .bind(t.series_id)
-                .fetch_one(db)
-                .await
-                .map_err(|e| e.to_string())?;
-        if preview {
+        if pending_grabs::has_selection_for_series(db, t.series_id)
+            .await
+            .map_err(|e| e.to_string())?
+        {
             return Err("A download, import, or file selection is already pending".into());
         }
         Ok(Self {
