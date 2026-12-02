@@ -188,6 +188,9 @@ fn hold_key<'a>(outcome: &str, reason: &'a str) -> Option<&'a str> {
     {
         return None;
     }
+    if reason.starts_with(crate::services::auto_search::verified_source::HOLD) {
+        return Some(crate::services::auto_search::verified_source::HOLD);
+    }
     if reason.starts_with(TITLE_HOLD) || reason.contains(LEGACY_TITLE_HOLD) {
         return Some("No exact title match");
     }

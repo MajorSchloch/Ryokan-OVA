@@ -30,6 +30,7 @@ mod release_parse;
 mod scoring;
 mod seadex_lookup;
 mod search_target;
+pub(crate) mod verified_source;
 
 pub(crate) use aliases::{SiblingRejectPrecompute, collect_synonym_aliases, sibling_match_rejects};
 pub use aliases::{
@@ -500,6 +501,33 @@ pub async fn find_best_for_target_with_filter(
     indexers_cache: &crate::IndexerCache,
     eligible: Option<CandidateFilter<'_>>,
 ) -> (Option<SearchResult>, Vec<String>) {
+    let (ranked, diagnostics) = ranked_for_target_with_filter(
+        db,
+        detail,
+        config,
+        target,
+        allow_batch,
+        batch_episode_match,
+        cfs,
+        indexers_cache,
+        eligible,
+    )
+    .await;
+    (ranked.into_iter().next(), diagnostics)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ranked_for_target_with_filter(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+    config: &Config,
+    target: &SearchTarget,
+    allow_batch: bool,
+    batch_episode_match: bool,
+    cfs: &[CompiledCustomFormat],
+    indexers_cache: &crate::IndexerCache,
+    eligible: Option<CandidateFilter<'_>>,
+) -> (Vec<SearchResult>, Vec<String>) {
     let (scored, fuzzy_only) = collect_scored_for_target_filtered(
         db,
         detail,
@@ -512,8 +540,8 @@ pub async fn find_best_for_target_with_filter(
         eligible,
     )
     .await;
-    if let Some(best) = scored.into_iter().next() {
-        return (Some(best), fuzzy_only);
+    if !scored.is_empty() {
+        return (scored, fuzzy_only);
     }
     // Ordinary automatic searches also discover unmarked entry packs. This
     // fallback is single-shot, opts in only with allow_batch, and retains
@@ -537,17 +565,20 @@ pub async fn find_best_for_target_with_filter(
         let mut diagnostics = fuzzy_only;
         diagnostics.extend(rejected);
         diagnostics = dedupe_strings(diagnostics);
-        let best = packs.into_iter().find(|c| {
-            c.replay_episodes
-                .as_ref()
-                .is_some_and(|episodes| episodes.contains(ep))
-                || c.release_mapping
+        let packs = packs
+            .into_iter()
+            .filter(|c| {
+                c.replay_episodes
                     .as_ref()
-                    .is_some_and(|mapping| mapping.contains_episode(*ep))
-        });
-        return (best, diagnostics);
+                    .is_some_and(|episodes| episodes.contains(ep))
+                    || c.release_mapping
+                        .as_ref()
+                        .is_some_and(|mapping| mapping.contains_episode(*ep))
+            })
+            .collect();
+        return (packs, diagnostics);
     }
-    (None, fuzzy_only)
+    (Vec::new(), fuzzy_only)
 }
 
 /// One hit of the episode-set interactive search: the release plus the

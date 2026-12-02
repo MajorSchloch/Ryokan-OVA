@@ -13,64 +13,155 @@ pub(crate) struct SourceGuard {
     pub db: SqlitePool,
     pub inner: Arc<dyn DownloadClient>,
 }
-impl SourceGuard {
-    async fn source(
-        &self,
+
+/// Only errors from this read-only step can advance to another search result.
+#[derive(Debug)]
+pub(crate) enum SourceCheckError {
+    Candidate(String),
+    Indexer(String),
+    Unavailable(String),
+}
+
+impl std::fmt::Display for SourceCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Candidate(reason) | Self::Indexer(reason) | Self::Unavailable(reason) => {
+                f.write_str(reason)
+            }
+        }
+    }
+}
+
+/// An unavailable HTTP endpoint can be skipped for this search or feed poll.
+/// Other endpoints and usable magnets from the same indexer remain eligible.
+#[derive(Default)]
+pub(crate) struct SourceChecks {
+    unavailable: std::collections::HashMap<(&'static str, Option<i64>, String), String>,
+}
+
+impl SourceChecks {
+    pub(crate) async fn prepare(
+        &mut self,
+        db: &SqlitePool,
+        source: (&'static str, Option<i64>),
         url: &str,
         claimed: &str,
-    ) -> Result<(RwLockReadGuard<'static, ()>, String, String), String> {
-        check_release_url(url)?;
-        let guard = SOURCE_ACTION_LOCK.read().await;
-        let has_blocks:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM torrent_seed_reviews WHERE blocked_at IS NOT NULL AND unblocked_at IS NULL)")
-            .fetch_one(&self.db).await.map_err(|e|format!("Source exclusion check unavailable: {e}"))?;
-        // With no durable exclusions, preserve native HTTP compatibility. The
-        // shared lock prevents a block from appearing during this native call.
-        if !has_blocks && !url.to_ascii_lowercase().starts_with("magnet:") {
-            return Ok((guard, url.to_owned(), claimed.to_owned()));
+    ) -> Result<String, SourceCheckError> {
+        let endpoint = reqwest::Url::parse(url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| (source.0, source.1, u.origin().ascii_serialization()));
+        if let Some(reason) = endpoint.as_ref().and_then(|key| self.unavailable.get(key)) {
+            return Err(SourceCheckError::Indexer(reason.clone()));
         }
-        let (actual, url) = if url.to_ascii_lowercase().starts_with("magnet:") {
-            let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid magnet identity")?;
-            let mut identities = Vec::new();
-            let mut parameters = Vec::new();
-            for (key, value) in parsed.query_pairs() {
-                if key.eq_ignore_ascii_case("xt") {
-                    identities.push(
-                        crate::services::torrent_file::magnet_info_hash(&format!(
-                            "magnet:?xt={value}"
-                        ))
-                        .ok_or("Unsupported magnet identity; source needs review")?,
-                    );
-                } else {
-                    parameters.push((key.into_owned(), value.into_owned()));
+        match checked_source(db, url, claimed).await {
+            Ok((_guard, resolved, _)) => Ok(resolved),
+            Err(SourceCheckError::Indexer(reason)) => {
+                if let Some(key) = endpoint {
+                    self.unavailable.insert(key, reason.clone());
                 }
+                Err(SourceCheckError::Indexer(reason))
             }
-            let actual = identities
-                .first()
-                .cloned()
-                .ok_or("Source identity unavailable; no download started")?;
-            if identities.iter().any(|h| h != &actual) {
-                return Err("Conflicting magnet identities; source needs review".into());
-            }
-            let mut canonical = reqwest::Url::parse(&format!("magnet:?xt=urn:btih:{actual}"))
-                .map_err(|e| e.to_string())?;
-            for (key, value) in parameters {
-                canonical.query_pairs_mut().append_pair(&key, &value);
-            }
-            (actual, canonical.into())
-        } else {
-            crate::services::torrent_file::public_source_magnet(url).await?
-        };
-        if !claimed.is_empty() && normalize_info_hash(claimed).as_ref() != Some(&actual) {
-            return Err("The supplied hash does not match the source identity".into());
+            Err(error) => Err(error),
         }
-        if crate::models::seed_policy::is_blocked(&self.db, &actual)
-            .await
-            .map_err(|e| format!("Source exclusion check unavailable: {e}"))?
-        {
-            return Err("Source excluded by seeding policy; reconsider it explicitly before another grab or resume".into());
-        }
-        Ok((guard, url, actual))
     }
+}
+
+async fn checked_source(
+    db: &SqlitePool,
+    url: &str,
+    claimed: &str,
+) -> Result<(RwLockReadGuard<'static, ()>, String, String), SourceCheckError> {
+    check_release_url(url)
+        .map_err(|_| SourceCheckError::Candidate("Missing or invalid torrent link".into()))?;
+    let guard = SOURCE_ACTION_LOCK.read().await;
+    let has_blocks: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM torrent_seed_reviews WHERE blocked_at IS NOT NULL AND unblocked_at IS NULL)",
+    )
+    .fetch_one(db)
+    .await
+    .map_err(|e| SourceCheckError::Unavailable(format!("Source exclusion check unavailable: {e}")))?;
+    // With no durable exclusions, preserve native HTTP compatibility. The
+    // shared lock prevents a block from appearing during this native call.
+    if !has_blocks && !url.to_ascii_lowercase().starts_with("magnet:") {
+        return Ok((guard, url.to_owned(), claimed.to_owned()));
+    }
+    let (actual, url) = if url.to_ascii_lowercase().starts_with("magnet:") {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|_| SourceCheckError::Candidate("Invalid magnet identity".into()))?;
+        let mut identities = Vec::new();
+        let mut parameters = Vec::new();
+        for (key, value) in parsed.query_pairs() {
+            if key.eq_ignore_ascii_case("xt") {
+                identities.push(
+                    crate::services::torrent_file::magnet_info_hash(&format!("magnet:?xt={value}"))
+                        .ok_or_else(|| {
+                            SourceCheckError::Candidate(
+                                "Unsupported magnet identity; source needs review".into(),
+                            )
+                        })?,
+                );
+            } else {
+                parameters.push((key.into_owned(), value.into_owned()));
+            }
+        }
+        let actual = identities.first().cloned().ok_or_else(|| {
+            SourceCheckError::Candidate(
+                "Source identity unavailable: magnet has no torrent identity".into(),
+            )
+        })?;
+        if identities.iter().any(|h| h != &actual) {
+            return Err(SourceCheckError::Candidate(
+                "Conflicting magnet identities; source needs review".into(),
+            ));
+        }
+        let mut canonical = reqwest::Url::parse(&format!("magnet:?xt=urn:btih:{actual}"))
+            .map_err(|e| SourceCheckError::Candidate(e.to_string()))?;
+        for (key, value) in parameters {
+            canonical.query_pairs_mut().append_pair(&key, &value);
+        }
+        (actual, canonical.into())
+    } else {
+        crate::services::torrent_file::public_source_magnet(url).await?
+    };
+    if !claimed.is_empty() && normalize_info_hash(claimed).as_ref() != Some(&actual) {
+        return Err(SourceCheckError::Candidate(
+            "The supplied hash does not match the source identity".into(),
+        ));
+    }
+    if crate::models::seed_policy::is_blocked(db, &actual)
+        .await
+        .map_err(|e| {
+            SourceCheckError::Unavailable(format!("Source exclusion check unavailable: {e}"))
+        })?
+    {
+        return Err(SourceCheckError::Candidate("Source excluded by seeding policy; reconsider it explicitly before another grab or resume".into()));
+    }
+    Ok((guard, url, actual))
+}
+impl SourceGuard {
+    /// An add can time out after the client accepted it. Report what its
+    /// queue confirms, without adopting the job or changing its selection.
+    async fn unconfirmed_add(&self, hash: &str, error: String) -> String {
+        if normalize_info_hash(hash).is_none() {
+            return format!("{error}. No exact torrent ID is available to check the client queue.");
+        }
+        let status = match self.inner.list_scoped().await {
+            Ok(items)
+                if items
+                    .iter()
+                    .any(|item| item.hash.eq_ignore_ascii_case(hash)) =>
+            {
+                "The client already lists this torrent. Its ownership and selection need review."
+            }
+            Ok(_) => {
+                "The client did not list this torrent when checked. Submission remains unconfirmed."
+            }
+            Err(_) => "The client queue could not be checked. Submission remains unconfirmed.",
+        };
+        format!("{error}. {status}")
+    }
+
     async fn permit(&self, hash: &str) -> Result<RwLockReadGuard<'static, ()>, String> {
         check_info_hash(hash)?;
         let guard = SOURCE_ACTION_LOCK.read().await;
@@ -90,7 +181,9 @@ impl DownloadClient for SourceGuard {
         self.inner.test().await
     }
     async fn add_torrent(&self, url: &str, hash: &str) -> Result<AddOutcome, String> {
-        let (_guard, url, hash) = self.source(url, hash).await?;
+        let (_guard, url, hash) = checked_source(&self.db, url, hash)
+            .await
+            .map_err(|e| e.to_string())?;
         self.inner.add_torrent(&url, &hash).await
     }
     async fn add_torrent_returning_id(
@@ -98,11 +191,18 @@ impl DownloadClient for SourceGuard {
         url: &str,
         hash: &str,
     ) -> Result<(AddOutcome, String), String> {
-        let (_guard, url, hash) = self.source(url, hash).await?;
-        self.inner.add_torrent_returning_id(&url, &hash).await
+        let (_guard, url, hash) = checked_source(&self.db, url, hash)
+            .await
+            .map_err(|e| e.to_string())?;
+        match self.inner.add_torrent_returning_id(&url, &hash).await {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => Err(self.unconfirmed_add(&hash, error).await),
+        }
     }
     async fn add_torrent_paused(&self, url: &str, hash: &str) -> Result<AddOutcome, String> {
-        let (_guard, url, hash) = self.source(url, hash).await?;
+        let (_guard, url, hash) = checked_source(&self.db, url, hash)
+            .await
+            .map_err(|e| e.to_string())?;
         self.inner.add_torrent_paused(&url, &hash).await
     }
     async fn add_torrent_metadata_only(&self, hash: &str) -> Result<AddOutcome, String> {
@@ -148,10 +248,17 @@ impl DownloadClient for SourceGuard {
         hash: &str,
         filter: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<SelectiveOutcome, String> {
-        let (_guard, url, hash) = self.source(url, hash).await?;
-        self.inner
+        let (_guard, url, hash) = checked_source(&self.db, url, hash)
+            .await
+            .map_err(|e| e.to_string())?;
+        match self
+            .inner
             .add_torrent_with_file_filter(&url, &hash, filter)
             .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => Err(self.unconfirmed_add(&hash, error).await),
+        }
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         self.inner.list_scoped().await

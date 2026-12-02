@@ -410,6 +410,25 @@ async fn automatic_rss_grabs_next_eligible_release_when_top_ranked_one_is_blockl
         (PREFERRED_TITLE, PREFERRED_HASH),
         (FALLBACK_TITLE, FALLBACK_HASH),
     ]);
+    let unavailable_feed = feed.replace(
+        &format!("<nyaa:magneturi>magnet:?xt=urn:btih:{PREFERRED_HASH}</nyaa:magneturi>"),
+        &format!(
+            "<nyaa:downloadurl>{}/missing</nyaa:downloadurl>",
+            mock.uri()
+        ),
+    );
+    Mock::given(method("GET"))
+        .and(path("/missing"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/unavailable"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(unavailable_feed))
+        .expect(1)
+        .mount(&mock)
+        .await;
     Mock::given(method("GET"))
         .and(path("/feed"))
         .respond_with(ResponseTemplate::new(200).set_body_string(feed))
@@ -417,9 +436,9 @@ async fn automatic_rss_grabs_next_eligible_release_when_top_ranked_one_is_blockl
         .mount(&mock)
         .await;
 
-    // Verify both the ranking with an empty blocklist and the automatic fallback.
-    for (block_preferred, (expected_title, expected_hash, rejected_title, reason)) in [
+    for (feed_path, block_preferred, (expected_title, expected_hash, rejected_title, reason)) in [
         (
+            "/feed",
             false,
             (
                 PREFERRED_TITLE,
@@ -429,12 +448,23 @@ async fn automatic_rss_grabs_next_eligible_release_when_top_ranked_one_is_blockl
             ),
         ),
         (
+            "/feed",
             true,
             (
                 FALLBACK_TITLE,
                 FALLBACK_HASH,
                 PREFERRED_TITLE,
                 "Blocklisted release",
+            ),
+        ),
+        (
+            "/unavailable",
+            false,
+            (
+                FALLBACK_TITLE,
+                FALLBACK_HASH,
+                PREFERRED_TITLE,
+                "Torrent metadata endpoint returned HTTP 404",
             ),
         ),
     ] {
@@ -453,6 +483,10 @@ async fn automatic_rss_grabs_next_eligible_release_when_top_ranked_one_is_blockl
         .await
         .unwrap();
         let series_id = seed_monitored_series(&db).await;
+        if feed_path == "/unavailable" {
+            sqlx::query("INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control,blocked_at) VALUES(1,?,'old torrent','rejected','fixture','retired',CURRENT_TIMESTAMP)")
+                .bind("f".repeat(40)).execute(&db).await.unwrap();
+        }
         if block_preferred {
             let id = ryokan::test_support::seed_grabbed_torrent(
                 &db,
@@ -474,7 +508,7 @@ async fn automatic_rss_grabs_next_eligible_release_when_top_ranked_one_is_blockl
             &db,
             DirectRssFeedForm {
                 name: "Ranking Feed",
-                url: &format!("{}/feed", mock.uri()),
+                url: &format!("{}{feed_path}", mock.uri()),
                 enabled: true,
                 download_client_id: None,
                 request_timeout_secs: None,
