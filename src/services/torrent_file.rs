@@ -5,6 +5,7 @@
 //! torrent named after its file never matches, so post-processing
 //! marked it removed while it was still downloading.
 
+use crate::services::download_client::source_guard::SourceCheckError;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -140,21 +141,38 @@ pub async fn fetch_torrent_info_hash(url: &str) -> Option<String> {
 /// A single bounded read binds a public HTTP torrent to an exact native
 /// identity. Do not let the daemon fetch the URL a second time. Private or
 /// webseed-dependent sources need review rather than a lossy conversion.
-pub(crate) async fn public_source_magnet(url: &str) -> Result<(String, String), String> {
-    let response = HTTP_CLIENT
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| "Source identity unavailable; no download started")?;
-    if !response.status().is_success() {
-        return Err("Source identity unavailable; no download started".into());
+pub(crate) async fn public_source_magnet(url: &str) -> Result<(String, String), SourceCheckError> {
+    let response = HTTP_CLIENT.get(url).send().await.map_err(|error| {
+        let reason = if error.is_timeout() {
+            "Torrent metadata request timed out"
+        } else if error.is_connect() {
+            "Could not connect to the torrent metadata endpoint"
+        } else {
+            "Torrent metadata request failed"
+        };
+        SourceCheckError::Indexer(reason.into())
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        let reason = format!(
+            "Torrent metadata endpoint returned HTTP {}",
+            status.as_u16()
+        );
+        return Err(
+            if status.is_server_error() || matches!(status.as_u16(), 401 | 403 | 408 | 429) {
+                SourceCheckError::Indexer(reason)
+            } else {
+                SourceCheckError::Candidate(reason)
+            },
+        );
     }
     let body = super::http_body::read_capped(response, TORRENT_BODY_CAP)
         .await
-        .map_err(|_| "Source identity unavailable; no download started")?;
+        .map_err(SourceCheckError::Candidate)?;
     tokio::task::spawn_blocking(move || public_magnet_from_bytes(&body))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|_| SourceCheckError::Unavailable("Could not process torrent metadata".into()))?
+        .map_err(SourceCheckError::Candidate)
 }
 
 fn fields(bytes: &[u8], start: usize) -> Option<Vec<(&[u8], usize, usize)>> {
@@ -199,8 +217,8 @@ fn trackers(bytes: &[u8], pos: usize, depth: usize, out: &mut Vec<String>) -> Op
     Some(())
 }
 fn public_magnet_from_bytes(bytes: &[u8]) -> Result<(String, String), String> {
-    let hash =
-        torrent_info_hash(bytes).ok_or("Source identity unavailable; no download started")?;
+    let hash = torrent_info_hash(bytes)
+        .ok_or("Source identity unavailable: response did not contain a torrent with a readable info dictionary")?;
     let fields = fields(bytes, 0).ok_or("Source metadata unavailable; review required")?;
     let mut announced = Vec::new();
     for (key, start, end) in fields {

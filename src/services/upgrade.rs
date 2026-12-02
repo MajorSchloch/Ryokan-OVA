@@ -546,7 +546,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     });
                 !(requirements.enabled && pack) && eligible(result, incoming)
             };
-            let (mut best, _) = auto_search::find_best_for_target_with_filter(
+            let (ranked, _) = auto_search::ranked_for_target_with_filter(
                 &state.db,
                 &detail,
                 &cfg,
@@ -558,6 +558,12 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 Some(&standalone),
             )
             .await;
+            let availability =
+                crate::services::release_availability::Policy::load(&cfg, &state.indexers).await;
+            let selection =
+                auto_search::verified_source::select(&state.db, ranked, &availability, |_| false)
+                    .await?;
+            let mut best = selection.candidate;
             let used_batch_fallback = best.is_none();
             let mut diagnostics = Vec::new();
             if used_batch_fallback {
@@ -618,6 +624,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     .any(|reason| reason.starts_with("Episode mapping:"))
                 {
                     results.insert(slot, Outcome::NumberingHold);
+                } else if selection.hold.is_some() {
+                    results.insert(slot, Outcome::SourceHold);
                 } else if skipped_duplicate {
                     results.insert(slot, Outcome::Duplicate);
                 }
@@ -628,8 +636,6 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     .release_mapping
                     .as_ref()
                     .is_some_and(|mapping| mapping.is_single_episode_pack());
-            let availability =
-                crate::services::release_availability::Policy::load(&cfg, &state.indexers).await;
             if let Err(reason) = availability.check_result(&result) {
                 results.insert(slot, Outcome::Unavailable);
                 logger::info(
@@ -760,11 +766,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 }
             }
 
-            let url = if !result.magnet.is_empty() {
-                result.magnet.clone()
-            } else {
-                result.torrent.clone()
-            };
+            let url = auto_search::verified_source::grab_url(&result, false).to_owned();
             if url.is_empty() {
                 results.insert(slot, Outcome::SourceHold);
                 continue;
@@ -879,6 +881,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 .await;
                 continue;
             }
+            if selection.verified_url.is_some() && client.protocol() != "torrent" {
+                results.insert(slot, Outcome::SourceHold);
+                continue;
+            }
             let mut prepared_bound = None;
             let dispatch = if let Some(mapping) = result
                 .release_mapping
@@ -903,7 +909,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 })
             } else {
                 client
-                    .add_torrent_returning_id(&url, &result.info_hash)
+                    .add_torrent_returning_id(
+                        selection.verified_url.as_deref().unwrap_or(&url),
+                        &result.info_hash,
+                    )
                     .await
                     .map(|(outcome, id)| {
                         (

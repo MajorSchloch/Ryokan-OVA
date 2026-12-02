@@ -880,9 +880,22 @@ async fn run_auto_search_targets_with_upgrades(
             }
             best_pick = pack;
         }
+        let prefer_metainfo = |result: &crate::services::nyaa::SearchResult| {
+            upgrades.recent_demand.is_none()
+                && !result.info_hash.is_empty()
+                && !result
+                    .release_mapping
+                    .as_ref()
+                    .is_some_and(|mapping| mapping.requires_single_video())
+                && auto_search::has_selective_discriminator(&detail)
+        };
+        let availability =
+            crate::services::release_availability::Policy::load(&cfg, &state.indexers).await;
+        let mut verified_url = None;
+        let mut source_hold = None;
         let mut fuzzy_only = Vec::new();
         if best_pick.is_none() {
-            (best_pick, fuzzy_only) = auto_search::find_best_for_target_with_filter(
+            let (ranked, titles) = auto_search::ranked_for_target_with_filter(
                 &state.db,
                 &detail,
                 &cfg,
@@ -894,6 +907,18 @@ async fn run_auto_search_targets_with_upgrades(
                 Some(&primary_eligible),
             )
             .await;
+            fuzzy_only = titles;
+            let selection = auto_search::verified_source::select(
+                &state.db,
+                ranked,
+                &availability,
+                &prefer_metainfo,
+            )
+            .await
+            .map_err(|e| (axum::http::StatusCode::SERVICE_UNAVAILABLE, e))?;
+            best_pick = selection.candidate;
+            source_hold = selection.hold;
+            verified_url = selection.verified_url;
         }
         let mut used_batch_fallback = false;
         let mut batch_diagnostics = Vec::new();
@@ -928,9 +953,6 @@ async fn run_auto_search_targets_with_upgrades(
                         .release_mapping
                         .as_ref()
                         .is_some_and(|mapping| mapping.is_single_episode_pack());
-                let availability =
-                    crate::services::release_availability::Policy::load(&cfg, &state.indexers)
-                        .await;
                 if let Err(reason) = availability.check_result(&result) {
                     skipped.push(format!("{label}: {reason}"));
                     continue;
@@ -1019,17 +1041,10 @@ async fn run_auto_search_targets_with_upgrades(
                     .release_mapping
                     .as_ref()
                     .is_some_and(|mapping| mapping.requires_single_video());
-                let wants_selective = !exact_episode_source
-                    && upgrades.recent_demand.is_none()
-                    && !result.info_hash.is_empty()
-                    && auto_search::has_selective_discriminator(&detail);
-                let url = if wants_selective && !result.torrent.is_empty() {
-                    result.torrent.clone()
-                } else if !result.magnet.is_empty() {
-                    result.magnet.clone()
-                } else {
-                    result.torrent.clone()
-                };
+                let wants_selective = prefer_metainfo(&result);
+                let url =
+                    auto_search::verified_source::grab_url(&result, wants_selective).to_owned();
+                let client_url = verified_url.as_deref().unwrap_or(&url);
                 // Per-release client routing: the indexer the release
                 // came from carries a `download_client_id` pin in
                 // multi-client setups. Resolve through
@@ -1158,6 +1173,10 @@ async fn run_auto_search_targets_with_upgrades(
                         continue;
                     }
                 };
+                if verified_url.is_some() && qbit.protocol() != "torrent" {
+                    skipped.push(format!("{label}: the torrent download route changed"));
+                    continue;
+                }
                 if upgrades.recent_demand.is_some() {
                     let protocol = match result.indexer_id {
                         None => "torrent".to_string(),
@@ -1204,9 +1223,7 @@ async fn run_auto_search_targets_with_upgrades(
                 // (JoJo S1) also fall through — they're handled by
                 // the multi-series auto-expand path below, which
                 // downloads the full pack and routes each sibling's
-                // files to its own library entry. On filter error,
-                // fall back to a full add rather than dropping the
-                // grab entirely.
+                // files to its own library entry. An uncertain native result stops this grab.
                 // `effective_hash` is the id Ryokan persists on
                 // `grabbed_torrents.hash` — same rationale as the interactive
                 // grab handler in handlers/library/search/grab.rs. BT clients
@@ -1334,7 +1351,7 @@ async fn run_auto_search_targets_with_upgrades(
                         auto_search::pick_wanted_file_indices(files, &detail_clone)
                     };
                     match qbit
-                        .add_torrent_with_file_filter(&url, &info_hash_clone, &mut pick)
+                        .add_torrent_with_file_filter(client_url, &info_hash_clone, &mut pick)
                         .await
                     {
                         // Selective branch echoes the precomputed
@@ -1348,24 +1365,12 @@ async fn run_auto_search_targets_with_upgrades(
                         Ok(crate::services::download_client::SelectiveOutcome::FullDownload) => {
                             Ok((None, result.info_hash.clone()))
                         }
-                        Err(e) => {
-                            logger::warn(
-                                &state.db,
-                                LogCategory::Grab,
-                                &format!(
-                                    "{}: selective download failed, falling back to full grab",
-                                    label
-                                ),
-                                &e,
-                            )
-                            .await;
-                            qbit.add_torrent_returning_id(&url, &result.info_hash)
-                                .await
-                                .map(|(_, hash)| (None, hash))
-                        }
+                        // The client may already own a partially selected job.
+                        // A second add could expand its selection.
+                        Err(e) => Err(e),
                     }
                 } else {
-                    qbit.add_torrent_returning_id(&url, &result.info_hash)
+                    qbit.add_torrent_returning_id(client_url, &result.info_hash)
                         .await
                         .map(|(outcome, hash)| {
                             existing_recent = (exact_episode_source
@@ -1706,7 +1711,9 @@ async fn run_auto_search_targets_with_upgrades(
                     )
                     .await;
                 }
-                if fuzzy_only.is_empty() {
+                if let Some(reason) = source_hold {
+                    skipped.push(format!("{label}: {reason}"));
+                } else if fuzzy_only.is_empty() {
                     skipped.push(format!("{}: no matching release found", label));
                 } else {
                     skipped.push(format!(

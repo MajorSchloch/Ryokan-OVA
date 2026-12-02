@@ -18,6 +18,7 @@ struct AddGate {
 
 struct Client {
     adds: AtomicUsize,
+    queue_checks: AtomicUsize,
     duplicate: bool,
     reject_add: AtomicBool,
     gate: Option<AddGate>,
@@ -53,6 +54,7 @@ impl DownloadClient for Client {
         panic!("recent recovery must not use pack selection")
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        self.queue_checks.fetch_add(1, Ordering::SeqCst);
         Ok(vec![])
     }
     async fn get_files(&self, _: &str) -> Result<Vec<DownloadFile>, String> {
@@ -78,6 +80,7 @@ struct Source {
     db: SqlitePool,
     sid: i64,
     mode: u8,
+    releases: Option<Vec<Release>>,
     changed: AtomicBool,
 }
 #[async_trait::async_trait]
@@ -98,6 +101,9 @@ impl Indexer for Source {
         Ok(Default::default())
     }
     async fn search(&self, _: &SearchQuery) -> Result<Vec<Release>, String> {
+        if let Some(releases) = &self.releases {
+            return Ok(releases.clone());
+        }
         if !self.changed.swap(true, Ordering::SeqCst) {
             match self.mode {
                 1 => crate::models::monitoring::set_episode_monitored(&self.db, self.sid, 7, false)
@@ -167,6 +173,7 @@ async fn state(mode: u8) -> (AppState, Arc<Client>, tempfile::TempDir) {
         .unwrap();
     let client = Arc::new(Client {
         adds: AtomicUsize::new(0),
+        queue_checks: AtomicUsize::new(0),
         duplicate: mode == 6,
         reject_add: AtomicBool::new(false),
         gate: (mode == 8).then(AddGate::default),
@@ -176,6 +183,7 @@ async fn state(mode: u8) -> (AppState, Arc<Client>, tempfile::TempDir) {
         db,
         sid: t.series_id,
         mode,
+        releases: None,
         changed: AtomicBool::new(false),
     })]);
     (state, client, root)
@@ -614,4 +622,145 @@ async fn duplicate_native_job_is_not_adopted_resumed_or_reselected() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// Return the higher-scoring result first even when the lower-scoring result
+/// has the only usable transport. Neither result has any special title alias.
+async fn ranked_sources(state: &AppState, first: &str, second: &str) {
+    let sid = series::get_by_anilist_id(&state.db, 101)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let releases = [(first, "a", 1080), (second, "b", 720)]
+        .into_iter()
+        .map(|(link, digit, resolution)| {
+            let magnet = if link.starts_with("magnet:") {
+                link
+            } else {
+                ""
+            };
+            serde_json::from_value(serde_json::json!({
+                "indexer_id":91,"indexer_priority":1,"indexer_name":"Fixture",
+                "title":format!("[SubsPlease] Test Series - 07 [{resolution}p WEB-DL]"),
+                "guid":format!("fixture-{digit}"),"link":link,"magnet":magnet,
+                "publish_date":0,"size_bytes":500000000,"seeders":30,"leechers":0,
+                "info_hash":digit.repeat(40),"categories":[5070],
+                "download_volume_factor":null,"upload_volume_factor":null
+            }))
+            .unwrap()
+        })
+        .collect();
+    sqlx::query("INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control,blocked_at) VALUES(1,?,'retired','rejected','fixture','retired',CURRENT_TIMESTAMP)")
+        .bind("c".repeat(40)).execute(&state.db).await.unwrap();
+    *state.indexers.write().await = Arc::new(vec![Arc::new(Source {
+        db: state.db.clone(),
+        sid,
+        mode: 0,
+        releases: Some(releases),
+        changed: AtomicBool::new(false),
+    })]);
+}
+
+#[tokio::test]
+async fn recovery_uses_the_next_ranked_candidate_when_only_the_first_source_is_unverifiable() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    Mock::given(path("/gone"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (state, client, _root) = state(0).await;
+    let fallback_hash = "b".repeat(40);
+    ranked_sources(
+        &state,
+        &format!("{}/gone?key=private-fixture", server.uri()),
+        &format!("magnet:?xt=urn:btih:{fallback_hash}"),
+    )
+    .await;
+    let summary = run_once(&state).await.unwrap();
+    assert!(summary.contains("1 queued"), "{summary}");
+    let jobs = grabbed_torrents::get_all_pending(&state.db).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].hash, fallback_hash);
+    assert_eq!(jobs[0].episode_numbers, [7]);
+    assert_eq!(client.adds.load(Ordering::SeqCst), 1);
+    let reason: String = sqlx::query_scalar(
+        "SELECT detail FROM logs WHERE message='Skipped source before download' LIMIT 1",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert!(
+        reason.contains("HTTP 404") && !reason.contains("private-fixture"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn recovery_does_not_try_another_candidate_after_an_uncertain_native_add() {
+    let (state, client, _root) = state(0).await;
+    ranked_sources(
+        &state,
+        &format!("magnet:?xt=urn:btih:{}", "a".repeat(40)),
+        &format!("magnet:?xt=urn:btih:{}", "b".repeat(40)),
+    )
+    .await;
+    let guarded = Arc::new(
+        crate::services::download_client::source_guard::SourceGuard {
+            db: state.db.clone(),
+            inner: client.clone(),
+        },
+    );
+    let mut pool = crate::DownloadClientPool {
+        default_torrent_id: Some(1),
+        ..Default::default()
+    };
+    pool.clients.insert(1, guarded);
+    *state.download_clients.write().await = Arc::new(pool);
+    client.reject_add.store(true, Ordering::SeqCst);
+    let result = run_once(&state).await;
+    assert!(result.unwrap_err().contains("error"));
+    assert!(client.queue_checks.load(Ordering::SeqCst) >= 1);
+    let reason:String=sqlx::query_scalar("SELECT reason FROM library_activity WHERE action=? AND json_extract(detail,'$.episode')=7 ORDER BY id DESC LIMIT 1").bind(FINISHED).fetch_one(&state.db).await.unwrap();
+    assert!(
+        reason.contains("Submission remains unconfirmed"),
+        "{reason}"
+    );
+    assert_eq!(client.adds.load(Ordering::SeqCst), 1);
+    assert!(
+        grabbed_torrents::get_all_pending(&state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn recovery_holds_an_unavailable_indexer_without_querying_each_download_link() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    Mock::given(path("/busy"))
+        .respond_with(ResponseTemplate::new(429))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/other"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let (state, client, _root) = state(0).await;
+    ranked_sources(
+        &state,
+        &format!("{}/busy", server.uri()),
+        &format!("{}/other", server.uri()),
+    )
+    .await;
+    let summary = run_once(&state).await.unwrap();
+    assert!(summary.contains("1 held"), "{summary}");
+    assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+    let reason:String=sqlx::query_scalar("SELECT reason FROM library_activity WHERE action=? AND json_extract(detail,'$.episode')=7 ORDER BY id DESC LIMIT 1").bind(FINISHED).fetch_one(&state.db).await.unwrap();
+    assert!(reason.contains("HTTP 429"), "{reason}");
 }

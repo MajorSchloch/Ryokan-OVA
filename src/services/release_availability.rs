@@ -75,14 +75,16 @@ impl Policy {
             None => Err("Torrent seeder count is unknown; review it in interactive search.".into()),
         }
     }
-    pub fn check_result(&self, result: &SearchResult) -> Result<(), String> {
-        let protocol = result.indexer_id.map_or(Protocol::Torrent, |id| {
+    pub(crate) fn result_protocol(&self, result: &SearchResult) -> Protocol {
+        result.indexer_id.map_or(Protocol::Torrent, |id| {
             self.protocols
                 .get(&id)
                 .copied()
                 .unwrap_or(Protocol::Unknown)
-        });
-        self.check(protocol, Some(result.seeders))
+        })
+    }
+    pub fn check_result(&self, result: &SearchResult) -> Result<(), String> {
+        self.check(self.result_protocol(result), Some(result.seeders))
     }
     pub fn allows_result(&self, result: &SearchResult) -> bool {
         self.check_result(result).is_ok()

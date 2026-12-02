@@ -1952,23 +1952,6 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     }
     let pending = eligible_pending;
 
-    let mut bucket_best: HashMap<String, usize> = HashMap::new();
-    for (idx, cand) in pending.iter().enumerate() {
-        let bucket = logical_bucket_key(cand);
-        match bucket_best.get(&bucket).copied() {
-            Some(prev_idx) => {
-                if compare_requirement_candidates(cand, &pending[prev_idx], &cfg)
-                    == Ordering::Greater
-                {
-                    bucket_best.insert(bucket, idx);
-                }
-            }
-            None => {
-                bucket_best.insert(bucket, idx);
-            }
-        }
-    }
-
     // multi-rss commit F — top-level guard is now "any client at
     // all configured" (default exists). Per-item dispatch routing
     // happens inside the grab loop via `resolve_dispatch_for_item`.
@@ -2012,34 +1995,43 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         });
     }
 
-    for (idx, mut cand) in pending.into_iter().enumerate() {
+    let selections = select_bucket_sources(state, &cfg, &pending, &direct_feed_pins).await?;
+    for (mut cand, selection) in pending.into_iter().zip(selections) {
         let (cand_src_str, cand_src_id) = source_dedup_key(&cand.item.source);
-        let bucket = logical_bucket_key(&cand);
-        if bucket_best.get(&bucket).copied() != Some(idx) {
-            skipped += 1;
-            let reason = format!(
-                "Lower score than selected candidate for the same logical episode | {}",
-                build_match_diag(&cand.item, Some(&cand.found), cand.score)
-            );
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &cand.item_key,
-                    title: &cand.item.title,
-                    link: &cand.item.link,
-                    series_id: Some(cand.found.series.id),
-                    series_title: &cand.found.series.title,
-                    group_name: &cand.item.group,
-                    is_batch: cand.item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: cand_src_str,
-                    source_id: cand_src_id,
-                },
-            )
-            .await;
-            continue;
-        }
+        let verified_url = match selection {
+            BucketSource::Selected(url) => url,
+            BucketSource::Held(reason) => {
+                skipped += 1;
+                record_availability_hold(state, &cand.item, &cand.item_key, &cand.found, &reason)
+                    .await;
+                continue;
+            }
+            BucketSource::LowerRanked => {
+                skipped += 1;
+                let reason = format!(
+                    "Lower score than selected candidate for the same logical episode | {}",
+                    build_match_diag(&cand.item, Some(&cand.found), cand.score)
+                );
+                let _ = rss::record_decision(
+                    &state.db,
+                    rss::DecisionRecord {
+                        item_key: &cand.item_key,
+                        title: &cand.item.title,
+                        link: &cand.item.link,
+                        series_id: Some(cand.found.series.id),
+                        series_title: &cand.found.series.title,
+                        group_name: &cand.item.group,
+                        is_batch: cand.item.is_batch,
+                        decision: "rejected",
+                        reason: &reason,
+                        source: cand_src_str,
+                        source_id: cand_src_id,
+                    },
+                )
+                .await;
+                continue;
+            }
+        };
 
         let available_client =
             resolve_dispatch_for_item(state, &cfg, &cand.item, &direct_feed_pins).await;
@@ -2059,7 +2051,10 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
 
         // Keep the original source URL for reviewed release mappings.
         let magnet = cand.item.nyaa_dispatch_magnet();
-        let client_url = magnet.as_deref().unwrap_or(grab_url);
+        let client_url = verified_url
+            .as_deref()
+            .or(magnet.as_deref())
+            .unwrap_or(grab_url);
         let info_hash = cand.exact_hash.as_str();
         // multi-rss commit F — resolve the dispatch client per-item
         // based on the source's pin (Nyaa pin / indexer pin /
@@ -2118,7 +2113,10 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         let same_client = current_client.as_ref().is_some_and(|(current, id)| {
             *id == dispatch_client_id && std::sync::Arc::ptr_eq(current, &client)
         });
-        if stable.is_err() || !same_client {
+        if stable.is_err()
+            || !same_client
+            || (verified_url.is_some() && client.protocol() != "torrent")
+        {
             skipped += 1;
             record_availability_hold(
                 state,
@@ -2679,6 +2677,71 @@ fn judge_queued_revision(
         ));
     }
     Ok(())
+}
+
+enum BucketSource {
+    LowerRanked,
+    Held(String),
+    Selected(Option<String>),
+}
+
+/// Verify only the highest-ranked remaining candidate for each logical episode.
+/// Return decisions in feed order so ownership and history retain their order.
+async fn select_bucket_sources(
+    state: &AppState,
+    cfg: &config::Config,
+    pending: &[PendingCandidate],
+    direct_feed_pins: &std::collections::HashMap<i64, Option<i64>>,
+) -> Result<Vec<BucketSource>, String> {
+    use crate::services::download_client::source_guard::{SourceCheckError, SourceChecks};
+    let mut checks = SourceChecks::default();
+    let mut buckets = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (i, candidate) in pending.iter().enumerate() {
+        buckets
+            .entry(logical_bucket_key(candidate))
+            .or_default()
+            .push(i);
+    }
+    let mut choices: Vec<_> = (0..pending.len())
+        .map(|_| BucketSource::LowerRanked)
+        .collect();
+    for indices in buckets.values_mut() {
+        indices.sort_by(|&a, &b| compare_requirement_candidates(&pending[b], &pending[a], cfg));
+        for &i in indices.iter() {
+            let candidate = &pending[i];
+            let item = &candidate.item;
+            let routed = resolve_dispatch_for_item(state, cfg, item, direct_feed_pins).await;
+            let bound = candidate
+                .release_mapping
+                .as_ref()
+                .is_some_and(|m| m.bound_source().is_some());
+            if bound || routed.is_none_or(|(client, _)| client.protocol() != "torrent") {
+                choices[i] = BucketSource::Selected(None);
+                break;
+            }
+            let magnet = item.nyaa_dispatch_magnet();
+            let url = magnet.as_deref().unwrap_or_else(|| item.grab_url());
+            match checks
+                .prepare(
+                    &state.db,
+                    source_dedup_key(&item.source),
+                    url,
+                    &candidate.exact_hash,
+                )
+                .await
+            {
+                Ok(url) => {
+                    choices[i] = BucketSource::Selected(Some(url));
+                    break;
+                }
+                Err(SourceCheckError::Unavailable(reason)) => return Err(reason),
+                Err(SourceCheckError::Candidate(reason) | SourceCheckError::Indexer(reason)) => {
+                    choices[i] = BucketSource::Held(reason);
+                }
+            }
+        }
+    }
+    Ok(choices)
 }
 
 fn compare_candidates(a: &PendingCandidate, b: &PendingCandidate) -> Ordering {
