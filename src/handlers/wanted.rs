@@ -83,14 +83,14 @@ impl WantedRow {
 }
 
 #[derive(Clone, Debug)]
-struct WantedRecovery {
-    episodes: String,
-    reason: String,
-    label: &'static str,
-    after: Option<DateTime<Utc>>,
+pub(crate) struct WantedRecovery {
+    pub(crate) episodes: String,
+    pub(crate) reason: String,
+    pub(crate) label: &'static str,
+    pub(crate) after: Option<DateTime<Utc>>,
 }
 
-fn recovery_episode_label(episodes: &[i32]) -> String {
+pub(crate) fn recovery_episode_label(episodes: &[i32]) -> String {
     episodes
         .chunk_by(|first, next| first.checked_add(1) == Some(*next))
         .map(|range| match range {
@@ -104,38 +104,52 @@ fn recovery_episode_label(episodes: &[i32]) -> String {
 
 fn attach_recovery(rows: &mut [WantedRow], statuses: &HashMap<(i64, i32), RetryStatus>) {
     for row in rows {
-        let mut groups = HashMap::<_, Vec<i32>>::new();
-        for slot in &row.slots {
-            let Some(status) = statuses.get(&(row.series_id, slot.episode)) else {
-                continue;
-            };
-            let (label, after) = match status.timing {
-                RetryTiming::After(at) => match DateTime::from_timestamp(at, 0) {
-                    Some(time) => ("Retry after", Some(time)),
-                    None => ("Retry time unavailable", None),
-                },
-                RetryTiming::NextPass => ("Eligible for the next automatic pass", None),
-                RetryTiming::Checking => ("Automatic check in progress", None),
-                RetryTiming::Blocked => ("No automatic retry scheduled", None),
-            };
-            groups
-                .entry((status.reason.as_str(), label, after))
-                .or_default()
-                .push(slot.episode);
-        }
-        let mut groups: Vec<_> = groups.into_iter().collect();
-        // Show reasons from previous checks ahead of episodes waiting for a first check.
-        groups.sort_by_key(|((reason, _, _), episodes)| (reason.is_empty(), episodes[0]));
-        row.recovery = groups
-            .into_iter()
-            .map(|((reason, label, after), episodes)| WantedRecovery {
-                episodes: recovery_episode_label(&episodes),
-                reason: reason.to_string(),
-                label,
-                after,
-            })
-            .collect();
+        row.recovery =
+            recovery_groups(row.series_id, row.slots.iter().map(|s| s.episode), statuses);
     }
+}
+
+/// Episodes arrive in ascending order from both Wanted and the franchise inventory.
+pub(crate) fn recovery_groups(
+    series_id: i64,
+    episodes: impl Iterator<Item = i32>,
+    statuses: &HashMap<(i64, i32), RetryStatus>,
+) -> Vec<WantedRecovery> {
+    let mut groups = HashMap::<_, Vec<i32>>::new();
+    for episode in episodes {
+        let Some(status) = statuses.get(&(series_id, episode)) else {
+            groups
+                .entry(("", "Automatic check details unavailable", None))
+                .or_default()
+                .push(episode);
+            continue;
+        };
+        let (label, after) = match status.timing {
+            RetryTiming::After(at) => match DateTime::from_timestamp(at, 0) {
+                Some(time) => ("Retry after", Some(time)),
+                None => ("Retry time unavailable", None),
+            },
+            RetryTiming::NextPass => ("Eligible for the next automatic pass", None),
+            RetryTiming::Checking => ("Automatic check in progress", None),
+            RetryTiming::Blocked => ("No automatic retry scheduled", None),
+        };
+        groups
+            .entry((status.reason.as_str(), label, after))
+            .or_default()
+            .push(episode);
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    // Show reasons from previous checks ahead of episodes waiting for a first check.
+    groups.sort_by_key(|((reason, _, _), episodes)| (reason.is_empty(), episodes[0]));
+    groups
+        .into_iter()
+        .map(|((reason, label, after), episodes)| WantedRecovery {
+            episodes: recovery_episode_label(&episodes),
+            reason: reason.to_string(),
+            label,
+            after,
+        })
+        .collect()
 }
 
 fn attach_upgrade_outcomes(

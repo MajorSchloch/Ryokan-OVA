@@ -94,6 +94,13 @@
 .release-monitoring-badges { margin-top: 8px; }
 .franchise-release-progress { grid-area: progress; min-width: 0; }
 .franchise-release-progress .overview-counts { margin-top: 0; }
+.release-disk-count { margin: 0 0 6px; font-weight: 600; }
+.release-queue-status, .release-recovery, .release-decisions { margin: 8px 0; font-size: .875rem; overflow-wrap: anywhere; }
+.release-recovery > p { margin: 4px 0; }
+.release-recovery .wanted-recovery-list { margin-top: 4px; }
+.release-decisions { padding-inline-start: 10px; border-inline-start: 2px solid var(--accent); }
+.release-decisions a { display: block; padding: 4px 0; }
+.release-decisions summary, .release-recovery summary { padding-block: 4px; cursor: pointer; }
 .franchise-release-management { grid-area: controls; min-width: 0; }
 .franchise-release-management > .release-actions { margin-top: 0; }
 .franchise-release-management .release-controls select { width: 100%; }

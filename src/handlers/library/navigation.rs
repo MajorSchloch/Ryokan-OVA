@@ -48,7 +48,7 @@ fn poster_statuses(progress: &CardProgress) -> Vec<PosterStatus> {
         ("missing", format!("{} missing", progress.missing)),
         (
             "downloading",
-            format!("{} downloading", progress.downloading),
+            format!("{} in Downloads", progress.active_episodes),
         ),
         ("upcoming", "Upcoming".into()),
         ("attention", "Quality or metadata checks".into()),
@@ -341,6 +341,10 @@ struct Release {
     monitoring_label: String,
     next_airing: String,
     added_date: String,
+    downloading_episodes: String,
+    held_episodes: String,
+    recovery: Vec<crate::handlers::wanted::WantedRecovery>,
+    decisions: Vec<crate::handlers::review::count::CaseLink>,
     matches_filter: bool,
 }
 
@@ -628,9 +632,24 @@ pub async fn page(
         .await
         .map_err(read_error)?
         .unwrap_or_default();
-    let progress_by_id = availability::load(&state.db, &cfg.media_root, &library)
-        .await
-        .map_err(read_error)?;
+    let (mut progress_by_id, mut decisions) = tokio::try_join!(
+        availability::load(&state.db, &cfg.media_root, &library),
+        crate::handlers::review::count::actionable_cases(&state),
+    )
+    .map_err(read_error)?;
+    for (id, summary) in &mut progress_by_id {
+        summary.reviews = decisions.get(id).map_or(0, |cases| cases.len() as i64);
+    }
+    let missing_series = progress_by_id
+        .iter()
+        .filter(|(_, p)| !p.missing_episodes.is_empty())
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    let retries =
+        crate::services::recent_episodes::retry_statuses(&state.db, &cfg, &missing_series)
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "Could not read franchise retry details"))
+            .unwrap_or_default();
     let representative = representative(&group, &by_id);
     let cover_url = representative
         .map(|s| s.cover_url.clone())
@@ -786,6 +805,24 @@ pub async fn page(
             monitoring_label: summary.monitoring_label.clone(),
             next_airing: next,
             added_date: summary.added_date.clone(),
+            downloading_episodes: crate::handlers::wanted::recovery_episode_label(
+                &summary.downloading_episodes,
+            ),
+            held_episodes: crate::handlers::wanted::recovery_episode_label(&summary.held_episodes),
+            recovery: e
+                .series_id
+                .map(|id| {
+                    crate::handlers::wanted::recovery_groups(
+                        id,
+                        summary.missing_episodes.iter().copied(),
+                        &retries,
+                    )
+                })
+                .unwrap_or_default(),
+            decisions: e
+                .series_id
+                .and_then(|id| decisions.remove(&id))
+                .unwrap_or_default(),
             progress: summary,
             in_library: tracked.is_some(),
             matches_filter: false,

@@ -1369,8 +1369,6 @@ a.franchise-status:hover { border-color: currentColor; text-decoration: underlin
 .franchise-heading .card-progress { max-width: 440px; border-radius: var(--radius-pill); }
 .franchise-section-heading { display: flex; align-items: baseline; gap: 16px; margin-bottom: 16px; }
 .franchise-section-heading h3 { margin: 0; }
-.library-franchise-release-heading { justify-content: space-between; flex-wrap: wrap; }
-.library-franchise-release-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 #franchise-releases-title, #franchise-future-releases { scroll-margin-top: 5rem; }
 .library-franchise-section { margin-block: 24px; }
 .library-storyline-heading { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; }

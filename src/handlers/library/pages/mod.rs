@@ -98,11 +98,15 @@ pub async fn index(
     // and each was previously serialized on the other. `get_all` is the
     // larger query of the two so this shaves the smaller query's RTT off
     // the critical path.
-    let (library_res, cfg_res, pending_review_count) = tokio::join!(
+    let (library_res, cfg_res, cases) = tokio::join!(
         series::get_all(&state.db),
         config::get_config(&state.db),
-        crate::handlers::review::count::pending_count(&state),
+        crate::handlers::review::count::actionable_cases(&state),
     );
+    let pending_review_count = cases
+        .as_ref()
+        .ok()
+        .map(|cases| cases.values().map(Vec::len).sum());
     let mut library = library_res.unwrap_or_default();
     let cfg = cfg_res.ok().flatten();
 
@@ -300,7 +304,12 @@ pub async fn index(
     let cards: Vec<_> = library
         .into_iter()
         .map(|s| {
-            let summary = progress.remove(&s.id).unwrap_or_default();
+            let mut summary = progress.remove(&s.id).unwrap_or_default();
+            summary.reviews = cases
+                .as_ref()
+                .ok()
+                .and_then(|cases| cases.get(&s.id))
+                .map_or(0, |links| links.len() as i64);
             (s, summary)
         })
         .collect();
