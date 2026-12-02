@@ -626,13 +626,13 @@ async fn duplicate_native_job_is_not_adopted_resumed_or_reselected() {
 
 /// Return the higher-scoring result first even when the lower-scoring result
 /// has the only usable transport. Neither result has any special title alias.
-async fn ranked_sources(state: &AppState, first: &str, second: &str) {
+async fn ranked_sources(state: &AppState, first: &str, second: &str, hash_digits: [&str; 2]) {
     let sid = series::get_by_anilist_id(&state.db, 101)
         .await
         .unwrap()
         .unwrap()
         .id;
-    let releases = [(first, "a", 1080), (second, "b", 720)]
+    let releases = [(first, hash_digits[0], 1080), (second, hash_digits[1], 720)]
         .into_iter()
         .map(|(link, digit, resolution)| {
             let magnet = if link.starts_with("magnet:") {
@@ -677,6 +677,7 @@ async fn recovery_uses_the_next_ranked_candidate_when_only_the_first_source_is_u
         &state,
         &format!("{}/gone?key=private-fixture", server.uri()),
         &format!("magnet:?xt=urn:btih:{fallback_hash}"),
+        ["a", "b"],
     )
     .await;
     let summary = run_once(&state).await.unwrap();
@@ -699,12 +700,59 @@ async fn recovery_uses_the_next_ranked_candidate_when_only_the_first_source_is_u
 }
 
 #[tokio::test]
+async fn scheduled_recovery_validates_redirected_magnets_before_queueing_one_episode() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let blocked = "c".repeat(40);
+    let fallback = "b".repeat(40);
+    for (first_claim, redirect_hash, expected_skip) in [
+        ("", &blocked, "excluded by seeding policy"),
+        ("a", &fallback, "does not match"),
+    ] {
+        let server = MockServer::start().await;
+        for (route, hash) in [("/preferred", redirect_hash), ("/other", &fallback)] {
+            Mock::given(path(route))
+                .respond_with(
+                    ResponseTemplate::new(301)
+                        .insert_header("Location", format!("magnet:?xt=urn:btih:{hash}").as_str()),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let (state, client, _root) = state(0).await;
+        ranked_sources(
+            &state,
+            &format!("{}/preferred", server.uri()),
+            &format!("{}/other", server.uri()),
+            [first_claim, "b"],
+        )
+        .await;
+        let summary = run_once(&state).await.unwrap();
+        assert!(summary.contains("1 queued"), "{summary}");
+        let reasons: Vec<String> = sqlx::query_scalar(
+            "SELECT detail FROM logs WHERE message='Skipped source before download'",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(reasons.len(), 1);
+        assert!(reasons[0].contains(expected_skip), "{reasons:?}");
+        let jobs = grabbed_torrents::get_all_pending(&state.db).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].hash, fallback);
+        assert_eq!(jobs[0].episode_numbers, [7]);
+        assert_eq!(client.adds.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn recovery_does_not_try_another_candidate_after_an_uncertain_native_add() {
     let (state, client, _root) = state(0).await;
     ranked_sources(
         &state,
         &format!("magnet:?xt=urn:btih:{}", "a".repeat(40)),
         &format!("magnet:?xt=urn:btih:{}", "b".repeat(40)),
+        ["a", "b"],
     )
     .await;
     let guarded = Arc::new(
@@ -756,6 +804,7 @@ async fn recovery_holds_an_unavailable_indexer_without_querying_each_download_li
         &state,
         &format!("{}/busy", server.uri()),
         &format!("{}/other", server.uri()),
+        ["a", "b"],
     )
     .await;
     let summary = run_once(&state).await.unwrap();

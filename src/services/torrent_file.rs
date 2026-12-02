@@ -31,16 +31,68 @@ pub fn magnet_info_hash(uri: &str) -> Option<String> {
         if !key.eq_ignore_ascii_case("xt") {
             return None;
         }
-        let hash = value
-            .get(..9)
-            .filter(|p| p.eq_ignore_ascii_case("urn:btih:"))
-            .map(|_| &value[9..])?;
-        match hash.len() {
-            40 => super::download_client::normalize_info_hash(hash),
-            32 => base32_to_hex(hash),
-            _ => None,
-        }
+        v1_topic_hash(value)
     })
+}
+
+fn v1_topic_hash(topic: &str) -> Option<String> {
+    let (prefix, hash) = topic.split_at_checked(9)?;
+    if !prefix.eq_ignore_ascii_case("urn:btih:") {
+        return None;
+    }
+    match hash.len() {
+        40 => super::download_client::normalize_info_hash(hash),
+        32 => base32_to_hex(hash),
+        _ => None,
+    }
+}
+
+/// Bind every exact-topic parameter to one v1 identity. Keep the publisher's
+/// other parameters, including repeated tracker entries, on the submitted URI.
+pub(crate) fn canonical_magnet(uri: &str) -> Result<(String, String), String> {
+    let parsed = reqwest::Url::parse(uri).map_err(|_| "Invalid magnet identity")?;
+    if parsed.scheme() != "magnet" || parsed.has_authority() || !parsed.path().is_empty() {
+        return Err("Invalid magnet identity".into());
+    }
+    let mut topics = parsed
+        .query_pairs()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("xt"));
+    let (_, first) = topics
+        .next()
+        .ok_or("Source identity unavailable: magnet has no torrent identity")?;
+    let unsupported = "Unsupported magnet identity; source needs review";
+    let actual = v1_topic_hash(&first).ok_or(unsupported)?;
+    for (_, topic) in topics {
+        if v1_topic_hash(&topic).ok_or(unsupported)? != actual {
+            return Err("Conflicting magnet identities; source needs review".into());
+        }
+    }
+    let mut canonical = reqwest::Url::parse(&format!("magnet:?xt=urn:btih:{actual}"))
+        .map_err(|_| "Invalid magnet identity")?;
+    canonical.query_pairs_mut().extend_pairs(
+        parsed
+            .query_pairs()
+            .filter(|(key, _)| !key.eq_ignore_ascii_case("xt")),
+    );
+    Ok((actual, canonical.into()))
+}
+
+/// reqwest follows HTTP redirects itself. Some indexers end that chain with a
+/// magnet in Location, which the HTTP client returns without following.
+fn redirected_magnet(response: &reqwest::Response) -> Option<Result<(String, String), String>> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let mut locations = response.headers().get_all(reqwest::header::LOCATION).iter();
+    let uri = locations.next()?.to_str().ok()?;
+    if locations.next().is_some() {
+        return Some(Err(
+            "Torrent metadata redirect has multiple destinations".into()
+        ));
+    }
+    uri.get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("magnet:"))?;
+    Some(canonical_magnet(uri))
 }
 
 fn base32_to_hex(s: &str) -> Option<String> {
@@ -125,6 +177,9 @@ pub async fn fetch_torrent_info_hash(url: &str) -> Option<String> {
         return None;
     }
     let resp = HTTP_CLIENT.get(url).send().await.ok()?;
+    if let Some(identity) = redirected_magnet(&resp) {
+        return identity.ok().map(|(hash, _)| hash);
+    }
     if !resp.status().is_success() {
         return None;
     }
@@ -152,6 +207,9 @@ pub(crate) async fn public_source_magnet(url: &str) -> Result<(String, String), 
         };
         SourceCheckError::Indexer(reason.into())
     })?;
+    if let Some(identity) = redirected_magnet(&response) {
+        return identity.map_err(SourceCheckError::Candidate);
+    }
     let status = response.status();
     if !status.is_success() {
         let reason = format!(
@@ -389,6 +447,76 @@ mod tests {
                     .unwrap_err()
                     .contains("requires review")
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_redirects_to_magnets_preserve_one_identity_and_all_trackers() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        let hash = "c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
+        let target = format!(
+            "magnet:?xt=urn%3Abtih%3A{}&Xt=urn:btih:YEX6DQDLXISUVHOJ6UM3GNNKPQJWPKEK&tr=udp%3A%2F%2Ftracker.test%3A80&tr=https%3A%2F%2Ftwo.test%2Fa%3Fk%3Dx%26z%3Dy",
+            hash.to_uppercase()
+        );
+        Mock::given(path("/link"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", "/final"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/final"))
+            .respond_with(ResponseTemplate::new(301).insert_header("Location", target.as_str()))
+            .mount(&server)
+            .await;
+        let link = format!("{}/link", server.uri());
+        let (actual, uri) = public_source_magnet(&link).await.unwrap();
+        assert_eq!(actual, hash);
+        let magnet = reqwest::Url::parse(&uri).unwrap();
+        let pairs: Vec<_> = magnet.query_pairs().collect();
+        assert_eq!(pairs.iter().filter(|(k, _)| k == "xt").count(), 1);
+        assert_eq!(
+            pairs
+                .iter()
+                .filter(|(k, _)| k == "tr")
+                .map(|(_, v)| v.as_ref())
+                .collect::<Vec<_>>(),
+            ["udp://tracker.test:80", "https://two.test/a?k=x&z=y"]
+        );
+        assert_eq!(fetch_torrent_info_hash(&link).await.as_deref(), Some(hash));
+    }
+
+    #[tokio::test]
+    async fn malformed_or_unsupported_redirects_do_not_supply_a_torrent_identity() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        let hash = "a".repeat(40);
+        for (idx, (status, location)) in [
+            (
+                301,
+                format!("magnet:?xt=urn:btih:{hash}&xt=urn:btih:{}", "b".repeat(40)),
+            ),
+            (
+                301,
+                format!("magnet:?xt=urn:btih:{hash}%26xt=urn:btih:{hash}"),
+            ),
+            (302, "magnet:?dn=fixture".into()),
+            (307, "magnet:?xt=urn:btmh:fixture".into()),
+            (308, "file:///fixture.torrent".into()),
+            (304, format!("magnet:?xt=urn:btih:{hash}")),
+            (404, format!("magnet:?xt=urn:btih:{hash}")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let route = format!("/case-{idx}");
+            Mock::given(path(route.as_str()))
+                .respond_with(
+                    ResponseTemplate::new(status).insert_header("Location", location.as_str()),
+                )
+                .mount(&server)
+                .await;
+            let link = format!("{}{route}", server.uri());
+            assert!(public_source_magnet(&link).await.is_err(), "case {idx}");
+            assert!(fetch_torrent_info_hash(&link).await.is_none(), "case {idx}");
         }
     }
 

@@ -87,40 +87,7 @@ async fn checked_source(
         return Ok((guard, url.to_owned(), claimed.to_owned()));
     }
     let (actual, url) = if url.to_ascii_lowercase().starts_with("magnet:") {
-        let parsed = reqwest::Url::parse(url)
-            .map_err(|_| SourceCheckError::Candidate("Invalid magnet identity".into()))?;
-        let mut identities = Vec::new();
-        let mut parameters = Vec::new();
-        for (key, value) in parsed.query_pairs() {
-            if key.eq_ignore_ascii_case("xt") {
-                identities.push(
-                    crate::services::torrent_file::magnet_info_hash(&format!("magnet:?xt={value}"))
-                        .ok_or_else(|| {
-                            SourceCheckError::Candidate(
-                                "Unsupported magnet identity; source needs review".into(),
-                            )
-                        })?,
-                );
-            } else {
-                parameters.push((key.into_owned(), value.into_owned()));
-            }
-        }
-        let actual = identities.first().cloned().ok_or_else(|| {
-            SourceCheckError::Candidate(
-                "Source identity unavailable: magnet has no torrent identity".into(),
-            )
-        })?;
-        if identities.iter().any(|h| h != &actual) {
-            return Err(SourceCheckError::Candidate(
-                "Conflicting magnet identities; source needs review".into(),
-            ));
-        }
-        let mut canonical = reqwest::Url::parse(&format!("magnet:?xt=urn:btih:{actual}"))
-            .map_err(|e| SourceCheckError::Candidate(e.to_string()))?;
-        for (key, value) in parameters {
-            canonical.query_pairs_mut().append_pair(&key, &value);
-        }
-        (actual, canonical.into())
+        crate::services::torrent_file::canonical_magnet(url).map_err(SourceCheckError::Candidate)?
     } else {
         crate::services::torrent_file::public_source_magnet(url).await?
     };
