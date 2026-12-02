@@ -3,8 +3,9 @@
 //!
 //! Sonarr fires it from the download-failed event, which only the
 //! client's own failure report (or the user's mark-as-failed) raises;
-//! ordinary import failures remain for review (`import_stalled`, an
-//! all-files-failed import). A probed source that conclusively fails the
+//! ordinary import failures stay out of this immediate retry path. Scheduled
+//! recovery can retry a stalled import after its exact source is retired.
+//! A probed source that conclusively fails the
 //! configured media minimum can try another release, under the same
 //! setting and an episode-level failure budget. The misgrab sweep has its own gate.
 //!
@@ -119,10 +120,8 @@ pub async fn after_requirements_rejected(state: &AppState, grab: &GrabbedTorrent
     {
         return false;
     }
-    let selecting_replacement: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_grabs WHERE series_id=?)")
-            .bind(grab.series_id)
-            .fetch_one(&state.db)
+    let selecting_replacement =
+        crate::models::pending_grabs::has_selection_for_series(&state.db, grab.series_id)
             .await
             .unwrap_or(true);
     if selecting_replacement {

@@ -144,6 +144,16 @@ const SELECT_COLUMNS: &str = "preview_id, info_hash, client_kind, indexer_id, se
      created_at, heartbeat_at, file_list_json, release_metadata_json, \
      error_message, we_added_torrent, download_client_id, wanted_indices_json";
 
+pub(crate) async fn has_selection_for_series(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_grabs WHERE series_id=?)")
+        .bind(series_id)
+        .fetch_one(db)
+        .await
+}
+
 /// [`create`] unless another preview for `info_hash` is in flight, as
 /// one statement. Returns whether this call got the row. The handler
 /// used to check [`get_by_hash`], then spend up to 10 s on the paused

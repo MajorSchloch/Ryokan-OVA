@@ -165,6 +165,120 @@ async fn retry_policy_preserves_manual_holds_and_failure_budget() {
     );
 }
 #[tokio::test]
+async fn stalled_import_retries_only_after_its_exact_source_is_retired() {
+    use crate::models::{grabbed_torrents, seed_policy};
+    let (db, mut cfg, t, _root) = fixture().await;
+    let client: i64 = sqlx::query_scalar(
+        "INSERT INTO download_clients(name,kind,url) VALUES('Test','qbittorrent','test') RETURNING id",
+    ).fetch_one(&db).await.unwrap();
+    let hash = "a".repeat(40);
+    let (grab, attempt): (i64, String) = sqlx::query_as(
+        "INSERT INTO grabbed_torrents(hash,torrent_name,series_id,download_client_id,episode_numbers,state,failure_reason)
+         VALUES(?,'Old source',?,?,'[7]','failed','import_stalled') RETURNING id,grabbed_at",
+    ).bind(&hash).bind(t.series_id).bind(client).fetch_one(&db).await.unwrap();
+    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("review"));
+    sqlx::query(
+        "INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control,blocked_at,retirement_owner,
+         retirement_attempt,retirement_reason,retirement_snapshot)
+         VALUES(?,?,'Old source','Rejected','Import stalled','Removal requested',CURRENT_TIMESTAMP,?,?,'Import stalled','{}')",
+    ).bind(client).bind(&hash).bind(grab).bind(&attempt).execute(&db).await.unwrap();
+    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("review"));
+
+    let retirement = seed_policy::retirements(&db).await.unwrap().pop().unwrap();
+    seed_policy::finish_retirement(&db, &retirement)
+        .await
+        .unwrap();
+    assert!(demand(&db, &cfg, &t).await.is_ok());
+    assert!(
+        grabbed_torrents::is_blocklisted_release(&db, t.series_id, &hash, "Different title").await
+    );
+    assert!(
+        !grabbed_torrents::is_blocklisted_release(&db, t.series_id, &"b".repeat(40), "New source")
+            .await
+    );
+    cfg.auto_redownload_failed = false;
+    assert_eq!(demand(&db, &cfg, &t).await.unwrap_err(), RETRY_DISABLED);
+    cfg.auto_redownload_failed = true;
+
+    // RSS also calls the retry guard directly, after ranking.
+    pending_grabs::create(
+        &db,
+        "picker",
+        &"b".repeat(40),
+        "qbittorrent",
+        None,
+        Some(t.series_id),
+        "{}",
+        false,
+        Some(client),
+    )
+    .await
+    .unwrap();
+    assert!(
+        retry_allowed(&db, &cfg, t.series_id, 7)
+            .await
+            .unwrap_err()
+            .contains("pending")
+    );
+    pending_grabs::delete(&db, "picker").await.unwrap();
+    let active: i64 = sqlx::query_scalar(
+        "INSERT INTO grabbed_torrents(hash,torrent_name,series_id,episode_numbers,state,grabbed_at)
+         VALUES(?,'Still active',?,'[7]','pending',datetime(?,'-1 hour')) RETURNING id",
+    )
+    .bind("c".repeat(40))
+    .bind(t.series_id)
+    .bind(&attempt)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(
+        retry_allowed(&db, &cfg, t.series_id, 7)
+            .await
+            .unwrap_err()
+            .contains("pending")
+    );
+    sqlx::query("UPDATE grabbed_torrents SET state='removed' WHERE id=?")
+        .bind(active)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(retry_allowed(&db, &cfg, t.series_id, 7).await.is_ok());
+
+    sqlx::query(
+        "UPDATE grabbed_torrents SET grabbed_at=datetime(grabbed_at,'+1 second') WHERE id=?",
+    )
+    .bind(grab)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("review"));
+    sqlx::query("UPDATE grabbed_torrents SET grabbed_at=? WHERE id=?")
+        .bind(&attempt)
+        .bind(grab)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO episode_edition_reviews(grab_id,grabbed_at,series_id,provider_id,episode,source_root,
+         source_path,source_identity,current_path,current_identity,reason)
+         VALUES(?,?,?,?,7,'/src','candidate','1','current','2','Different cuts')",
+    ).bind(grab).bind(&attempt).bind(t.series_id).bind(t.provider_id).execute(&db).await.unwrap();
+    assert!(
+        demand(&db, &cfg, &t)
+            .await
+            .unwrap_err()
+            .contains("Compare the files")
+    );
+    sqlx::query("UPDATE episode_edition_reviews SET decision='kept' WHERE grab_id=?")
+        .bind(grab)
+        .execute(&db)
+        .await
+        .unwrap();
+    seed_policy::unblock(&db, client, &hash).await.unwrap();
+    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("review"));
+}
+
+#[tokio::test]
 async fn fair_order_moves_checked_episode_behind_unchecked_and_ignores_old_identity() {
     let (db, cfg, t, _root) = fixture().await;
     sqlx::query("INSERT INTO episode_airings(series_id,episode,airing_at,duration_minutes) VALUES(?,8,?,24)").bind(t.series_id).bind(t.airing_at+100).execute(&db).await.unwrap();
