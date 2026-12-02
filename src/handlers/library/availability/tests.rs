@@ -196,31 +196,20 @@ async fn edition_review_status_counts_current_episodes_across_releases() {
         .await
         .unwrap();
 
-    let progress = load(&db, root.path().to_str().unwrap(), &releases)
+    let state = build_test_app_state(db, None);
+    let cases = crate::handlers::review::count::actionable_cases(&state)
         .await
         .unwrap();
-    let first_progress = &progress[&first.id];
-    assert_eq!(first_progress.reviews, 2);
-    assert_eq!(first_progress.latest_review.unwrap().id, first_latest);
-    assert!(!first_progress.matches_overview_status("attention"));
-    assert!(first_progress.matches_overview_status("review"));
-    assert!(!first_progress.matches_overview_status("missing"));
-    let excluded_progress = &progress[&excluded.id];
-    assert_eq!(excluded_progress.reviews, 0);
-    assert_eq!(excluded_progress.latest_review, None);
-    assert!(!excluded_progress.matches_overview_status("attention"));
-    assert!(!excluded_progress.matches_overview_status("review"));
-
-    let combined = aggregate(progress.values());
-    assert_eq!(combined.reviews, 3);
+    assert_eq!(cases[&first.id].len(), 2);
     assert_eq!(
-        combined.latest_review,
-        Some(edition_review::OpenEpisode {
-            id: second_latest,
-            series_id: second.id,
-            episode: 1,
-        })
+        cases[&first.id][0].href,
+        format!("/system/edition-review/{first_latest}")
     );
+    assert_eq!(
+        cases[&second.id][0].href,
+        format!("/system/edition-review/{second_latest}")
+    );
+    assert!(!cases.contains_key(&excluded.id));
 }
 
 #[tokio::test]
@@ -244,6 +233,7 @@ async fn partial_monitoring_range_files_downloads_and_movies_have_disjoint_count
     file(root.path(), &series, "Specials/Show S00E03.mkv");
     sqlx::query("INSERT INTO episode_quality_tags(series_id,episode_number,state) VALUES(?,3,'grabbed'),(?,4,'completed')")
         .bind(series.id).bind(series.id).execute(&db).await.unwrap();
+    seed_grabbed_torrent(&db, series.id, "bound", "Episode", &[3]).await;
     let movie = release(&db, 200, "Movie", Some(1), "FINISHED", "all", "Parent").await;
     states(&db, &movie, 1, &[1]).await;
     let future = release(
@@ -274,6 +264,9 @@ async fn partial_monitoring_range_files_downloads_and_movies_have_disjoint_count
         ),
         (2, 1, 1, 2)
     );
+    assert_eq!((first.aired_on_disk, first.confirmed_aired), (4, 6));
+    assert_eq!(first.downloading_episodes, [3]);
+    assert_eq!(first.missing_episodes, [4]);
     assert_eq!(first.files_label, "4 episodes on disk");
     assert_eq!(first.monitoring_label, "Monitoring 4 of 6 episodes");
     assert_eq!(p[&movie.id].monitoring_label, "Monitoring 1 episode");
@@ -289,6 +282,100 @@ async fn partial_monitoring_range_files_downloads_and_movies_have_disjoint_count
         (2, 1, 2, 1, 2)
     );
     assert_eq!(combined.segments.iter().map(|s| s.count).sum::<i64>(), 8);
+}
+
+#[tokio::test]
+async fn releases_show_actual_pack_ownership_and_the_missing_episode_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture(root.path()).await;
+    let show = release(&db, 100, "Main", Some(5), "FINISHED", "all", "Parent").await;
+    let other = release(&db, 200, "Special", Some(1), "FINISHED", "none", "Parent").await;
+    sqlx::query("UPDATE series SET format='TV' WHERE id=?")
+        .bind(show.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    states(&db, &show, 5, &[1, 2, 3, 4]).await;
+    file(root.path(), &show, "Show S01E01.mkv");
+    file(root.path(), &show, "Show S01E05.mkv");
+    let pack = seed_grabbed_torrent(&db, other.id, "pack", "Shared pack", &[1]).await;
+    sqlx::query(
+        "INSERT INTO grabbed_torrent_series(grab_id,series_id,episode_numbers) VALUES(?,?,'[1,2]')",
+    )
+    .bind(pack)
+    .bind(show.id)
+    .execute(&db)
+    .await
+    .unwrap();
+    // A historical quality tag without a pending grab must not hide a gap.
+    sqlx::query(
+        "INSERT INTO episode_quality_tags(series_id,episode_number,state) VALUES(?,3,'grabbed')",
+    )
+    .bind(show.id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let held = seed_grabbed_torrent(&db, show.id, "wrong", "Another show", &[4]).await;
+    sqlx::query(
+        "UPDATE grabbed_torrents SET verification='misgrab',misgrab_action='flagged' WHERE id=?",
+    )
+    .bind(held)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE config SET rss_master_enabled=1,recent_episode_search_enabled=1,post_processing_enabled=1").execute(&db).await.unwrap();
+    let after = chrono::Utc::now().timestamp() + 3600;
+    let detail = serde_json::json!({"episode":3,"outcome":"held","airing_at":0,"hold_streak":2,"retry_at":after});
+    sqlx::query("INSERT INTO library_activity(operation_key,action,series_id,provider_id,title,reason,detail,note) VALUES('check',?,?,100,'Main','Waiting for a verified source',?,'')")
+        .bind(crate::services::recent_episodes::FINISHED).bind(show.id).bind(detail.to_string()).execute(&db).await.unwrap();
+    let (page_id, _) = library_layout::page_for_provider(&db, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    let render = || {
+        super::super::navigation::page(
+            State(build_test_app_state(db.clone(), None)),
+            Path(page_id.clone()),
+            Query(Default::default()),
+        )
+    };
+    let html = render().await.unwrap().0;
+    let doc = scraper::Html::parse_document(&html);
+    let select = |s| scraper::Selector::parse(s).unwrap();
+    let main = doc
+        .select(&select("#franchise-release-100"))
+        .next()
+        .unwrap();
+    let content = main.text().collect::<String>();
+    assert!(content.contains("2 of 5 aired on disk"));
+    assert!(content.contains("E01-E02 in Downloads"));
+    assert!(content.contains("2 missing"));
+    assert!(content.contains("E04 · Download held for a title check"));
+    assert!(content.contains("Waiting for a verified source"));
+    assert_eq!(
+        main.select(&select(".release-recovery time"))
+            .next()
+            .unwrap()
+            .attr("datetime"),
+        Some(
+            DateTime::from_timestamp(after, 0)
+                .unwrap()
+                .to_rfc3339()
+                .as_str()
+        )
+    );
+    assert!(
+        doc.select(&select("#franchise-release-200 .release-queue-status"))
+            .next()
+            .is_none()
+    );
+    sqlx::query("UPDATE config SET recent_episode_search_enabled=0")
+        .execute(&db)
+        .await
+        .unwrap();
+    let html = render().await.unwrap().0;
+    assert!(html.contains("Automatic missing episode recovery is disabled"));
+    assert!(!html.contains("Eligible for the next automatic pass"));
 }
 
 #[tokio::test]

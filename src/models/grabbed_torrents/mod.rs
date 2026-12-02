@@ -2544,6 +2544,38 @@ pub(crate) async fn list_held_misgrabs(
     list_misgrabs_matching(db, title_language, true, id).await
 }
 
+const UNREVIEWED_MISGRAB: &str = "g.verification = 'misgrab' AND g.reviewed_at IS NULL";
+const HELD_MISGRAB: &str =
+    "g.state = 'pending' AND g.misgrab_action = 'flagged' AND g.hash != '' AND s.id IS NOT NULL";
+
+/// A routed pack owns its selected episode slots through its routes, in place of its parent.
+pub(crate) async fn pending_library_slots(
+    db: &SqlitePool,
+) -> Result<Vec<(i64, i32, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH owned AS (
+           SELECT g.series_id, g.episode_numbers, g.verification FROM grabbed_torrents g
+           WHERE g.state='pending' AND NOT EXISTS (SELECT 1 FROM grabbed_torrent_series r WHERE r.grab_id=g.id)
+           UNION ALL
+           SELECT r.series_id, r.episode_numbers, g.verification FROM grabbed_torrents g
+           JOIN grabbed_torrent_series r ON r.grab_id=g.id WHERE g.state='pending'
+         ) SELECT DISTINCT series_id, e.value, coalesce(verification='misgrab', 0) FROM owned
+           JOIN json_each(CASE WHEN json_valid(episode_numbers) THEN episode_numbers ELSE '[]' END) e
+           WHERE e.type='integer' AND e.value>0"
+    ).fetch_all(db).await
+}
+
+/// The queue badge and library need only the case identity and download name.
+pub(crate) async fn held_case_ids(db: &SqlitePool) -> Result<Vec<(i64, i64, String)>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT g.id, g.series_id, g.torrent_name FROM grabbed_torrents g
+         JOIN series s ON s.id = g.series_id WHERE {UNREVIEWED_MISGRAB} AND {HELD_MISGRAB}
+         ORDER BY g.verified_at DESC, g.id DESC"
+    )))
+    .fetch_all(db)
+    .await
+}
+
 async fn list_misgrabs_matching(
     db: &SqlitePool,
     title_language: &str,
@@ -2560,9 +2592,8 @@ async fn list_misgrabs_matching(
                   COALESCE(s.cover_url, '') AS cover_url
            FROM grabbed_torrents g
            LEFT JOIN series s ON s.id = g.series_id
-           WHERE g.verification = 'misgrab' AND g.reviewed_at IS NULL
-             AND (NOT ?1 OR (g.state = 'pending' AND g.misgrab_action = 'flagged'
-                            AND g.hash != '' AND s.id IS NOT NULL))
+           WHERE {UNREVIEWED_MISGRAB}
+             AND (NOT ?1 OR ({HELD_MISGRAB}))
              AND (?2 IS NULL OR g.id = ?2)
            ORDER BY g.verified_at DESC, g.id DESC"#,
         title_expr = title_select_expr(title_language),

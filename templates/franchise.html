@@ -21,17 +21,45 @@
         {% if release.in_library %}
         <div class="franchise-release-progress">
             {% let availability = &release.progress %}
-            {% include "partials/library/overview_counts.html" %}
+            {% if availability.files.complete_scan || availability.files.episodes > 0 %}
+            <p class="release-disk-count" data-summary-part="episodes">{% if !availability.files.complete_scan %}At least {% endif %}{% if availability.files.complete_scan && availability.availability_known && availability.confirmed_aired > 0 && availability.aired_on_disk == availability.files.episodes %}{{ availability.aired_on_disk }} of {{ availability.confirmed_aired }} aired on disk{% else %}{{ availability.files.episodes }} on disk{% endif %}</p>
+            {% endif %}
             {% include "partials/library/availability_bar.html" %}
+            {% if !availability.files.complete_scan %}<p class="card-date">Incomplete file scan</p>{% endif %}
+            {% if availability.future > 0 %}<p class="card-date">{{ availability.future }} upcoming</p>{% endif %}
+            {% if availability.unknown > 0 %}<p class="card-date">{{ availability.unknown }} unconfirmed</p>{% endif %}
+            {% if !release.downloading_episodes.is_empty() %}<p class="release-queue-status"><a href="{{ release.path }}?tab=downloads">{{ release.downloading_episodes }} in Downloads</a></p>{% endif %}
+            {% if availability.missing > 0 %}
+            <div class="release-recovery">
+                <strong>{{ availability.missing }} missing</strong>
+                {% if let Some(check) = release.recovery.first() %}
+                <ul class="wanted-recovery-list">{% include "partials/wanted/recovery.html" %}</ul>
+                {% endif %}
+                {% if release.recovery.len() > 1 %}
+                <details><summary>More automatic checks ({{ release.recovery.len() - 1 }})</summary>
+                    <ul class="wanted-recovery-list">{% for check in release.recovery.iter().skip(1) %}{% include "partials/wanted/recovery.html" %}{% endfor %}</ul>
+                </details>
+                {% endif %}
+                {% if !release.held_episodes.is_empty() %}<p>{{ release.held_episodes }} · Download held for a title check</p>{% endif %}
+            </div>
+            {% endif %}
             {% let files = &release.progress.files %}{% include "partials/library/overview_file_details.html" %}
         </div>
         {% endif %}
         <div class="franchise-release-management">
             <div class="release-actions">
                 <a class="btn btn-secondary btn-sm" href="{{ release.path }}">{% if release.in_library %}Episodes &amp; search{% else %}View &amp; add{% endif %}</a>
-                {% if release.progress.downloading > 0 %}<a class="btn btn-ghost btn-sm" href="{{ release.path }}?tab=downloads">Downloads</a>{% endif %}
-                {% if let Some(review) = release.progress.latest_review %}<a class="btn btn-ghost btn-sm" href="/system/edition-review/{{ review.id }}" data-franchise-review>Review episode {{ review.episode }}</a>{% endif %}
             </div>
+            {% if let Some(first) = release.decisions.first() %}
+            <div class="release-decisions"><strong>Needs your decision</strong>
+                <a href="{{ first.href }}" data-franchise-review>{{ first.label }}</a>
+                {% if release.decisions.len() > 1 %}
+                <details><summary>More cases ({{ release.decisions.len() - 1 }})</summary>
+                    {% for case in release.decisions.iter().skip(1) %}<a href="{{ case.href }}" data-franchise-review>{{ case.label }}</a>{% endfor %}
+                </details>
+                {% endif %}
+            </div>
+            {% endif %}
             {% if let Some(series_id) = release.series_id %}
             <div class="release-controls"><label>Monitor episodes<select class="folder-select" name="monitor_mode"{% if search_on_monitoring_change %} aria-describedby="franchise-monitoring-hint"{% endif %} hx-post="/api/library/monitoring" hx-trigger="change" hx-disable="this" data-saved-mode="{{ release.monitor_mode }}" hx-on::after:request="if(event.detail.ctx.response.status &lt; 400){location.reload()}else{this.value=this.dataset.savedMode;window.ryokanToast({kind:'error',title:'Could not change monitoring'})}" hx-vals='{"series_id":{{ series_id }}}' hx-swap="none"><option value="custom"{% if release.monitor_mode == "custom" %} selected{% endif %} disabled>Custom episodes</option>{% for mode in ["all","future","missing","existing","none"] %}<option value="{{ mode }}"{% if release.monitor_mode == *mode %} selected{% endif %}>{% if *mode == "all" %}All episodes{% else if *mode == "future" %}Future episodes{% else if *mode == "missing" %}Missing episodes{% else if *mode == "existing" %}Existing episodes{% else %}No episodes{% endif %}</option>{% endfor %}</select></label></div>
             <details class="release-manage">
@@ -79,12 +107,7 @@
 
 <nav class="management-tabs" aria-label="Franchise sections"><a href="{{ releases_path }}" data-title-tab="releases">Releases</a>{% if let Some(path) = watch_path %}<a href="{{ path }}" data-title-tab="watch" hx-boost="false"{% if self.watch_active() %} aria-current="page"{% endif %}>Watch guide</a>{% endif %}<a href="?tab=downloads" data-title-tab="downloads">Downloads</a><a href="?tab=activity" data-title-tab="activity">Activity</a><a href="?tab=settings" data-title-tab="settings">Settings</a></nav>
 <section data-title-panel="releases" aria-labelledby="franchise-releases-title"{% if self.watch_active() %} hidden{% endif %}>
-    <div class="franchise-section-heading library-franchise-release-heading">
-        <h3 id="franchise-releases-title">Releases</h3>
-        <div class="library-franchise-release-actions">
-            {% if seed > 0 %}<a class="btn btn-secondary btn-sm" href="/discover?source=al&amp;franchise_id={{ seed }}&amp;order=storylines&amp;guide=true">Preview watch guide</a>{% endif %}
-        </div>
-    </div>
+    <h3 id="franchise-releases-title">Releases</h3>
     <form class="franchise-filters management-panel" data-franchise-filters method="get" hx-boost="false">
         <input type="hidden" name="tab" value="releases">
         <label class="form-group">Search this franchise<input type="search" name="f_q" value="{{ filters.f_q }}" placeholder="Title or synonym"></label>
@@ -162,6 +185,7 @@
         </details>
     </header>
     {% call watch::guidance(map) %}{% endcall %}
+    {% if seed > 0 %}<a class="btn btn-secondary btn-sm" href="/discover?source=al&amp;franchise_id={{ seed }}&amp;order=storylines&amp;guide=true">Preview watch guide in Discover</a>{% endif %}
     {% if seed > 0 %}<a class="btn btn-secondary franchise-graph-explore" href="/discover?franchise_id={{ seed }}&amp;order=branches&amp;branch={{ map.focus }}#discover-branch-map" hx-boost="false" data-graph-explore>Explore releases in Discover</a>{% endif %}
     {% call watch::diagram(map) %}{% endcall %}
 </section>

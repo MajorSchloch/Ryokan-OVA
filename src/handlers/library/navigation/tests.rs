@@ -385,13 +385,25 @@ async fn release_rows_support_watch_order_and_hiding_unfollowed() {
         watch_link,
         format!("/franchises/{page_id}?tab=watch&f_q=original&f_order=storylines")
     );
-    let discover_links: Vec<_> = document
-        .select(&selector("a[href^='/discover']"))
-        .filter_map(|link| link.attr("href"))
-        .collect();
     assert!(
-        discover_links
-            .contains(&"/discover?source=al&franchise_id=100&order=storylines&guide=true")
+        document
+            .select(&selector(
+                "[data-title-panel='releases'] a[href*='guide=true']"
+            ))
+            .next()
+            .is_none()
+    );
+    let watch = render(FranchiseFilters {
+        tab: "watch".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .0;
+    assert!(
+        watch.contains(
+            "/discover?source=al&amp;franchise_id=100&amp;order=storylines&amp;guide=true"
+        )
     );
     assert!(
         document
@@ -618,7 +630,33 @@ async fn library_review_links_count_cases_instead_of_candidates() {
         crate::handlers::review::count::pending_count(&state).await,
         Some(1)
     );
+    let (page_id, _) = library_layout::page_for_provider(&db, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    let render = || {
+        page(
+            State(state.clone()),
+            Path(page_id.clone()),
+            Query(Default::default()),
+        )
+    };
+    let html = render().await.unwrap().0;
+    let cases = |html: &str| {
+        scraper::Html::parse_document(html)
+            .select(&scraper::Selector::parse("[data-franchise-review]").unwrap())
+            .map(|link| link.attr("href").unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(cases(&html), [format!("/review/misgrabs/{wrong_title}")]);
     drop(processing);
+    assert_eq!(
+        cases(&render().await.unwrap().0),
+        [
+            format!("/system/edition-review/{second}"),
+            format!("/review/misgrabs/{wrong_title}")
+        ]
+    );
 
     sqlx::query("UPDATE episode_edition_reviews SET decision='kept' WHERE id IN (?, ?)")
         .bind(first)
@@ -984,7 +1022,7 @@ async fn navigation_browser_preview() {
                 .unwrap();
         }
         if id == 1000 {
-            sqlx::query("INSERT INTO episode_quality_tags(series_id,episode_number,state) VALUES(?,3,'grabbed')").bind(row.id).execute(&db).await.unwrap();
+            seed_grabbed_torrent(&db, row.id, "active", "Episode", &[3]).await;
         }
         std::fs::create_dir_all(temp.path().join(&folder)).unwrap();
         for ep in 1..=have {

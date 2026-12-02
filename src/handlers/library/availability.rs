@@ -2,7 +2,7 @@
 use super::{AvailabilitySegment, CardProgress, inventory};
 use crate::{
     models::{
-        edition_review, episode_tags,
+        grabbed_torrents,
         monitoring::{EpisodeMonitorState, MonitorMode},
         series,
     },
@@ -65,7 +65,7 @@ impl CardProgress {
         match status {
             "following" => self.following,
             "available" => self.files.episodes > 0,
-            "downloading" => self.downloading > 0,
+            "downloading" => self.active_episodes > 0,
             "missing" => self.missing > 0,
             "upcoming" => self.upcoming,
             "review" => self.reviews > 0,
@@ -257,16 +257,12 @@ pub(super) fn aggregate<'a>(rows: impl Iterator<Item = &'a CardProgress>) -> Car
         p.upcoming |= row.upcoming;
         p.downloaded += row.downloaded;
         p.downloading += row.downloading;
+        p.active_episodes += row.active_episodes;
         p.missing += row.missing;
         p.future += row.future;
         p.unmonitored += row.unmonitored;
         p.unknown += row.unknown;
         p.reviews += row.reviews;
-        if let Some(review) = row.latest_review
-            && p.latest_review.is_none_or(|latest| review.id > latest.id)
-        {
-            p.latest_review = Some(review);
-        }
     }
     finish(p)
 }
@@ -276,10 +272,10 @@ pub(super) async fn load(
     root: &str,
     library: &[series::Series],
 ) -> Result<HashMap<i64, CardProgress>, sqlx::Error> {
-    let (facts, monitor_rows, tags, details, followed, reviews) = tokio::join!(
+    let (facts, monitor_rows, pending, details, followed) = tokio::join!(
         inventory::load(db,root,library),
         sqlx::query_as::<_,(i64,i32,bool)>("SELECT series_id,episode_number,monitored FROM episode_monitor_state").fetch_all(db),
-        episode_tags::active_states_all_series(db),
+        grabbed_torrents::pending_library_slots(db),
         sqlx::query_as::<_,(i64,Option<String>)>("SELECT s.id,coalesce(sc.detail_json,pc.detail_json) FROM series s LEFT JOIN series_metadata_cache sc ON sc.series_id=s.id LEFT JOIN provider_metadata_cache pc ON pc.provider_id=s.anilist_id").fetch_all(db),
         sqlx::query_scalar::<_,i64>(sqlx::AssertSqlSafe(format!("{} SELECT l.series_id FROM local_anilist_ids l JOIN (
             SELECT f.anilist_id FROM release_follows f WHERE NOT EXISTS (
@@ -288,7 +284,6 @@ pub(super) async fn load(
             UNION SELECT r.anilist_id FROM followed_releases r WHERE NOT EXISTS (
                 SELECT 1 FROM franchise_choices c WHERE c.anilist_id=r.anilist_id AND c.selected=0)
         ) f USING(anilist_id)",series::LOCAL_ANILIST_IDS))).fetch_all(db),
-        edition_review::open_episodes(db),
     );
     let facts = facts?;
     let followed: HashSet<_> = followed?.into_iter().collect();
@@ -307,17 +302,13 @@ pub(super) async fn load(
         });
     }
     let mut downloading = HashMap::<i64, HashSet<i32>>::new();
-    for (id, ep, state) in tags? {
-        if state == "grabbed" {
-            downloading.entry(id).or_default().insert(ep);
+    let mut held = HashSet::new();
+    for (id, episode, needs_review) in pending? {
+        if needs_review {
+            held.insert((id, episode));
+        } else {
+            downloading.entry(id).or_default().insert(episode);
         }
-    }
-    let mut reviews_by_series = HashMap::new();
-    for review in reviews? {
-        reviews_by_series
-            .entry(review.series_id)
-            .or_insert((0, review))
-            .0 += 1;
     }
     let now = Utc::now().timestamp();
     let mut result = HashMap::new();
@@ -366,14 +357,8 @@ pub(super) async fn load(
         }
         slots.retain(|ep| plausible_episode_count((*ep).into()).is_some());
         let (next_airing, next_airing_at) = next_label(row, facts, detail, now);
-        let (reviews, latest_review) = reviews_by_series
-            .get(&row.id)
-            .map(|&(count, latest)| (count, Some(latest)))
-            .unwrap_or_default();
         let mut p = CardProgress {
             availability_known: facts.have.is_some() && facts.missing.is_some(),
-            reviews,
-            latest_review,
             added_date: added_label(&row.added_at),
             following: followed.contains(&row.id),
             upcoming: upcoming_status(&row.status) || next_airing_at.is_some(),
@@ -397,6 +382,15 @@ pub(super) async fn load(
                 || facts.upcoming.contains(&ep)
                 || frontier.is_some_and(|n| ep >= n);
             let is_aired = !future && aired.contains(&ep);
+            if is_aired {
+                p.confirmed_aired += 1;
+                p.aired_on_disk += usize::from(have);
+            }
+            let pending = grabbed.is_some_and(|episodes| episodes.contains(&ep));
+            if pending {
+                p.downloading_episodes.push(ep);
+                p.active_episodes += 1;
+            }
             let wanted = if total > 0 && ep > total && !explicit.contains_key(&ep) {
                 false
             } else {
@@ -406,7 +400,7 @@ pub(super) async fn load(
                 p.unmonitored += 1;
             } else if have {
                 p.downloaded += 1;
-            } else if grabbed.is_some_and(|g| g.contains(&ep)) {
+            } else if pending {
                 p.downloading += 1;
             } else if future {
                 p.future += 1;
@@ -414,6 +408,11 @@ pub(super) async fn load(
                 p.unknown += 1;
             } else {
                 p.missing += 1;
+                if held.contains(&(row.id, ep)) {
+                    p.held_episodes.push(ep);
+                } else {
+                    p.missing_episodes.push(ep);
+                }
             }
         }
         p.upcoming |= p.future > 0;
