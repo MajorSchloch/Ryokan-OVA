@@ -279,6 +279,41 @@ async fn set(f: &Fixture, column: &str, value: &str) {
     .unwrap();
 }
 #[tokio::test]
+async fn replacement_cleanup_rechecks_the_source_after_an_accepted_review() {
+    use crate::services::post_processing::client_cleanup::{RemovalReason, delete_eligible_source};
+
+    let f = fixture().await;
+    check_all(&f.state, false).await.unwrap();
+    let grab = grabbed_torrents::get_by_id(&f.state.db, f.gid)
+        .await
+        .unwrap()
+        .unwrap();
+    let client: Arc<dyn DownloadClient> = f.client.clone();
+    cache(&f, 720, "jpn", None).await;
+    assert!(matches!(decision(&f).await, Decision::Rejected(_)));
+    assert!(
+        !delete_eligible_source(&f.state, &grab, &client, RemovalReason::Replaced)
+            .await
+            .unwrap()
+    );
+
+    // A historical imported flag can survive without an import receipt.
+    sqlx::query("UPDATE grabbed_torrents SET imported_at=NULL WHERE id=?")
+        .bind(f.gid)
+        .execute(&f.state.db)
+        .await
+        .unwrap();
+    assert!(matches!(decision(&f).await, Decision::Unverified(_)));
+    assert!(
+        !delete_eligible_source(&f.state, &grab, &client, RemovalReason::Replaced)
+            .await
+            .unwrap()
+    );
+    assert_eq!(f.client.deletes.load(Ordering::SeqCst), 0);
+    assert!(f.path.is_file());
+}
+
+#[tokio::test]
 async fn accepts_minimum_not_target_and_never_resumes_native_or_user_stops() {
     let f = fixture().await;
     assert_eq!(decision(&f).await, Decision::Accepted);

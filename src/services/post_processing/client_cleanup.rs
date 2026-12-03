@@ -75,6 +75,7 @@ static LAST_SWEEP: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::ne
 /// Why an item is leaving its client; drives the log line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemovalReason {
+    Replaced,
     UsenetImported,
     MoveModeImported,
     SeedingDone,
@@ -84,6 +85,7 @@ pub enum RemovalReason {
 impl RemovalReason {
     pub fn describe(self) -> &'static str {
         match self {
+            RemovalReason::Replaced => "the library episode was replaced",
             RemovalReason::UsenetImported => "usenet job imported, nothing to seed",
             RemovalReason::MoveModeImported => {
                 "imported in move mode, the file left the download folder"
@@ -393,24 +395,23 @@ async fn source_gone_after_move(
     .unwrap_or(false)
 }
 
-/// Delete the item (and the client's files) and stamp the row. A failed
-/// delete leaves the row unstamped so the sweep tries again.
-async fn remove_from_client(
+/// A replacement and a completed-download cleanup must use the same live
+/// source evidence. Hold the settings lock through the native delete.
+pub(crate) async fn delete_eligible_source(
     state: &AppState,
-    cfg: &config::Config,
     grab: &grabbed_torrents::GrabbedTorrent,
     client: &Arc<dyn DownloadClient>,
     reason: RemovalReason,
-) -> bool {
+) -> Result<bool, String> {
     // A sweep that started before a policy change must not delete a review hold.
     let _config_guard = crate::handlers::settings::CONFIG_WRITE_LOCK.lock().await;
     if client.protocol() == "torrent" {
         let Ok(Some(current_cfg)) = config::get_config(&state.db).await else {
-            return false;
+            return Ok(false);
         };
         if current_cfg.accepted_only_seeding {
             let Some(client_id) = grab.download_client_id else {
-                return false;
+                return Ok(false);
             };
             let same_client = state
                 .download_clients
@@ -420,19 +421,19 @@ async fn remove_from_client(
                 .get(&client_id)
                 .is_some_and(|c| Arc::ptr_eq(c, client));
             if !same_client {
-                return false;
+                return Ok(false);
             }
             let Ok(items) = client.list_scoped().await else {
-                return false;
+                return Ok(false);
             };
             let Some(item) = items
                 .iter()
                 .find(|i| i.hash.eq_ignore_ascii_case(&grab.hash))
             else {
-                return false;
+                return Ok(false);
             };
             if reason == RemovalReason::SeedingDone && !item.seeding_done {
-                return false;
+                return Ok(false);
             }
             if crate::services::seed_policy::evaluate(
                 state,
@@ -445,22 +446,39 @@ async fn remove_from_client(
             .await
                 != crate::services::seed_policy::Decision::Accepted
             {
-                return false;
+                return Ok(false);
             }
         }
     }
-    if let Err(e) = client.delete(&grab.hash, true).await {
-        logger::warn(
-            &state.db,
-            LogCategory::PostProcess,
-            &format!(
-                "Could not remove '{}' from the download client",
-                grab.torrent_name
-            ),
-            &format!("{}; {e}", reason.describe()),
-        )
-        .await;
-        return false;
+    client.delete(&grab.hash, true).await?;
+    Ok(true)
+}
+
+/// Delete the item (and the client's files) and stamp the row. A failed
+/// delete leaves the row unstamped so the sweep tries again.
+async fn remove_from_client(
+    state: &AppState,
+    cfg: &config::Config,
+    grab: &grabbed_torrents::GrabbedTorrent,
+    client: &Arc<dyn DownloadClient>,
+    reason: RemovalReason,
+) -> bool {
+    match delete_eligible_source(state, grab, client, reason).await {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(e) => {
+            logger::warn(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "Could not remove '{}' from the download client",
+                    grab.torrent_name
+                ),
+                &format!("{}; {e}", reason.describe()),
+            )
+            .await;
+            return false;
+        }
     }
     let mut detail = format!(
         "{}; hash={}; the client's copy of the files was deleted",
