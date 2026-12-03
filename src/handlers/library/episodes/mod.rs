@@ -19,6 +19,7 @@ use serde::Serialize;
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents};
+use crate::services::post_processing::client_cleanup::{RemovalReason, delete_eligible_source};
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
 use crate::services::{auto_search, logger, media};
 
@@ -1169,7 +1170,9 @@ pub async fn mark_episode_failed(
             else {
                 continue;
             };
-            if let Err(e) = client.delete(&old.hash, true).await {
+            if let Err(e) =
+                delete_eligible_source(&state, old, &client, RemovalReason::Replaced).await
+            {
                 crate::services::logger::warn(
                     &state.db,
                     crate::models::log::LogCategory::DownloadClient,

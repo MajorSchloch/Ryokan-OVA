@@ -2400,11 +2400,25 @@ async fn required_subtitle_rejection_keeps_old_video_subtitles_and_torrent() {
 
 #[tokio::test]
 async fn live_upgrade_swaps_new_file_in_after_placement() {
+    check_upgrade_with_old_source(false).await;
+}
+
+#[tokio::test]
+async fn live_upgrade_preserves_unverified_torrent_under_accepted_only_seeding() {
+    check_upgrade_with_old_source(true).await;
+}
+
+async fn check_upgrade_with_old_source(accepted_only: bool) {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (root, downloads, media) = temp_dirs("upgrade-ok");
 
     let db = in_memory_pool().await;
     seed_config(&db, &media).await;
+    sqlx::query("UPDATE config SET accepted_only_seeding=?")
+        .bind(accepted_only)
+        .execute(&db)
+        .await
+        .unwrap();
     let series_id = seed_series(&db, 9008, "Show").await;
     let (dest, old_grab_id) = seed_imported_e05(&db, &media, series_id).await;
 
@@ -2445,8 +2459,8 @@ async fn live_upgrade_swaps_new_file_in_after_placement() {
     assert_eq!(grab_state(&db, old_grab_id).await, "replaced");
     assert_eq!(
         client.deleted.load(Ordering::SeqCst),
-        1,
-        "the old torrent leaves the client after the swap"
+        usize::from(!accepted_only),
+        "accepted-only seeding must retain the old torrent with no verified import receipt"
     );
     assert_eq!(grab_state(&db, grab_id).await, "imported");
 

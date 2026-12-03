@@ -3243,8 +3243,15 @@ async fn import_torrent(
                             .await;
                         if let Some(target) = target
                             && !nzbget_cleanup::is_nzbget(target.as_ref())
+                            && let Err(error) = client_cleanup::delete_eligible_source(
+                                state,
+                                old_grab,
+                                &target,
+                                client_cleanup::RemovalReason::Replaced,
+                            )
+                            .await
                         {
-                            let _ = target.delete(&old_grab.hash, true).await;
+                            tracing::warn!(grab_id = old_grab.id, %error, "could not remove replaced download");
                         }
                     }
                 }
