@@ -1043,9 +1043,10 @@ async fn nzbget_import_can_clean_up_immediately_after_committing() {
 async fn nzbget_import_checks_and_imports_the_full_episode_beside_a_sample() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let fixture = nzbget_cleanup_fixture().await;
-    let sample = fixture
-        .source
-        .with_file_name(format!("{NZBGET_RELEASE}-sample.mkv"));
+    let sample = fixture.source.with_file_name(format!(
+        "{}-sample.mkv",
+        NZBGET_RELEASE.to_ascii_lowercase()
+    ));
     std::fs::write(&sample, b"x").unwrap();
     let mapping = serde_json::json!({
         "version": 1,

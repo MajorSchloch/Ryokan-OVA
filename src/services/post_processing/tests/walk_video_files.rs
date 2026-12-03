@@ -193,10 +193,18 @@ fn sample_companion_needs_an_exact_wanted_sibling_and_a_small_size() {
         file("Show - 03.mkv", 800, true),
         file("Show - 03-sample.mkv", 799, true),
         file("Show - 04 - Sample Story.mkv", 100, true),
+        file("Disc/SHOW - 05.MKV", 800, true),
+        file("Disc/show - 05-sample.mkv", 100, true),
+        file("disc/show - 05-sample.mkv", 100, true),
+        file("Show - 06.mkv", 800, true),
+        file("SHOW - 06.mkv", 810, true),
+        file("show - 06-sample.mkv", 100, true),
     ];
     exclude_sample_companions(&mut files);
     assert_eq!(
         files.map(|file| file.wanted),
-        [true, false, true, false, true, true, true, true],
+        [
+            true, false, true, false, true, true, true, true, true, false, true, true, true, true
+        ],
     );
 }

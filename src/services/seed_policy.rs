@@ -419,6 +419,12 @@ async fn evaluate_inner(
         if !post_processing::is_video_file(&f.name) && !subtitle(&f.name) {
             continue;
         }
+        if !f.wanted && f.progress > 0.0 && f.progress < 1.0 {
+            return Err(format!(
+                "Seeding held. The client has pieces of the skipped file '{}'. Peers could receive those pieces if the torrent resumes.",
+                f.name
+            ));
+        }
         let present = tokio::fs::try_exists(root.join(&f.name))
             .await
             .map_err(|e| e.to_string())?;

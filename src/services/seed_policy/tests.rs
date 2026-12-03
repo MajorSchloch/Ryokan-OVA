@@ -395,6 +395,29 @@ async fn all_available_media_must_have_imported_coverage_even_if_unwanted() {
     assert_eq!(f.client.stops.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
+async fn partial_skipped_video_reports_a_seeding_hold_with_or_without_a_file() {
+    let f = fixture().await;
+    let name = "Show - 02.mkv";
+    f.client.files.lock().unwrap().push(DownloadFile {
+        name: name.into(),
+        size: 4096,
+        progress: 0.25,
+        wanted: false,
+    });
+    let path = f.path.with_file_name(name);
+    for on_disk in [false, true] {
+        if on_disk {
+            tokio::fs::write(&path, b"partial").await.unwrap();
+        }
+        assert!(matches!(decision(&f).await, Decision::Unverified(reason)
+            if reason.contains("pieces of the skipped file") && reason.contains(name)));
+    }
+    check_all(&f.state, false).await.unwrap();
+    assert_eq!(f.client.stops.load(Ordering::SeqCst), 1);
+    assert!(!f.client.deleted.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn missing_native_manifest_changed_selection_and_stop_failure_hold() {
     let f = fixture().await;
     f.client.fail_files.store(true, Ordering::SeqCst);

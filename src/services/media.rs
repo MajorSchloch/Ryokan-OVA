@@ -41,6 +41,21 @@ static RE_SXEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"s(\d{1,2})e(\d{1,4})(?:(?:(?:-e|-|e)(\d{1,4})(?:v\d)?)+(?:[^a-z0-9]|$))?")
         .expect("RE_SXEX compiles")
 });
+// Some video filenames end in "S4 -11.mkv". Limit this alternative to a
+// complete season marker and a two-digit episode immediately before the extension.
+static RE_COMPACT_SEASON_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bs([0-9]{1,2})[ ]+-([0-9]{2})(\.[a-z0-9]+)$").unwrap());
+
+pub(super) fn normalize_compact_season_file(name: &str) -> std::borrow::Cow<'_, str> {
+    let Some((_, suffix)) = name.rsplit_once(" -") else {
+        return std::borrow::Cow::Borrowed(name);
+    };
+    if suffix.as_bytes().get(2) != Some(&b'.') || !super::post_processing::is_video_file(name) {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    RE_COMPACT_SEASON_FILE.replace(name, "s${1}e${2}${3}")
+}
+
 static RE_DASH_EP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r" - (\d{1,4})(?:v\d)?(?:[-~](\d{1,4})(?:v\d)?)*(?:\s|\.|\[|\(|$)")
         .expect("RE_DASH_EP compiles")
@@ -1124,7 +1139,8 @@ fn scan_tails(re: &Regex, lower: &str, first_idx: usize, last_idx: usize) -> Opt
 /// branch order and every guard are the ones documented on that
 /// function; only the return shape differs.
 pub fn parse_episode_span(lower: &str) -> Option<EpisodeSpan> {
-    let mut parsed = parse_episode_span_inner(lower)?;
+    let normalized = normalize_compact_season_file(lower);
+    let mut parsed = parse_episode_span_inner(&normalized)?;
     // The anitomy gate runs last and only when a number was found, so
     // the (comparatively) expensive tokenizer pass is skipped for the
     // NC / bare-marker shapes the regex branches already reject.

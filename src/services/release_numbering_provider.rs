@@ -468,7 +468,22 @@ mod tests {
                 .first,
             8
         );
+        assert_eq!(
+            mapping
+                .resolve_named_file("[Group] JoJos Bizarre Adventure S6 -09.mkv")
+                .unwrap()
+                .first,
+            8
+        );
         for filename in [
+            "[Group] JoJos Bizarre Adventure S5 -09.mkv",
+            "[Group] JoJos Bizarre Adventure S6 -08.mkv",
+            "[Group] Other Series S6 -09.mkv",
+            "[Group] JoJos Bizarre Adventure S5E03 S6 -09.mkv",
+            "[Group] JoJos Bizarre Adventure S6 -09.nfo",
+            "[Group] JoJos Bizarre Adventure S6 -09-10.mkv",
+            "[Group] JoJos Bizarre Adventure S6 -09.5.mkv",
+            "[Group] JoJos Bizarre Adventure S6 -1080p.mkv",
             "JoJos Bizarre Adventure S06E08 1080p.mkv",
             "JoJos Bizarre Adventure S05E09 1080p.mkv",
             "JoJo no Kimyou na Bouken S06E09 1080p.mkv",
