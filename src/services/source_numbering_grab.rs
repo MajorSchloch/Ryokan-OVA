@@ -132,18 +132,30 @@ pub(crate) async fn add_bound(
     // Reviews currently originate from public Nyaa listings. A canonical
     // magnet binds the client's actual add to the reviewed hash even when an
     // indexer supplied an HTTP download URL that later redirects or changes.
-    let already_present = client
-        .list_scoped()
-        .await?
-        .iter()
-        .any(|item| item.hash.eq_ignore_ascii_case(info_hash));
+    let isolated = client.needs_isolated_pack(info_hash).await?;
+    let already_present = !isolated
+        && client
+            .list_scoped()
+            .await?
+            .iter()
+            .any(|item| item.hash.eq_ignore_ascii_case(info_hash));
     if already_present && mapping.missing_backfill() {
         return Err(
             "Batch is already in the client; its file selection and ownership were preserved"
                 .into(),
         );
     }
-    let (outcome, recovery) = if already_present {
+    let (outcome, recovery) = if isolated {
+        let prepared = client
+            .add_isolated_pack(info_hash, proof.publication_url())
+            .await?;
+        if prepared.0 == AddOutcome::AlreadyPresent {
+            return Err(
+                "Pack reuse held: a native job already exists; its selection was preserved.".into(),
+            );
+        }
+        prepared
+    } else if already_present {
         let files = client.get_files(info_hash).await?;
         let recovery = if files.iter().all(|file| file.wanted && file.progress == 0.0)
             && let Some(publication_url) = proof.publication_url()

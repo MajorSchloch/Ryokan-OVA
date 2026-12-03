@@ -66,7 +66,10 @@ fn decode_saved(row: &sqlx::sqlite::SqliteRow, hash: &str) -> Result<SavedDecisi
     })
 }
 
-fn source_basis_matches(left: &BoundSourceProof, right: &BoundSourceProof) -> Result<bool, String> {
+pub(crate) fn source_basis_matches(
+    left: &BoundSourceProof,
+    right: &BoundSourceProof,
+) -> Result<bool, String> {
     Ok(left.info_hash == right.info_hash
         && left.domain == right.domain
         && left.published_files == right.published_files
@@ -126,7 +129,7 @@ async fn save_decision(
     // will actually be returned, not with a discarded automatic proposal.
     let effective = same.as_ref().map(|saved| &saved.proof).unwrap_or(proof);
     let historical: Vec<String> = sqlx::query_scalar(
-        "SELECT release_mapping FROM grabbed_torrents WHERE hash=? COLLATE NOCASE AND release_mapping IS NOT NULL",
+        "SELECT release_mapping FROM grabbed_torrents WHERE (hash=?1 COLLATE NOCASE OR retired_pack_hash=?1) AND release_mapping IS NOT NULL",
     ).bind(&proof.info_hash).fetch_all(&mut *tx).await.map_err(|error| error.to_string())?;
     for json in historical {
         let value: serde_json::Value = serde_json::from_str(&json).map_err(|error| {
@@ -253,7 +256,7 @@ pub(crate) async fn has_bound_history_in_connection(
         return Ok(true);
     }
     let historical: Vec<String> = sqlx::query_scalar(
-        "SELECT release_mapping FROM grabbed_torrents WHERE hash=? COLLATE NOCASE AND release_mapping IS NOT NULL",
+        "SELECT release_mapping FROM grabbed_torrents WHERE (hash=?1 COLLATE NOCASE OR retired_pack_hash=?1) AND release_mapping IS NOT NULL",
     ).bind(&hash).fetch_all(&mut *db).await?;
     for json in historical {
         let old: serde_json::Value =

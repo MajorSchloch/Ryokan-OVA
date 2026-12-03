@@ -49,6 +49,7 @@ pub(crate) const RETRYABLE_METADATA_PREFIX: &str = "Source metadata can be retri
 
 /// Client proof retained until Ryokan records exact source and file ownership.
 pub struct MetadataRecovery {
+    pub(crate) isolated_path: Option<String>,
     pub(crate) marker: String,
     pub(crate) added_on: i64,
     pub(crate) _permit: tokio::sync::OwnedMutexGuard<()>,
@@ -171,6 +172,26 @@ pub trait DownloadClient: Send + Sync {
     /// impls that haven't overridden it.
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
         self.add_torrent(url, info_hash).await
+    }
+
+    /// Only an authoritative, unscoped lookup on the recorded client can
+    /// release an imported job's native handle.
+    async fn confirms_torrent_absent(&self, _hash: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    async fn needs_isolated_pack(&self, _hash: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// A previously imported source must start in a fresh directory. The
+    /// existing client job (if any) must never be adopted or reselected.
+    async fn add_isolated_pack(
+        &self,
+        _hash: &str,
+        _publication: Option<&str>,
+    ) -> Result<(AddOutcome, Option<MetadataRecovery>), String> {
+        Err("This client cannot isolate a new selection from a prior import.".into())
     }
 
     /// Prepare an exact reviewed v1 source without requesting payload pieces.

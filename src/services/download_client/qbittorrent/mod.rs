@@ -533,6 +533,16 @@ impl DownloadClient for QbitClient {
         Ok(outcome)
     }
 
+    async fn confirms_torrent_absent(&self, hash: &str) -> Result<bool, String> {
+        self.reviewed_job_absent(hash).await
+    }
+    async fn add_isolated_pack(
+        &self,
+        hash: &str,
+        publication: Option<&str>,
+    ) -> Result<(AddOutcome, Option<MetadataRecovery>), String> {
+        self.prepare_isolated_pack(hash, publication).await
+    }
     async fn add_torrent_metadata_only(&self, info_hash: &str) -> Result<AddOutcome, String> {
         self.prepare_reviewed_metadata(info_hash).await
     }
@@ -542,7 +552,7 @@ impl DownloadClient for QbitClient {
         info_hash: &str,
         publication_url: &str,
     ) -> Result<Option<MetadataRecovery>, String> {
-        self.recover_reviewed_metadata(info_hash, publication_url)
+        self.recover_reviewed_metadata(info_hash, publication_url, false)
             .await
     }
 
