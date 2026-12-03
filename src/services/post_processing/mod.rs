@@ -18,6 +18,7 @@ use crate::services::{logger, media, naming, nfo};
 mod artwork_copy;
 pub mod client_cleanup;
 pub mod extras;
+mod failed_upgrades;
 mod nzbget_cleanup;
 mod nzbget_cleanup_files;
 mod single_source;
