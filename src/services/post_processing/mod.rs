@@ -456,13 +456,22 @@ pub(crate) fn ready_wanted_video_indices(
 
 /// A completed Usenet extraction can include a preview alongside the episode.
 /// Only exclude an explicit `-sample` sibling of a substantially larger
-/// wanted video with the same directory, stem and extension.
+/// wanted video in the same directory. Match the basename without ASCII case
+/// and keep the sample if more than one sibling matches.
 fn exclude_sample_companions(files: &mut [crate::services::download_client::DownloadFile]) {
-    let wanted: HashMap<_, _> = files
+    let mut wanted = HashMap::new();
+    for file in files
         .iter()
         .filter(|file| file.wanted && is_video_file(&file.name))
-        .map(|file| (Path::new(&file.name), file.size))
-        .collect();
+    {
+        let path = Path::new(&file.name);
+        if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            wanted
+                .entry((path.parent(), name.to_ascii_lowercase()))
+                .and_modify(|size| *size = None)
+                .or_insert(Some(file.size));
+        }
+    }
     let sample_indices: Vec<_> = files
         .iter()
         .enumerate()
@@ -476,8 +485,8 @@ fn exclude_sample_companions(files: &mut [crate::services::download_client::Down
                 return None;
             }
             let extension = path.extension()?.to_str()?;
-            let episode = path.with_file_name(format!("{stem}.{extension}"));
-            let episode_size = wanted.get(episode.as_path())?;
+            let basename = format!("{stem}.{extension}").to_ascii_lowercase();
+            let episode_size = wanted.get(&(path.parent(), basename))?.as_ref()?;
             (file.size <= episode_size / 8).then_some(index)
         })
         .collect();

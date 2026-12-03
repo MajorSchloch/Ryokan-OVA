@@ -50,6 +50,8 @@ fn source_heading(title: &str, marked_batch: bool) -> Result<SourceHeading, Stri
     if title.len() > media::MAX_RELEASE_TITLE_BYTES {
         return Err("Episode mapping: source title exceeds the maximum length".into());
     }
+    let normalized = media::normalize_compact_season_file(title);
+    let title = normalized.as_ref();
     // Preserve byte positions and word boundaries while excluding groups
     // and metadata. Malformed nesting cannot establish source evidence.
     let mut masked = String::with_capacity(title.len());
