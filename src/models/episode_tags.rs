@@ -631,6 +631,21 @@ pub async fn update_classification(
     episode_number: i32,
     classification: &ClassificationResult,
 ) -> Result<(), sqlx::Error> {
+    write_classification(
+        &mut *db.acquire().await?,
+        series_id,
+        episode_number,
+        classification,
+    )
+    .await
+}
+
+async fn write_classification(
+    db: &mut sqlx::SqliteConnection,
+    series_id: i64,
+    episode_number: i32,
+    classification: &ClassificationResult,
+) -> Result<(), sqlx::Error> {
     let quality_tag = classification.label();
     let source_str = classification.source.as_str();
     let resolution_str = classification.resolution.as_str();
@@ -681,6 +696,37 @@ pub async fn update_classification(
     .await?;
 
     Ok(())
+}
+
+/// A failed download stays failed in history. Restore only the installed file's tag,
+/// provided another grab or a user decision hasn't taken over the episode.
+pub(crate) async fn restore_installed_tag(
+    db: &SqlitePool,
+    series_id: i64,
+    ep: i32,
+    failed_release: &str,
+    filename: &str,
+    classification: &ClassificationResult,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let changed = sqlx::query(
+        "UPDATE episode_quality_tags SET state = 'completed', release_title = ?, release_group = ''
+         WHERE series_id = ? AND episode_number = ? AND state = 'failed' AND release_title = ?
+           AND manual_override = 0 AND needs_review = 0",
+    )
+    .bind(filename)
+    .bind(series_id)
+    .bind(ep)
+    .bind(failed_release)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if changed {
+        write_classification(&mut tx, series_id, ep, classification).await?;
+    }
+    tx.commit().await?;
+    Ok(changed)
 }
 
 /// Stamp `classification_attempted_at = CURRENT_TIMESTAMP` on a row.

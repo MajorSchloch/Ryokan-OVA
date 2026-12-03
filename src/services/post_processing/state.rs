@@ -166,6 +166,7 @@ async fn scan_for_unclassified(
 ) -> LibraryClassifyReport {
     let mut report = LibraryClassifyReport::default();
 
+    let mut failed_series = Vec::new();
     let pending: Vec<PendingClassification> = {
         // Lock scope: enumerate only. Dropped before the classify loop.
         let _guard = POST_PROC_LOCK.lock().await;
@@ -204,6 +205,15 @@ async fn scan_for_unclassified(
             let existing = episode_tags::get_for_series(&state.db, row.id)
                 .await
                 .unwrap_or_default();
+
+            let failed: HashMap<_, _> = existing
+                .values()
+                .filter(|tag| tag.state == "failed" && !tag.manual_override && !tag.needs_review)
+                .map(|tag| (tag.episode_number, tag.release_title.clone()))
+                .collect();
+            if !failed.is_empty() {
+                failed_series.push((cfg.media_root.clone(), row.clone(), failed));
+            }
 
             // One bulk fetch of imported grabs for this series, used
             // by every file in the inner loop below to look up the
@@ -279,7 +289,7 @@ async fn scan_for_unclassified(
                     match existing.get(&ep) {
                         None => true,
                         Some(t) => {
-                            if t.manual_override {
+                            if t.manual_override || t.state == "failed" {
                                 return false;
                             }
                             let src = t.source.trim();
@@ -482,6 +492,12 @@ async fn scan_for_unclassified(
                 )
                 .await;
             }
+        }
+    }
+
+    for (root, row, failed) in failed_series {
+        if let Err(error) = super::failed_upgrades::repair(state, &root, &row, &failed).await {
+            tracing::warn!(series_id = row.id, %error, "Could not reconcile installed files after a failed download");
         }
     }
 
