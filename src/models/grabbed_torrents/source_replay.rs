@@ -164,6 +164,14 @@ pub async fn record(
     replacement: Option<i32>,
     source: SourceRef<'_>,
 ) -> Result<Option<SavedGrab>, sqlx::Error> {
+    if mapping.is_some_and(|map| map.usenet_mirror().is_some())
+        && (source.client_id.is_none()
+            || source.client_id != crate::services::usenet_mirror::client_id(hash))
+    {
+        return Err(fail(
+            "the verified Usenet job belongs to a different client",
+        ));
+    }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let key = identity(&mut tx, source).await?;
     let prior = reviewed(&mut tx, source, key.as_deref()).await?;

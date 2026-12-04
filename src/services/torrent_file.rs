@@ -335,6 +335,125 @@ pub(crate) fn recovery_metainfo(bytes: &[u8], expected: &str) -> Result<Vec<u8>,
     Ok(payload)
 }
 
+/// Ordered BEP 3 file offsets and the original v1 piece hashes. Usenet
+/// mirrors need the byte layout, whereas ordinary grabs need only the hash.
+pub(super) struct V1Pack<'a> {
+    pub(super) files: Vec<V1File>,
+    pub(super) piece_length: u64,
+    pub(super) pieces: &'a [u8],
+    pub(super) length: u64,
+}
+
+pub(super) struct V1File {
+    pub(super) path: String,
+    pub(super) offset: u64,
+    pub(super) length: u64,
+}
+
+pub(super) fn v1_pack<'a>(bytes: &'a [u8], expected_hash: &str) -> Option<V1Pack<'a>> {
+    if bytes.len() > TORRENT_BODY_CAP
+        || bencode_end(bytes, 0, 0)? != bytes.len()
+        || torrent_info_hash(bytes)?.as_str() != expected_hash
+    {
+        return None;
+    }
+    let top = fields(bytes, 0)?;
+    let info = fields(bytes, unique_field(&top, b"info")?.0)?;
+    let string = |key| {
+        let (start, end) = unique_field(&info, key)?;
+        let (value, next) = bencode_string(bytes, start)?;
+        (next == end).then_some(value)
+    };
+    let root = path_component(string(b"name")?)?;
+    let pieces = string(b"pieces")?;
+    let piece_length = integer_field(bytes, &info, b"piece length")?;
+    if !(1..=64 * 1024 * 1024).contains(&piece_length) {
+        return None;
+    }
+
+    // Use the same path fields as the torrent client. A different UTF-8
+    // override could make these offsets describe a different client file.
+    if info
+        .iter()
+        .any(|(key, _, _)| *key == b"length" || *key == b"name.utf-8")
+    {
+        return None;
+    }
+    let (start, _) = unique_field(&info, b"files")?;
+    if bytes.get(start) != Some(&b'l') {
+        return None;
+    }
+    let mut position = start + 1;
+    let mut offset = 0u64;
+    let mut paths = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    while bytes.get(position) != Some(&b'e') {
+        if files.len() >= 4096 {
+            return None;
+        }
+        let file = fields(bytes, position)?;
+        position = bencode_end(bytes, position, 0)?;
+        if file
+            .iter()
+            .any(|(key, _, _)| *key == b"path.utf-8" || *key == b"symlink path")
+        {
+            return None;
+        }
+        let length = integer_field(bytes, &file, b"length")?;
+        let (start, end) = unique_field(&file, b"path")?;
+        if bytes.get(start) != Some(&b'l') {
+            return None;
+        }
+        let mut path = root.to_owned();
+        let mut component = start + 1;
+        while component < end - 1 {
+            let (name, next) = bencode_string(bytes, component)?;
+            path.push('/');
+            path.push_str(path_component(name)?);
+            component = next;
+        }
+        if component != end - 1 || component == start + 1 || !paths.insert(path.clone()) {
+            return None;
+        }
+        files.push(V1File {
+            path,
+            offset,
+            length,
+        });
+        offset = offset.checked_add(length)?;
+    }
+    if offset == 0 || pieces.len() as u64 != offset.div_ceil(piece_length).checked_mul(20)? {
+        return None;
+    }
+    Some(V1Pack {
+        files,
+        piece_length,
+        pieces,
+        length: offset,
+    })
+}
+
+fn unique_field(fields: &[(&[u8], usize, usize)], key: &[u8]) -> Option<(usize, usize)> {
+    let mut fields = fields.iter().filter(|(name, _, _)| *name == key);
+    let (_, start, end) = *fields.next()?;
+    fields.next().is_none().then_some((start, end))
+}
+
+fn integer_field(bytes: &[u8], fields: &[(&[u8], usize, usize)], key: &[u8]) -> Option<u64> {
+    let (start, end) = unique_field(fields, key)?;
+    (bytes.get(start) == Some(&b'i')).then_some(())?;
+    std::str::from_utf8(&bytes[start + 1..end - 1])
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn path_component(name: &[u8]) -> Option<&str> {
+    let name = std::str::from_utf8(name).ok()?;
+    (!name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\\', '\0']))
+        .then_some(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

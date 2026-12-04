@@ -1711,3 +1711,6 @@ async fn automatic_source_numbering_rss_narrows_unique_global_pack_to_monitored_
     assert_eq!(client.resumes.load(Ordering::SeqCst), 1);
     unset_nyaa_base();
 }
+
+#[path = "usenet_mirror.rs"]
+mod usenet_mirror;

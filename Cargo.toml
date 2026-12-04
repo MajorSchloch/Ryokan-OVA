@@ -385,6 +385,7 @@ nix = { version = "0.31", features = ["fs", "hostname"] }
 # build (same approach as the sqlx default-features opt-out above).
 fantoccini = { version = "0.22", optional = true, default-features = false, features = ["rustls-tls"] }
 whatlang = "0.18"
+roxmltree = "0.21.1"
 
 [dev-dependencies]
 # ── Test-coverage-expansion (issue-# to be filed) infrastructure ──

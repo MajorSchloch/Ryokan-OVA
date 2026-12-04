@@ -137,6 +137,16 @@ pub trait DownloadClient: Send + Sync {
         Ok((outcome, info_hash.to_string()))
     }
 
+    /// Submit the exact bytes of a verified NZB selection with native
+    /// download paused. Callers must save ownership before they resume it.
+    async fn stage_selected_nzb(
+        &self,
+        _nzb: &[u8],
+        _selection_key: &str,
+    ) -> Result<String, String> {
+        Err("This client cannot stage a verified NZB selection.".into())
+    }
+
     /// Add a torrent in a state where **file data does not actively
     /// download until the caller resumes**. Entry point for the
     /// interactive file picker (#83) — the handler shows the user the

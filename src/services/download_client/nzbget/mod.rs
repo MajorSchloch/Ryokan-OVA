@@ -22,6 +22,11 @@ pub struct NzbgetClient {
     add_lock: tokio::sync::Mutex<()>,
 }
 
+pub(crate) fn owns_job_key(key: &str, client_id: i64) -> bool {
+    key.strip_prefix(&format!("nzbget-{client_id}-"))
+        .is_some_and(|suffix| suffix.len() == 96 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// A native duplicate discard of an owned job, distinct from a failure or a manual deletion.
 pub(crate) fn is_duplicate_copy(
     client: &dyn DownloadClient,
@@ -31,10 +36,7 @@ pub(crate) fn is_duplicate_copy(
     client.sonarr_impl_name() == "Nzbget"
         && item.state_kind == DownloadItemState::Removed
         && item.state == "DELETED/COPY"
-        && item
-            .hash
-            .strip_prefix(&format!("nzbget-{client_id}-"))
-            .is_some_and(|key| key.len() == 96 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        && owns_job_key(&item.hash, client_id)
 }
 
 #[derive(Default, Deserialize)]
@@ -405,6 +407,60 @@ impl DownloadClient for NzbgetClient {
     fn sonarr_impl_name(&self) -> &'static str {
         "Nzbget"
     }
+    async fn stage_selected_nzb(&self, nzb: &[u8], selection_key: &str) -> Result<String, String> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let prefix = format!(
+            "{}{}",
+            self.owner,
+            hex::encode(Sha256::digest(selection_key.as_bytes())),
+        );
+        let _guard = self.add_lock.lock().await;
+        if self
+            .jobs()
+            .await?
+            .into_iter()
+            .any(|(job, history)| job.dupe_key.starts_with(&prefix) && !history)
+        {
+            return Err("This NZB selection already has a client job.".into());
+        }
+        let key = format!("{prefix}{}", hex::encode(rand::random::<[u8; 16]>()));
+        let name = format!("Ryokan pack {}", &key[key.len() - 32..]);
+        let id: i64 = self
+            .rpc(
+                "append",
+                json!([
+                    format!("{name}.nzb"),
+                    STANDARD.encode(nzb),
+                    self.category,
+                    0,
+                    false,
+                    true,
+                    key,
+                    0,
+                    "SCORE",
+                    false,
+                    []
+                ]),
+            )
+            .await?;
+        if id <= 0 {
+            return Err("NZBGet did not accept the selected NZB.".into());
+        }
+        let staged = self.jobs().await?.into_iter().any(|(job, history)| {
+            !history
+                && job.id == id
+                && job.dupe_key == key
+                && job.name == name
+                && job.kind == "NZB"
+                && job.state(false) == DownloadItemState::Paused
+        });
+        if !staged {
+            return Err("NZBGet did not report the new selection as paused.".into());
+        }
+        Ok(key)
+    }
+
     async fn add_torrent(&self, url: &str, _: &str) -> Result<AddOutcome, String> {
         self.add(url).await.map(|v| v.0)
     }

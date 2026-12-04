@@ -208,7 +208,12 @@ async fn validate_release_mapping(
         ));
     }
     if let Some(proof) = mapping.bound_source() {
-        if !proof.info_hash.eq_ignore_ascii_case(hash) {
+        let matches_job = if mapping.usenet_mirror().is_some() {
+            crate::services::usenet_mirror::client_id(hash).is_some()
+        } else {
+            proof.info_hash.eq_ignore_ascii_case(hash)
+        };
+        if !matches_job {
             return Err(sqlx::Error::Decode(
                 "Episode mapping: client source differs from the reviewed torrent".into(),
             ));
@@ -216,7 +221,7 @@ async fn validate_release_mapping(
         let saved: Option<String> = sqlx::query_scalar(
             "SELECT proof_json FROM source_numbering_decisions WHERE info_hash=? COLLATE NOCASE AND target_anilist_id=?",
         )
-        .bind(hash)
+        .bind(&proof.info_hash)
         .bind(owner)
         .fetch_optional(&mut *db)
         .await?;
