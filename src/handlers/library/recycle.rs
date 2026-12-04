@@ -80,7 +80,7 @@ fn entry_label(entry: &RecycleEntry) -> String {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            match media::parse_episode_span(&name.to_lowercase()) {
+            match media::parse_library_episode_span(&name.to_lowercase()) {
                 Some(span) => format!("S{:02}{}", span.season.unwrap_or(1), span.label()),
                 None => name,
             }
@@ -278,7 +278,7 @@ async fn retag_restored_episode(
         final_path
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| media::parse_episode_span(&name.to_lowercase()))
+            .and_then(|name| media::parse_library_episode_span(&name.to_lowercase()))
     };
     let Some(span) = span else {
         return;

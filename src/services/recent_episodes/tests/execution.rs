@@ -194,6 +194,53 @@ async fn run_once(state: &AppState) -> Result<String, String> {
 }
 
 #[tokio::test]
+async fn installed_episode_marker_keeps_numeric_title_out_of_wanted_and_recovery() {
+    let (state, client, root) = state(0).await;
+    let folder = root.path().join("Test").join("Season 01");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("Test Series - E07 - 3 on Three [1080p WEB-DL].mkv"),
+        b"fixture",
+    )
+    .unwrap();
+    let release = series::get_by_anilist_id(&state.db, 101)
+        .await
+        .unwrap()
+        .unwrap();
+    let sid = release.id;
+    let media_root = root.path().to_str().unwrap();
+    let library = [release];
+    let summaries = crate::handlers::library::summary::load(&state.db, media_root, &library)
+        .await
+        .unwrap();
+    assert_eq!(summaries[&sid].episodes, 1);
+    let disk =
+        media::scan_series_folders_batch(media_root, vec![(sid, (&library[0]).into())]).await;
+    let wanted = crate::handlers::wanted::build_missing_rows(
+        &library,
+        &disk,
+        &[],
+        &HashMap::from([(sid, 7)]),
+        &HashMap::new(),
+        &HashMap::from([(sid, HashSet::from([7]))]),
+        "english",
+    );
+    assert!(wanted.is_empty());
+    sqlx::query("INSERT INTO grabbed_torrents(hash,torrent_name,series_id,episode_numbers,state,imported_at) VALUES('previous','Previous import',?,'[7]','imported',CURRENT_TIMESTAMP)")
+        .bind(sid)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    let detail = run_once(&state).await.unwrap();
+    assert!(
+        detail.starts_with("Checked 0 missing episodes: 0 queued, 0 held, 0 errors"),
+        "{detail}"
+    );
+    assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn short_passes_finish_admitted_searches_discover_fresh_episodes_and_reserve_old_turns() {
     let (state, client, _root) = state(8).await;
     let sid = series::get_by_anilist_id(&state.db, 101)

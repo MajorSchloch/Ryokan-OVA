@@ -455,7 +455,7 @@ pub fn build(snapshot_bytes: &[u8], manifest: &Manifest) -> Result<Preview, Stri
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| fail("invalid filename"))?;
-        let span = media::parse_episode_span(&filename.to_lowercase())
+        let span = media::parse_library_episode_span(&filename.to_lowercase())
             .ok_or_else(|| fail(format!("unparsed video: {}", file.path)))?;
         let old_season = if media::path_names_specials(Path::new(&file.path)) {
             0
@@ -532,7 +532,7 @@ pub fn build(snapshot_bytes: &[u8], manifest: &Manifest) -> Result<Preview, Stri
         };
         let rendered =
             naming::render(TemplateKind::EpisodeFile, &file_template, &ctx).map_err(fail)?;
-        let check = media::parse_episode_span(&rendered.name.to_lowercase())
+        let check = media::parse_library_episode_span(&rendered.name.to_lowercase())
             .ok_or_else(|| fail("rendered name has no episode span"))?;
         if check.first != first || check.last != last || check.season.is_some_and(|s| s != season) {
             return Err(fail(

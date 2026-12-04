@@ -6,6 +6,57 @@ use crate::{
 };
 
 #[tokio::test]
+async fn installed_episode_marker_takes_precedence_over_numeric_episode_titles() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_str().unwrap();
+    let folder = "Example/Example Season";
+    let season = temp.path().join(folder).join("Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    let episodes = [
+        ("Example Season - E07 - 3 on Three [1080p WEB-DL].mkv", 7, 7),
+        ("Example Season - E08-E09 - 10 Years Later.mkv", 8, 9),
+        ("Example Season - E10 - 3.5 Days Later.mkv", 10, 10),
+        ("Example Season - S01E11 - 3 on Three.mkv", 11, 11),
+        ("Example Season - 12 - E01 - Reunion.mkv", 12, 12),
+        ("Example Season - E019 - S01E13 - Reunion.mkv", 13, 13),
+    ];
+    for (name, _, _) in episodes {
+        std::fs::write(season.join(name), b"fixture").unwrap();
+    }
+    std::fs::write(season.join("Example Season - S00E01.mkv"), b"special").unwrap();
+    std::fs::write(season.join("Example Season - S01E02.5.mkv"), b"recap").unwrap();
+    std::fs::write(
+        season.join("Example Season - E020 - S01E14.5.mkv"),
+        b"recap",
+    )
+    .unwrap();
+    std::fs::write(season.join("Example Season - E03 - NCOP 01.mkv"), b"extra").unwrap();
+
+    let checked = scan_series_folder_checked(root, folder).await.unwrap();
+    let (files, specials) = scan_series_folder_split(root, folder);
+    assert_eq!(specials.len(), 1);
+    assert_eq!(specials[0].season_number, Some(0));
+    for files in [checked, files] {
+        assert_eq!(files.len(), episodes.len());
+        for (name, first, last) in episodes {
+            let file = files
+                .iter()
+                .find(|file| file.filename.ends_with(name))
+                .unwrap();
+            assert_eq!(
+                (file.episode_number, file.episode_last),
+                (first, last),
+                "{name}"
+            );
+        }
+    }
+    assert_eq!(
+        library_slots(root.into(), vec![folder.into()]).await[folder],
+        (7..=13).collect()
+    );
+}
+
+#[tokio::test]
 async fn movie_scan_reads_canonical_and_legacy_names_without_guessing_an_edition() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_str().unwrap();

@@ -264,9 +264,10 @@ pub fn import_file_name(
         return f.file_name.clone();
     };
     let last = ep + f.episode_count.max(1) - 1;
-    let reads_right = media::parse_episode_span(&f.file_name.to_lowercase()).is_some_and(|s| {
-        s.first == ep && s.last.max(s.first) == last && s.season.is_none_or(|n| n == 1)
-    });
+    let reads_right =
+        media::parse_library_episode_span(&f.file_name.to_lowercase()).is_some_and(|s| {
+            s.first == ep && s.last.max(s.first) == last && s.season.is_none_or(|n| n == 1)
+        });
     if reads_right {
         return f.file_name.clone();
     }
