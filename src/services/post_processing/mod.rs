@@ -811,7 +811,7 @@ fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<Option<std::io::Error
 /// Jellyfin serves it. Strict, unlike the video loop's check: a file
 /// that can't be resolved is skipped. A link that passes is imported as
 /// the file it resolves to (`do_file_op`).
-fn resolves_to_file_inside(path: &Path, base: &Path) -> bool {
+pub(super) fn resolves_to_file_inside(path: &Path, base: &Path) -> bool {
     match (path.canonicalize(), base.canonicalize()) {
         (Ok(real), Ok(real_base)) => real.starts_with(&real_base) && real.is_file(),
         _ => false,
@@ -1455,9 +1455,18 @@ async fn import_torrent(
             )
         };
 
+    let mirror = release_mapping.as_ref().and_then(|m| m.usenet_mirror());
+    if mirror.is_some()
+        && (client.sonarr_impl_name() != "Nzbget"
+            || grab.download_client_id.is_none()
+            || grab.download_client_id != crate::services::usenet_mirror::client_id(torrent_hash)
+            || !grab.is_batch)
+    {
+        return Err("Usenet mirror download no longer has its verified owner".into());
+    }
     if let Some(mapping) = release_mapping
         .as_ref()
-        .filter(|mapping| mapping.bound_source().is_some())
+        .filter(|mapping| mapping.bound_source().is_some() && mirror.is_none())
     {
         let actual: Vec<_> = files
             .iter()
@@ -1769,6 +1778,10 @@ async fn import_torrent(
                 .await?;
         plan.bind(&client.get_files(torrent_hash).await?)?;
         identities
+    } else if let Some(mirror) = mirror {
+        mirror
+            .preflight(state, cfg, grab.series_id, Path::new(&source_base), &files)
+            .await?
     } else {
         HashMap::new()
     };

@@ -42,7 +42,7 @@ pub use aliases::{
 pub(crate) use batch_lookups::BatchLookups;
 pub(crate) use episode_pack_fallback::{
     AdditionalPackEpisodes, find_episode_batch_fallback, find_finished_backfill_pack,
-    find_single_episode_batch_fallback,
+    find_single_episode_batch_fallback, finished_backfill_selection,
 };
 pub(crate) use numeric_title::TitleNumberEvidence;
 pub use pack_detection::{
@@ -560,6 +560,7 @@ pub(crate) async fn ranked_for_target_with_filter(
             BatchSearchMode::Automatic,
             eligible,
             None,
+            None,
         )
         .await;
         let mut diagnostics = fuzzy_only;
@@ -818,6 +819,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
         },
         None,
         None,
+        None,
     )
     .await
 }
@@ -848,6 +850,7 @@ async fn collect_scored_batches_for_target_filtered(
     mode: BatchSearchMode,
     eligible: Option<CandidateFilter<'_>>,
     lookups: Option<&BatchLookups>,
+    mirrors: Option<&mut Vec<SearchResult>>,
 ) -> (Vec<SearchResult>, Vec<String>) {
     let require_verbatim = mode != BatchSearchMode::Interactive;
     let allow_single_episode_pack = mode != BatchSearchMode::Automatic;
@@ -1125,11 +1128,17 @@ async fn collect_scored_batches_for_target_filtered(
     // III") which are common in SeaDex picks. Without this exemption,
     // a curated full-season BD pack gets dropped here before it can be
     // scored.
-    candidates.retain(|c| {
+    let ordinary_pack = |c: &SearchResult| {
         c.is_batch
             || (allow_single_episode_pack && is_single_episode_pack(c))
             || is_seadex_match(&c.info_hash, &seadex_hashes)
-    });
+    };
+    let usenet_candidate = |c: &SearchResult| {
+        c.replay_episodes.is_none()
+            && availability.result_protocol(c)
+                == crate::services::release_availability::Protocol::Usenet
+    };
+    candidates.retain(|c| ordinary_pack(c) || (mirrors.is_some() && usenet_candidate(c)));
 
     let mut scored: Vec<SearchResult> = Vec::with_capacity(candidates.len());
     for mut c in candidates.drain(..) {
@@ -1230,6 +1239,12 @@ async fn collect_scored_batches_for_target_filtered(
                 detail.id
             );
         }
+    }
+    if let Some(mirrors) = mirrors {
+        // These candidates passed the normal source and scoring gates. They
+        // still need byte-level pack evidence before automatic selection.
+        mirrors.extend(scored.iter().filter(|c| usenet_candidate(c)).cloned());
+        scored.retain(ordinary_pack);
     }
     let mut diagnostics = fuzzy_rejected.into_inner().unwrap_or_default();
     if require_verbatim {

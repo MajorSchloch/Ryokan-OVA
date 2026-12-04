@@ -859,6 +859,7 @@ async fn run_auto_search_targets_with_upgrades(
             Vec::new()
         };
         let mut best_pick = None;
+        let mut mirror_candidates = Vec::new();
         if !backfill_episodes.is_empty() {
             let (pack, diagnostics) = auto_search::find_finished_backfill_pack(
                 &state.db,
@@ -867,6 +868,7 @@ async fn run_auto_search_targets_with_upgrades(
                 &cfs,
                 &state.indexers,
                 &backfill_episodes,
+                &mut mirror_candidates,
             )
             .await;
             if pack.is_none() {
@@ -919,6 +921,44 @@ async fn run_auto_search_targets_with_upgrades(
             best_pick = selection.candidate;
             source_hold = selection.hold;
             verified_url = selection.verified_url;
+        }
+        let mut mirror = None;
+        if best_pick.is_none()
+            && !mirror_candidates.is_empty()
+            && let Some(sid) = series_id
+        {
+            let selection = tokio::time::timeout(
+                std::time::Duration::from_secs(40),
+                crate::services::usenet_mirror::select(
+                    state,
+                    &detail,
+                    sid,
+                    &backfill_episodes,
+                    mirror_candidates,
+                    cfg.nyaa_enabled,
+                ),
+            )
+            .await;
+            match selection {
+                Ok(Ok(Some(found))) => {
+                    best_pick = Some(found.result);
+                    mirror = Some((found.nzb, found.selection_key));
+                }
+                Ok(Ok(None)) => {}
+                rejected => {
+                    let reason = match rejected {
+                        Ok(Err(reason)) => reason,
+                        _ => "Usenet mirror check reached its time limit".to_string(),
+                    };
+                    logger::info(
+                        &state.db,
+                        LogCategory::AutoSearch,
+                        "Usenet mirror held",
+                        &reason,
+                    )
+                    .await;
+                }
+            }
         }
         let mut used_batch_fallback = false;
         let mut batch_diagnostics = Vec::new();
@@ -1069,7 +1109,7 @@ async fn run_auto_search_targets_with_upgrades(
                     .lock()
                     .await;
                 let _config = crate::handlers::settings::CONFIG_WRITE_LOCK.lock().await;
-                if exact_episode_source || used_batch_fallback {
+                if mirror.is_none() && (exact_episode_source || used_batch_fallback) {
                     if exact_episode_source && series_id.is_none() {
                         skipped.push(format!(
                             "{label}: add this release before automatic episode mapping"
@@ -1258,6 +1298,24 @@ async fn run_auto_search_targets_with_upgrades(
                     ));
                     continue;
                 }
+                if let (Some(sid), Some(proof)) = (
+                    series_id,
+                    result
+                        .release_mapping
+                        .as_ref()
+                        .and_then(|m| m.bound_source()),
+                ) && mirror.is_some()
+                    && crate::models::grabbed_torrents::is_blocklisted_release(
+                        &state.db,
+                        sid,
+                        &proof.info_hash,
+                        "",
+                    )
+                    .await
+                {
+                    skipped.push(format!("{label}: the original pack is blocked"));
+                    continue;
+                }
                 if let Some(sid) = retry_series {
                     use crate::services::recent_episodes::{TrialSources, retry_allowed};
                     let config_now = if upgrades.automatic_retry {
@@ -1323,8 +1381,14 @@ async fn run_auto_search_targets_with_upgrades(
                 let mut bound_prepared = None;
                 let mut existing_recent = false;
                 let selective_outcome: Result<(Option<Vec<usize>>, String), String> = if let Some(
-                    mapping,
-                ) = result
+                    (nzb, key),
+                ) = &mirror
+                {
+                    // Some(empty) suppresses ordinary pack auto-expansion.
+                    qbit.stage_selected_nzb(nzb, key)
+                        .await
+                        .map(|job| (Some(Vec::new()), job))
+                } else if let Some(mapping) = result
                     .release_mapping
                     .as_ref()
                     .filter(|mapping| mapping.bound_source().is_some())
@@ -1409,40 +1473,13 @@ async fn run_auto_search_targets_with_upgrades(
                             continue;
                         }
                         let selective_suffix = match (&kept, wants_selective) {
+                            (Some(_), _) if mirror.is_some() => {
+                                format!(", usenet_selection={}", backfill_episodes.len())
+                            }
                             (Some(ids), _) => format!(", selective={}", ids.len()),
                             (None, true) => ", selective=full(timeout)".to_string(),
                             (None, false) => String::new(),
                         };
-                        logger::info(
-                            &state.db,
-                            LogCategory::Grab,
-                            &format!("Grabbed: {}", result.title),
-                            &format!(
-                                "target={}, group={}, score={}, tier={}, batch={}{}{}",
-                                label,
-                                result.group,
-                                result.score,
-                                incoming_classification.label(),
-                                result.is_batch,
-                                selective_suffix,
-                                crate::services::auto_search::MatchProvenance::log_suffix(
-                                    result.match_provenance.as_ref()
-                                )
-                            ),
-                        )
-                        .await;
-                        progress::emit(
-                            "grab",
-                            "success",
-                            format!("Grabbed: {}", label),
-                            Some(format!(
-                                "{} [{}]",
-                                result.title,
-                                incoming_classification.label()
-                            )),
-                            false,
-                        )
-                        .await;
                         // Record for post-processing and episode quality tags.
                         if let Some(sid) = series_id {
                             let mut ep_nums: Vec<i32> = match &target {
@@ -1504,6 +1541,18 @@ async fn run_auto_search_targets_with_upgrades(
                                 if let Err(reason) = prepared.resume_after_record(&*qbit).await {
                                     skipped.push(format!(
                                         "{label}: reviewed source stayed paused: {reason}"
+                                    ));
+                                    continue;
+                                }
+                            }
+                            if mirror.is_some() {
+                                if saved.is_none() {
+                                    skipped.push(format!("{label}: NZB stayed paused because its episode selection could not be saved"));
+                                    continue;
+                                }
+                                if let Err(reason) = qbit.resume(&effective_hash).await {
+                                    skipped.push(format!(
+                                        "{label}: selected NZB needs review: {reason}"
                                     ));
                                     continue;
                                 }
@@ -1653,6 +1702,36 @@ async fn run_auto_search_targets_with_upgrades(
                                 });
                             }
                         }
+                        logger::info(
+                            &state.db,
+                            LogCategory::Grab,
+                            &format!("Grabbed: {}", result.title),
+                            &format!(
+                                "target={}, group={}, score={}, tier={}, batch={}{}{}",
+                                label,
+                                result.group,
+                                result.score,
+                                incoming_classification.label(),
+                                result.is_batch,
+                                selective_suffix,
+                                crate::services::auto_search::MatchProvenance::log_suffix(
+                                    result.match_provenance.as_ref()
+                                )
+                            ),
+                        )
+                        .await;
+                        progress::emit(
+                            "grab",
+                            "success",
+                            format!("Grabbed: {}", label),
+                            Some(format!(
+                                "{} [{}]",
+                                result.title,
+                                incoming_classification.label()
+                            )),
+                            false,
+                        )
+                        .await;
                     }
                     Err(e) => {
                         if used_batch_fallback {

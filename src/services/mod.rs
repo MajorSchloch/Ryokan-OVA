@@ -69,6 +69,7 @@ pub mod anibridge;
 pub mod release_numbering;
 pub mod torrent_file;
 pub mod upgrade;
+pub(crate) mod usenet_mirror;
 
 pub mod custom_formats;
 pub mod seadex;

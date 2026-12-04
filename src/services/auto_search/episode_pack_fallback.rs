@@ -26,6 +26,7 @@ pub(crate) async fn find_finished_backfill_pack(
     cfs: &[CompiledCustomFormat],
     indexers_cache: &crate::IndexerCache,
     wanted: &[i32],
+    mirrors: &mut Vec<SearchResult>,
 ) -> (Option<SearchResult>, Vec<String>) {
     let count = detail.episodes.unwrap_or_default();
     let mut wanted = wanted.to_vec();
@@ -49,6 +50,7 @@ pub(crate) async fn find_finished_backfill_pack(
         BatchSearchMode::UpgradeFallback,
         None,
         Some(&lookups),
+        config.media_requirements_enabled.then_some(mirrors),
     )
     .await;
 
@@ -102,7 +104,7 @@ pub(crate) async fn find_finished_backfill_pack(
     (None, super::dedupe_strings(diagnostics))
 }
 
-fn finished_backfill_selection(
+pub(crate) fn finished_backfill_selection(
     proof: &BoundSourceProof,
     owner: i64,
     count: i32,
@@ -198,6 +200,7 @@ pub(crate) async fn find_episode_batch_fallback(
         },
         additional.map(|_| &eligible_group as CandidateFilter<'_>),
         lookups,
+        None,
     )
     .await;
 

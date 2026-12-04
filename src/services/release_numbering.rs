@@ -331,6 +331,8 @@ pub struct ReleaseMapping {
     grouped_upgrade: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     missing_backfill: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usenet_mirror: Option<crate::services::usenet_mirror::Mirror>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -370,6 +372,7 @@ impl ReleaseMapping {
             bound_source: None,
             grouped_upgrade: false,
             missing_backfill: false,
+            usenet_mirror: None,
         };
         mapping.validate()?;
         Ok(mapping)
@@ -442,10 +445,17 @@ impl ReleaseMapping {
             {
                 return Err("Episode mapping: source-bound release decision changed".into());
             }
+            if let Some(mirror) = &self.usenet_mirror {
+                if !self.missing_backfill {
+                    return Err("Usenet mirror requires an exact missing-episode selection".into());
+                }
+                mirror.validate(proof)?;
+            }
             return Ok(());
         }
         if self.version != 1
             || self.bound_source.is_some()
+            || self.usenet_mirror.is_some()
             || self.grouped_upgrade
             || self.missing_backfill
             || self.anilist_id == 0
@@ -586,6 +596,7 @@ impl ReleaseMapping {
             bound_source: Some(proof.clone()),
             grouped_upgrade: false,
             missing_backfill: false,
+            usenet_mirror: None,
         };
         mapping.validate()?;
         Ok(mapping)
@@ -627,8 +638,26 @@ impl ReleaseMapping {
         Ok(self)
     }
 
+    pub(crate) fn usenet_mirror(&self) -> Option<&crate::services::usenet_mirror::Mirror> {
+        self.usenet_mirror.as_ref()
+    }
+
+    pub(crate) fn with_usenet_mirror(
+        mut self,
+        mirror: crate::services::usenet_mirror::Mirror,
+    ) -> Result<Self, String> {
+        self.usenet_mirror = Some(mirror);
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn resolve_bound_file(&self, relative_name: &str) -> Result<MappedFile, String> {
         self.validate()?;
+        let relative_name = if let Some(mirror) = &self.usenet_mirror {
+            mirror.source_path(relative_name)?
+        } else {
+            relative_name
+        };
         self.bound_source
             .as_ref()
             .ok_or_else(|| "Episode mapping: no exact source proof is saved".to_string())?
@@ -834,6 +863,7 @@ impl NumberingContext {
             bound_source: None,
             grouped_upgrade: false,
             missing_backfill: false,
+            usenet_mirror: None,
         };
         mapping.validate()?;
         Ok(mapping)
@@ -892,6 +922,7 @@ impl NumberingContext {
             bound_source: None,
             grouped_upgrade: false,
             missing_backfill: false,
+            usenet_mirror: None,
         };
         mapping.validate()?;
         Ok(mapping)
