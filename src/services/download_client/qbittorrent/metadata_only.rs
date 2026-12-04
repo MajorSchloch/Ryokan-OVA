@@ -22,9 +22,18 @@ struct NativeJob {
     added_on: Option<i64>,
     uploaded: Option<i64>,
     uploaded_session: Option<i64>,
+    save_path: Option<String>,
+    download_path: Option<String>,
+    auto_tmm: Option<bool>,
 }
 
 impl NativeJob {
+    fn isolated_at(&self, path: &str) -> bool {
+        self.auto_tmm == Some(false)
+            && self.save_path.as_deref() == Some(path)
+            && self.download_path.as_deref() == Some(path)
+    }
+
     fn owns_marker(&self, marker: &str) -> bool {
         self.tags.split(',').any(|tag| tag.trim() == marker)
     }
@@ -193,11 +202,72 @@ impl QbitClient {
         Ok(())
     }
 
+    pub(super) async fn reviewed_job_absent(&self, hash: &str) -> Result<bool, String> {
+        Ok(self
+            .bounded_reviewed_job(&verified_v1_hash(hash)?)
+            .await?
+            .is_none())
+    }
+
+    async fn isolated_path(&self, marker: &str) -> Result<String, String> {
+        let base = tokio::time::timeout(CAPABILITY_TIMEOUT, async {
+            self.do_get("/api/v2/app/defaultSavePath")
+                .await?
+                .error_for_status()
+                .map_err(|e| e.to_string())?
+                .text()
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|_| "The client download directory check timed out.")??;
+        let base = base.trim();
+        if !base.starts_with('/')
+            || base.contains(['\n', '\r', '\0'])
+            || base.split('/').any(|part| part == "..")
+        {
+            return Err("Pack reuse requires an absolute client download directory.".into());
+        }
+        Ok(format!(
+            "{}/ryokan-reuse-{}",
+            base.trim_end_matches('/'),
+            marker
+                .strip_prefix(ATTEMPT_MARKER)
+                .ok_or("Invalid preparation marker")?
+        ))
+    }
+
+    pub(super) async fn prepare_isolated_pack(
+        &self,
+        hash: &str,
+        publication: Option<&str>,
+    ) -> Result<(AddOutcome, Option<MetadataRecovery>), String> {
+        let hash = verified_v1_hash(hash)?;
+        let result = self
+            .prepare_reviewed_metadata_with_timeout(&hash, PREPARATION_TIMEOUT, true)
+            .await;
+        match result {
+            Ok(AddOutcome::Added) => return Ok((AddOutcome::Added, None)),
+            Err(ref e) if !crate::services::source_numbering_grab::is_metadata_retryable(e) => {
+                return result.map(|o| (o, None));
+            }
+            _ => {}
+        }
+        // Only an empty, marked attempt in its own isolated directory can
+        // recover publisher metadata. A newly created external job is held.
+        if let Some(url) = publication
+            && let Some(recovery) = self.recover_reviewed_metadata(&hash, url, true).await?
+        {
+            return Ok((AddOutcome::Added, Some(recovery)));
+        }
+        result.map(|outcome| (outcome, None))
+    }
+
     pub(super) async fn prepare_reviewed_metadata(
         &self,
         info_hash: &str,
     ) -> Result<AddOutcome, String> {
-        self.prepare_reviewed_metadata_with_timeout(info_hash, PREPARATION_TIMEOUT)
+        self.prepare_reviewed_metadata_with_timeout(info_hash, PREPARATION_TIMEOUT, false)
             .await
     }
 
@@ -205,6 +275,7 @@ impl QbitClient {
         &self,
         info_hash: &str,
         publication_url: &str,
+        isolated: bool,
     ) -> Result<Option<MetadataRecovery>, String> {
         let hash = verified_v1_hash(info_hash)?;
         // Retain this permit through file priorities, the durable claim and
@@ -222,7 +293,13 @@ impl QbitClient {
         let Some((marker, started)) = original.recoverable_attempt(&self.category) else {
             return Ok(None);
         };
-        if !original.is_stopped() {
+        let isolated_path = if isolated {
+            Some(self.isolated_path(marker).await?)
+        } else {
+            None
+        };
+        let path = isolated_path.as_deref();
+        if !original.is_stopped() || path.is_some_and(|p| !original.isolated_at(p)) {
             return Ok(None);
         }
         let mut files = self.bounded_reviewed_files(&hash).await?;
@@ -239,7 +316,7 @@ impl QbitClient {
         if !files.is_empty() && (!started || !files.iter().all(is_unedited_file)) {
             return Ok(None);
         }
-        self.check_recovery_owner(&hash, marker, added_on, started)
+        self.check_recovery_owner(&hash, marker, added_on, started, path)
             .await?;
         if !started {
             let recovery_marker = recovery_marker(marker)?;
@@ -258,7 +335,7 @@ impl QbitClient {
                     "{RETRYABLE_METADATA_PREFIX}qBittorrent could not mark the recovery attempt."
                 ));
             }
-            self.check_recovery_owner(&hash, marker, added_on, true)
+            self.check_recovery_owner(&hash, marker, added_on, true, path)
                 .await?;
         }
         if files.is_empty() {
@@ -266,18 +343,18 @@ impl QbitClient {
             // existing torrent without metadata. It leaves a stopped job
             // stopped. The upload carries only the exact info dictionary.
             let submitted = self
-                .upload_recovery_metadata(&hash, marker, added_on, &metainfo)
+                .upload_recovery_metadata(&hash, marker, added_on, &metainfo, path)
                 .await;
             let ready = tokio::time::timeout(RECOVERY_TIMEOUT, async {
                 loop {
-                    let job = self.read_recovery_owner(&hash, marker, added_on, true).await?;
+                    let job = self.read_recovery_owner(&hash, marker, added_on, true, path).await?;
                     if job.is_stopped() {
                         let files = self.bounded_reviewed_files(&hash).await?;
                         if !files.is_empty() {
                             if !files.iter().all(is_unedited_file) {
                                 return Err("The client file selection changed during metadata recovery. The source remains stopped.".into());
                             }
-                            return self.check_recovery_owner(&hash, marker, added_on, true).await;
+                            return self.check_recovery_owner(&hash, marker, added_on, true, path).await;
                         }
                     } else if job.state != "checkingResumeData" {
                         return Err("The metadata attempt is no longer stopped. The client entry was preserved.".into());
@@ -296,6 +373,7 @@ impl QbitClient {
             }
         }
         Ok(Some(MetadataRecovery {
+            isolated_path,
             marker: marker.to_string(),
             added_on,
             _permit: permit,
@@ -308,8 +386,14 @@ impl QbitClient {
         recovery: &MetadataRecovery,
     ) -> Result<(), String> {
         let hash = verified_v1_hash(info_hash)?;
-        self.check_recovery_owner(&hash, &recovery.marker, recovery.added_on, true)
-            .await?;
+        self.check_recovery_owner(
+            &hash,
+            &recovery.marker,
+            recovery.added_on,
+            true,
+            recovery.isolated_path.as_deref(),
+        )
+        .await?;
         // Use the same public trackers as Nyaa's ordinary magnets. The
         // publication's outer .torrent fields are outside the verified hash.
         let urls = crate::services::nyaa::NYAA_TRACKER_SET.join("\n");
@@ -328,8 +412,14 @@ impl QbitClient {
                     .into(),
             );
         }
-        self.check_recovery_owner(&hash, &recovery.marker, recovery.added_on, true)
-            .await?;
+        self.check_recovery_owner(
+            &hash,
+            &recovery.marker,
+            recovery.added_on,
+            true,
+            recovery.isolated_path.as_deref(),
+        )
+        .await?;
         let tags = format!("{},{}", recovery.marker, recovery_marker(&recovery.marker)?);
         self.remove_reviewed_marker(&hash, &tags).await?;
         self.invalidate_torrents_cache().await;
@@ -348,9 +438,10 @@ impl QbitClient {
         marker: &str,
         added_on: i64,
         started: bool,
+        path: Option<&str>,
     ) -> Result<(), String> {
         if self
-            .read_recovery_owner(hash, marker, added_on, started)
+            .read_recovery_owner(hash, marker, added_on, started, path)
             .await?
             .is_stopped()
         {
@@ -366,12 +457,14 @@ impl QbitClient {
         marker: &str,
         added_on: i64,
         started: bool,
+        path: Option<&str>,
     ) -> Result<NativeJob, String> {
         self.bounded_reviewed_job(hash)
             .await?
             .filter(|job| {
                 job.recoverable_attempt(&self.category) == Some((marker, started))
                     && job.added_on == Some(added_on)
+                    && path.is_none_or(|p| job.isolated_at(p))
             })
             .ok_or_else(|| {
                 "The metadata attempt's ownership changed. The client entry was preserved.".into()
@@ -384,6 +477,7 @@ impl QbitClient {
         marker: &str,
         added_on: i64,
         bytes: &[u8],
+        path: Option<&str>,
     ) -> Result<(), String> {
         let submit = || {
             let file = reqwest::multipart::Part::bytes(bytes.to_vec())
@@ -400,6 +494,14 @@ impl QbitClient {
                         recovery_marker(marker).expect("verified marker")
                     ),
                 );
+            let form = if let Some(path) = path {
+                form.text("autoTMM", "false")
+                    .text("useDownloadPath", "true")
+                    .text("downloadPath", path.to_owned())
+                    .text("savepath", path.to_owned())
+            } else {
+                form
+            };
             self.http
                 .post(format!("{}/api/v2/torrents/add", self.base_url))
                 .multipart(form)
@@ -420,7 +522,7 @@ impl QbitClient {
             }
             *self.logged_in.lock().await = false;
             self.login().await.map_err(|_| unavailable())?;
-            self.check_recovery_owner(hash, marker, added_on, true)
+            self.check_recovery_owner(hash, marker, added_on, true, path)
                 .await?;
             submit().await.map_err(|_| unavailable())
         })
@@ -437,6 +539,7 @@ impl QbitClient {
         &self,
         info_hash: &str,
         timeout: Duration,
+        isolated: bool,
     ) -> Result<AddOutcome, String> {
         let hash = verified_v1_hash(info_hash)?;
         // This uncached, unscoped Result must never turn a failed read into
@@ -454,7 +557,12 @@ impl QbitClient {
             hex::encode(rand::random::<[u8; 16]>())
         );
         let magnet = format!("magnet:?xt=urn:btih:{hash}");
-        let form = [
+        let path = if isolated {
+            Some(self.isolated_path(&marker).await?)
+        } else {
+            None
+        };
+        let mut form = vec![
             ("urls", magnet.as_str()),
             ("category", self.category.as_str()),
             ("stopCondition", "MetadataReceived"),
@@ -462,6 +570,14 @@ impl QbitClient {
             ("paused", "false"),
             ("tags", marker.as_str()),
         ];
+        if let Some(path) = &path {
+            form.extend([
+                ("savepath", path.as_str()),
+                ("downloadPath", path.as_str()),
+                ("useDownloadPath", "true"),
+                ("autoTMM", "false"),
+            ]);
+        }
         let response = tokio::time::timeout(
             CAPABILITY_TIMEOUT,
             self.do_post_form("/api/v2/torrents/add", &form),
@@ -509,6 +625,9 @@ impl QbitClient {
                         return Err("This torrent belongs to another add attempt. Its state and selection were preserved; no ownership was assumed.".to_string());
                     }
                     owned = true;
+                    if path.as_ref().is_some_and(|p| !job.isolated_at(p)) {
+                        return Err("qBittorrent did not confirm the isolated download directory. The pack remains held.".into());
+                    }
                     if !job.has_no_payload() {
                         return Err("The reviewed source has payload data before preparation completed. It remains held for review.".to_string());
                     }
@@ -527,7 +646,7 @@ impl QbitClient {
                             owned = false;
                             return Err("Reviewed source ownership changed during preparation; the other job was preserved.".into());
                         }
-                        if !current.is_stopped() || !current.has_no_payload() {
+                        if !current.is_stopped() || !current.has_no_payload() || path.as_ref().is_some_and(|p| !current.isolated_at(p)) {
                             return Err("Reviewed source ownership or stopped state changed during preparation; it remains held.".into());
                         }
                         // Scope removal to this exact job and marker. Never

@@ -97,9 +97,9 @@ pub(super) async fn repair(
     };
     if current.anilist_id != series.anilist_id
         || current.folder_name != series.folder_name
-        || !crate::models::config::get_config(&state.db)
+        || crate::models::config::get_config(&state.db)
             .await?
-            .is_some_and(|cfg| cfg.media_root == root)
+            .is_none_or(|cfg| cfg.media_root != root)
     {
         return Ok(());
     }

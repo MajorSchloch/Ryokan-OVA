@@ -3,6 +3,7 @@ use sqlx::{Row, SqlitePool};
 mod import_policy;
 pub mod migration_replay;
 mod numbering;
+pub(crate) mod retired_pack;
 mod source_compatibility;
 pub(crate) use source_compatibility::ensure_automatic_compatibility;
 #[cfg(test)]

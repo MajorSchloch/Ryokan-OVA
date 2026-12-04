@@ -3330,6 +3330,16 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await?;
 
+    // A retired native job keeps its import receipt and original info hash.
+    if !column_exists(db, "grabbed_torrents", "retired_pack_hash").await {
+        sqlx::query(
+            "ALTER TABLE grabbed_torrents ADD COLUMN retired_pack_hash TEXT COLLATE NOCASE",
+        )
+        .execute(db)
+        .await?;
+    }
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_retired_pack_hash ON grabbed_torrents(retired_pack_hash) WHERE retired_pack_hash IS NOT NULL")
+        .execute(db).await?;
     super::seed_policy::init_table(db).await?;
     if !column_exists(db, "config", "recent_episode_search_enabled").await {
         sqlx::query("ALTER TABLE config ADD COLUMN recent_episode_search_enabled INTEGER NOT NULL DEFAULT 1").execute(db).await?;

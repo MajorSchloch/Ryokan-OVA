@@ -15,6 +15,51 @@ use outcomes::Outcome;
 static UPGRADE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+async fn reconcile_retired_packs(state: &AppState, row: &series::Series, wanted: &HashSet<i32>) {
+    use crate::models::grabbed_torrents::retired_pack;
+    let candidates = match retired_pack::candidates(&state.db, row.anilist_id).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            logger::warn(
+                &state.db,
+                LogCategory::AutoSearch,
+                "Could not check retired pack imports",
+                &error.to_string(),
+            )
+            .await;
+            return;
+        }
+    };
+    for prior in candidates {
+        let Some(client) = state.client_by_id(prior.client_id).await else {
+            continue;
+        };
+        match retired_pack::reconcile(&state.db, &prior, row.anilist_id, wanted, client.as_ref())
+            .await
+        {
+            Ok(true) => {
+                logger::info(
+                    &state.db,
+                    LogCategory::AutoSearch,
+                    "Retired pack available for a new verified selection",
+                    &row.title,
+                )
+                .await
+            }
+            Ok(false) => {}
+            Err(reason) => {
+                logger::warn(
+                    &state.db,
+                    LogCategory::AutoSearch,
+                    "Previous pack import kept its assignment",
+                    &reason,
+                )
+                .await
+            }
+        }
+    }
+}
+
 pub struct UpgradeSummary {
     pub series_checked: usize,
     pub episodes_checked: usize,
@@ -435,6 +480,16 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             }
         };
 
+        let wanted: HashSet<_> = upgrade_targets
+            .iter()
+            .filter_map(|(target, _)| match target {
+                auto_search::SearchTarget::Episode(ep) => Some(*ep),
+                auto_search::SearchTarget::Single => None,
+            })
+            .collect();
+        if !wanted.is_empty() {
+            reconcile_retired_packs(state, row, &wanted).await;
+        }
         total_series_checked += 1;
         let title = if !detail.title_english.is_empty() {
             &detail.title_english
@@ -791,7 +846,6 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     continue;
                 }
                 if used_batch_fallback
-                    && result.is_batch
                     && !pack_selection_is_current(
                         &state.db,
                         row,

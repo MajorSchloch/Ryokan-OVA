@@ -42,6 +42,24 @@ impl StrictClient {
 
 #[async_trait::async_trait]
 impl DownloadClient for StrictClient {
+    async fn confirms_torrent_absent(&self, _: &str) -> Result<bool, String> {
+        Ok(!self.preexisting_on_add)
+    }
+    async fn add_isolated_pack(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<(AddOutcome, Option<MetadataRecovery>), String> {
+        self.events.lock().unwrap().push("isolated add");
+        Ok((
+            if self.preexisting_on_add {
+                AddOutcome::AlreadyPresent
+            } else {
+                AddOutcome::Added
+            },
+            None,
+        ))
+    }
     async fn test(&self) -> Result<String, String> {
         Ok("ok".into())
     }
@@ -318,6 +336,7 @@ async fn strict_source_grab_recovery_rechecks_selection_before_resume_and_releas
             newly_added: true,
             mapping: mapping(),
             recovery: Some(MetadataRecovery {
+                isolated_path: None,
                 marker: "fixture".into(),
                 added_on: 1,
                 _permit: permit.clone().lock_owned().await,
@@ -335,4 +354,183 @@ async fn strict_source_grab_recovery_rechecks_selection_before_resume_and_releas
         drop(prepared);
         assert!(permit.try_lock().is_ok());
     }
+}
+
+#[tokio::test]
+async fn retired_ova_pack_can_start_a_separate_tv_upgrade_without_changing_ova_receipts() {
+    use crate::models::{
+        grabbed_torrents::{retired_pack, source_replay},
+        source_numbering,
+    };
+    use crate::services::download_client::source_guard::SourceGuard;
+    use crate::services::source_numbering::{DomainEntry, prepare_review, tests::domain};
+    use crate::test_support::{in_memory_pool, seed_series};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let db = in_memory_pool().await;
+    let tv = seed_series(&db, 202, "Wolf's Rain").await;
+    let ova = seed_series(&db, 1023, "Wolf's Rain OVA").await;
+    let entry = |id, title: &str, format: &str, count| DomainEntry {
+        anilist_id: id,
+        title: title.into(),
+        format: format.into(),
+        episodes: Some(count),
+        provider_episodes: Some((1..=count).collect()),
+    };
+    let scope = domain(
+        202,
+        "Wolf's Rain",
+        26,
+        vec![
+            entry(202, "Wolf's Rain", "TV", 26),
+            entry(1023, "Wolf's Rain OVA", "OVA", 4),
+        ],
+    );
+    let hash = "1234567890123456789012345678901234567890";
+    let names: Vec<_> = (1..=30)
+        .map(|ep| format!("Wolf's Rain - {ep:02} [1080p].mkv"))
+        .collect();
+    let proof = |id, slice: &[String]| {
+        prepare_review(scope.clone(), hash, &names, id)
+            .unwrap()
+            .confirm(slice)
+            .unwrap()
+    };
+    let old = proof(1023, &names[26..]);
+    let new = proof(202, &names[..26]);
+    for p in [&old, &new] {
+        source_numbering::save_reviewed(&db, p).await.unwrap();
+    }
+    let old_mapping =
+        serde_json::to_string(&ReleaseMapping::from_bound_source(&old).unwrap()).unwrap();
+    let coverage = serde_json::json!({ova.to_string(): [1,2,3,4]}).to_string();
+    let client_id:i64=sqlx::query_scalar("INSERT INTO download_clients(name,kind,url) VALUES('Fixture','qbittorrent','http://fixture.invalid') RETURNING id").fetch_one(&db).await.unwrap();
+    let id:i64=sqlx::query_scalar("INSERT INTO grabbed_torrents(hash,series_id,torrent_name,state,imported_at,verification,release_mapping,
+       imported_episode_coverage,imported_source_paths,download_client_id) VALUES(?,?,'Fixture','imported',CURRENT_TIMESTAMP,'verified',?,?,'[\"/retained/ova.mkv\"]',?) RETURNING id").bind(hash).bind(ova).bind(&old_mapping).bind(&coverage).bind(client_id).fetch_one(&db).await.unwrap();
+    // A settings edit makes an old grab timestamp insufficient. A later
+    // native queue observation can still establish the client identity.
+    sqlx::query("UPDATE grabbed_torrents SET grabbed_at=datetime('now','-2 days') WHERE id=?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(retired_pack::candidates(&db, 202).await.unwrap().is_empty());
+    sqlx::query("INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control) VALUES(?,?,'Fixture','Unverified','Partial selection','Already paused; never resumed')").bind(client_id).bind(hash).execute(&db).await.unwrap();
+    let prior = retired_pack::candidates(&db, 202)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let wanted = HashSet::from([2, 5]);
+    let present = StrictClient {
+        preexisting_on_add: true,
+        ..StrictClient::fixture()
+    };
+    assert!(
+        !retired_pack::reconcile(&db, &prior, 202, &wanted, &present)
+            .await
+            .unwrap()
+    );
+    let native = Arc::new(StrictClient::fixture());
+    *native.files.lock().unwrap() = names
+        .iter()
+        .map(|name| DownloadFile {
+            name: name.clone(),
+            size: 100,
+            progress: 0.,
+            wanted: true,
+        })
+        .collect();
+    let client = SourceGuard {
+        db: db.clone(),
+        inner: native.clone(),
+    };
+    assert!(
+        !retired_pack::reconcile(&db, &prior, 202, &HashSet::from([99]), &client)
+            .await
+            .unwrap()
+    );
+    sqlx::query("INSERT INTO pending_grabs(preview_id,info_hash,created_at,heartbeat_at) VALUES('picker',?,0,0)").bind(hash).execute(&db).await.unwrap();
+    assert!(
+        !retired_pack::reconcile(&db, &prior, 202, &wanted, &client)
+            .await
+            .unwrap()
+    );
+    sqlx::query("DELETE FROM pending_grabs WHERE preview_id='picker'")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE torrent_seed_reviews SET blocked_at=CURRENT_TIMESTAMP WHERE hash=?")
+        .bind(hash)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        !retired_pack::reconcile(&db, &prior, 202, &wanted, &client)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE torrent_seed_reviews SET unblocked_at=CURRENT_TIMESTAMP WHERE hash=?")
+        .bind(hash)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        retired_pack::reconcile(&db, &prior, 202, &wanted, &client)
+            .await
+            .unwrap()
+    );
+    assert!(retired_pack::candidates(&db, 202).await.unwrap().is_empty());
+    assert!(client.resume(hash).await.is_err());
+    let selected = vec![names[1].clone(), names[4].clone()];
+    let mapping = ReleaseMapping::from_bound_source(&new.narrow_to(&selected).unwrap())
+        .unwrap()
+        .into_grouped_upgrade()
+        .unwrap();
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
+    let prepared = add_bound(&client, &magnet, hash, &mapping).await.unwrap();
+    assert_eq!(prepared.kept, Some(vec![1, 4]));
+    assert_eq!(native.events().first(), Some(&"isolated add"));
+    assert!(!native.events().contains(&"resume"));
+    let job = source_replay::record(
+        &db,
+        hash,
+        "TV selection",
+        tv,
+        &[2, 5],
+        true,
+        Some(&mapping),
+        None,
+        source_replay::SourceRef {
+            client_id: Some(client_id),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_ne!(job.id, id);
+    prepared.resume_after_record(&client).await.unwrap();
+    assert_eq!(native.events().last(), Some(&"resume"));
+    let receipt:(String,String,String,String,String,String)=sqlx::query_as("SELECT state,hash,retired_pack_hash,release_mapping,imported_episode_coverage,imported_source_paths FROM grabbed_torrents WHERE id=?").bind(id).fetch_one(&db).await.unwrap();
+    assert_eq!(
+        receipt,
+        (
+            "imported".into(),
+            String::new(),
+            hash.into(),
+            old_mapping,
+            coverage,
+            r#"["/retained/ova.mkv"]"#.into()
+        )
+    );
+    assert_eq!(
+        source_numbering::lookup_exact(&db, hash, 1023)
+            .await
+            .unwrap()
+            .unwrap()
+            .proof,
+        old
+    );
 }

@@ -107,6 +107,13 @@ async fn checked_source(
     Ok((guard, url, actual))
 }
 impl SourceGuard {
+    async fn allow_regular_add(&self, hash: &str) -> Result<(), String> {
+        if normalize_info_hash(hash).is_some() && self.needs_isolated_pack(hash).await? {
+            return Err("This retired pack requires a fresh verified file selection.".into());
+        }
+        Ok(())
+    }
+
     /// An add can time out after the client accepted it. Report what its
     /// queue confirms, without adopting the job or changing its selection.
     async fn unconfirmed_add(&self, hash: &str, error: String) -> String {
@@ -151,6 +158,7 @@ impl DownloadClient for SourceGuard {
         let (_guard, url, hash) = checked_source(&self.db, url, hash)
             .await
             .map_err(|e| e.to_string())?;
+        self.allow_regular_add(&hash).await?;
         self.inner.add_torrent(&url, &hash).await
     }
     async fn add_torrent_returning_id(
@@ -161,6 +169,7 @@ impl DownloadClient for SourceGuard {
         let (_guard, url, hash) = checked_source(&self.db, url, hash)
             .await
             .map_err(|e| e.to_string())?;
+        self.allow_regular_add(&hash).await?;
         match self.inner.add_torrent_returning_id(&url, &hash).await {
             Ok(outcome) => Ok(outcome),
             Err(error) => Err(self.unconfirmed_add(&hash, error).await),
@@ -170,10 +179,36 @@ impl DownloadClient for SourceGuard {
         let (_guard, url, hash) = checked_source(&self.db, url, hash)
             .await
             .map_err(|e| e.to_string())?;
+        self.allow_regular_add(&hash).await?;
         self.inner.add_torrent_paused(&url, &hash).await
+    }
+    async fn confirms_torrent_absent(&self, hash: &str) -> Result<bool, String> {
+        self.inner.confirms_torrent_absent(hash).await
+    }
+    async fn needs_isolated_pack(&self, hash: &str) -> Result<bool, String> {
+        crate::models::grabbed_torrents::retired_pack::needs_isolated_add(&self.db, hash).await
+    }
+    async fn add_isolated_pack(
+        &self,
+        hash: &str,
+        publication: Option<&str>,
+    ) -> Result<(AddOutcome, Option<MetadataRecovery>), String> {
+        let _guard = self.permit(hash).await?;
+        let preview: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pending_grabs WHERE info_hash=? COLLATE NOCASE)",
+        )
+        .bind(hash)
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| e.to_string())?;
+        if preview || !self.needs_isolated_pack(hash).await? {
+            return Err("The pack now has another selection. It remains held.".into());
+        }
+        self.inner.add_isolated_pack(hash, publication).await
     }
     async fn add_torrent_metadata_only(&self, hash: &str) -> Result<AddOutcome, String> {
         let _guard = self.permit(hash).await?;
+        self.allow_regular_add(hash).await?;
         self.inner.add_torrent_metadata_only(hash).await
     }
     async fn recover_torrent_metadata_only(
@@ -182,6 +217,7 @@ impl DownloadClient for SourceGuard {
         publication_url: &str,
     ) -> Result<Option<MetadataRecovery>, String> {
         let _guard = self.permit(hash).await?;
+        self.allow_regular_add(hash).await?;
         let claimed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM grabbed_torrents WHERE hash=? COLLATE NOCASE
                AND (state IN ('pending','imported') OR library_migration_bridge IS NOT NULL)
@@ -218,6 +254,7 @@ impl DownloadClient for SourceGuard {
         let (_guard, url, hash) = checked_source(&self.db, url, hash)
             .await
             .map_err(|e| e.to_string())?;
+        self.allow_regular_add(&hash).await?;
         match self
             .inner
             .add_torrent_with_file_filter(&url, &hash, filter)
@@ -238,6 +275,7 @@ impl DownloadClient for SourceGuard {
     }
     async fn resume(&self, hash: &str) -> Result<(), String> {
         let _guard = self.permit(hash).await?;
+        self.allow_regular_add(hash).await?;
         self.inner.resume(hash).await
     }
     async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {

@@ -538,7 +538,7 @@ async fn reviewed_metadata_timeout_stops_only_the_acknowledged_new_job_without_r
         .mount(&server)
         .await;
     let result = client
-        .prepare_reviewed_metadata_with_timeout(HASH, Duration::from_millis(50))
+        .prepare_reviewed_metadata_with_timeout(HASH, Duration::from_millis(50), false)
         .await;
     assert!(result.unwrap_err().contains("timed out"));
     assert!(server.received_requests().await.unwrap().iter().all(|r| {
@@ -793,4 +793,59 @@ async fn reviewed_metadata_53_conflict_preserves_the_existing_job() {
         AddOutcome::AlreadyPresent
     );
     assert_no_control(&server).await;
+}
+
+#[tokio::test]
+async fn retired_pack_requires_isolated_native_paths_before_file_selection() {
+    for accept_paths in [true, false] {
+        let (server, client, marker) = fixture().await;
+        versions(&server, "v5.3.0", "2.11.4").await;
+        ready_files(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/app/defaultSavePath"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("/downloads"))
+            .mount(&server)
+            .await;
+        native_add(&server, "Ok.", &marker).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(move |_: &wiremock::Request| {
+                let Some(marker) = marker.lock().unwrap().clone() else {
+                    return ResponseTemplate::new(200).set_body_json(json!([]));
+                };
+                let folder = format!(
+                    "/downloads/ryokan-reuse-{}",
+                    marker.strip_prefix(ATTEMPT_MARKER).unwrap()
+                );
+                let mut row = job("stoppedDL", 0);
+                row["tags"] = json!(marker);
+                row["save_path"] = json!(folder);
+                row["download_path"] = if accept_paths {
+                    json!(folder)
+                } else {
+                    json!("/original")
+                };
+                row["auto_tmm"] = json!(false);
+                ResponseTemplate::new(200).set_body_json(json!([row]))
+            })
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.add_isolated_pack(HASH, None).await.is_ok(),
+            accept_paths
+        );
+        let requests = server.received_requests().await.unwrap();
+        let add = requests
+            .iter()
+            .find(|r| r.url.path() == "/api/v2/torrents/add")
+            .unwrap();
+        let mut submitted = add.url.clone();
+        submitted.set_query(Some(std::str::from_utf8(&add.body).unwrap()));
+        let fields: std::collections::HashMap<_, _> = submitted.query_pairs().collect();
+        assert_eq!(fields["autoTMM"], "false");
+        assert_eq!(fields["useDownloadPath"], "true");
+        assert_eq!(fields["savepath"], fields["downloadPath"]);
+        assert!(fields["savepath"].starts_with("/downloads/ryokan-reuse-"));
+        assert!(!requests.iter().any(|r| r.url.path().ends_with("/start")));
+    }
 }
