@@ -34,7 +34,7 @@ use regex_lite::Regex;
 
 use crate::models::series::Series;
 use crate::services::anilist::AnimeEntry;
-use crate::services::media::{parse_episode_number, parse_episode_span, sanitize_folder_name};
+use crate::services::media::{parse_library_episode_span, sanitize_folder_name};
 
 #[cfg(test)]
 mod tests;
@@ -474,7 +474,7 @@ fn clean_literal(text: &str) -> String {
 /// `05-E06` when the template's literal text right before the token
 /// ends with `E` (the `S01E05-E06` shape, Sonarr's prefixed range), else
 /// `05-06` (` - 05-06`, the dash-slot range). Both are shapes
-/// `media::parse_episode_span` reads back; the bare `05-06` after an
+/// the library scanner reads back. The bare `05-06` after an
 /// `E` would parse too, but the prefixed form is what Sonarr, Jellyfin
 /// and Plex all document. `pad` applies to both numbers; the letter
 /// copies the literal's case.
@@ -875,8 +875,8 @@ pub fn validate(kind: TemplateKind, template: &str) -> Result<(), String> {
 
     if kind == TemplateKind::EpisodeFile {
         for name in [&sample.name, &sparse.name] {
-            let parsed = parse_episode_number(&name.to_lowercase());
-            let ok = matches!(parsed, Some((season, 7)) if season.is_none_or(|s| s == 1));
+            let ok = parse_library_episode_span(&name.to_lowercase())
+                .is_some_and(|span| span.first == 7 && span.season.is_none_or(|s| s == 1));
             if !ok {
                 let uses_absolute = pieces.iter().any(|p| {
                     matches!(
@@ -903,7 +903,7 @@ pub fn validate(kind: TemplateKind, template: &str) -> Result<(), String> {
         // grab it again.
         let multi = render(kind, template, &multi_episode_sample_context())
             .map_err(|_| format!("The {label} template renders to an empty name."))?;
-        let span = parse_episode_span(&multi.name.to_lowercase());
+        let span = parse_library_episode_span(&multi.name.to_lowercase());
         let ok =
             span.is_some_and(|s| s.first == 7 && s.last == 8 && s.season.is_none_or(|n| n == 1));
         if !ok {

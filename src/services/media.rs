@@ -66,6 +66,12 @@ static RE_E_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("RE_E_PREFIX compiles")
 });
+// Ryokan can name library files "Show - E07 - <episode title>". The title
+// may start with a number, which otherwise looks like another dash slot.
+static RE_LIBRARY_EPISODE_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[ _]-[ _])(e[0-9]{1,4}(?:[-~]e?[0-9]{1,4})*)[ _]-[ _]")
+        .expect("RE_LIBRARY_EPISODE_FIELD compiles")
+});
 static RE_EPISODE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"episode\s*(\d{1,4})(?:[-~](\d{1,4}))?").expect("RE_EPISODE compiles")
 });
@@ -867,7 +873,7 @@ pub(crate) fn parse_tracked_episode_file(
                     .filter(|span| span.season == Some(0) || (span.first == 1 && span.last == 1))
             })?
         }
-        _ => parse_episode_span(&lower)?,
+        _ => parse_library_episode_span(&lower)?,
     };
 
     let quality = parse_quality(&lower);
@@ -1139,8 +1145,18 @@ fn scan_tails(re: &Regex, lower: &str, first_idx: usize, last_idx: usize) -> Opt
 /// branch order and every guard are the ones documented on that
 /// function; only the return shape differs.
 pub fn parse_episode_span(lower: &str) -> Option<EpisodeSpan> {
+    parse_episode_filename(lower, false)
+}
+
+/// Parse an installed filename using Ryokan's delimited episode field.
+/// Source attribution still uses the original release parser.
+pub(crate) fn parse_library_episode_span(lower: &str) -> Option<EpisodeSpan> {
+    parse_episode_filename(lower, true)
+}
+
+fn parse_episode_filename(lower: &str, library_file: bool) -> Option<EpisodeSpan> {
     let normalized = normalize_compact_season_file(lower);
-    let mut parsed = parse_episode_span_inner(&normalized)?;
+    let mut parsed = parse_episode_span_inner(&normalized, library_file)?;
     // The anitomy gate runs last and only when a number was found, so
     // the (comparatively) expensive tokenizer pass is skipped for the
     // NC / bare-marker shapes the regex branches already reject.
@@ -1212,7 +1228,7 @@ pub fn is_tv_format(format: &str) -> bool {
     )
 }
 
-fn parse_episode_span_inner(lower: &str) -> Option<EpisodeSpan> {
+fn parse_episode_span_inner(lower: &str, library_file: bool) -> Option<EpisodeSpan> {
     // Non-episodic content guard. Creditless openings/endings carry a
     // small integer suffix (`NCOP 1`, `NCED 1`, or even glued
     // `NCED01a` from LOGH-style packs) that the bare-number
@@ -1224,10 +1240,23 @@ fn parse_episode_span_inner(lower: &str) -> Option<EpisodeSpan> {
         return None;
     }
 
+    let numbered_end = if library_file {
+        RE_LIBRARY_EPISODE_FIELD
+            .captures(lower)
+            .and_then(|captures| captures.get(1))
+            .map_or(lower.len(), |field| field.end())
+    } else {
+        lower.len()
+    };
+
     // Half-episode / recap guard (issue #203). Checked on the raw
     // string, before underscore normalization would turn `07_5` into
     // a plain `07 5` that RE_DASH_EP accepts as episode 7.
-    if RE_HALF_EPISODE.is_match(lower) {
+    if RE_HALF_EPISODE.is_match(lower)
+        && (numbered_end == lower.len()
+            || RE_HALF_EPISODE.is_match(&lower[..numbered_end])
+            || RE_SXEX.is_match(lower))
+    {
         return None;
     }
 
@@ -1260,7 +1289,9 @@ fn parse_episode_span_inner(lower: &str) -> Option<EpisodeSpan> {
     }
 
     // " - 05" pattern (common in anime releases from SubsPlease, Erai, etc).
-    if let Some(span) = scan_tails(&RE_DASH_EP, lower, 1, 2) {
+    // An earlier dash slot still wins on older library names such as
+    // "Show - 05 - E03 - Coda". A numeric title after an E-slot cannot.
+    if let Some(span) = scan_tails(&RE_DASH_EP, &lower[..numbered_end], 1, 2) {
         return Some(span);
     }
 

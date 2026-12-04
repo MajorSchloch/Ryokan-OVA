@@ -513,7 +513,7 @@ fn multi_episode_context_renders_a_range_that_parses_back() {
         name,
         "Sousou no Frieren - S01E07-E08 - Like a Fairy Tale + The Land Where the Soul Rests.mkv"
     );
-    let span = parse_episode_span(&name.to_lowercase()).expect("parses");
+    let span = parse_library_episode_span(&name.to_lowercase()).expect("parses");
     assert_eq!((span.season, span.first, span.last), (Some(1), 7, 8));
 
     // The dash slot: a bare range.
@@ -522,7 +522,7 @@ fn multi_episode_context_renders_a_range_that_parses_back() {
         &multi,
     );
     assert_eq!(name, "Sousou no Frieren - 07-08 [SubsPlease].mkv");
-    let span = parse_episode_span(&name.to_lowercase()).expect("parses");
+    let span = parse_library_episode_span(&name.to_lowercase()).expect("parses");
     assert_eq!((span.season, span.first, span.last), (None, 7, 8));
 
     // The letter copies the literal's case; padding applies to both.
@@ -620,7 +620,7 @@ fn absolute_token_renders_a_range_for_a_multi_episode_file() {
         "Sousou no Frieren - S01E07-E08 - 019-020 - Like a Fairy Tale + The Land Where the Soul Rests.mkv"
     );
     // The span still reads back as 7-8, not 19-20.
-    let span = parse_episode_span(&name.to_lowercase()).expect("parses");
+    let span = parse_library_episode_span(&name.to_lowercase()).expect("parses");
     assert_eq!((span.first, span.last), (7, 8));
 }
 
