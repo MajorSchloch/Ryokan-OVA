@@ -267,6 +267,23 @@ pub(crate) fn source_identity_name(title: &str, require_episode: bool) -> Result
     if require_episode && heading.first_episode.is_none() {
         return Err("Episode mapping: source file has no strict title/episode boundary".into());
     }
+    identity_from_heading(heading, require_episode)
+}
+
+/// A canonical title can establish its explicit season without an episode
+/// payload. Keep every qualifier other than the recognized season marker.
+pub(super) fn explicit_season_alias(title: &str) -> Option<(i32, String)> {
+    let heading = source_heading(title, true).ok()?;
+    let season = heading.season?;
+    if heading.first_episode.is_some() {
+        return None;
+    }
+    identity_from_heading(heading, false)
+        .ok()
+        .map(|name| (season, name))
+}
+
+fn identity_from_heading(heading: SourceHeading, require_episode: bool) -> Result<String, String> {
     // Only the initial square-bracket release group is out of band. Other
     // pre-episode bracket text can name an installment; retain its words even
     // though the episode parser masks them to locate structural numbers.
@@ -552,6 +569,50 @@ impl ReleaseMapping {
             );
         }
         self.resolve_file(span)
+    }
+
+    /// A provider-season listing can spell out the exact installment in the
+    /// video instead of repeating its Sxx marker. Accept that independent
+    /// identity only when both numbering schemes name the same single slot.
+    pub(crate) fn resolve_named_file_for_owner(
+        &self,
+        filename: &str,
+        owner: &crate::models::series::Series,
+    ) -> Result<MappedFile, String> {
+        self.resolve_named_file(filename).or_else(|reason| {
+            self.validate()?;
+            let Some(provider_heading) = self.provider_heading() else {
+                return Err(reason);
+            };
+            if owner.anilist_id != self.anilist_id
+                || self.source_first != self.target_first
+                || !self.tv_series
+                || !media::is_tv_format(&owner.format)
+                || media::is_special_release(filename)
+            {
+                return Err(reason);
+            }
+            let (span, season) = validated_source_file_span(filename)?;
+            let heading = source_identity_name(filename, true)?;
+            if span.special
+                || season.is_some()
+                || (span.first, span.last) != (self.source_first, self.source_last)
+                || !heading
+                    .strip_prefix(provider_heading)
+                    .is_some_and(|suffix| suffix.starts_with(' '))
+                || ![
+                    &owner.title_english,
+                    &owner.title_romaji,
+                    &owner.title_native,
+                ]
+                .iter()
+                .any(|title| source_identity_name(title, false).as_ref() == Ok(&heading))
+            {
+                return Err(reason);
+            }
+            episode_mapping::resolve_file(&[self.rule()], span.first, span.last)
+                .map_err(|error| error.to_string())
+        })
     }
 
     pub fn offset(&self) -> i32 {
@@ -2233,6 +2294,49 @@ mod tests {
         ctx.provider_plan.as_mut().unwrap().sources[0].rules[0].target_first = 2;
         assert!(
             ctx.choose_published_entry_pack(&(1..=12).collect::<Vec<_>>(), None)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_season_single_file_can_name_the_exact_installment() {
+        let db = crate::test_support::in_memory_pool().await;
+        let id = crate::test_support::seed_series(&db, 10, "Example: The Final Season").await;
+        sqlx::query(
+            "UPDATE series SET title_romaji='Example: The Final Season',format='TV' WHERE id=?",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let owner = crate::models::series::get_by_id(&db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let number = ReleaseMapping::from_provider(10, true, 4, 11, 11, "example".into()).unwrap();
+        for file in [
+            "[Group] Example - The Final Season - 11.mkv",
+            "Example S04E11.mkv",
+        ] {
+            let mapped = number.resolve_named_file_for_owner(file, &owner).unwrap();
+            assert_eq!((mapped.entry, mapped.first, mapped.last), (10, 11, 11));
+        }
+        for file in [
+            "Example - 11.mkv",
+            "Example - The Final Season Part 2 - 11.mkv",
+            "Example - The Final Season S03E11.mkv",
+            "Example - The Final Season - 12.mkv",
+            "Example - The Final Season - 11-12.mkv",
+        ] {
+            assert!(
+                number.resolve_named_file_for_owner(file, &owner).is_err(),
+                "{file}"
+            );
+        }
+        let shifted = ReleaseMapping::from_provider(10, true, 4, 13, 1, "example".into()).unwrap();
+        assert!(
+            shifted
+                .resolve_named_file_for_owner("Example - The Final Season - 01.mkv", &owner)
                 .is_err()
         );
     }

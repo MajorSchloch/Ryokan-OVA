@@ -23,6 +23,7 @@ mod nzbget_cleanup;
 mod nzbget_cleanup_files;
 mod single_source;
 mod special_source;
+mod stalled_downloads;
 mod state;
 pub(crate) mod subtitle_guard;
 pub mod temp_sweep;
@@ -1869,7 +1870,7 @@ async fn import_torrent(
                     let mapped = if mapping.bound_source().is_some() {
                         mapping.resolve_bound_file(&file.name)?
                     } else {
-                        mapping.resolve_named_file(basename)?
+                        mapping.resolve_named_file_for_owner(basename, &owner)?
                     };
                     actual_episodes.extend(mapped.first..=mapped.last);
                 }
@@ -3435,7 +3436,11 @@ async fn import_torrent(
                         (mapping.provider_heading().is_some()
                             || single_source::canonical_season(&ctx.series, filename_only)
                                 .is_some())
-                        .then(|| mapping.resolve_named_file(filename_only).ok())
+                        .then(|| {
+                            mapping
+                                .resolve_named_file_for_owner(filename_only, &ctx.series)
+                                .ok()
+                        })
                         .flatten()
                     } else if exact_single && !grab.is_batch {
                         single_source::mapping(grab, &ctx.series, filename_only)
@@ -4714,6 +4719,12 @@ pub async fn run_once(state: &AppState) {
         }
 
         if !torrent.state_kind.is_complete() {
+            if let Err(error) =
+                stalled_downloads::pause_if_idle(state, grab, grab_client_id, &client, torrent)
+                    .await
+            {
+                tracing::warn!(grab_id = grab.id, %error, "Stalled download pause could not be confirmed");
+            }
             continue;
         }
 

@@ -21,7 +21,7 @@ struct Source {
 }
 
 #[derive(Default)]
-pub(super) struct Duplicates {
+pub(crate) struct Duplicates {
     by_episode: HashMap<(i64, i32), Vec<Source>>,
 }
 
@@ -31,6 +31,11 @@ impl Duplicates {
             tracing::warn!(%error, "could not record past NZBGet duplicate decisions");
         }
 
+        Self::recorded(state, None).await
+    }
+
+    /// Read exact duplicate decisions without polling the download client.
+    pub(crate) async fn recorded(state: &AppState, series_id: Option<i64>) -> Result<Self, String> {
         let sources = sqlx::query_as::<_, Source>(
             "SELECT g.series_id, g.episode_numbers, g.indexer_id, g.download_client_id AS client_id,
                     i.kind AS indexer_kind, i.url AS indexer_url, g.source_identity,
@@ -41,9 +46,11 @@ impl Duplicates {
              WHERE g.state='removed' AND g.failure_reason=? AND g.imported_at IS NULL
                AND dc.kind='nzbget' AND unixepoch(g.grabbed_at)>=dc.updated_at
                AND g.is_batch=0 AND g.library_migration_bridge IS NULL
+               AND (?2 IS NULL OR g.series_id=?2)
                AND NOT EXISTS (SELECT 1 FROM grabbed_torrent_series r WHERE r.grab_id=g.id)",
         )
         .bind(NZBGET_DUPLICATE_REASON)
+        .bind(series_id)
         .fetch_all(&state.db)
         .await
         .map_err(|error| error.to_string())?;
@@ -75,37 +82,54 @@ impl Duplicates {
         Ok(out)
     }
 
-    pub(super) fn contains(&self, series_id: i64, episode: i32, result: &SearchResult) -> bool {
+    pub(crate) fn contains(&self, series_id: i64, episode: i32, result: &SearchResult) -> bool {
+        self.contains_source(
+            series_id,
+            episode,
+            source_replay::SourceRef {
+                indexer_id: result.indexer_id,
+                guid: &result.source_guid,
+                url: if result.magnet.is_empty() {
+                    &result.torrent
+                } else {
+                    &result.magnet
+                },
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn contains_source(
+        &self,
+        series_id: i64,
+        episode: i32,
+        candidate: source_replay::SourceRef<'_>,
+    ) -> bool {
         self.by_episode
             .get(&(series_id, episode))
-            .is_some_and(|sources| sources.iter().any(|source| source.matches(result)))
+            .is_some_and(|sources| sources.iter().any(|source| source.matches(candidate)))
     }
 }
 
 impl Source {
-    fn matches(&self, result: &SearchResult) -> bool {
-        if result.indexer_id != Some(self.indexer_id) {
+    fn matches(&self, candidate: source_replay::SourceRef<'_>) -> bool {
+        if candidate.indexer_id != Some(self.indexer_id) {
             return false;
         }
 
         if let Some(identity) = &self.source_identity
-            && !result.source_guid.trim().is_empty()
+            && !candidate.guid.trim().is_empty()
         {
             return source_replay::indexer_identity(
                 self.indexer_id,
                 &self.indexer_kind,
                 &self.indexer_url,
-                &result.source_guid,
+                candidate.guid,
             )
             .is_ok_and(|key| key.as_ref() == Some(identity));
         }
 
-        let url = if result.magnet.is_empty() {
-            &result.torrent
-        } else {
-            &result.magnet
-        };
-        !url.is_empty() && url == &self.source_url
+        !candidate.url.is_empty() && candidate.url == self.source_url
     }
 }
 

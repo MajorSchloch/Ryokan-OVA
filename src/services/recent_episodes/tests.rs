@@ -165,6 +165,35 @@ async fn retry_policy_preserves_manual_holds_and_failure_budget() {
     );
 }
 #[tokio::test]
+async fn nzbget_duplicate_keeps_the_missing_episode_eligible_for_another_source() {
+    let (db, mut cfg, t, _root) = fixture().await;
+    sqlx::query(
+        "INSERT INTO grabbed_torrents(hash,torrent_name,series_id,episode_numbers,state,failure_reason)
+         VALUES('nzb','First source',?,'[7]','removed',?)",
+    )
+    .bind(t.series_id)
+    .bind(crate::models::grabbed_torrents::NZBGET_DUPLICATE_REASON)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(demand(&db, &cfg, &t).await.is_ok());
+    cfg.auto_redownload_failed = false;
+    assert!(
+        demand(&db, &cfg, &t)
+            .await
+            .unwrap_err()
+            .contains("disabled")
+    );
+    cfg.auto_redownload_failed = true;
+    sqlx::query("UPDATE grabbed_torrents SET failure_reason='' WHERE series_id=?")
+        .bind(t.series_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("review"));
+}
+
+#[tokio::test]
 async fn stalled_import_retries_only_after_its_exact_source_is_retired() {
     use crate::models::{grabbed_torrents, seed_policy};
     let (db, mut cfg, t, _root) = fixture().await;

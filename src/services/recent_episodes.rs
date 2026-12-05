@@ -155,8 +155,13 @@ pub(crate) async fn retry_allowed(
                 reason.as_str(),
                 crate::services::redownload::CLIENT_ERROR_REASON
                     | crate::services::post_processing::REQUIREMENTS_REJECTED_REASON
+                    | crate::models::grabbed_torrents::stalled::REASON
             );
-        if state != "failed" || !retryable {
+        // NZBGet discarded this source before import. A user-cancelled
+        // download remains a hold for the episode.
+        let duplicate = state == "removed"
+            && reason == crate::models::grabbed_torrents::NZBGET_DUPLICATE_REASON;
+        if !(duplicate || state == "failed" && retryable) {
             return Err(format!(
                 "Previous attempt is {state}; review it before another automatic download"
             ));

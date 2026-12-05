@@ -648,6 +648,15 @@ async fn run_auto_search_targets_with_upgrades(
     let mut grabbed = Vec::new();
     let mut skipped = Vec::new();
     let total_targets = targets.len();
+    let retry_series =
+        series_id.filter(|_| upgrades.recent_demand.is_some() || upgrades.automatic_retry);
+    let duplicate_sources = if let Some(sid) = retry_series {
+        crate::services::upgrade::nzbget_duplicates::Duplicates::recorded(state, Some(sid))
+            .await
+            .map_err(|reason| (axum::http::StatusCode::SERVICE_UNAVAILABLE, reason))?
+    } else {
+        Default::default()
+    };
     for (idx, target) in targets.into_iter().enumerate() {
         let target_episode = match target {
             auto_search::SearchTarget::Episode(ep) => ep,
@@ -716,8 +725,6 @@ async fn run_auto_search_targets_with_upgrades(
         }
         let label = auto_search::target_label(&target);
         let is_upgrade = upgrades.classifications.contains_key(&target_episode);
-        let retry_series =
-            series_id.filter(|_| upgrades.recent_demand.is_some() || upgrades.automatic_retry);
         let trial_sources = if let Some(sid) = retry_series {
             match crate::services::recent_episodes::retry_allowed(
                 &state.db,
@@ -771,6 +778,11 @@ async fn run_auto_search_targets_with_upgrades(
              incoming: &crate::services::source::ClassificationResult| {
                 if (retry_series.is_some() || upgrades.added_release.is_some())
                     && !can_retry_one_episode(result, target_episode)
+                {
+                    return false;
+                }
+                if retry_series
+                    .is_some_and(|sid| duplicate_sources.contains(sid, target_episode, result))
                 {
                     return false;
                 }

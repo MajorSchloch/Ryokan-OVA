@@ -8,7 +8,7 @@ use crate::services::media_requirements::{self, Observed, Policy as Requirements
 use crate::services::source::{self, ClassificationResult, Resolution};
 use crate::services::{auto_search, logger, media};
 
-mod nzbget_duplicates;
+pub(crate) mod nzbget_duplicates;
 pub(crate) mod outcomes;
 use outcomes::Outcome;
 

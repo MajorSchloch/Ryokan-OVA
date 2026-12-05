@@ -260,6 +260,16 @@ pub trait DownloadClient: Send + Sync {
         self.list_scoped().await
     }
 
+    /// Fresh native evidence for the exact scoped job. Other clients may not
+    /// expose enough information to tell an active stall from a queued job.
+    async fn download_stall(
+        &self,
+        _hash: &str,
+        _idle_seconds: i64,
+    ) -> Result<Option<DownloadStall>, String> {
+        Ok(None)
+    }
+
     /// Files inside a torrent. Returns an empty `Vec` while metadata
     /// is still being fetched (each impl signals "not ready"
     /// differently — qBit returns 404; Transmission reports empty
@@ -529,6 +539,19 @@ pub struct DownloadItem {
     /// finished-seed sweep removes an imported item once this is true.
     #[serde(default)]
     pub seeding_done: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadStall {
+    pub added_at: i64,
+    pub state: DownloadStallState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStallState {
+    Idle,
+    Paused,
+    Other,
 }
 
 /// One file inside a torrent.

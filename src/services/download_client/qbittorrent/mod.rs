@@ -130,6 +130,14 @@ struct QbitRawTorrent {
     max_inactive_seeding_time: i64,
     #[serde(default)]
     last_activity: i64,
+    #[serde(default)]
+    added_on: i64,
+    #[serde(default)]
+    time_active: i64,
+    #[serde(default)]
+    num_seeds: Option<i64>,
+    #[serde(default)]
+    num_complete: Option<i64>,
 }
 
 fn no_limit_f64() -> f64 {
@@ -709,6 +717,43 @@ impl DownloadClient for QbitClient {
         self.list_scoped_uncached().await
     }
 
+    async fn download_stall(
+        &self,
+        hash: &str,
+        idle_seconds: i64,
+    ) -> Result<Option<super::DownloadStall>, String> {
+        super::check_info_hash(hash)?;
+        if self.category.is_empty() {
+            return Ok(None);
+        }
+        let response = self
+            .do_get(&format!("/api/v2/torrents/info?hashes={hash}"))
+            .await?;
+        let jobs: Vec<QbitRawTorrent> = response.json().await.map_err(|error| error.to_string())?;
+        let [job] = jobs.as_slice() else {
+            return Ok(None);
+        };
+        if !job.hash.eq_ignore_ascii_case(hash)
+            || job.category != self.category
+            || job.added_on <= 0
+        {
+            return Ok(None);
+        }
+        let mut state = download_stall_state(job, chrono::Utc::now().timestamp(), idle_seconds);
+        if state == super::DownloadStallState::Idle {
+            let response = self.do_get("/api/v2/transfer/info").await?;
+            let info: serde_json::Value =
+                response.json().await.map_err(|error| error.to_string())?;
+            if info["connection_status"] != "connected" {
+                state = super::DownloadStallState::Other;
+            }
+        }
+        Ok(Some(super::DownloadStall {
+            added_at: job.added_on,
+            state,
+        }))
+    }
+
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {
         super::check_info_hash(info_hash)?;
         let mut raw = self.get_torrent_files_raw(info_hash).await?;
@@ -883,6 +928,30 @@ fn to_download_item(raw: QbitRawTorrent) -> DownloadItem {
         content_path: raw.content_path,
         state_kind,
         seeding_done,
+    }
+}
+
+fn download_stall_state(
+    raw: &QbitRawTorrent,
+    now: i64,
+    idle_seconds: i64,
+) -> super::DownloadStallState {
+    use super::DownloadStallState::{Idle, Other, Paused};
+    if !(0.0..1.0).contains(&raw.progress) || raw.dlspeed != 0 {
+        return Other;
+    }
+    match raw.state.as_str() {
+        "pausedDL" | "stoppedDL" => Paused,
+        "metaDL" | "stalledDL"
+            if raw.time_active >= idle_seconds
+                && raw.last_activity > 0
+                && now.saturating_sub(raw.last_activity.max(raw.added_on)) >= idle_seconds
+                && raw.num_seeds == Some(0)
+                && raw.num_complete == Some(0) =>
+        {
+            Idle
+        }
+        _ => Other,
     }
 }
 
@@ -1728,6 +1797,10 @@ mod seeding_done_tests {
             max_seeding_time: -1,
             max_inactive_seeding_time: -1,
             last_activity: 0,
+            added_on: 0,
+            time_active: 0,
+            num_seeds: None,
+            num_complete: None,
         }
     }
 

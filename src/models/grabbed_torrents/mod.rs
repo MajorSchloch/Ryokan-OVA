@@ -5,6 +5,7 @@ pub mod migration_replay;
 mod numbering;
 pub(crate) mod retired_pack;
 mod source_compatibility;
+pub(crate) mod stalled;
 pub(crate) use source_compatibility::ensure_automatic_compatibility;
 #[cfg(test)]
 mod requirements_failure_tests;
@@ -896,7 +897,7 @@ pub async fn client_removed_at(db: &SqlitePool, id: i64) -> Option<String> {
 /// back to `imported` when the copy finished.
 pub async fn mark_imported(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE grabbed_torrents SET state = 'imported', imported_at = CURRENT_TIMESTAMP \
+        "UPDATE grabbed_torrents SET state = 'imported', imported_at = CURRENT_TIMESTAMP, failure_reason = '' \
           WHERE id = ? AND state = 'pending'",
     )
     .bind(id)
@@ -2092,6 +2093,7 @@ impl GrabbedTorrentWithSeries {
         match self.failure_reason.as_str() {
             "misgrab" => "Misgrab",
             crate::services::post_processing::IMPORT_STALLED_REASON => "Import stalled",
+            stalled::REASON => "Download stalled",
             crate::services::redownload::CLIENT_ERROR_REASON => "Download failed",
             crate::services::post_processing::REQUIREMENTS_REJECTED_REASON => {
                 "Media requirements not met"
@@ -2377,13 +2379,14 @@ pub async fn is_blocklisted_release(
          WHERE state = 'failed' \
            AND ((? != '' AND hash = ? \
                  AND (COALESCE(failure_reason, '') != 'misgrab' OR series_id = ?)) \
-                OR (series_id = ? AND torrent_name = ?))",
+                OR (series_id = ? AND torrent_name = ? AND COALESCE(failure_reason,'')!=?))",
     )
     .bind(hash)
     .bind(hash)
     .bind(series_id)
     .bind(series_id)
     .bind(title)
+    .bind(stalled::REASON)
     .fetch_one(db)
     .await
     .map(|n| n > 0)
@@ -2439,9 +2442,10 @@ pub async fn blocklist_snapshot(db: &SqlitePool, anilist_id: i64) -> BlocklistSn
     if let Ok(titles) = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT g.torrent_name FROM series s \
          JOIN grabbed_torrents g ON g.series_id = s.id AND g.state = 'failed' \
-         WHERE s.anilist_id = ? AND g.torrent_name != ''",
+         WHERE s.anilist_id = ? AND g.torrent_name != '' AND COALESCE(g.failure_reason,'')!=?",
     )
     .bind(anilist_id)
+    .bind(stalled::REASON)
     .fetch_all(db)
     .await
     {
@@ -2465,10 +2469,11 @@ pub async fn count_recent_failed(
     sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM grabbed_torrents \
          WHERE series_id = ? AND state = 'failed' \
-           AND grabbed_at >= datetime('now', ? || ' hours')",
+           AND grabbed_at >= datetime('now', ? || ' hours') AND COALESCE(failure_reason,'')!=?",
     )
     .bind(series_id)
     .bind(format!("-{hours}"))
+    .bind(stalled::REASON)
     .fetch_one(db)
     .await
 }
