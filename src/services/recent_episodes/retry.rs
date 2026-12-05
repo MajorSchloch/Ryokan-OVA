@@ -60,7 +60,7 @@ pub(crate) async fn failure_cooldowns(
         ), release_failures AS (
             SELECT series_id,at,COUNT(*) OVER (PARTITION BY series_id) AS failures,
                    ROW_NUMBER() OVER (PARTITION BY series_id ORDER BY grabbed_at DESC,id DESC) AS n
-            FROM recent_grabs WHERE reason!=?3 AND series_id IN scope
+            FROM recent_grabs WHERE reason NOT IN(?3,?9) AND series_id IN scope
         ), media_slots AS (
             SELECT g.id,g.series_id,e.value AS episode,g.at FROM recent_grabs g
             JOIN json_each(CASE WHEN json_valid(g.episode_numbers) THEN g.episode_numbers ELSE '[]' END) e
@@ -96,6 +96,7 @@ pub(crate) async fn failure_cooldowns(
     .bind(now - TRIAL_INTERVAL)
     .bind(window)
     .bind(TRIAL_INTERVAL)
+    .bind(crate::models::grabbed_torrents::stalled::REASON)
     .fetch_all(db)
     .await?;
     let mut cooldowns = FailureCooldowns::default();
@@ -175,8 +176,8 @@ impl TrialSources {
             urls: HashSet::new(),
             indexers: HashMap::new(),
         };
-        let failures: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT g.hash,g.torrent_name,g.source_url,g.source_identity FROM grabbed_torrents g
+        let failures: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT g.hash,g.torrent_name,g.source_url,g.source_identity,g.failure_reason FROM grabbed_torrents g
              WHERE g.state='failed' AND (g.series_id=?1 OR EXISTS(
                  SELECT 1 FROM grabbed_torrent_series r JOIN json_each(CASE WHEN json_valid(r.episode_numbers) THEN r.episode_numbers ELSE '[]' END) e
                  WHERE r.grab_id=g.id AND r.series_id=?1 AND e.value=?2
@@ -187,10 +188,12 @@ impl TrialSources {
         .fetch_all(db)
         .await
         .map_err(|error| error.to_string())?;
-        for (hash, title, url, identity) in failures {
+        for (hash, title, url, identity, reason) in failures {
             sources.keys.extend(normalize_info_hash(&hash));
             sources.keys.extend(identity);
-            sources.titles.insert(title_key(&title));
+            if reason != crate::models::grabbed_torrents::stalled::REASON {
+                sources.titles.insert(title_key(&title));
+            }
             sources.urls.extend(url_key(&url));
         }
         let leases: Vec<String> = sqlx::query_scalar(

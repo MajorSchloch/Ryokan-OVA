@@ -54,20 +54,31 @@ async fn catalogue(db: &SqlitePool) -> Result<BTreeMap<i64, AnimeDetail>, String
     Ok(result)
 }
 
-fn title_matches(detail: &AnimeDetail, title: &str) -> bool {
-    auto_search::collect_aliases(detail)
-        .iter()
-        .any(|alias| auto_search::normalize_title(alias) == title)
+#[derive(Default)]
+struct ManifestHeadings {
+    names: BTreeSet<String>,
+    numbered_seasons: BTreeSet<(i32, String)>,
+}
+
+impl ManifestHeadings {
+    fn matches(&self, detail: &AnimeDetail) -> bool {
+        auto_search::collect_aliases(detail).iter().any(|alias| {
+            self.names.contains(&auto_search::normalize_title(alias))
+                || (!self.numbered_seasons.is_empty()
+                    && crate::services::release_numbering::explicit_season_alias(alias)
+                        .is_some_and(|identity| self.numbered_seasons.contains(&identity)))
+        })
+    }
 }
 
 fn relevant_scope(
     catalogue: &BTreeMap<i64, AnimeDetail>,
-    titles: &BTreeSet<String>,
+    titles: &ManifestHeadings,
 ) -> BTreeSet<i64> {
     let rules = anime_relations::parse(anime_relations::RULES_TEXT).rules;
     let mut scope: BTreeSet<_> = catalogue
         .iter()
-        .filter(|(_, d)| titles.iter().any(|t| title_matches(d, t)))
+        .filter(|(_, detail)| titles.matches(detail))
         .map(|(id, _)| *id)
         .collect();
     loop {
@@ -112,16 +123,26 @@ async fn resolve_published(
     published: nyaa::PublishedFiles,
     hash: &str,
 ) -> Result<AutomaticInterpretation, String> {
-    let titles: BTreeSet<_> = published
+    let mut titles = ManifestHeadings::default();
+    for filename in published
         .files
         .iter()
-        .filter(|f| post_processing::is_video_file(f))
-        .filter(|f| !automatic::is_explicit_sample(Path::new(f)))
-        .filter_map(|f| Path::new(f).file_name()?.to_str())
-        .filter(|f| !media::is_non_episodic_file(&f.to_ascii_lowercase()))
-        .filter_map(library_link::extract_anime_title)
-        .map(|t| auto_search::normalize_title(&t))
-        .collect();
+        .filter(|name| post_processing::is_video_file(name))
+        .filter(|name| !automatic::is_explicit_sample(Path::new(name)))
+        .filter_map(|name| Path::new(name).file_name()?.to_str())
+        .filter(|name| !media::is_non_episodic_file(&name.to_ascii_lowercase()))
+    {
+        if let Some(title) = library_link::extract_anime_title(filename) {
+            titles.names.insert(auto_search::normalize_title(&title));
+        }
+        if let Ok((_, Some(season))) =
+            crate::services::release_numbering::validated_source_file_span(filename)
+            && let Ok(heading) =
+                crate::services::release_numbering::source_identity_name(filename, true)
+        {
+            titles.numbered_seasons.insert((season, heading));
+        }
+    }
     let scope = relevant_scope(catalogue, &titles);
     if scope.is_empty() {
         return Err(fail("source has no cached canonical identity"));
@@ -130,7 +151,7 @@ async fn resolve_published(
     let mut candidates = Vec::new();
     for id in scope {
         let fresh = cached_detail(db, id).await?;
-        if !titles.iter().any(|t| title_matches(&fresh, t)) {
+        if !titles.matches(&fresh) {
             continue;
         }
         expected.push(id);

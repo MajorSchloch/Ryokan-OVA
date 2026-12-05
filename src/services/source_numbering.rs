@@ -552,17 +552,28 @@ fn validate_source_file_identity(
         let title = library_link::extract_anime_title(basename)
             .map(|title| auto_search::normalize_title(&title))
             .ok_or_else(|| fail("file has no verifiable source title"))?;
-        if !domain
-            .root_aliases
-            .iter()
-            .any(|alias| auto_search::normalize_title(alias) == title)
+        let exact_numbered_season = season == Some(domain.source_season)
+            && strict_heading.as_ref().is_some_and(|heading| {
+                domain.root_aliases.iter().any(|alias| {
+                    crate::services::release_numbering::explicit_season_alias(alias).is_some_and(
+                        |(number, name)| number == domain.source_season && name == *heading,
+                    )
+                })
+            });
+        if !exact_numbered_season
+            && !domain
+                .root_aliases
+                .iter()
+                .any(|alias| auto_search::normalize_title(alias) == title)
         {
             return Err(fail("file does not name the full canonical source root"));
         }
-        if matches!(
-            title_check,
-            SourceTitleCheck::ResolveUnique | SourceTitleCheck::ConsiderReset
-        ) && let Some(heading) = strict_heading
+        if !exact_numbered_season
+            && matches!(
+                title_check,
+                SourceTitleCheck::ResolveUnique | SourceTitleCheck::ConsiderReset
+            )
+            && let Some(heading) = strict_heading
             && !domain.root_aliases.iter().any(|alias| {
                 crate::services::release_numbering::source_identity_name(alias, false).as_ref()
                     == Ok(&heading)

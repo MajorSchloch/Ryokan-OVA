@@ -4,7 +4,7 @@
 //! BitTorrent may upload pieces while downloading or before the next check.
 use crate::{
     AppState,
-    models::{config::Config, download_clients, grabbed_torrents, seed_policy::Review},
+    models::{config::Config, download_clients, grabbed_torrents, seed_policy::Review, series},
     services::{
         download_client::{
             DownloadClient, DownloadFile, DownloadItem, DownloadItemState, normalize_info_hash,
@@ -204,6 +204,15 @@ async fn bind_slots(
         let names: Vec<_> = files.iter().map(|(_, n, w)| (*n, *w)).collect();
         mapping.validate_bound_files(hash, &names)?;
     }
+    let series = if mapping.provider_heading().is_some()
+        && videos.iter().filter(|(_, _, wanted)| *wanted).count() == 1
+    {
+        series::get_by_id(db, owner.series_id)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        None
+    };
     let mut result = BTreeMap::new();
     for &(i, name, wanted) in files {
         if !wanted || !post_processing::is_video_file(name) {
@@ -215,6 +224,8 @@ async fn bind_slots(
             .ok_or("Invalid source filename")?;
         let m = if mapping.bound_source().is_some() {
             mapping.resolve_bound_file(name)?
+        } else if let Some(series) = &series {
+            mapping.resolve_named_file_for_owner(basename, series)?
         } else {
             mapping.resolve_named_file(basename)?
         };

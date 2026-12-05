@@ -82,6 +82,13 @@ pub(crate) async fn try_append(db: &SqlitePool, mut event: Event) -> Result<bool
     if event.franchise_id.is_none() {
         event.capture_parent(db).await;
     }
+    insert_event(db, event).await
+}
+
+pub(crate) async fn insert_event<'a>(
+    db: impl sqlx::Executor<'a, Database = sqlx::Sqlite>,
+    event: Event,
+) -> Result<bool, sqlx::Error> {
     let result = sqlx::query("INSERT OR IGNORE INTO library_activity(operation_key,action,series_id,provider_id,franchise_id,title,reason,detail,note,grab_id,recycle_entry_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
         .bind(&event.key).bind(&event.action).bind(event.series_id).bind(event.provider_id).bind(&event.franchise_id).bind(&event.title).bind(&event.reason).bind(&event.detail).bind(event.note.trim()).bind(event.grab_id).bind(&event.recycle_entry_id).execute(db).await?;
     Ok(result.rows_affected() == 1)

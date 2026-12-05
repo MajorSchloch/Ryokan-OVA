@@ -1873,6 +1873,14 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .await
             .map_err(|error| error.to_string())?;
     let mut trial_sources = HashMap::new();
+    let duplicates = if pending
+        .iter()
+        .any(|candidate| matches!(candidate.item.source, RssSource::Indexer { .. }))
+    {
+        crate::services::upgrade::nzbget_duplicates::Duplicates::recorded(state, None).await?
+    } else {
+        Default::default()
+    };
     let mut eligible_pending = Vec::with_capacity(pending.len());
     for candidate in pending {
         let hashes = seadex_hashes
@@ -1930,6 +1938,20 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 &candidate.item_key,
                 &candidate.found,
                 &reason,
+            )
+            .await;
+            continue;
+        }
+        if candidate.found.resolved_eps.iter().any(|&episode| {
+            duplicates.contains_source(candidate.found.series.id, episode, candidate.trial_source())
+        }) {
+            skipped += 1;
+            record_availability_hold(
+                state,
+                &candidate.item,
+                &candidate.item_key,
+                &candidate.found,
+                "NZBGet already discarded this source. Trying other eligible sources.",
             )
             .await;
             continue;

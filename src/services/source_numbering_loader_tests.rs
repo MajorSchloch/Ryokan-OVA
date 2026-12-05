@@ -89,6 +89,54 @@ async fn colliding_lagoon(db: &SqlitePool) {
     cache(db, &detail(1519, "Black Lagoon: The Second Barrage", 12)).await;
 }
 
+#[tokio::test]
+async fn explicit_season_pack_backfills_split_release_from_verified_ranges() {
+    let db = in_memory_pool().await;
+    // The vendored ranges use the original provider IDs. The listing and
+    // filenames are fixtures for both numbering schemes of a split season.
+    for (id, title, count) in [
+        (16498, "Example Walls", 25),
+        (20958, "Example Walls Season 2", 12),
+        (99147, "Example Walls Season 3", 12),
+        (104578, "Example Walls Season 3 Part 2", 10),
+        (110277, "Example Walls Final Season", 16),
+        (131681, "Example Walls Final Season Part 2", 12),
+    ] {
+        cache(&db, &detail(id, title, count)).await;
+    }
+    let catalogue = catalogue(&db).await.unwrap();
+    for (first, prefix) in [(13, "S03E"), (50, "- ")] {
+        let files: Vec<_> = (first..first + 10)
+            .map(|ep| format!("[Fixture] Example Walls {prefix}{ep:02} [1080p].mkv"))
+            .collect();
+        let published = |files: Vec<String>| nyaa::PublishedFiles {
+            title: "Example Walls Season 3 Part 2 complete".into(),
+            files,
+            description: String::new(),
+        };
+        let proof = resolve_published(&db, &catalogue, published(files.clone()), HASH)
+            .await
+            .unwrap()
+            .build_proof_for_owner(104578, "https://nyaa.si/view/123")
+            .unwrap()
+            .unwrap();
+        let selected =
+            auto_search::finished_backfill_selection(&proof, 104578, 10, &[4, 7]).unwrap();
+        assert_eq!(selected.episodes(), [4, 7]);
+        assert_eq!(selected.selected_indices(&files).unwrap(), [3, 6]);
+        assert_eq!(selected.selected_files[0].source_first, first + 3);
+        assert!(auto_search::finished_backfill_selection(&proof, 131681, 10, &[4, 7]).is_err());
+
+        let mut changed = files.clone();
+        changed[0] = "[Fixture] Foreign Series S03E13 [1080p].mkv".into();
+        assert!(
+            resolve_published(&db, &catalogue, published(changed), HASH)
+                .await
+                .is_err()
+        );
+    }
+}
+
 fn filename(number: i32) -> String {
     format!("[Fixture] {TITLE} - {number:02} [1080p].mkv")
 }
