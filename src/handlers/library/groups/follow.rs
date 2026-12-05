@@ -233,7 +233,7 @@ async fn save_choices(
                 StatusCode::CONFLICT,
                 "Refresh this release’s metadata before adding it.",
             ))?;
-            let added = release_follows::track_release(tx, related)
+            let added = release_follows::track_release(tx, related, None)
                 .await
                 .map_err(read_error)?;
             if !added {

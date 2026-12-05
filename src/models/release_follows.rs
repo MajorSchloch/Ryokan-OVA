@@ -184,7 +184,7 @@ pub(crate) async fn accept(
         tx.commit().await?;
         return Ok(false);
     }
-    let added = track_release(&mut tx, entry).await?;
+    let added = track_release(&mut tx, entry, Some(follow.anilist_id)).await?;
     if follow.revision > 0 {
         sqlx::query("INSERT INTO franchise_choices(anilist_id,follow_id,title,selected) VALUES(?,?,?,1) ON CONFLICT DO NOTHING")
             .bind(entry.id).bind(follow.id).bind(title).execute(&mut *tx).await?;
@@ -196,6 +196,7 @@ pub(crate) async fn accept(
 pub(crate) async fn track_release(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     entry: &RelatedEntry,
+    follow_anchor: Option<i64>,
 ) -> Result<bool, sqlx::Error> {
     let title = pick_title(
         "romaji",
@@ -232,7 +233,7 @@ pub(crate) async fn track_release(
         season_year: entry.season_year,
         end_year: None,
     };
-    let id = series::insert_new(tx, core, MonitorMode::All).await?;
+    let id = series::insert_new(tx, core, MonitorMode::All, follow_anchor).await?;
     // All episodes of a qualifying *new entry* are wanted, including ones
     // that aired during downtime. Normal metadata refresh fills unknown totals.
     if let Some(count) = entry.episodes.filter(|n| *n > 0) {
@@ -247,6 +248,59 @@ pub(crate) async fn track_release(
 mod tests {
     use super::*;
     use crate::test_support::in_memory_pool;
+
+    #[tokio::test]
+    async fn legacy_follow_keeps_a_new_sequel_in_the_existing_franchise() {
+        let db = in_memory_pool().await;
+        use crate::models::library_layout;
+
+        library_layout::enable(&db).await.unwrap();
+        series::upsert(
+            &db,
+            series::SeriesCore {
+                anilist_id: 10,
+                mal_id: None,
+                title: "First release",
+                title_romaji: "First release",
+                title_english: "First release",
+                title_native: "",
+                cover_url: "",
+                format: "ONA",
+                status: "FINISHED",
+                episodes: Some(1),
+                season_year: None,
+                end_year: None,
+            },
+        )
+        .await
+        .unwrap();
+        let original = library_layout::page_for_provider(&db, 10)
+            .await
+            .unwrap()
+            .unwrap();
+        start(&db, 10, "First release", false, false, false)
+            .await
+            .unwrap();
+        let follow = list(&db).await.unwrap().remove(0);
+        assert!(follow.library_folder.is_empty());
+        let sequel: RelatedEntry = serde_json::from_value(serde_json::json!({
+            "id":11, "title_romaji":"Next release", "title_english":"Next release",
+            "title_native":"", "cover_url":"", "format":"ONA",
+            "status":"NOT_YET_RELEASED", "status_display":"Upcoming",
+            "episodes":2, "relation_type":"SEQUEL", "media_type":"ANIME"
+        }))
+        .unwrap();
+
+        // The follow has fresh relations. The layout cache has yet to see them.
+        assert!(accept(&db, &follow, &sequel).await.unwrap());
+        assert_eq!(
+            library_layout::page_for_provider(&db, 11).await.unwrap(),
+            Some(original.clone())
+        );
+        let row = series::get_by_anilist_id(&db, 11).await.unwrap().unwrap();
+        assert_eq!(row.folder_name, format!("{}/Next release", original.1));
+        assert!(!accept(&db, &follow, &sequel).await.unwrap());
+    }
 
     #[tokio::test]
     async fn migration_preserves_legacy_matches_without_inventing_check_dates() {

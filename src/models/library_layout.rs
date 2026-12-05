@@ -250,8 +250,14 @@ impl Catalog {
             }
             _ => {}
         }
-        self.edges.entry(owner).or_default().insert(peer);
-        self.edges.entry(peer).or_default().insert(owner);
+        self.connect(owner, peer);
+    }
+
+    pub(super) fn connect(&mut self, owner: i64, peer: i64) {
+        if owner > 0 && peer > 0 {
+            self.edges.entry(owner).or_default().insert(peer);
+            self.edges.entry(peer).or_default().insert(owner);
+        }
     }
 
     fn note_format(&mut self, id: i64, format: &str) {
