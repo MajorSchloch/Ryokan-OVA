@@ -80,21 +80,19 @@ pub(crate) async fn monitored_aired_episodes(
     .await
 }
 
-pub(super) async fn verified_aired_episode(
-    db: &SqlitePool,
+pub(super) async fn verified_airing_series_id(
+    db: &mut sqlx::SqliteConnection,
     provider_id: i64,
     episode: i32,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "{AIRED_TARGETS} SELECT EXISTS(
-            SELECT 1 FROM aired
-            JOIN episode_airings a ON a.series_id=aired.series_id AND a.episode=aired.episode
-            WHERE aired.provider_id=? AND aired.episode=? AND a.airing_at>0
-        )"
+        "{AIRED_TARGETS} SELECT aired.series_id FROM aired
+         JOIN episode_airings a ON a.series_id=aired.series_id AND a.episode=aired.episode
+         WHERE aired.provider_id=? AND aired.episode=? AND a.airing_at>0"
     )))
     .bind(provider_id)
     .bind(episode)
-    .fetch_one(db)
+    .fetch_optional(db)
     .await
 }
 

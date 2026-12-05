@@ -681,7 +681,7 @@ async fn save_series(
         super::metadata_cache::upsert_provider(&mut *tx, detail.id, detail.id_mal, detail).await?;
     }
     let mode = initial_mode.unwrap_or_else(|| default_monitor_mode(core.status));
-    let id = insert_new(&mut tx, core, mode).await?;
+    let id = insert_new(&mut tx, core, mode, None).await?;
     if initial_mode.is_some() {
         sqlx::query("UPDATE series SET monitor_mode_manual_override=1 WHERE id=?")
             .bind(id)
@@ -698,6 +698,7 @@ pub(super) async fn insert_new(
     db: &mut sqlx::SqliteConnection,
     core: SeriesCore<'_>,
     mode: MonitorMode,
+    follow_anchor: Option<i64>,
 ) -> Result<i64, sqlx::Error> {
     // Folder name from the series-folder template (#124), rendered in
     // the preferred title language. Applied once here and persisted;
@@ -722,6 +723,11 @@ pub(super) async fn insert_new(
     // written before manual tracking. Existing rows never pass this branch.
     let folder = if super::library_layout::enabled(&mut *db).await? {
         let mut layout = super::library_layout::Catalog::load(db).await?;
+        if let Some(anchor) = follow_anchor {
+            // The follow already verified the relation to this release.
+            // Use it for placement before the metadata cache refreshes.
+            layout.connect(anchor, core.anilist_id);
+        }
         layout.seed(
             core.anilist_id,
             crate::services::naming::SeriesNames {

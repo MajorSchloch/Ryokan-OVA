@@ -3,7 +3,7 @@
 //! proof of a video's contents. Provider disagreement requires source evidence.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
@@ -679,6 +679,7 @@ pub(crate) struct VerifiedAiredEpisode {
     anilist_id: i64,
     mal_id: i64,
     episode: i32,
+    first_unmapped: i32,
 }
 
 impl NumberingContext {
@@ -714,8 +715,8 @@ impl NumberingContext {
         self.choose_with_verified_airing(title, is_batch, None)
     }
 
-    /// Before consulting the schedule, limit the exception to the next
-    /// unrepresented slot on the primary source's contiguous identity map.
+    /// Each slot beyond the primary source's contiguous identity map needs
+    /// evidence from this entry. The requested episode needs its own airing.
     pub(crate) async fn verified_airing(
         &self,
         db: &sqlx::SqlitePool,
@@ -728,18 +729,92 @@ impl NumberingContext {
         if self.anilist_id <= 0
             || plan.anilist_id != self.anilist_id
             || !plan.permits_unmapped_fallback(Some(mal_id))
-            || !is_identity_prefix(&plan.source_slots().ok()?, episode)
         {
             return None;
         }
-        crate::services::recent_episodes::verified_aired_episode(db, self.anilist_id, episode)
-            .await
-            .ok()?
-            .then_some(VerifiedAiredEpisode {
-                anilist_id: self.anilist_id,
-                mal_id,
-                episode,
-            })
+        let first_unmapped = identity_tail_start(&plan.source_slots().ok()?, episode)?;
+        let mut tx = db.begin().await.ok()?;
+        let series_id = crate::services::recent_episodes::verified_airing_series_id(
+            &mut tx,
+            self.anilist_id,
+            episode,
+        )
+        .await
+        .ok()??;
+        if first_unmapped < episode
+            && !self
+                .verified_tail_prefix(&mut tx, series_id, first_unmapped..episode)
+                .await
+                .ok()?
+        {
+            return None;
+        }
+        tx.commit().await.ok()?;
+        Some(VerifiedAiredEpisode {
+            anilist_id: self.anilist_id,
+            mal_id,
+            episode,
+            first_unmapped,
+        })
+    }
+
+    async fn verified_tail_prefix(
+        &self,
+        db: &mut sqlx::SqliteConnection,
+        series_id: i64,
+        episodes: std::ops::Range<i32>,
+    ) -> Result<bool, sqlx::Error> {
+        let airings: Vec<(i32, bool)> = sqlx::query_as(
+            "SELECT episode, airing_at>0 AND airing_at<=unixepoch('now') FROM episode_airings
+             WHERE series_id=? AND episode>=? AND episode<?",
+        )
+        .bind(series_id)
+        .bind(episodes.start)
+        .bind(episodes.end)
+        .fetch_all(&mut *db)
+        .await?;
+        if airings.iter().any(|(_, aired)| !aired) {
+            return Ok(false);
+        }
+        if airings.len() == episodes.len() {
+            return Ok(true);
+        }
+
+        // The calendar prunes past airings. A verified single-episode import
+        // can retain that evidence if it used the same numbering decision.
+        let imports: Vec<(String, String)> = sqlx::query_as(
+            "SELECT release_mapping, imported_episode_coverage FROM grabbed_torrents
+             WHERE series_id=? AND state='imported' AND imported_at IS NOT NULL
+               AND verification='verified' AND library_migration_bridge IS NULL
+               AND release_mapping IS NOT NULL AND imported_episode_coverage IS NOT NULL",
+        )
+        .bind(series_id)
+        .fetch_all(db)
+        .await?;
+        let mut confirmed: BTreeSet<i32> =
+            airings.into_iter().map(|(episode, _)| episode).collect();
+        for (mapping, coverage) in imports {
+            let Ok(mapping) = serde_json::from_str::<ReleaseMapping>(&mapping) else {
+                continue;
+            };
+            let number = mapping.target_first;
+            if mapping.basis != NumberingBasis::AiredEntryTail
+                || mapping.anilist_id != self.anilist_id
+                || mapping.source_season != Some(self.expected_season)
+                || !episodes.contains(&number)
+                || mapping.validate().is_err()
+            {
+                continue;
+            }
+            let Ok(coverage) = serde_json::from_str::<BTreeMap<i64, Vec<i32>>>(&coverage) else {
+                continue;
+            };
+            if coverage.len() == 1 && coverage.get(&series_id).map(Vec::as_slice) == Some(&[number])
+            {
+                confirmed.insert(number);
+            }
+        }
+        Ok(confirmed.len() == episodes.len())
     }
 
     /// A schedule receipt may confirm the number parsed from a single
@@ -942,7 +1017,8 @@ impl NumberingContext {
                             if aired.is_some_and(|proof| {
                                 plan.anilist_id == proof.anilist_id
                                     && plan.permits_unmapped_fallback(Some(proof.mal_id))
-                                    && is_identity_prefix(&source_slots, number)
+                                    && identity_tail_start(&source_slots, number)
+                                        == Some(proof.first_unmapped)
                             }) =>
                         {
                             return Ok(true);
@@ -961,8 +1037,10 @@ impl NumberingContext {
     }
 }
 
-fn is_identity_prefix(slots: &BTreeMap<i32, (i64, i32)>, next: i32) -> bool {
-    next > 1 && slots.keys().copied().eq(1..next)
+fn identity_tail_start(slots: &BTreeMap<i32, (i64, i32)>, episode: i32) -> Option<i32> {
+    let first_unmapped = slots.last_key_value()?.0.checked_add(1)?;
+    (first_unmapped <= episode && slots.keys().copied().eq(1..first_unmapped))
+        .then_some(first_unmapped)
 }
 
 /// Apply a saved source decision before title, season, or episode heuristics.
@@ -1519,6 +1597,7 @@ mod tests {
             anilist_id: ctx.anilist_id,
             mal_id: 57612,
             episode: 5,
+            first_unmapped: 5,
         };
         let title = "[Fixture] Night Voyage 2nd Season - 05 [1080p]";
         assert!(ctx.choose(title, false).is_err());
@@ -1602,6 +1681,7 @@ mod tests {
             anilist_id: owner,
             mal_id: 57612,
             episode: 5,
+            first_unmapped: 5,
         };
         let title = "Night Voyage S02E05 [1080p]";
         for rules in [
@@ -1647,6 +1727,7 @@ mod tests {
             anilist_id: ctx.anilist_id,
             mal_id: 57612,
             episode: 5,
+            first_unmapped: 5,
         });
         let mapping = ctx
             .choose_with_verified_airing("Example Online Series - 05 [1080p]", false, airing)
@@ -1661,6 +1742,95 @@ mod tests {
             ctx.choose_with_verified_airing("Example Online Series S00E05 [1080p]", false, airing)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn verified_airing_bridges_a_stale_identity_map_with_a_verified_import() {
+        let mut ctx = returner_context();
+        ctx.tv_series = false;
+        ctx.cumulative_offset = 0;
+        ctx.expected_season = 1;
+        let plan = ctx.provider_plan.as_mut().unwrap();
+        let source = &mut plan.sources[0];
+        let mal_id = Some(source.mal_id);
+        source.rules[0].source_last = 3;
+
+        let db = crate::test_support::in_memory_pool().await;
+        let series_id: i64 = sqlx::query_scalar(
+            "INSERT INTO series (anilist_id, mal_id, title, format, status, monitor_mode)
+             VALUES (?, ?, 'Example Online Series', 'ONA', 'RELEASING', 'all') RETURNING id",
+        )
+        .bind(ctx.anilist_id)
+        .bind(mal_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO episode_monitor_state (series_id, episode_number, monitored)
+             VALUES (?1, 4, 1), (?1, 6, 1), (?1, 7, 1)",
+        )
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO episode_airings (series_id, episode, airing_at)
+             VALUES (?1, 4, 1000), (?1, 5, 2000), (?1, 6, 3000),
+                    (?1, 7, unixepoch('now') + 3600)",
+        )
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let aired_four = ctx.verified_airing(&db, Some(4), mal_id).await.unwrap();
+        let prior = ctx
+            .choose_with_verified_airing(
+                "Example Online Series - 04 [1080p]",
+                false,
+                Some(aired_four),
+            )
+            .unwrap();
+        sqlx::query("DELETE FROM episode_airings WHERE series_id=? AND episode=4")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(ctx.verified_airing(&db, Some(6), mal_id).await.is_none());
+
+        sqlx::query(
+            "INSERT INTO grabbed_torrents
+                (series_id, state, verification, imported_at, release_mapping, imported_episode_coverage)
+             VALUES (?, 'imported', 'unverifiable', CURRENT_TIMESTAMP, ?, ?)",
+        )
+        .bind(series_id)
+        .bind(serde_json::to_string(&prior).unwrap())
+        .bind(serde_json::to_string(&BTreeMap::from([(series_id, vec![4])])).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(ctx.verified_airing(&db, Some(6), mal_id).await.is_none());
+        sqlx::query("UPDATE grabbed_torrents SET verification='verified'")
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let aired_six = ctx.verified_airing(&db, Some(6), mal_id).await.unwrap();
+        let mapping = ctx
+            .choose_with_verified_airing(
+                "Example Online Series S01E06 1080p WEB-DL",
+                false,
+                Some(aired_six),
+            )
+            .unwrap();
+        assert_eq!(mapping.episodes(), [6]);
+        assert!(mapping.requires_single_video());
+        assert!(
+            mapping
+                .resolve_named_file("Example Online Series - 05.mkv")
+                .is_err()
+        );
+        assert!(ctx.verified_airing(&db, Some(7), mal_id).await.is_none());
     }
 
     #[tokio::test]
