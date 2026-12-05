@@ -9,14 +9,17 @@ use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdout, Command};
 use whatlang::Lang;
 
 use crate::services::media_info::{FileIdentity, MediaInfo, SubtitleStream};
 
 const MAX_STREAMS: usize = 3;
 const MAX_BYTES: usize = 512 * 1024;
+const MAX_ASS_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FILTERED_ASS_SRT_BYTES: usize = 2 * 1024 * 1024;
+const SIZE_LIMIT: &str = "the unlabelled subtitle track exceeded the inspection size limit";
 const TIME_LIMIT: Duration = Duration::from_secs(20);
 const RECHECK_DELAY: Duration = Duration::from_secs(300);
 const MAX_HOLDS: usize = 512;
@@ -52,12 +55,20 @@ pub(super) async fn verify(
     if let Some(reason) = remembered_hold(&key) {
         return Err(reason);
     }
-    let indices = tracks.iter().filter_map(|stream| text_stream_index(stream));
+    let indices = tracks
+        .iter()
+        .filter_map(|stream| text_stream_index(stream).map(|index| (index, stream.codec.as_str())));
     let verification = tokio::time::timeout(TIME_LIMIT, async {
         let mut readable = false;
         let mut last_error = "there are no supported unlabelled text tracks";
-        for index in indices.take(MAX_STREAMS) {
-            match extract_srt(&source, index).await {
+        for (index, codec) in indices.take(MAX_STREAMS) {
+            let srt = extract_srt(&source, index).await;
+            let srt = if matches!(srt, Err(SIZE_LIMIT)) && matches!(codec, "ass" | "ssa") {
+                extract_ass_dialogue(&source, index).await
+            } else {
+                srt
+            };
+            match srt {
                 Ok(srt) => {
                     readable = true;
                     let (srt, verified) = tokio::task::spawn_blocking(move || {
@@ -139,20 +150,43 @@ async fn check_identity(source: &Path, expected: &FileIdentity) -> Result<(), &'
 }
 
 async fn extract_srt(source: &Path, index: u32) -> Result<String, &'static str> {
-    let mut child = Command::new("ffmpeg")
+    let srt = extract_track(source, index, "srt", "srt", MAX_BYTES).await?;
+    String::from_utf8(srt).map_err(|_| "the unlabelled subtitle output is not valid UTF-8")
+}
+
+fn ffmpeg() -> Command {
+    let mut command = Command::new("ffmpeg");
+    command
         .args([
             "-nostdin",
             "-v",
             "error",
             "-xerror",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2",
             "-max_alloc",
             "67108864",
             "-threads",
             "1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+async fn extract_track(
+    source: &Path,
+    index: u32,
+    codec: &str,
+    format: &str,
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let mut child = ffmpeg()
+        .args([
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2",
             "-i",
         ])
         .arg(source)
@@ -160,34 +194,186 @@ async fn extract_srt(source: &Path, index: u32) -> Result<String, &'static str> 
             "-map",
             &format!("0:{index}"),
             "-c:s",
+            codec,
+            "-f",
+            format,
+            "-",
+        ])
+        .spawn()
+        .map_err(|_| "FFmpeg is unavailable for unlabelled subtitle inspection")?;
+    let data = read_bounded(take_stdout(&mut child)?, limit).await?;
+    finish_extraction(&mut child).await?;
+    Ok(data)
+}
+
+fn take_stdout(child: &mut Child) -> Result<ChildStdout, &'static str> {
+    child
+        .stdout
+        .take()
+        .ok_or("FFmpeg subtitle output is unavailable")
+}
+
+async fn read_bounded(stdout: ChildStdout, limit: usize) -> Result<Vec<u8>, &'static str> {
+    let mut data = Vec::new();
+    stdout
+        .take((limit + 1) as u64)
+        .read_to_end(&mut data)
+        .await
+        .map_err(|_| "FFmpeg could not read the unlabelled subtitle track")?;
+    if data.len() > limit {
+        return Err(SIZE_LIMIT);
+    }
+    Ok(data)
+}
+
+async fn finish_extraction(child: &mut Child) -> Result<(), &'static str> {
+    if !child.wait().await.is_ok_and(|status| status.success()) {
+        return Err("FFmpeg could not extract the unlabelled subtitle track");
+    }
+    Ok(())
+}
+
+/// A drawing-heavy ASS stream can exceed the SRT cap even when its complete
+/// dialogue is small. Keep its timings and text events within a separate
+/// bounded conversion and apply the original language checks.
+async fn extract_ass_dialogue(source: &Path, index: u32) -> Result<String, &'static str> {
+    let raw = extract_track(source, index, "copy", "ass", MAX_ASS_BYTES).await?;
+    let dialogue = tokio::task::spawn_blocking(move || {
+        let ass = std::str::from_utf8(&raw).map_err(|_| "the ASS subtitle track is not UTF-8")?;
+        ass_dialogue_events(ass)
+    })
+    .await
+    .map_err(|_| "the ASS subtitle events could not be inspected")??;
+    let mut child = ffmpeg()
+        .args([
+            "-protocol_whitelist",
+            "pipe",
+            "-format_whitelist",
+            "ass",
+            "-f",
+            "ass",
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:s:0",
+            "-c:s",
             "srt",
             "-f",
             "srt",
             "-",
         ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
+        .stdin(Stdio::piped())
         .spawn()
         .map_err(|_| "FFmpeg is unavailable for unlabelled subtitle inspection")?;
-    let stdout = child
-        .stdout
+    let mut input = child
+        .stdin
         .take()
-        .ok_or("FFmpeg subtitle output is unavailable")?;
-    let mut srt = Vec::new();
-    stdout
-        .take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut srt)
-        .await
-        .map_err(|_| "FFmpeg could not read the unlabelled subtitle track")?;
-    if srt.len() > MAX_BYTES {
-        return Err("the unlabelled subtitle track exceeded the inspection size limit");
-    }
-    if !child.wait().await.is_ok_and(|status| status.success()) {
-        return Err("FFmpeg could not extract the unlabelled subtitle track");
-    }
+        .ok_or("FFmpeg subtitle input is unavailable")?;
+    let stdout = take_stdout(&mut child)?;
+    let (_, srt) = tokio::try_join!(
+        async move {
+            input
+                .write_all(dialogue.as_bytes())
+                .await
+                .map_err(|_| "FFmpeg could not read the filtered ASS subtitle track")
+        },
+        read_bounded(stdout, MAX_FILTERED_ASS_SRT_BYTES),
+    )?;
+    finish_extraction(&mut child).await?;
     String::from_utf8(srt).map_err(|_| "the unlabelled subtitle output is not valid UTF-8")
+}
+
+fn ass_dialogue_events(ass: &str) -> Result<String, &'static str> {
+    let mut result = String::new();
+    let mut in_events = false;
+    let mut text_field = None;
+    for line in ass.lines() {
+        if line.starts_with('[') {
+            in_events = line == "[Events]";
+            text_field = None;
+        }
+        if in_events && let Some(format) = line.strip_prefix("Format:") {
+            let fields: Vec<_> = format.split(',').map(str::trim).collect();
+            if fields.last() == Some(&"Text") {
+                text_field = Some(fields.len());
+            } else {
+                return Err("the ASS subtitle event layout is unsupported");
+            }
+        }
+        if in_events && let Some(event) = line.strip_prefix("Dialogue:") {
+            let text = text_field
+                .and_then(|count| event.splitn(count, ',').nth(count - 1))
+                .ok_or("the ASS subtitle event layout is unsupported")?;
+            let Some(dialogue) = remove_ass_drawings(text) else {
+                continue;
+            };
+            result.push_str(&line[..line.len() - text.len()]);
+            result.push_str(&dialogue);
+        } else {
+            result.push_str(line);
+        }
+        result.push('\n');
+    }
+    Ok(result)
+}
+
+fn remove_ass_drawings(input: &str) -> Option<String> {
+    let mut remaining = input;
+    let mut text = String::new();
+    let mut visible = false;
+    let mut drawing = false;
+    while let Some((before, opening)) = remaining.split_once('{') {
+        if !drawing {
+            text.push_str(before);
+            visible |= visible_ass_text(before);
+        }
+        let Some((overrides, rest)) = opening.split_once('}') else {
+            return Some(input.to_owned());
+        };
+        text.push('{');
+        text.push_str(overrides);
+        text.push('}');
+        let mut depth = 0_usize;
+        for tag in overrides.split('\\').skip(1) {
+            // Top-level drawing mode switches affect the text after the block.
+            if depth == 0 {
+                let tag = tag.trim();
+                if let Some(mode) = tag
+                    .strip_prefix('p')
+                    .and_then(|n| n.trim().parse::<u32>().ok())
+                {
+                    drawing = mode > 0;
+                } else if tag.starts_with('r') {
+                    drawing = false;
+                }
+            }
+            for character in tag.bytes() {
+                match character {
+                    b'(' => depth += 1,
+                    b')' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+        remaining = rest;
+    }
+    if !drawing {
+        text.push_str(remaining);
+        visible |= visible_ass_text(remaining);
+    }
+    visible.then_some(text)
+}
+
+fn visible_ass_text(input: &str) -> bool {
+    let mut characters = input.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\\' && matches!(characters.peek(), Some('N' | 'n' | 'h')) {
+            characters.next();
+        } else if !character.is_whitespace() {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_english_dialogue(srt: &str, duration: f64) -> bool {
@@ -338,6 +524,46 @@ mod tests {
             }
         }
         srt
+    }
+
+    #[test]
+    fn ass_dialogue_filter_keeps_timed_text_and_mixed_events() {
+        let mut ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\n\
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            .to_owned();
+        let drawing = "m 0 0 l 10 20".to_owned() + &" 100.2 -30".repeat(1_000);
+        for _ in 0..60 {
+            writeln!(
+                ass,
+                r"Dialogue: 0,0:01:00.00,0:01:01.00,Default,,0,0,0,,{{\p1}}{drawing}{{\p0}}"
+            )
+            .unwrap();
+        }
+        let plain = "Dialogue: 0,0:02:00.00,0:02:03.00,Default,,0,0,0,,You can stay, if you want.";
+        let mixed = r"Dialogue: 0,0:10:00.00,0:10:03.00,Default,,0,0,0,,{\p1}m 0 0 l 10 20{\p0}We can wait here.";
+        let invisible = r"Dialogue: 0,0:11:00.00,0:11:03.00,Default,,0,0,0,,{\fad(100,100)}\N\h";
+        writeln!(ass, "{plain}\n{mixed}\n{invisible}").unwrap();
+        assert!(ass.len() > MAX_BYTES);
+        let filtered = ass_dialogue_events(&ass).unwrap();
+        let events = filtered
+            .lines()
+            .filter(|line| line.starts_with("Dialogue:"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [
+                plain,
+                r"Dialogue: 0,0:10:00.00,0:10:03.00,Default,,0,0,0,,{\p1}{\p0}We can wait here."
+            ]
+        );
+        for visible in [
+            r"{\pbo2}You can stay here.",
+            r"{\t(0,200,\p1\an8)}m 0 0 l 10 20",
+            r"{\p1\r}m 0 0 l 10 20",
+        ] {
+            assert_eq!(remove_ass_drawings(visible).as_deref(), Some(visible));
+        }
+        assert!(ass_dialogue_events("[Events]\nFormat: Text, End\n").is_err());
     }
 
     #[test]
