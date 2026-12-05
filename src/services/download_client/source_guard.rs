@@ -267,6 +267,16 @@ impl DownloadClient for SourceGuard {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         self.inner.list_scoped().await
     }
+    async fn list_scoped_fresh(&self) -> Result<Vec<DownloadItem>, String> {
+        self.inner.list_scoped_fresh().await
+    }
+    async fn download_stall(
+        &self,
+        hash: &str,
+        idle_seconds: i64,
+    ) -> Result<Option<DownloadStall>, String> {
+        self.inner.download_stall(hash, idle_seconds).await
+    }
     async fn get_files(&self, hash: &str) -> Result<Vec<DownloadFile>, String> {
         self.inner.get_files(hash).await
     }

@@ -110,15 +110,15 @@ pub(super) async fn pause_if_idle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{grabbed_torrents, monitoring};
-    use crate::services::download_client::qbittorrent::QbitClient;
+    use crate::models::{download_clients, grabbed_torrents, monitoring};
+    use crate::services::download_client::rebuild_clients_cache;
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
     use std::sync::atomic::{AtomicBool, Ordering};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
-    async fn download_stall_waits_for_readback_and_keeps_source_files() {
+    async fn guarded_download_stall_waits_for_readback_and_keeps_source_files() {
         let db = in_memory_pool().await;
         let sid = seed_series(&db, 501, "Example").await;
         monitoring::set_episode_monitored(&db, sid, 4, true)
@@ -133,26 +133,42 @@ mod tests {
         .execute(&db)
         .await
         .unwrap();
+        let server = MockServer::start().await;
+        let client_id = download_clients::insert(
+            &db,
+            download_clients::DownloadClientForm {
+                name: "Fixture qBittorrent",
+                kind: "qbittorrent",
+                url: &server.uri(),
+                username: "test",
+                password: "test",
+                label: "anime",
+                download_path: "",
+                enabled: true,
+                is_default: true,
+            },
+        )
+        .await
+        .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+        rebuild_clients_cache(&state.download_clients, &db).await;
+        let client = state.client_by_id(client_id).await.unwrap();
         let hash = "a".repeat(40);
         let added_at = chrono::Utc::now().timestamp() - 7200;
         let grab_id: i64 = sqlx::query_scalar(
             "INSERT INTO grabbed_torrents(hash,torrent_name,series_id,episode_numbers,
-                download_client_id,state,grabbed_at) VALUES(?,'Example - 04',?,'[4]',1,'pending',datetime(?,'unixepoch'))
+                download_client_id,state,grabbed_at) VALUES(?,'Example - 04',?,'[4]',?,'pending',datetime(?,'unixepoch'))
              RETURNING id",
-        ).bind(&hash).bind(sid).bind(added_at).fetch_one(&db).await.unwrap();
+        ).bind(&hash).bind(sid).bind(client_id).bind(added_at).fetch_one(&db).await.unwrap();
         sqlx::query(
             "INSERT INTO episode_grab_history(series_id,episode_number,quality_tag,release_title,release_group,file_name,size_bytes,is_batch,state)
              VALUES(?,4,'WEB-1080p','Example - 04','','',1,0,'grabbed')",
         ).bind(sid).execute(&db).await.unwrap();
-        let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/v2/auth/login"))
             .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
             .mount(&server)
             .await;
-        let client: Arc<dyn DownloadClient> =
-            Arc::new(QbitClient::new(&server.uri(), "test", "test", "anime"));
-        let state = build_test_app_state(db.clone(), Some(client.clone()));
         let available = Arc::new(AtomicBool::new(false));
         let page_state = available.clone();
         let response_hash = hash.clone();
@@ -201,7 +217,7 @@ mod tests {
             .unwrap();
         available.store(true, Ordering::SeqCst);
         let item = client.list_scoped_fresh().await.unwrap().remove(0);
-        pause_if_idle(&state, &grab, 1, &client, &item)
+        pause_if_idle(&state, &grab, client_id, &client, &item)
             .await
             .unwrap();
         assert_eq!(
@@ -217,7 +233,7 @@ mod tests {
         );
         available.store(false, Ordering::SeqCst);
         let item = client.list_scoped_fresh().await.unwrap().remove(0);
-        pause_if_idle(&state, &grab, 1, &client, &item)
+        pause_if_idle(&state, &grab, client_id, &client, &item)
             .await
             .unwrap();
         assert!(
@@ -229,7 +245,7 @@ mod tests {
         );
         available.store(true, Ordering::SeqCst);
         let item = client.list_scoped_fresh().await.unwrap().remove(0);
-        pause_if_idle(&state, &grab, 1, &client, &item)
+        pause_if_idle(&state, &grab, client_id, &client, &item)
             .await
             .unwrap();
         assert_eq!(
