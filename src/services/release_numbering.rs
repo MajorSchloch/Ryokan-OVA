@@ -91,6 +91,23 @@ fn source_heading(title: &str, marked_batch: bool) -> Result<SourceHeading, Stri
             let number = candidate
                 .name("number")
                 .expect("a range has a first number");
+            // "Part 2 - 01" supplies a part qualifier and an explicit
+            // episode. The part number cannot also start a plain range.
+            let qualifier = masked[..number.start()]
+                .trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '-'))
+                .rsplit(|ch: char| !ch.is_alphanumeric())
+                .next()
+                .unwrap_or_default();
+            if (qualifier.eq_ignore_ascii_case("part") || qualifier.eq_ignore_ascii_case("cour"))
+                && first_payload
+                    .as_ref()
+                    .and_then(|first| first.name("number"))
+                    .is_some_and(|episode| {
+                        episode.start() > number.end() && episode.end() <= payload.end()
+                    })
+            {
+                continue;
+            }
             let season_marker = SOURCE_SEASON.captures_iter(&masked).find_map(|season| {
                 (1..=3)
                     .filter_map(|index| season.get(index))

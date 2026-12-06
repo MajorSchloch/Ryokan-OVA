@@ -7,18 +7,35 @@ use ryokan::models::{config, metadata_cache, series};
 use serde_json::json;
 use tower::ServiceExt;
 
+#[rstest::rstest]
+#[case::provider_numbering(false)]
+#[case::part_relative_numbering(true)]
 #[tokio::test]
-async fn add_completed_split_season_imports_the_next_verified_pack() {
+async fn add_completed_split_season_imports_the_next_verified_pack(#[case] part_relative: bool) {
     let _gate = ENV_LOCK.lock().await;
     let title = "Example Walls Season 3 Part 2";
+    let heading = if part_relative {
+        format!("{title} - 01 ~ 10")
+    } else {
+        format!("{title} (13-22)")
+    };
+    let files = if part_relative {
+        let folder = format!("[Fixture] {heading} [1080p]");
+        (1..=10)
+            .map(|episode| format!("{folder}/[Fixture] {title} - {episode:02} [1080p].mkv"))
+            .chain(std::iter::once(format!("{folder}/NCOP.mkv")))
+            .collect()
+    } else {
+        (13..=22)
+            .map(|episode| format!("[Fixture] Example Walls S03E{episode:02} [1080p].mkv"))
+            .chain(std::iter::once("NCOP.mkv".into()))
+            .collect()
+    };
     let source = Source {
         hash: "8484848484848484848484848484848484848484".into(),
         view: 990041,
-        title: format!("[Fixture] {title} (13-22) [BD 1080p] [Batch]"),
-        files: (13..=22)
-            .map(|episode| format!("[Fixture] Example Walls S03E{episode:02} [1080p].mkv"))
-            .chain(std::iter::once("NCOP.mkv".into()))
-            .collect(),
+        title: format!("[Fixture] {heading} [BD 1080p] [Batch]"),
+        files,
         entries: vec![
             (16498, "Example Walls".into(), 25, 0),
             (20958, "Example Walls Season 2".into(), 12, 25),
@@ -33,7 +50,7 @@ async fn add_completed_split_season_imports_the_next_verified_pack() {
     let mut occupied = source.clone();
     occupied.hash = "8383838383838383838383838383838383838383".into();
     occupied.view = 990040;
-    occupied.title = format!("[Fixture] {title} (13-22) [BD Remux 1080p] [Batch]");
+    occupied.title = format!("[Fixture] {heading} [BD Remux 1080p] [Batch]");
     let server = MockServer::start().await;
     let rows = nyaa_row(
         &occupied.hash,
@@ -198,8 +215,9 @@ async fn add_completed_split_season_imports_the_next_verified_pack() {
     );
     let proof = mapping.bound_source().unwrap();
     assert_eq!(proof.published_files.len(), 11);
-    assert_eq!(proof.selected_files[0].source_first, 13);
-    assert_eq!(proof.selected_files[9].source_first, 22);
+    let source_first = if part_relative { 1 } else { 13 };
+    assert_eq!(proof.selected_files[0].source_first, source_first);
+    assert_eq!(proof.selected_files[9].source_first, source_first + 9);
 
     finish_with_probe(&state, &client, Some(&json!({"format":{"duration":"1440"},"streams":[
         {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080},
