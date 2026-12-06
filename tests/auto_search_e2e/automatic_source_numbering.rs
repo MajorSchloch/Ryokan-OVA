@@ -12,6 +12,8 @@ use std::sync::{
 
 #[path = "existing_bound_sources.rs"]
 mod existing_bound_sources;
+#[path = "finished_add_backfill.rs"]
+mod finished_add_backfill;
 #[path = "root_pack_discovery.rs"]
 mod root_pack_discovery;
 
@@ -130,7 +132,8 @@ async fn serve(server: &MockServer, source: &Source, page: Option<String>) {
 struct StrictAutomaticClient {
     db: sqlx::SqlitePool,
     hash: String,
-    expected_series: i64,
+    expected_provider: i64,
+    occupied: Mutex<Option<(DownloadItem, Vec<DownloadFile>)>>,
     expected_episodes: Vec<i32>,
     expected_names: Vec<String>,
     proof_origin: Mutex<ProofOrigin>,
@@ -177,13 +180,21 @@ impl DownloadClient for StrictAutomaticClient {
         Ok(AddOutcome::Added)
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        Ok(if self.added.load(Ordering::SeqCst) {
-            vec![self.item.lock().unwrap().clone()]
-        } else {
-            vec![]
-        })
+        let mut items = Vec::new();
+        if let Some((item, _)) = self.occupied.lock().unwrap().clone() {
+            items.push(item);
+        }
+        if self.added.load(Ordering::SeqCst) {
+            items.push(self.item.lock().unwrap().clone());
+        }
+        Ok(items)
     }
     async fn get_files(&self, hash: &str) -> Result<Vec<DownloadFile>, String> {
+        if let Some((item, files)) = self.occupied.lock().unwrap().as_ref()
+            && hash == item.hash
+        {
+            return Ok(files.clone());
+        }
         assert_eq!(hash, self.hash);
         Ok(self.files.lock().unwrap().clone())
     }
@@ -200,7 +211,11 @@ impl DownloadClient for StrictAutomaticClient {
             .iter()
             .find(|grab| grab.hash == hash)
             .expect("payload cannot resume before durable ownership");
-        assert_eq!(grab.series_id, self.expected_series);
+        let owner = ryokan::models::series::get_by_id(&self.db, grab.series_id)
+            .await
+            .unwrap()
+            .expect("durable release owner");
+        assert_eq!(owner.anilist_id, self.expected_provider);
         assert_eq!(grab.episode_numbers, self.expected_episodes);
         let mapping = grabbed_torrents::get_release_mapping(&self.db, grab.id)
             .await
@@ -297,11 +312,32 @@ async fn fixture(
         }
     }
     let sid = target_sid.unwrap();
+    let client = install_client(&state, &temp, source, target, episodes, raw_numbers).await;
+    let reviews: i64 = sqlx::query_scalar("SELECT count(*) FROM source_numbering_decisions")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        reviews, 0,
+        "unseen-source fixture cannot preload review decisions"
+    );
+    (temp, state, sid, client)
+}
+
+async fn install_client(
+    state: &AppState,
+    temp: &tempfile::TempDir,
+    source: &Source,
+    provider_id: i64,
+    episodes: &[i32],
+    raw_numbers: &[usize],
+) -> Arc<StrictAutomaticClient> {
     let path = temp.path().join("downloads");
     let client = Arc::new(StrictAutomaticClient {
         db: state.db.clone(),
         hash: source.hash.clone(),
-        expected_series: sid,
+        expected_provider: provider_id,
+        occupied: Mutex::new(None),
         expected_episodes: episodes.to_vec(),
         expected_names: raw_numbers
             .iter()
@@ -348,15 +384,7 @@ async fn fixture(
         default_torrent_id: Some(1),
         default_usenet_id: None,
     });
-    let reviews: i64 = sqlx::query_scalar("SELECT count(*) FROM source_numbering_decisions")
-        .fetch_one(&state.db)
-        .await
-        .unwrap();
-    assert_eq!(
-        reviews, 0,
-        "unseen-source fixture cannot preload review decisions"
-    );
-    (temp, state, sid, client)
+    client
 }
 
 async fn search(state: &AppState, sid: i64, episode: i32) -> usize {

@@ -972,6 +972,7 @@ use std::sync::Mutex as StdMutex;
 /// and reports them via `add_calls()`. Other trait methods no-op.
 struct AutoSearchRecordingClient {
     add_calls: StdMutex<Vec<(String, String)>>, // (url, info_hash)
+    occupied_hash: StdMutex<Option<String>>,
     add_gate: StdMutex<Option<std::sync::Arc<AddTorrentGate>>>,
     completed_for_import: StdMutex<Vec<(DownloadItem, Vec<DownloadFile>)>>,
     import_file_gate: StdMutex<Option<std::sync::Arc<ImportFileGate>>>,
@@ -992,6 +993,7 @@ impl AutoSearchRecordingClient {
     fn new() -> Self {
         Self {
             add_calls: StdMutex::new(Vec::new()),
+            occupied_hash: StdMutex::new(None),
             add_gate: StdMutex::new(None),
             completed_for_import: StdMutex::new(Vec::new()),
             import_file_gate: StdMutex::new(None),
@@ -1027,6 +1029,9 @@ impl DownloadClient for AutoSearchRecordingClient {
         if let Some(gate) = gate {
             gate.started.notify_one();
             gate.release.notified().await;
+        }
+        if self.occupied_hash.lock().unwrap().as_deref() == Some(info_hash) {
+            return Ok(AddOutcome::AlreadyPresent);
         }
         Ok(AddOutcome::Added)
     }

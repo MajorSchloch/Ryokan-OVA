@@ -41,7 +41,7 @@ pub use aliases::{
 };
 pub(crate) use batch_lookups::BatchLookups;
 pub(crate) use episode_pack_fallback::{
-    AdditionalPackEpisodes, find_episode_batch_fallback, find_finished_backfill_pack,
+    AdditionalPackEpisodes, find_episode_batch_fallback, find_finished_backfill_packs,
     find_single_episode_batch_fallback, finished_backfill_selection,
 };
 pub(crate) use numeric_title::TitleNumberEvidence;

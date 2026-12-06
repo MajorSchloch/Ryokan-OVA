@@ -212,9 +212,6 @@ struct DemandSlots {
 
 impl DemandSlots {
     async fn load(db: &SqlitePool, cfg: &config::Config, t: &Target) -> Result<Self, String> {
-        if !enabled(cfg) {
-            return Err("Automatic new episode recovery is disabled".into());
-        }
         let aired = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{AIRED_TARGETS} SELECT episode,airing_at FROM aired WHERE series_id=? AND provider_id=?"
         )))
@@ -276,7 +273,13 @@ impl DemandSlots {
     }
 }
 
-async fn demand(db: &SqlitePool, cfg: &config::Config, t: &Target) -> Result<(), String> {
+async fn demand(
+    db: &SqlitePool,
+    cfg: &config::Config,
+    t: &Target,
+    origin: DemandOrigin,
+) -> Result<(), String> {
+    origin.check(cfg)?;
     DemandSlots::load(db, cfg, t)
         .await?
         .check(db, cfg, t)
@@ -288,6 +291,7 @@ async fn demand(db: &SqlitePool, cfg: &config::Config, t: &Target) -> Result<(),
 /// A settings or identity change cancels a candidate scored before that change.
 pub(crate) struct Demand {
     target: Target,
+    origin: DemandOrigin,
     backfill: Vec<Target>,
     settings: Value,
     identity: Value,
@@ -295,6 +299,26 @@ pub(crate) struct Demand {
     clients: Vec<download_clients::DownloadClientRow>,
     cfs: Arc<Vec<CompiledCustomFormat>>,
 }
+#[derive(Clone, Copy)]
+enum DemandOrigin {
+    Scheduled,
+    Add,
+}
+
+impl DemandOrigin {
+    fn check(self, cfg: &config::Config) -> Result<(), String> {
+        match self {
+            Self::Scheduled if !enabled(cfg) => {
+                Err("Automatic new episode recovery is disabled".into())
+            }
+            Self::Add if !cfg.auto_grab_on_add || !cfg.post_processing_enabled => {
+                Err("Automatic search on add or import is disabled".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 pub(crate) async fn indexer_settings(db: &SqlitePool) -> Result<Value, String> {
     let rows = crate::models::indexers::list_all(db)
         .await
@@ -319,6 +343,14 @@ pub(crate) async fn indexer_settings(db: &SqlitePool) -> Result<Value, String> {
 }
 impl Demand {
     pub(crate) async fn capture(state: &AppState, target: Target) -> Result<Self, String> {
+        Self::capture_for(state, target, DemandOrigin::Scheduled).await
+    }
+
+    async fn capture_for(
+        state: &AppState,
+        target: Target,
+        origin: DemandOrigin,
+    ) -> Result<Self, String> {
         let cfg = config::get_config(&state.db)
             .await
             .map_err(|e| e.to_string())?
@@ -329,7 +361,7 @@ impl Demand {
             target.series_id,
         )
         .await?;
-        demand(&state.db, &cfg, &target).await?;
+        demand(&state.db, &cfg, &target, origin).await?;
         let row = series::get_by_id(&state.db, target.series_id)
             .await
             .map_err(|e| e.to_string())?
@@ -343,9 +375,48 @@ impl Demand {
                 .map_err(|e| e.to_string())?,
             cfs: state.custom_formats.read().await.clone(),
             target,
+            origin,
             backfill: Vec::new(),
         })
     }
+    /// Use the same monitored, aired and currently missing demand for a
+    /// completed release added with Search now, independent of RSS.
+    pub(crate) async fn for_added_pack(
+        state: &AppState,
+        cfg: &config::Config,
+        detail: &crate::services::anilist::AnimeDetail,
+        series_id: i64,
+        wanted: &[i32],
+    ) -> Result<Option<Self>, String> {
+        if !detail.is_finished() || wanted.len() < 2 {
+            return Ok(None);
+        }
+        let candidates: Vec<Target> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{AIRED_TARGETS} SELECT * FROM aired WHERE series_id=? AND provider_id=? ORDER BY episode"
+        )))
+        .bind(series_id)
+        .bind(detail.id)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .filter(|target| wanted.contains(&target.episode))
+            .collect();
+        let [target, _, ..] = candidates.as_slice() else {
+            return Ok(None);
+        };
+        let mut demand = Self::capture_for(state, target.clone(), DemandOrigin::Add).await?;
+        let episodes = demand
+            .admit_backfill(state, cfg, detail, candidates)
+            .await?;
+        Ok((!episodes.is_empty()).then_some(demand))
+    }
+
+    pub(crate) fn backfill_episodes(&self) -> Vec<i32> {
+        self.backfill.iter().map(|target| target.episode).collect()
+    }
+
     /// Probe packs when at least two episodes of a finished release are
     /// missing and due. A retry that needs a one-file trial stays a single.
     pub(crate) async fn admit_backfill(
@@ -355,6 +426,10 @@ impl Demand {
         detail: &crate::services::anilist::AnimeDetail,
         candidates: Vec<Target>,
     ) -> Result<Vec<i32>, String> {
+        self.origin.check(cfg)?;
+        if self.settings != serde_json::to_value(cfg).map_err(|e| e.to_string())? {
+            return Err("Settings changed before the pack search".into());
+        }
         let total = detail.episodes.unwrap_or_default();
         let finished = |status: &str| matches!(status, "FINISHED" | "FINISHED_AIRING");
         if total < 2
@@ -450,6 +525,7 @@ impl Demand {
             );
         }
         if backfill {
+            self.origin.check(&cfg)?;
             let slots = DemandSlots::load(&state.db, &cfg, &self.target).await?;
             for t in &self.backfill {
                 if slots.check(&state.db, &cfg, t).await? {
@@ -457,7 +533,7 @@ impl Demand {
                 }
             }
         } else {
-            demand(&state.db, &cfg, &self.target).await?;
+            demand(&state.db, &cfg, &self.target, self.origin).await?;
         }
         Ok(cfg)
     }

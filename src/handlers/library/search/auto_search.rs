@@ -481,6 +481,21 @@ async fn emit_auto_search_terminal(
     }
 }
 
+const SOURCE_ALREADY_PRESENT: &str =
+    "source already exists in the client; its ownership and selection were preserved";
+const MAX_OCCUPIED_SOURCES: usize = 5;
+
+#[derive(Default)]
+struct EpisodeChoices {
+    backfill_episodes: Vec<i32>,
+    packs: std::vec::IntoIter<crate::services::nyaa::SearchResult>,
+    mirrors: Vec<crate::services::nyaa::SearchResult>,
+    ranked: Option<auto_search::verified_source::RankedSources>,
+    fuzzy_titles: Vec<String>,
+    batch_lookups: auto_search::BatchLookups,
+    occupied: Vec<String>,
+}
+
 /// `by_anilist` says `request_id` is an AniList id (`?by=anilist`, see
 /// [`AutoSearchQuery::by`]); otherwise it is read internal-first.
 async fn run_auto_search_targets_with_upgrades(
@@ -633,9 +648,6 @@ async fn run_auto_search_targets_with_upgrades(
     )
     .await;
 
-    // Clone the compiled-CF Arc out from under the read lock so the
-    // scoring loop below runs without holding it.
-    let cfs = state.custom_formats.read().await.clone();
     let pt_indexer_ids: std::collections::HashSet<i64> = state
         .indexers
         .read()
@@ -657,11 +669,59 @@ async fn run_auto_search_targets_with_upgrades(
     } else {
         Default::default()
     };
-    for (idx, target) in targets.into_iter().enumerate() {
+    let added_pack = if let Some((id, provider_id)) = upgrades.added_release
+        && tracked.as_ref().is_some_and(|row| {
+            row.id == id && row.anilist_id == provider_id && detail.id == provider_id
+        }) {
+        let wanted: Vec<_> = targets
+            .iter()
+            .filter_map(|target| match target {
+                auto_search::SearchTarget::Episode(episode)
+                    if !upgrades.classifications.contains_key(episode) =>
+                {
+                    Some(*episode)
+                }
+                _ => None,
+            })
+            .collect();
+        match crate::services::recent_episodes::Demand::for_added_pack(
+            state, &cfg, &detail, id, &wanted,
+        )
+        .await
+        {
+            Ok(demand) => demand,
+            Err(reason) => {
+                logger::info(
+                    &state.db,
+                    LogCategory::AutoSearch,
+                    "Season pack check on add held",
+                    &reason,
+                )
+                .await;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // Clone the compiled-CF Arc out from under the read lock so the
+    // scoring loop below runs without holding it.
+    let cfs = state.custom_formats.read().await.clone();
+    let mut pack_covered = std::collections::HashSet::new();
+    let mut choices = EpisodeChoices::default();
+    let mut targets = targets.into_iter().enumerate();
+    let mut retry_target = None;
+    while let Some((idx, target)) = retry_target.take().or_else(|| {
+        choices = EpisodeChoices::default();
+        targets.next()
+    }) {
         let target_episode = match target {
             auto_search::SearchTarget::Episode(ep) => ep,
             auto_search::SearchTarget::Single => 1,
         };
+        if pack_covered.contains(&target_episode) {
+            continue;
+        }
         if requirements.enabled && upgrades.classifications.contains_key(&target_episode) {
             let target_blocked = tracked.as_ref().is_none_or(|row| !row.allow_upgrades)
                 || upgrades
@@ -846,54 +906,60 @@ async fn run_auto_search_targets_with_upgrades(
                 }
                 eligible(result, incoming)
             };
-        let backfill_episodes = if let Some(demand) = &mut upgrades.recent_demand
-            && trial_sources.is_none()
-            && !upgrades.backfill_candidates.is_empty()
-        {
-            let candidates = std::mem::take(&mut upgrades.backfill_candidates);
-            match demand
-                .admit_backfill(state, &cfg, &detail, candidates)
-                .await
+        if choices.occupied.is_empty() {
+            choices.backfill_episodes = if let Some(demand) = &mut upgrades.recent_demand
+                && trial_sources.is_none()
+                && !upgrades.backfill_candidates.is_empty()
             {
-                Ok(episodes) => episodes,
-                Err(reason) => {
-                    logger::warn(
-                        &state.db,
-                        LogCategory::AutoSearch,
-                        "Finished release pack check could not start",
-                        &reason,
-                    )
-                    .await;
-                    Vec::new()
+                let candidates = std::mem::take(&mut upgrades.backfill_candidates);
+                match demand
+                    .admit_backfill(state, &cfg, &detail, candidates)
+                    .await
+                {
+                    Ok(episodes) => episodes,
+                    Err(reason) => {
+                        logger::warn(
+                            &state.db,
+                            LogCategory::AutoSearch,
+                            "Finished release pack check could not start",
+                            &reason,
+                        )
+                        .await;
+                        Vec::new()
+                    }
                 }
-            }
-        } else {
-            Vec::new()
-        };
-        let mut best_pick = None;
-        let mut mirror_candidates = Vec::new();
-        if !backfill_episodes.is_empty() {
-            let (pack, diagnostics) = auto_search::find_finished_backfill_pack(
-                &state.db,
-                &detail,
-                &cfg,
-                &cfs,
-                &state.indexers,
-                &backfill_episodes,
-                &mut mirror_candidates,
-            )
-            .await;
-            if pack.is_none() {
-                logger::info(
+            } else if let Some(pack) = &added_pack
+                && idx == 0
+            {
+                pack.backfill_episodes()
+            } else {
+                Vec::new()
+            };
+            if !choices.backfill_episodes.is_empty() {
+                let (packs, diagnostics) = auto_search::find_finished_backfill_packs(
                     &state.db,
-                    LogCategory::AutoSearch,
-                    "No verified pack for finished release; checking individual episodes",
-                    &diagnostics.join(" | "),
+                    &detail,
+                    &cfg,
+                    &cfs,
+                    &state.indexers,
+                    &choices.backfill_episodes,
+                    &mut choices.mirrors,
                 )
                 .await;
+                if packs.is_empty() {
+                    logger::info(
+                        &state.db,
+                        LogCategory::AutoSearch,
+                        "No verified pack for finished release; checking individual episodes",
+                        &diagnostics.join(" | "),
+                    )
+                    .await;
+                }
+                choices.packs = packs.into_iter();
             }
-            best_pick = pack;
         }
+        let backfill_episodes = &choices.backfill_episodes;
+        let mut best_pick = choices.packs.next();
         let prefer_metainfo = |result: &crate::services::nyaa::SearchResult| {
             upgrades.recent_demand.is_none()
                 && !result.info_hash.is_empty()
@@ -907,36 +973,36 @@ async fn run_auto_search_targets_with_upgrades(
             crate::services::release_availability::Policy::load(&cfg, &state.indexers).await;
         let mut verified_url = None;
         let mut source_hold = None;
-        let mut fuzzy_only = Vec::new();
         if best_pick.is_none() {
-            let (ranked, titles) = auto_search::ranked_for_target_with_filter(
-                &state.db,
-                &detail,
-                &cfg,
-                &target,
-                allow_whole_batch,
-                is_upgrade,
-                &cfs,
-                &state.indexers,
-                Some(&primary_eligible),
-            )
-            .await;
-            fuzzy_only = titles;
-            let selection = auto_search::verified_source::select(
-                &state.db,
-                ranked,
-                &availability,
-                &prefer_metainfo,
-            )
-            .await
-            .map_err(|e| (axum::http::StatusCode::SERVICE_UNAVAILABLE, e))?;
-            best_pick = selection.candidate;
-            source_hold = selection.hold;
-            verified_url = selection.verified_url;
+            if choices.ranked.is_none() {
+                let (ranked, titles) = auto_search::ranked_for_target_with_filter(
+                    &state.db,
+                    &detail,
+                    &cfg,
+                    &target,
+                    allow_whole_batch,
+                    is_upgrade,
+                    &cfs,
+                    &state.indexers,
+                    Some(&primary_eligible),
+                )
+                .await;
+                choices.fuzzy_titles = titles;
+                choices.ranked = Some(auto_search::verified_source::RankedSources::new(ranked));
+            }
+            if let Some(ranked) = &mut choices.ranked {
+                let selection = ranked
+                    .next(&state.db, &availability, &prefer_metainfo)
+                    .await
+                    .map_err(|e| (axum::http::StatusCode::SERVICE_UNAVAILABLE, e))?;
+                best_pick = selection.candidate;
+                source_hold = selection.hold;
+                verified_url = selection.verified_url;
+            }
         }
         let mut mirror = None;
         if best_pick.is_none()
-            && !mirror_candidates.is_empty()
+            && !choices.mirrors.is_empty()
             && let Some(sid) = series_id
         {
             let selection = tokio::time::timeout(
@@ -945,8 +1011,8 @@ async fn run_auto_search_targets_with_upgrades(
                     state,
                     &detail,
                     sid,
-                    &backfill_episodes,
-                    mirror_candidates,
+                    backfill_episodes,
+                    std::mem::take(&mut choices.mirrors),
                     cfg.nyaa_enabled,
                 ),
             )
@@ -975,6 +1041,15 @@ async fn run_auto_search_targets_with_upgrades(
         let mut used_batch_fallback = false;
         let mut batch_diagnostics = Vec::new();
         if best_pick.is_none() && series_id.is_some() {
+            let available_pack =
+                |result: &crate::services::nyaa::SearchResult,
+                 incoming: &crate::services::source::ClassificationResult| {
+                    !choices
+                        .occupied
+                        .iter()
+                        .any(|hash| hash.eq_ignore_ascii_case(&result.info_hash))
+                        && eligible(result, incoming)
+                };
             (best_pick, batch_diagnostics) = auto_search::find_single_episode_batch_fallback(
                 &state.db,
                 &detail,
@@ -982,8 +1057,8 @@ async fn run_auto_search_targets_with_upgrades(
                 &target,
                 &cfs,
                 &state.indexers,
-                Some(&eligible),
-                None,
+                Some(&available_pack),
+                Some(&choices.batch_lookups),
             )
             .await;
             used_batch_fallback = best_pick.is_some();
@@ -994,6 +1069,11 @@ async fn run_auto_search_targets_with_upgrades(
                     .release_mapping
                     .as_ref()
                     .is_some_and(|mapping| mapping.missing_backfill());
+                let demand = if is_backfill {
+                    added_pack.as_ref().or(upgrades.recent_demand.as_ref())
+                } else {
+                    upgrades.recent_demand.as_ref()
+                };
                 let label = if is_backfill {
                     format!("Season pack ({} missing episodes)", backfill_episodes.len())
                 } else {
@@ -1141,7 +1221,7 @@ async fn run_auto_search_targets_with_upgrades(
                         continue;
                     }
                 }
-                if let Some(demand) = &upgrades.recent_demand {
+                if let Some(demand) = demand {
                     if let Err(reason) = demand.recheck(state, is_backfill).await {
                         skipped.push(format!("{label}: {reason}"));
                         continue;
@@ -1187,7 +1267,7 @@ async fn run_auto_search_targets_with_upgrades(
                         }
                     }
                 }
-                if upgrades.recent_demand.is_some()
+                if demand.is_some()
                     && let Some(id) = result.indexer_id
                     && !state
                         .indexers
@@ -1229,7 +1309,7 @@ async fn run_auto_search_targets_with_upgrades(
                     skipped.push(format!("{label}: the torrent download route changed"));
                     continue;
                 }
-                if upgrades.recent_demand.is_some() {
+                if demand.is_some() {
                     let protocol = match result.indexer_id {
                         None => "torrent".to_string(),
                         Some(id) => crate::models::indexers::get_by_id(&state.db, id)
@@ -1391,79 +1471,105 @@ async fn run_auto_search_targets_with_upgrades(
                     }
                 }
                 let mut bound_prepared = None;
-                let mut existing_recent = false;
-                let selective_outcome: Result<(Option<Vec<usize>>, String), String> = if let Some(
-                    (nzb, key),
-                ) = &mirror
-                {
-                    // Some(empty) suppresses ordinary pack auto-expansion.
-                    qbit.stage_selected_nzb(nzb, key)
-                        .await
-                        .map(|job| (Some(Vec::new()), job))
-                } else if let Some(mapping) = result
-                    .release_mapping
-                    .as_ref()
-                    .filter(|mapping| mapping.bound_source().is_some())
-                {
-                    crate::services::source_numbering_grab::add_bound(
-                            &*qbit,
-                            &url,
-                            &result.info_hash,
-                            mapping,
-                        )
-                        .await
-                        .and_then(|prepared| {
-                            if used_batch_fallback && !prepared.newly_added {
-                                return Err("Batch is already in the client; its file selection and ownership were preserved".into());
-                            }
-                            let outcome = (prepared.kept.clone(), prepared.info_hash.clone());
-                            bound_prepared = Some(prepared);
-                            Ok(outcome)
-                        })
-                } else if wants_selective && qbit.protocol() == "torrent" {
-                    let detail_clone = detail.clone();
-                    let info_hash_clone = result.info_hash.clone();
-                    let mut pick = move |files: &[String]| {
-                        auto_search::pick_wanted_file_indices(files, &detail_clone)
-                    };
-                    match qbit
-                        .add_torrent_with_file_filter(client_url, &info_hash_clone, &mut pick)
-                        .await
+                let mut occupied_source = false;
+                let selective_outcome: Result<(Option<Vec<usize>>, String), String> =
+                    if let Some((nzb, key)) = &mirror {
+                        // Some(empty) suppresses ordinary pack auto-expansion.
+                        qbit.stage_selected_nzb(nzb, key)
+                            .await
+                            .map(|job| (Some(Vec::new()), job))
+                    } else if let Some(mapping) = result
+                        .release_mapping
+                        .as_ref()
+                        .filter(|mapping| mapping.bound_source().is_some())
                     {
-                        // Selective branch echoes the precomputed
-                        // info_hash since `add_torrent_with_file_filter`
-                        // doesn't return an id. SAB grabs don't fire
-                        // this branch in practice (require info_hash
-                        // non-empty, which NZBs lack).
-                        Ok(crate::services::download_client::SelectiveOutcome::Filtered(kept)) => {
-                            Ok((Some(kept), result.info_hash.clone()))
+                        let prepared = if used_batch_fallback {
+                            crate::services::source_numbering_grab::add_new_bound(
+                                &*qbit,
+                                &url,
+                                &result.info_hash,
+                                mapping,
+                            )
+                            .await
+                        } else {
+                            crate::services::source_numbering_grab::add_bound(
+                                &*qbit,
+                                &url,
+                                &result.info_hash,
+                                mapping,
+                            )
+                            .await
+                            .map(Some)
+                        };
+                        prepared.map(|prepared| {
+                            if let Some(prepared) = prepared {
+                                let outcome = (prepared.kept.clone(), prepared.info_hash.clone());
+                                bound_prepared = Some(prepared);
+                                outcome
+                            } else {
+                                occupied_source = true;
+                                (None, String::new())
+                            }
+                        })
+                    } else if wants_selective && qbit.protocol() == "torrent" {
+                        let detail_clone = detail.clone();
+                        let info_hash_clone = result.info_hash.clone();
+                        let mut pick = move |files: &[String]| {
+                            auto_search::pick_wanted_file_indices(files, &detail_clone)
+                        };
+                        match qbit
+                            .add_torrent_with_file_filter(client_url, &info_hash_clone, &mut pick)
+                            .await
+                        {
+                            // Selective branch echoes the precomputed
+                            // info_hash since `add_torrent_with_file_filter`
+                            // doesn't return an id. SAB grabs don't fire
+                            // this branch in practice (require info_hash
+                            // non-empty, which NZBs lack).
+                            Ok(crate::services::download_client::SelectiveOutcome::Filtered(
+                                kept,
+                            )) => Ok((Some(kept), result.info_hash.clone())),
+                            Ok(
+                                crate::services::download_client::SelectiveOutcome::FullDownload,
+                            ) => Ok((None, result.info_hash.clone())),
+                            // The client may already own a partially selected job.
+                            // A second add could expand its selection.
+                            Err(e) => Err(e),
                         }
-                        Ok(crate::services::download_client::SelectiveOutcome::FullDownload) => {
-                            Ok((None, result.info_hash.clone()))
-                        }
-                        // The client may already own a partially selected job.
-                        // A second add could expand its selection.
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    qbit.add_torrent_returning_id(client_url, &result.info_hash)
-                        .await
-                        .map(|(outcome, hash)| {
-                            existing_recent = (exact_episode_source
-                                || upgrades.recent_demand.is_some())
+                    } else {
+                        qbit.add_torrent_returning_id(client_url, &result.info_hash)
+                            .await
+                            .map(|(outcome, hash)| {
+                                occupied_source = (exact_episode_source
+                                || upgrades.recent_demand.is_some()
+                                || upgrades.added_release.is_some())
                                 && outcome
                                     == crate::services::download_client::AddOutcome::AlreadyPresent;
-                            (None, hash)
-                        })
-                };
-                if existing_recent {
-                    skipped.push(format!("{label}: source already exists in the client; its ownership and selection were preserved"));
+                                (None, hash)
+                            })
+                    };
+                if occupied_source {
+                    if upgrades.recent_demand.is_some() || upgrades.added_release.is_some() {
+                        choices.occupied.push(result.info_hash.clone());
+                        logger::info(
+                            &state.db,
+                            LogCategory::AutoSearch,
+                            "Source already in client",
+                            &result.title,
+                        )
+                        .await;
+                        if choices.occupied.len() < MAX_OCCUPIED_SOURCES {
+                            retry_target = Some((idx, target));
+                            continue;
+                        }
+                    }
+                    skipped.push(format!("{label}: {SOURCE_ALREADY_PRESENT}"));
                     continue;
                 }
                 match selective_outcome {
                     Ok((kept, effective_hash)) => {
                         if is_backfill
-                            && let Some(demand) = &upgrades.recent_demand
+                            && let Some(demand) = demand
                             && let Err(reason) = demand.recheck(state, true).await
                         {
                             skipped.push(format!(
@@ -1771,6 +1877,9 @@ async fn run_auto_search_targets_with_upgrades(
                     url,
                     score: result.score,
                 });
+                if is_backfill {
+                    pack_covered.extend(backfill_episodes.iter().copied());
+                }
                 if queued_batch && allow_whole_batch {
                     logger::info(
                         &state.db,
@@ -1804,22 +1913,26 @@ async fn run_auto_search_targets_with_upgrades(
                 }
                 if let Some(reason) = source_hold {
                     skipped.push(format!("{label}: {reason}"));
-                } else if fuzzy_only.is_empty() {
+                } else if !choices.occupied.is_empty() {
+                    skipped.push(format!(
+                        "{label}: {SOURCE_ALREADY_PRESENT}; no eligible alternative found"
+                    ));
+                } else if choices.fuzzy_titles.is_empty() {
                     skipped.push(format!("{}: no matching release found", label));
                 } else {
                     skipped.push(format!(
                         "{label}: {}",
-                        unverified_release_titles(&fuzzy_only)
+                        unverified_release_titles(&choices.fuzzy_titles)
                     ));
                     logger::info(
                         &state.db,
                         LogCategory::AutoSearch,
                         &format!(
                             "Skipped {} candidate(s) with unverified release identity for {}",
-                            fuzzy_only.len(),
+                            choices.fuzzy_titles.len(),
                             label
                         ),
-                        &fuzzy_only.join(" | "),
+                        &choices.fuzzy_titles.join(" | "),
                     )
                     .await;
                 }
