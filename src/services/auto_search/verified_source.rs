@@ -32,47 +32,76 @@ pub(crate) async fn select(
     availability: &Policy,
     prefer_metainfo: impl Fn(&SearchResult) -> bool,
 ) -> Result<Selection, String> {
-    let mut checks = SourceChecks::default();
-    let mut last_reason = None;
-    for result in ranked {
-        // Bound packs use their own full-manifest verification at dispatch.
-        if availability.result_protocol(&result) != Protocol::Torrent
-            || result
-                .release_mapping
-                .as_ref()
-                .is_some_and(|m| m.bound_source().is_some())
-        {
-            return Ok(Selection {
-                candidate: Some(result),
-                ..Default::default()
-            });
+    RankedSources::new(ranked)
+        .next(db, availability, prefer_metainfo)
+        .await
+}
+
+/// Keep the ranked results and source-check budget across a proven native
+/// duplicate. A client collision does not require another indexer search.
+pub(crate) struct RankedSources {
+    remaining: std::vec::IntoIter<SearchResult>,
+    checks: SourceChecks,
+}
+
+impl RankedSources {
+    pub(crate) fn new(ranked: Vec<SearchResult>) -> Self {
+        Self {
+            remaining: ranked.into_iter(),
+            checks: SourceChecks::default(),
         }
-        let url = grab_url(&result, prefer_metainfo(&result));
-        let verification = checks
-            .prepare(db, ("indexer", result.indexer_id), url, &result.info_hash)
-            .await;
-        let reason = match verification {
-            Ok(verified) => {
+    }
+
+    pub(crate) async fn next(
+        &mut self,
+        db: &SqlitePool,
+        availability: &Policy,
+        prefer_metainfo: impl Fn(&SearchResult) -> bool,
+    ) -> Result<Selection, String> {
+        let mut last_reason = None;
+        for result in self.remaining.by_ref() {
+            // Bound packs use their own full-manifest verification at dispatch.
+            if availability.result_protocol(&result) != Protocol::Torrent
+                || result
+                    .release_mapping
+                    .as_ref()
+                    .is_some_and(|m| m.bound_source().is_some())
+            {
                 return Ok(Selection {
-                    verified_url: Some(verified),
                     candidate: Some(result),
-                    hold: None,
+                    ..Default::default()
                 });
             }
-            Err(SourceCheckError::Unavailable(reason)) => return Err(reason),
-            Err(SourceCheckError::Indexer(reason) | SourceCheckError::Candidate(reason)) => reason,
-        };
-        logger::info(
-            db,
-            LogCategory::AutoSearch,
-            "Skipped source before download",
-            &format!("{} | {} | {reason}", result.indexer_name, result.title),
-        )
-        .await;
-        last_reason = Some(reason);
+            let url = grab_url(&result, prefer_metainfo(&result));
+            let verification = self
+                .checks
+                .prepare(db, ("indexer", result.indexer_id), url, &result.info_hash)
+                .await;
+            let reason = match verification {
+                Ok(verified) => {
+                    return Ok(Selection {
+                        verified_url: Some(verified),
+                        candidate: Some(result),
+                        hold: None,
+                    });
+                }
+                Err(SourceCheckError::Unavailable(reason)) => return Err(reason),
+                Err(SourceCheckError::Indexer(reason) | SourceCheckError::Candidate(reason)) => {
+                    reason
+                }
+            };
+            logger::info(
+                db,
+                LogCategory::AutoSearch,
+                "Skipped source before download",
+                &format!("{} | {} | {reason}", result.indexer_name, result.title),
+            )
+            .await;
+            last_reason = Some(reason);
+        }
+        Ok(Selection {
+            hold: last_reason.map(|reason| format!("{HOLD}. {reason}")),
+            ..Default::default()
+        })
     }
-    Ok(Selection {
-        hold: last_reason.map(|reason| format!("{HOLD}. {reason}")),
-        ..Default::default()
-    })
 }

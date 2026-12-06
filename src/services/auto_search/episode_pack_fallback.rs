@@ -19,7 +19,7 @@ pub(crate) type AdditionalPackEpisodes<'a> =
 /// Search once for a complete, proven release and keep only the missing
 /// episodes. A range in a listing or a proof for just part of the entry
 /// cannot make a candidate eligible.
-pub(crate) async fn find_finished_backfill_pack(
+pub(crate) async fn find_finished_backfill_packs(
     db: &SqlitePool,
     detail: &AnimeDetail,
     config: &Config,
@@ -27,7 +27,7 @@ pub(crate) async fn find_finished_backfill_pack(
     indexers_cache: &crate::IndexerCache,
     wanted: &[i32],
     mirrors: &mut Vec<SearchResult>,
-) -> (Option<SearchResult>, Vec<String>) {
+) -> (Vec<SearchResult>, Vec<String>) {
     let count = detail.episodes.unwrap_or_default();
     let mut wanted = wanted.to_vec();
     wanted.sort_unstable();
@@ -37,7 +37,7 @@ pub(crate) async fn find_finished_backfill_pack(
         || wanted.len() < 2
         || wanted.iter().any(|episode| !(1..=count).contains(episode))
     {
-        return (None, Vec::new());
+        return (Vec::new(), Vec::new());
     }
     let lookups = BatchLookups::default();
     let (candidates, mut diagnostics) = collect_scored_batches_for_target_filtered(
@@ -54,6 +54,7 @@ pub(crate) async fn find_finished_backfill_pack(
     )
     .await;
 
+    let mut packs = Vec::new();
     for mut candidate in candidates {
         if candidate.replay_episodes.is_some() {
             continue;
@@ -99,9 +100,9 @@ pub(crate) async fn find_finished_backfill_pack(
         );
         candidate.is_batch = true;
         candidate.release_mapping = Some(mapping);
-        return (Some(candidate), super::dedupe_strings(diagnostics));
+        packs.push(candidate);
     }
-    (None, super::dedupe_strings(diagnostics))
+    (packs, super::dedupe_strings(diagnostics))
 }
 
 pub(crate) fn finished_backfill_selection(

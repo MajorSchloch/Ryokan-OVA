@@ -848,3 +848,77 @@ async fn requirements_rejection_retry_honors_intent_and_failure_budget() {
     );
     unset_nyaa_base();
 }
+
+#[tokio::test]
+async fn scheduled_recovery_tries_next_ranked_episode_when_native_add_is_occupied() {
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let title = "Harbor Lanterns";
+    let occupied = "9191919191919191919191919191919191919191";
+    let alternative = "9292929292929292929292929292929292929292";
+    let rows = nyaa_row(
+        occupied,
+        99901,
+        "[Fixture] Harbor Lanterns - 02 [BD Remux 1080p].mkv",
+        "2 GiB",
+        500,
+    ) + &nyaa_row(
+        alternative,
+        99902,
+        "[Fixture] Harbor Lanterns - 02 [BD 1080p].mkv",
+        "1 GiB",
+        30,
+    );
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let temp = tempfile::tempdir().unwrap();
+    let state = build_state().await;
+    let mut cfg = default_config();
+    cfg.media_root = temp.path().to_str().unwrap().into();
+    cfg.rss_master_enabled = true;
+    cfg.recent_episode_search_enabled = true;
+    cfg.post_processing_enabled = true;
+    ryokan::models::config::save_config(&state.db, &cfg)
+        .await
+        .unwrap();
+    let sid = seed_series_with_cache(&state, 9_919_919, title).await;
+    sqlx::query(
+        "UPDATE series SET format='TV',status='FINISHED',episodes=12,monitor_mode='all' WHERE id=?",
+    )
+    .bind(sid)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, sid, 2, true)
+        .await
+        .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+    *client.occupied_hash.lock().unwrap() = Some(occupied.into());
+
+    let mut turn = ryokan::services::recent_episodes::SearchTurn::default();
+    let summary = ryokan::services::recent_episodes::run_once(&state, &mut turn)
+        .await
+        .unwrap();
+    assert!(
+        summary.contains("1 queued, 0 held, 0 errors"),
+        "{summary}\n{}",
+        dump_logs(&state.db).await
+    );
+    let attempts: Vec<_> = client
+        .add_calls()
+        .into_iter()
+        .map(|(_, hash)| hash)
+        .collect();
+    assert_eq!(attempts, [occupied, alternative]);
+    let pending = ryokan::models::grabbed_torrents::get_all_pending(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].hash, alternative);
+    assert_eq!(pending[0].episode_numbers, [2]);
+    unset_nyaa_base();
+}

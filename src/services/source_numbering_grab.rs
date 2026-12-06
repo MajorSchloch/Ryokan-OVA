@@ -115,6 +115,31 @@ pub(crate) async fn add_bound(
     info_hash: &str,
     mapping: &ReleaseMapping,
 ) -> Result<PreparedBoundGrab, String> {
+    prepare_bound(client, url, info_hash, mapping, false)
+        .await?
+        .ok_or_else(|| {
+            "Batch is already in the client; its file selection and ownership were preserved".into()
+        })
+}
+
+/// A fallback may retry another source only after a definite existing job.
+/// `None` means the client already owns it and kept its selection.
+pub(crate) async fn add_new_bound(
+    client: &dyn DownloadClient,
+    url: &str,
+    info_hash: &str,
+    mapping: &ReleaseMapping,
+) -> Result<Option<PreparedBoundGrab>, String> {
+    prepare_bound(client, url, info_hash, mapping, true).await
+}
+
+async fn prepare_bound(
+    client: &dyn DownloadClient,
+    url: &str,
+    info_hash: &str,
+    mapping: &ReleaseMapping,
+    require_new: bool,
+) -> Result<Option<PreparedBoundGrab>, String> {
     let proof = mapping
         .bound_source()
         .ok_or("Episode mapping: missing source proof")?;
@@ -139,17 +164,17 @@ pub(crate) async fn add_bound(
             .await?
             .iter()
             .any(|item| item.hash.eq_ignore_ascii_case(info_hash));
-    if already_present && mapping.missing_backfill() {
-        return Err(
-            "Batch is already in the client; its file selection and ownership were preserved"
-                .into(),
-        );
+    if already_present && (require_new || mapping.missing_backfill()) {
+        return Ok(None);
     }
     let (outcome, recovery) = if isolated {
         let prepared = client
             .add_isolated_pack(info_hash, proof.publication_url())
             .await?;
         if prepared.0 == AddOutcome::AlreadyPresent {
+            if require_new {
+                return Ok(None);
+            }
             return Err(
                 "Pack reuse held: a native job already exists; its selection was preserved.".into(),
             );
@@ -173,13 +198,13 @@ pub(crate) async fn add_bound(
                 .collect();
             proof.validate_files(info_hash, &actual)?;
             let names: Vec<_> = files.iter().map(|file| file.name.clone()).collect();
-            return Ok(PreparedBoundGrab {
+            return Ok(Some(PreparedBoundGrab {
                 kept: Some(selected_indices(proof, &names)?),
                 info_hash: info_hash.to_ascii_lowercase(),
                 newly_added: false,
                 mapping: mapping.clone(),
                 recovery: None,
-            });
+            }));
         }
         (AddOutcome::Added, recovery)
     } else {
@@ -200,19 +225,20 @@ pub(crate) async fn add_bound(
         }
     };
     match outcome {
+        AddOutcome::AlreadyPresent if require_new => return Ok(None),
         AddOutcome::AlreadyPresent => {
             // The scoped list may miss another category or a concurrent add.
             // Never pause, reselect, or resume a job we did not create.
             verify_client_selection(client, info_hash, mapping).await?;
             let files = client.get_files(info_hash).await?;
             let names: Vec<_> = files.iter().map(|file| file.name.clone()).collect();
-            return Ok(PreparedBoundGrab {
+            return Ok(Some(PreparedBoundGrab {
                 kept: Some(selected_indices(proof, &names)?),
                 info_hash: info_hash.to_ascii_lowercase(),
                 newly_added: false,
                 mapping: mapping.clone(),
                 recovery: None,
-            });
+            }));
         }
         AddOutcome::Added => {}
     }
@@ -247,7 +273,7 @@ pub(crate) async fn add_bound(
         // whole download when metadata or a priority operation fails.
         let _ = client.pause(info_hash).await;
     }
-    validated
+    validated.map(Some)
 }
 
 pub(crate) async fn verify_client_selection(

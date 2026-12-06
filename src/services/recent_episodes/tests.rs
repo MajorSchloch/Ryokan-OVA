@@ -71,12 +71,12 @@ async fn initial_search_uses_only_aired_monitored_slots_of_the_exact_release() {
 #[tokio::test]
 async fn missing_demand_requires_current_airing_monitoring_and_complete_file_absence() {
     let (db, mut cfg, t, root) = fixture().await;
-    assert!(demand(&db, &cfg, &t).await.is_ok());
+    assert!(demand(&db, &cfg, &t, DemandOrigin::Scheduled).await.is_ok());
     crate::models::monitoring::set_episode_monitored(&db, t.series_id, 7, false)
         .await
         .unwrap();
     assert!(
-        demand(&db, &cfg, &t)
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
             .await
             .unwrap_err()
             .contains("monitoring")
@@ -91,14 +91,14 @@ async fn missing_demand_requires_current_airing_monitoring_and_complete_file_abs
     )
     .unwrap();
     assert!(
-        demand(&db, &cfg, &t)
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
             .await
             .unwrap_err()
             .contains("already available")
     );
     cfg.media_root = root.path().join("unavailable").to_string_lossy().into();
     assert!(
-        demand(&db, &cfg, &t)
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
             .await
             .unwrap_err()
             .contains("completely")
@@ -119,16 +119,21 @@ async fn routed_ownership_replaces_parent_coverage_and_prevents_a_duplicate() {
     .unwrap();
     assert!(has_pending(&db, t.series_id, 7).await.unwrap());
     assert!(!has_pending(&db, other, 7).await.unwrap());
-    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("pending"));
+    assert!(
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
+            .await
+            .unwrap_err()
+            .contains("pending")
+    );
 }
 #[tokio::test]
 async fn retry_policy_preserves_manual_holds_and_failure_budget() {
     let (db, mut cfg, t, _root) = fixture().await;
     let gid:i64=sqlx::query_scalar("INSERT INTO grabbed_torrents(hash,torrent_name,series_id,episode_numbers,state,failure_reason) VALUES('hash','release',?,'[7]','failed','requirements_rejected') RETURNING id").bind(t.series_id).fetch_one(&db).await.unwrap();
-    assert!(demand(&db, &cfg, &t).await.is_ok());
+    assert!(demand(&db, &cfg, &t, DemandOrigin::Scheduled).await.is_ok());
     cfg.auto_redownload_failed = false;
     assert!(
-        demand(&db, &cfg, &t)
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
             .await
             .unwrap_err()
             .contains("disabled")
@@ -141,14 +146,24 @@ async fn retry_policy_preserves_manual_holds_and_failure_budget() {
             .execute(&db)
             .await
             .unwrap();
-        assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("review"));
+        assert!(
+            demand(&db, &cfg, &t, DemandOrigin::Scheduled)
+                .await
+                .unwrap_err()
+                .contains("review")
+        );
     }
     sqlx::query("UPDATE grabbed_torrents SET state='failed',failure_reason='' WHERE id=?")
         .bind(gid)
         .execute(&db)
         .await
         .unwrap();
-    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("review"));
+    assert!(
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
+            .await
+            .unwrap_err()
+            .contains("review")
+    );
     sqlx::query("UPDATE grabbed_torrents SET failure_reason='client_error' WHERE id=?")
         .bind(gid)
         .execute(&db)
@@ -158,7 +173,7 @@ async fn retry_policy_preserves_manual_holds_and_failure_budget() {
         sqlx::query("INSERT INTO grabbed_torrents(hash,torrent_name,series_id,episode_numbers,state,failure_reason) VALUES(?,'failure',?,'[1]','failed','client_error')").bind(format!("other{i}")).bind(t.series_id).execute(&db).await.unwrap();
     }
     assert!(
-        demand(&db, &cfg, &t)
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
             .await
             .unwrap_err()
             .contains("Retry limit")
@@ -176,10 +191,10 @@ async fn nzbget_duplicate_keeps_the_missing_episode_eligible_for_another_source(
     .execute(&db)
     .await
     .unwrap();
-    assert!(demand(&db, &cfg, &t).await.is_ok());
+    assert!(demand(&db, &cfg, &t, DemandOrigin::Scheduled).await.is_ok());
     cfg.auto_redownload_failed = false;
     assert!(
-        demand(&db, &cfg, &t)
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
             .await
             .unwrap_err()
             .contains("disabled")
@@ -190,7 +205,12 @@ async fn nzbget_duplicate_keeps_the_missing_episode_eligible_for_another_source(
         .execute(&db)
         .await
         .unwrap();
-    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("review"));
+    assert!(
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
+            .await
+            .unwrap_err()
+            .contains("review")
+    );
 }
 
 #[tokio::test]
@@ -205,19 +225,29 @@ async fn stalled_import_retries_only_after_its_exact_source_is_retired() {
         "INSERT INTO grabbed_torrents(hash,torrent_name,series_id,download_client_id,episode_numbers,state,failure_reason)
          VALUES(?,'Old source',?,?,'[7]','failed','import_stalled') RETURNING id,grabbed_at",
     ).bind(&hash).bind(t.series_id).bind(client).fetch_one(&db).await.unwrap();
-    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("review"));
+    assert!(
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
+            .await
+            .unwrap_err()
+            .contains("review")
+    );
     sqlx::query(
         "INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control,blocked_at,retirement_owner,
          retirement_attempt,retirement_reason,retirement_snapshot)
          VALUES(?,?,'Old source','Rejected','Import stalled','Removal requested',CURRENT_TIMESTAMP,?,?,'Import stalled','{}')",
     ).bind(client).bind(&hash).bind(grab).bind(&attempt).execute(&db).await.unwrap();
-    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("review"));
+    assert!(
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
+            .await
+            .unwrap_err()
+            .contains("review")
+    );
 
     let retirement = seed_policy::retirements(&db).await.unwrap().pop().unwrap();
     seed_policy::finish_retirement(&db, &retirement)
         .await
         .unwrap();
-    assert!(demand(&db, &cfg, &t).await.is_ok());
+    assert!(demand(&db, &cfg, &t, DemandOrigin::Scheduled).await.is_ok());
     assert!(
         grabbed_torrents::is_blocklisted_release(&db, t.series_id, &hash, "Different title").await
     );
@@ -226,7 +256,12 @@ async fn stalled_import_retries_only_after_its_exact_source_is_retired() {
             .await
     );
     cfg.auto_redownload_failed = false;
-    assert_eq!(demand(&db, &cfg, &t).await.unwrap_err(), RETRY_DISABLED);
+    assert_eq!(
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
+            .await
+            .unwrap_err(),
+        RETRY_DISABLED
+    );
     cfg.auto_redownload_failed = true;
 
     // RSS also calls the retry guard directly, after ranking.
@@ -280,7 +315,12 @@ async fn stalled_import_retries_only_after_its_exact_source_is_retired() {
     .execute(&db)
     .await
     .unwrap();
-    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("review"));
+    assert!(
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
+            .await
+            .unwrap_err()
+            .contains("review")
+    );
     sqlx::query("UPDATE grabbed_torrents SET grabbed_at=? WHERE id=?")
         .bind(&attempt)
         .bind(grab)
@@ -293,7 +333,7 @@ async fn stalled_import_retries_only_after_its_exact_source_is_retired() {
          VALUES(?,?,?,?,7,'/src','candidate','1','current','2','Different cuts')",
     ).bind(grab).bind(&attempt).bind(t.series_id).bind(t.provider_id).execute(&db).await.unwrap();
     assert!(
-        demand(&db, &cfg, &t)
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
             .await
             .unwrap_err()
             .contains("Compare the files")
@@ -304,7 +344,12 @@ async fn stalled_import_retries_only_after_its_exact_source_is_retired() {
         .await
         .unwrap();
     seed_policy::unblock(&db, client, &hash).await.unwrap();
-    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("review"));
+    assert!(
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
+            .await
+            .unwrap_err()
+            .contains("review")
+    );
 }
 
 #[tokio::test]
@@ -433,7 +478,7 @@ async fn old_monitored_gaps_never_expire_and_airing_changes_still_cancel_demand(
             .await
             .unwrap();
         assert_eq!(targets(&db, &cfg).await.unwrap()[0].airing_at, t.airing_at);
-        assert!(demand(&db, &cfg, &t).await.is_ok());
+        assert!(demand(&db, &cfg, &t, DemandOrigin::Scheduled).await.is_ok());
     }
     sqlx::query("UPDATE episode_airings SET airing_at=strftime('%s','now')+3600 WHERE series_id=?")
         .bind(t.series_id)
@@ -441,7 +486,12 @@ async fn old_monitored_gaps_never_expire_and_airing_changes_still_cancel_demand(
         .await
         .unwrap();
     assert!(targets(&db, &cfg).await.unwrap().is_empty());
-    assert!(demand(&db, &cfg, &t).await.unwrap_err().contains("airing"));
+    assert!(
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
+            .await
+            .unwrap_err()
+            .contains("airing")
+    );
 }
 
 #[tokio::test]
@@ -468,12 +518,16 @@ async fn cached_dates_and_finished_episode_counts_supply_historical_airing_evide
         .bind(sid).execute(&db).await.unwrap();
     let t = targets(&db, &cfg).await.unwrap().remove(0);
     assert_eq!(t.series_id, sid);
-    assert!(demand(&db, &cfg, &t).await.is_ok());
+    assert!(demand(&db, &cfg, &t, DemandOrigin::Scheduled).await.is_ok());
     // A timestamp in the future wins over an older date-only cache row.
     sqlx::query("INSERT INTO episode_airings(series_id,episode,airing_at) VALUES(?,1,strftime('%s','now')+3600)")
         .bind(sid).execute(&db).await.unwrap();
     assert!(targets(&db, &cfg).await.unwrap().is_empty());
-    assert!(demand(&db, &cfg, &t).await.is_err());
+    assert!(
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
+            .await
+            .is_err()
+    );
     sqlx::query("DELETE FROM episode_airings")
         .execute(&db)
         .await
@@ -497,7 +551,11 @@ async fn cached_dates_and_finished_episode_counts_supply_historical_airing_evide
         "no inferred episode beyond the finished total"
     );
     assert_eq!(rows[0].airing_at, 0);
-    assert!(demand(&db, &cfg, &rows[0]).await.is_ok());
+    assert!(
+        demand(&db, &cfg, &rows[0], DemandOrigin::Scheduled)
+            .await
+            .is_ok()
+    );
     sqlx::query("UPDATE series SET status='FINISHED_AIRING',episodes=2 WHERE id=?")
         .bind(sid)
         .execute(&db)
@@ -509,7 +567,11 @@ async fn cached_dates_and_finished_episode_counts_supply_historical_airing_evide
         1,
         "a movie's second metadata episode is not a second file slot"
     );
-    assert!(demand(&db, &cfg, &fallback[0]).await.is_ok());
+    assert!(
+        demand(&db, &cfg, &fallback[0], DemandOrigin::Scheduled)
+            .await
+            .is_ok()
+    );
     sqlx::query("INSERT INTO series_episode_metadata(series_id,episode_number,aired) VALUES(?,1,'2010-01-01')")
         .bind(sid).execute(&db).await.unwrap();
     for status in [
@@ -525,7 +587,12 @@ async fn cached_dates_and_finished_episode_counts_supply_historical_airing_evide
             .await
             .unwrap();
         assert!(targets(&db, &cfg).await.unwrap().is_empty(), "{status}");
-        assert!(demand(&db, &cfg, &rows[0]).await.is_err(), "{status}");
+        assert!(
+            demand(&db, &cfg, &rows[0], DemandOrigin::Scheduled)
+                .await
+                .is_err(),
+            "{status}"
+        );
     }
 }
 
@@ -540,7 +607,7 @@ async fn settings_round_trip_and_master_hold_work_without_nyaa_rss() {
     assert!(enabled(&read));
     cfg.rss_master_enabled = false;
     assert!(
-        demand(&db, &cfg, &t)
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
             .await
             .unwrap_err()
             .contains("disabled")
@@ -553,7 +620,7 @@ async fn freshly_reactivated_manual_stop_wins_over_a_higher_id_old_failure() {
     sqlx::query("INSERT INTO grabbed_torrents(id,hash,torrent_name,series_id,episode_numbers,state,grabbed_at) VALUES(1,'stop','stopped',?,'[7]','cancelled',datetime('now'))").bind(t.series_id).execute(&db).await.unwrap();
     sqlx::query("INSERT INTO grabbed_torrents(id,hash,torrent_name,series_id,episode_numbers,state,failure_reason,grabbed_at) VALUES(2,'fail','failed',?,'[7]','failed','client_error',datetime('now','-1 day'))").bind(t.series_id).execute(&db).await.unwrap();
     assert!(
-        demand(&db, &cfg, &t)
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
             .await
             .unwrap_err()
             .contains("cancelled")
@@ -565,7 +632,7 @@ async fn manual_protection_and_orphan_grabbed_tags_are_holds() {
     let (db, cfg, t, _root) = fixture().await;
     sqlx::query("INSERT INTO episode_quality_tags(series_id,episode_number,state,manual_override) VALUES(?,7,'failed',1)").bind(t.series_id).execute(&db).await.unwrap();
     assert!(
-        demand(&db, &cfg, &t)
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
             .await
             .unwrap_err()
             .contains("manual protection")
@@ -575,7 +642,7 @@ async fn manual_protection_and_orphan_grabbed_tags_are_holds() {
         .await
         .unwrap();
     assert!(
-        demand(&db, &cfg, &t)
+        demand(&db, &cfg, &t, DemandOrigin::Scheduled)
             .await
             .unwrap_err()
             .contains("awaiting review")
