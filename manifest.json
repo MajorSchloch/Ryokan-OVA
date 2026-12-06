@@ -2,11 +2,19 @@
   {
     "guid": "948884d3-3465-4b15-9b4a-3731b4d95cec",
     "name": "Ryokan Companion",
-    "overview": "One native anime series per prepared franchise, with a watch guide.",
-    "description": "Open a franchise as one native series in the Anime library. View its releases as named seasons and use the watch guide for the main route and optional branches.",
+    "overview": "Native anime franchise groups with a compact Storylines guide.",
+    "description": "Group franchises in the Anime Shows library with Ryokan's shared catalog. View films, OVAs and specials in named seasons and open their storylines in Jellyfin Web.",
     "owner": "MajorSchloch",
     "category": "General",
     "versions": [
+      {
+        "version": "0.3.0.0",
+        "changelog": "Prepare and activate native anime franchises across the library. Show format labels and storylines, and add verified releases without renumbering existing seasons.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.3.0/Jellyfin.Plugin.RyokanCompanion-v0.3.0.zip",
+        "checksum": "b836ba0939d7e3fe4ad9666073cb2d71",
+        "timestamp": "2026-12-06T19:57:57Z"
+      },
       {
         "version": "0.2.0.0",
         "changelog": "Group a franchise as a native series with named seasons. Transfer watched status and resume positions, and open an expandable watch guide in Jellyfin Web.",
