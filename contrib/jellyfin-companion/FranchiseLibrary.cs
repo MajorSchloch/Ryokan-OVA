@@ -9,9 +9,10 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 
 public sealed record ReleaseView(string Title, string Format, string? Relation, string? Note, Guid? ItemId, bool Watched);
 public sealed record BranchView(string Title, IReadOnlyList<ReleaseView> Releases);
-public sealed record GuideView(string? RouteNote, IReadOnlyList<ReleaseView> Route, IReadOnlyList<BranchView> OptionalBranches);
+public sealed record GuideView(string? RouteLabel, string? RouteNote, IReadOnlyList<ReleaseView> Route,
+    IReadOnlyList<BranchView> OptionalBranches, IReadOnlyList<BranchView> Storylines);
 
-public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto)
+public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, NativeLayoutState state)
 {
     internal static FranchiseGuide? ReadGuide() =>
         FranchiseGuide.Read(Path.Combine(Plugin.Instance.DataFolderPath, "franchise.json"));
@@ -24,9 +25,10 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto)
             return null;
         }
 
-        var guide = ReadGuide();
-        var layout = NativeLayoutState.Read();
-        if (guide is null || layout is null || layout.FranchiseId != guide.FranchiseId || layout.SeriesPath != series.Path)
+        var entry = state.Find(series.Path);
+        var layout = entry?.Layout;
+        var guide = entry?.Guide ?? ReadGuide();
+        if (guide is null || layout is null || (entry?.Guide is null && layout.FranchiseId != guide.FranchiseId))
         {
             return null;
         }
@@ -61,8 +63,10 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto)
                 release.Note, item?.Id, item is not null && watched.Contains(item.Id));
         }
 
-        return new GuideView(guide.RouteNote, guide.Route.Select(View).ToArray(),
-            guide.OptionalBranches.Select(branch => new BranchView(branch.Title, branch.Releases.Select(View).ToArray())).ToArray());
+        BranchView Section(GuideBranch branch) => new(branch.Title, branch.Releases.Select(View).ToArray());
+
+        return new GuideView(guide.RouteLabel, guide.RouteNote, guide.Route.Select(View).ToArray(),
+            guide.OptionalBranches.Select(Section).ToArray(), (guide.Storylines ?? []).Select(Section).ToArray());
     }
 
     private static string FormatLabel(ReleaseFormat format) => format switch

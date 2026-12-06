@@ -125,6 +125,12 @@ The private compatibility rehearsal kept two releases, two seasons, and three ep
 
 To reverse a move, stop the writers and use the same move command with the original path. Move all selected releases back before clearing a franchise's saved folder with an empty string. Keep the new binary available for recovery. Restore flat paths before returning to an older Ryokan binary that cannot read nested paths.
 
+## Native franchise groups in Jellyfin
+
+Ryokan exports a franchise catalog into the shared compatibility view. The Jellyfin companion uses it to prepare native series with named seasons and a compact storyline guide. Review and activate the view in Jellyfin after the regular compatibility view works. [Companion setup](../contrib/jellyfin-companion/README.md)
+
+If you must use a Ryokan build from before the catalog export, move `.ryokan-franchises.json` out of the managed view before startup. Older builds check that this directory contains only their own files.
+
 ## Verification
 
 ```sh

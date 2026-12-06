@@ -1,0 +1,158 @@
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
+using Microsoft.Extensions.Logging;
+
+namespace Jellyfin.Plugin.RyokanCompanion;
+
+internal sealed record NativeMove(string RelativePath, bool Directory);
+internal sealed record FranchiseChange(NativeRegistration? Previous, NativeRegistration Next, NativeMove[] Moves);
+
+internal sealed record NativeLibraryPlan(
+    Guid Id, Guid PreviousRevision, string LibraryName, string SourceRoot,
+    FranchiseChange[] Changes, string[] Held)
+{
+    internal static string PlanPath => Path.Combine(NativeLayoutState.PreviewPath, "plan.json");
+    internal static string ApplyingPath => Path.Combine(NativeLayoutState.PreviewPath, "applying");
+
+    internal static string? FindSource(IEnumerable<string> locations) =>
+        locations.Where(location => File.Exists(Path.Combine(location, FranchiseCatalog.FileName))).SingleOrDefault();
+
+    internal static NativeLibraryPlan Read() =>
+        FranchiseGuide.ReadJson<NativeLibraryPlan>(PlanPath, 64 * 1024 * 1024);
+
+    internal NativeRegistry Registry(NativeRegistry current)
+    {
+        var changed = Changes.Select(change => change.Next.Layout.SeriesPath).ToHashSet(StringComparer.Ordinal);
+        return new NativeRegistry(Id, current.Groups.Where(group => !changed.Contains(group.Layout.SeriesPath))
+            .Concat(Changes.Select(change => change.Next)).ToArray());
+    }
+
+    internal static NativeLibraryPlan Build(
+        string name, string sourceRoot, FranchiseCatalog catalog, NativeRegistry active,
+        IReadOnlyList<Series> sources, ILibraryManager library, ILogger log)
+    {
+        if (File.Exists(ApplyingPath))
+        {
+            throw new InvalidOperationException("Finish the previous library activation before preparing another preview.");
+        }
+
+        Directory.CreateDirectory(NativeLayoutState.Folder);
+        var temporary = Path.Combine(NativeLayoutState.Folder, ".preview-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temporary);
+        var changes = new List<FranchiseChange>();
+        var held = new List<string>();
+        var claimed = new HashSet<string>(StringComparer.Ordinal);
+        var sharedAliases = catalog.Franchises.SelectMany(guide => guide.Releases)
+            .Where(release => release.Alias is not null)
+            .GroupBy(release => release.Alias!, StringComparer.Ordinal)
+            .Where(group => group.Count() > 1)
+            .Select(group => group.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        try
+        {
+            foreach (var guide in catalog.Franchises)
+            {
+                var stage = GroupPath(temporary, changes.Count);
+                try
+                {
+                    if (guide.Releases.Any(release => release.Alias is not null && sharedAliases.Contains(release.Alias)))
+                    {
+                        throw new InvalidOperationException("An original release alias appears more than once.");
+                    }
+                    var ids = guide.Releases.Select(release => release.AniListId).ToHashSet();
+                    var matches = active.Groups.Where(group => group.Layout.FranchiseId == guide.FranchiseId
+                        || group.Layout.Seasons.Any(season => ids.Contains(season.AniListId))).ToArray();
+                    if (matches.Length > 1 || matches.Any(group => group.Layout.LibraryName != name
+                        || group.Layout.Seasons.Any(season => !ids.Contains(season.AniListId))))
+                    {
+                        throw new InvalidOperationException("The catalog changes an active franchise boundary.");
+                    }
+
+                    var previous = matches.SingleOrDefault();
+                    var target = previous?.Layout.SeriesPath ??
+                        Path.Combine(NativeLayoutState.LibraryPath, guide.FranchiseId.Replace(':', '-'));
+                    if (!NativeViewBuilder.IsBelow(target, NativeLayoutState.LibraryPath)
+                        || !claimed.Add(target) || (previous is null && Directory.Exists(target)))
+                    {
+                        throw new InvalidOperationException("The native series folder is already assigned.");
+                    }
+
+                    var layout = NativeViewBuilder.BuildGroup(guide, name, target, stage, sources, library, sourceRoot, previous?.Layout);
+                    if (layout is null)
+                    {
+                        RemoveStage(stage);
+                        continue;
+                    }
+
+                    var presentation = PreservePilotRoute(guide, previous);
+                    NativeMove[] moves = !Directory.Exists(stage) ? []
+                        : previous is null ? [new NativeMove("", true)] : GetMoves(stage, target, "").ToArray();
+                    changes.Add(new FranchiseChange(previous, new NativeRegistration(layout, presentation), moves));
+                }
+                catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException or ArgumentException)
+                {
+                    RemoveStage(stage);
+                    held.Add($"{guide.Title}: {error.Message}");
+                    log.LogWarning("Held native franchise {Id} during preview: {Reason}", guide.FranchiseId, error.Message);
+                }
+            }
+
+            var plan = new NativeLibraryPlan(Guid.NewGuid(), active.Revision, name, sourceRoot, changes.ToArray(), held.ToArray());
+            NativeLayoutState.WriteJson(Path.Combine(temporary, "plan.json"), plan);
+            RemoveStage(NativeLayoutState.PreviewPath);
+            Directory.Move(temporary, NativeLayoutState.PreviewPath);
+            return plan;
+        }
+        finally
+        {
+            RemoveStage(temporary);
+        }
+    }
+
+    private static FranchiseGuide PreservePilotRoute(FranchiseGuide guide, NativeRegistration? previous)
+    {
+        var saved = previous is not null &&
+            previous.Layout.FranchiseId.StartsWith("anilist:", StringComparison.Ordinal)
+            ? FranchiseLibrary.ReadGuide() : null;
+        if (saved?.FranchiseId != previous?.Layout.FranchiseId || saved?.Route.Count is not > 0)
+        {
+            return guide;
+        }
+
+        var releases = guide.Releases.ToDictionary(release => release.AniListId);
+        var route = saved.Route.Where(release => releases.ContainsKey(release.AniListId))
+            .Select(release => releases[release.AniListId] with { Note = release.Note }).ToArray();
+        return route.Length == 0 ? guide : guide with { Route = route, RouteLabel = saved.RouteLabel ?? "First watch", RouteNote = saved.RouteNote };
+    }
+
+    internal static string GroupPath(string preview, int index) => Path.Combine(preview, index.ToString("D4", System.Globalization.CultureInfo.InvariantCulture));
+
+    private static IEnumerable<NativeMove> GetMoves(string stage, string target, string relative)
+    {
+        foreach (var file in Directory.EnumerateFileSystemEntries(Path.Combine(stage, relative)))
+        {
+            var child = Path.Combine(relative, Path.GetFileName(file));
+            var destination = Path.Combine(target, child);
+            var directory = Directory.Exists(file) && new DirectoryInfo(file).LinkTarget is null;
+            if (directory && Directory.Exists(destination))
+            {
+                foreach (var entry in GetMoves(stage, target, child))
+                {
+                    yield return entry;
+                }
+            }
+            else
+            {
+                yield return new NativeMove(child, directory);
+            }
+        }
+    }
+
+    internal static void RemoveStage(string path)
+    {
+        if (Directory.Exists(path))
+        {
+            Directory.Delete(path, true);
+        }
+    }
+}

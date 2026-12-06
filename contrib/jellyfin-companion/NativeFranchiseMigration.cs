@@ -77,28 +77,15 @@ public sealed class NativeFranchiseMigration(
 
                 var native = VerifyNative(layout);
                 var identities = originals.ToDictionary(pair => pair.Key, pair => native[pair.Value]);
-                RequireIdle(identities.Keys.Concat(identities.Values.Select(item => item.Id)));
-                records = Snapshot(identities);
-                SaveReceipt(records);
-                TransferProgress(records, cancellationToken);
-
-                RequireIdle(identities.Keys.Concat(identities.Values.Select(item => item.Id)));
-                var recorded = records.ToDictionary(record => (record.UserId, record.OriginalId));
-                var current = Snapshot(identities);
-                if (current.Length != records.Length || current.Any(record =>
-                    !recorded.TryGetValue((record.UserId, record.OriginalId), out var prior) || !EqualProgress(record.Data, prior.Data)))
-                {
-                    throw new InvalidOperationException("Original playback state changed during the migration.");
-                }
-
-                state.SetActive(layout, true);
+                records = TransferSnapshot(identities, cancellationToken);
+                state.SetActive(true);
                 await ScanLibrary(cancellationToken).ConfigureAwait(false);
                 VerifyCutover(layout);
                 VerifyProgress(records);
             }
             catch
             {
-                state.SetActive(layout, false);
+                state.SetActive(false);
                 try
                 {
                     if (Library().Locations.Contains(NativeLayoutState.LibraryPath, StringComparer.Ordinal))
@@ -124,6 +111,212 @@ public sealed class NativeFranchiseMigration(
         }
     }
 
+    public async Task PrepareLibrary(CancellationToken cancellationToken)
+    {
+        await operation.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var (name, id, locations) = Library();
+            var source = NativeLibraryPlan.FindSource(locations)
+                ?? throw new InvalidOperationException("The Anime library needs Ryokan's shared franchise catalog.");
+            var catalog = FranchiseCatalog.Read(Path.Combine(source, FranchiseCatalog.FileName));
+            var candidates = library.GetItemList(new InternalItemsQuery
+            {
+                ParentId = id,
+                Recursive = true,
+                CollapseBoxSetItems = false,
+                GroupByPresentationUniqueKey = false,
+                IncludeItemTypes = [BaseItemKind.Series]
+            }).OfType<Series>().Where(item => NativeViewBuilder.IsBelow(item.Path, source)).ToArray();
+            var plan = NativeLibraryPlan.Build(name, source, catalog, state.Registry(), candidates, library, log);
+            log.LogInformation("Prepared {Franchises} native franchises with {Held} held for review. Preview: {File}",
+                plan.Changes.Length, plan.Held.Length, NativeLibraryPlan.PlanPath);
+        }
+        finally
+        {
+            operation.Release();
+        }
+    }
+
+    public async Task ActivateLibrary(CancellationToken cancellationToken)
+    {
+        await operation.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var plan = NativeLibraryPlan.Read();
+            var (name, _, locations) = Library();
+            if (plan.LibraryName != name || !locations.Contains(plan.SourceRoot, StringComparer.Ordinal))
+            {
+                throw new InvalidOperationException("The prepared franchise catalog belongs to another library.");
+            }
+            var current = state.Registry();
+            if (current.Revision == plan.Id)
+            {
+                await VerifyLibraryCutover(plan, cancellationToken).ConfigureAwait(false);
+                NativeLibraryPlan.RemoveStage(NativeLayoutState.PreviewPath);
+                return;
+            }
+            if (plan.PreviousRevision != current.Revision)
+            {
+                throw new InvalidOperationException("Prepare a fresh preview for the current library.");
+            }
+
+            var next = plan.Registry(current);
+            var hasChanges = plan.Changes.Any(change => change.Moves.Length > 0);
+            if (!hasChanges)
+            {
+                state.SaveRegistry(next);
+                NativeLibraryPlan.RemoveStage(NativeLayoutState.PreviewPath);
+                return;
+            }
+
+            var moves = LibraryMoves(plan);
+            var continued = File.Exists(NativeLibraryPlan.ApplyingPath);
+            if (!continued && moves.Any(move => !Exists(move.From) || Exists(move.To)))
+            {
+                throw new InvalidOperationException("A prepared library path changed. Prepare a fresh preview.");
+            }
+
+            var attached = locations.Contains(NativeLayoutState.LibraryPath, StringComparer.Ordinal);
+            File.WriteAllText(NativeLibraryPlan.ApplyingPath, plan.Id.ToString("N"));
+            try
+            {
+                foreach (var move in moves)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (continued && !Exists(move.From) && Exists(move.To))
+                    {
+                        continue;
+                    }
+                    MoveFile(move.From, move.To, move.Directory);
+                }
+
+                var originals = plan.Changes.Where(change => change.Moves.Length > 0)
+                    .SelectMany(change => Originals(change.Next.Layout, change.Previous?.Layout))
+                    .ToDictionary(pair => pair.Key, pair => pair.Value);
+                RequireIdle(originals.Keys);
+                if (!attached)
+                {
+                    library.AddMediaPath(name, new MediaPathInfo(NativeLayoutState.LibraryPath));
+                }
+                await ScanLibrary(cancellationToken).ConfigureAwait(false);
+                var indexed = plan.Changes.Where(change => change.Moves.Length > 0)
+                    .SelectMany(change => VerifyNative(change.Next.Layout))
+                    .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+                var identities = originals.ToDictionary(pair => pair.Key, pair => indexed[pair.Value]);
+                var records = TransferSnapshot(identities, cancellationToken, plan.Id);
+                state.SaveRegistry(next);
+                await VerifyLibraryCutover(plan, cancellationToken).ConfigureAwait(false);
+                VerifyProgress(records);
+                log.LogInformation("Activated {Franchises} native franchises and verified {Count} playback records",
+                    plan.Changes.Length, records.Length);
+            }
+            catch
+            {
+                state.SaveRegistry(current);
+                try
+                {
+                    if (!attached && Library().Locations.Contains(NativeLayoutState.LibraryPath, StringComparer.Ordinal))
+                    {
+                        library.RemoveMediaPath(name, NativeLayoutState.LibraryPath);
+                    }
+
+                    foreach (var move in moves.Reverse())
+                    {
+                        if (!Exists(move.From) && Exists(move.To))
+                        {
+                            MoveFile(move.To, move.From, move.Directory);
+                        }
+                    }
+                    File.Delete(NativeLibraryPlan.ApplyingPath);
+                }
+                finally
+                {
+                    library.QueueLibraryScan();
+                }
+                throw;
+            }
+
+            NativeLibraryPlan.RemoveStage(NativeLayoutState.PreviewPath);
+        }
+        finally
+        {
+            operation.Release();
+        }
+    }
+
+    private static (string From, string To, bool Directory)[] LibraryMoves(NativeLibraryPlan plan) =>
+        plan.Changes.SelectMany((change, index) => change.Moves.Select(move =>
+        {
+            var stage = NativeLibraryPlan.GroupPath(NativeLayoutState.PreviewPath, index);
+            var target = change.Next.Layout.SeriesPath;
+            var from = Path.GetFullPath(Path.Combine(stage, move.RelativePath));
+            var to = Path.GetFullPath(Path.Combine(target, move.RelativePath));
+            var whole = move.Directory && move.RelativePath.Length == 0 && change.Previous is null;
+            if (!NativeViewBuilder.IsBelow(target, NativeLayoutState.LibraryPath)
+                || (!whole && (!NativeViewBuilder.IsBelow(from, stage) || !NativeViewBuilder.IsBelow(to, target))))
+            {
+                throw new InvalidOperationException("A prepared move is outside the native franchise view.");
+            }
+            return (from, to, move.Directory);
+        })).ToArray();
+
+    private static bool Exists(string path) =>
+        File.Exists(path) || Directory.Exists(path) || new FileInfo(path).LinkTarget is not null;
+
+    private static void MoveFile(string from, string to, bool directory)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+        if (directory)
+        {
+            Directory.Move(from, to);
+        }
+        else
+        {
+            File.Move(from, to);
+        }
+    }
+
+    private async Task VerifyLibraryCutover(NativeLibraryPlan plan, CancellationToken cancellationToken)
+    {
+        await ScanLibrary(cancellationToken).ConfigureAwait(false);
+        foreach (var change in plan.Changes.Where(change => change.Moves.Length > 0))
+        {
+            VerifyNative(change.Next.Layout);
+            if (HasOriginalReleases(change.Next.Layout, ChangedSeasons(change.Next.Layout, change.Previous?.Layout)))
+            {
+                throw new InvalidOperationException("The Anime library still lists an original release.");
+            }
+        }
+    }
+
+    private PlaybackRecord[] TransferSnapshot(Dictionary<Guid, BaseItem> identities, CancellationToken cancellationToken, Guid? batch = null)
+    {
+        RequireIdle(identities.Keys.Concat(identities.Values.Select(item => item.Id)));
+        var records = Snapshot(identities);
+        var path = batch is Guid id
+            ? Path.Combine(Directory.CreateDirectory(Path.Combine(NativeLayoutState.Folder, "playback")).FullName, id.ToString("N") + ".json")
+            : null;
+        SaveReceipt(records, path);
+        TransferProgress(records, cancellationToken);
+        RequireIdle(identities.Keys.Concat(identities.Values.Select(item => item.Id)));
+        var recorded = records.ToDictionary(record => (record.UserId, record.OriginalId));
+        var current = Snapshot(identities);
+        if (current.Length != records.Length || current.Any(record =>
+            !recorded.TryGetValue((record.UserId, record.OriginalId), out var prior) || !EqualProgress(record.Data, prior.Data)))
+        {
+            throw new InvalidOperationException("Original playback state changed during the migration.");
+        }
+
+        return records;
+    }
+
+    private static IEnumerable<NativeSeason> ChangedSeasons(NativeLayout layout, NativeLayout? previous)
+    {
+        var counts = previous?.Seasons.ToDictionary(season => season.Number, season => season.Videos.Length) ?? [];
+        return layout.Seasons.Where(season => counts.GetValueOrDefault(season.Number) != season.Videos.Length);
+    }
+
     private (string Name, Guid Id, string[] Locations) Library()
     {
         var name = Plugin.Instance.Configuration.LibraryName;
@@ -145,12 +338,15 @@ public sealed class NativeFranchiseMigration(
         }
     }
 
-    private Dictionary<Guid, string> Originals(NativeLayout layout)
+    private Dictionary<Guid, string> Originals(NativeLayout layout, NativeLayout? previous = null)
     {
         var result = new Dictionary<Guid, string>();
         var otherRoots = library.GetVirtualFolders().Where(folder => folder.Name != layout.LibraryName)
             .SelectMany(folder => folder.Locations).Distinct(StringComparer.Ordinal).ToArray();
-        foreach (var season in layout.Seasons)
+        var priorSeasons = previous?.Seasons.Select(season => season.Number).ToHashSet() ?? [];
+        var priorPaths = previous?.Seasons.SelectMany(season => season.Videos).Select(video => video.TargetPath)
+            .ToHashSet(StringComparer.Ordinal) ?? [];
+        foreach (var season in ChangedSeasons(layout, previous))
         {
             if (otherRoots.Any(root => Path.TrimEndingDirectorySeparator(root) == season.SourceFolder
                 || NativeViewBuilder.IsBelow(season.SourceFolder, root)))
@@ -162,12 +358,12 @@ public sealed class NativeFranchiseMigration(
                 throw new InvalidOperationException("The source inventory changed after the native view was prepared.");
             }
 
-            if (season.SourceSeasonId is Guid seasonId)
+            if (!priorSeasons.Contains(season.Number) && season.SourceSeasonId is Guid seasonId)
             {
                 result.Add(seasonId, Path.GetDirectoryName(season.Videos[0].TargetPath)!);
             }
 
-            foreach (var video in season.Videos)
+            foreach (var video in season.Videos.Where(video => !priorPaths.Contains(video.TargetPath)))
             {
                 if (library.GetItemById(video.SourceId) is not Episode episode || episode.Path != video.SourcePath
                     || episode.IndexNumber != video.Number || episode.IndexNumberEnd != video.End)
@@ -185,6 +381,7 @@ public sealed class NativeFranchiseMigration(
         library.GetItemList(new InternalItemsQuery
         {
             IncludeItemTypes = [BaseItemKind.Series],
+            GroupByPresentationUniqueKey = false,
             CollapseBoxSetItems = false
         }).OfType<Series>().SingleOrDefault(item =>
             Path.TrimEndingDirectorySeparator(item.Path) == layout.SeriesPath);
@@ -249,13 +446,14 @@ public sealed class NativeFranchiseMigration(
         return indexed;
     }
 
-    private bool HasOriginalReleases(NativeLayout layout)
+    private bool HasOriginalReleases(NativeLayout layout, IEnumerable<NativeSeason>? seasons = null)
     {
-        var originals = layout.Seasons.Select(season => season.SourceFolder).ToHashSet(StringComparer.Ordinal);
+        var originals = (seasons ?? layout.Seasons).Select(season => season.SourceFolder).ToHashSet(StringComparer.Ordinal);
         return library.GetItemList(new InternalItemsQuery
         {
             ParentId = Library().Id,
             IncludeItemTypes = [BaseItemKind.Series],
+            GroupByPresentationUniqueKey = false,
             CollapseBoxSetItems = false,
             Recursive = true
         }).Any(item => originals.Contains(item.Path));
@@ -349,9 +547,9 @@ public sealed class NativeFranchiseMigration(
         left.Played == right.Played && left.PlaybackPositionTicks == right.PlaybackPositionTicks
         && left.PlayCount == right.PlayCount && left.LastPlayedDate == right.LastPlayedDate && left.IsFavorite == right.IsFavorite;
 
-    private static void SaveReceipt(PlaybackRecord[] records)
+    private static void SaveReceipt(PlaybackRecord[] records, string? path = null)
     {
-        var path = Path.Combine(NativeLayoutState.Folder, "playback-migration.json");
+        path ??= Path.Combine(NativeLayoutState.Folder, "playback-migration.json");
         var pending = path + ".tmp";
         using (var stream = File.Create(pending))
         {

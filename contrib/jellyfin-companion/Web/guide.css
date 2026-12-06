@@ -62,3 +62,12 @@ a.ryokan-guide-title {
     outline: 2px solid currentColor;
     outline-offset: .15em;
 }
+
+.ryokan-guide-section {
+    border-top: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+    padding-inline-start: .6em;
+}
+
+.ryokan-guide-section > summary {
+    overflow-wrap: anywhere;
+}

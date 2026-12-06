@@ -31,3 +31,33 @@ public sealed class ActivateNativeTask(NativeFranchiseMigration migration) : ISc
         progress.Report(100);
     }
 }
+
+public sealed class PrepareLibraryTask(NativeFranchiseMigration migration) : IScheduledTask
+{
+    public string Name => "Prepare Ryokan anime library groups";
+    public string Key => "RyokanCompanionPrepareLibrary";
+    public string Description => "Preview native Jellyfin series for franchises in the Ryokan catalog.";
+    public string Category => "Ryokan Companion";
+    public IEnumerable<TaskTriggerInfo> GetDefaultTriggers() => [];
+
+    public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
+    {
+        await migration.PrepareLibrary(cancellationToken).ConfigureAwait(false);
+        progress.Report(100);
+    }
+}
+
+public sealed class ActivateLibraryTask(NativeFranchiseMigration migration) : IScheduledTask
+{
+    public string Name => "Activate Ryokan anime library groups";
+    public string Key => "RyokanCompanionActivateLibrary";
+    public string Description => "Apply the prepared groups and transfer Jellyfin playback progress.";
+    public string Category => "Ryokan Companion";
+    public IEnumerable<TaskTriggerInfo> GetDefaultTriggers() => [];
+
+    public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
+    {
+        await migration.ActivateLibrary(cancellationToken).ConfigureAwait(false);
+        progress.Report(100);
+    }
+}
