@@ -42,11 +42,13 @@
         if (!guide || view.querySelector('.' + panelClass)) return;
 
         const panel = make('section', null, panelClass);
-        const heading = make('h2', 'Watch order');
-        heading.id = 'ryokan-guide-heading';
-        panel.setAttribute('aria-labelledby', heading.id);
-        panel.append(heading);
-        if (guide.routeNote) panel.append(make('p', guide.routeNote, 'ryokan-guide-note'));
+        const order = make('details', null, 'ryokan-guide-order');
+        const summary = make('summary', 'Watch order');
+        summary.id = 'ryokan-guide-heading';
+        panel.setAttribute('aria-labelledby', summary.id);
+        panel.append(order);
+        order.append(summary);
+        if (guide.routeNote) order.append(make('p', guide.routeNote, 'ryokan-guide-note'));
 
         if (guide.optionalBranches.length) {
             const branches = make('details', null, 'ryokan-guide-branches');
@@ -54,9 +56,9 @@
             for (const branch of guide.optionalBranches) {
                 branches.append(make('h3', branch.title), releaseList(branch.releases, false));
             }
-            panel.append(branches);
+            order.append(branches);
         }
-        panel.append(releaseList(guide.route, true));
+        order.append(releaseList(guide.route, true));
         collectionItems.before(panel);
     }
 

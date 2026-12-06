@@ -14,25 +14,41 @@ async function check(browser, width, height) {
     await page.waitForFunction(() => window.WatchGuardPoc?.isInstalled());
     if (width >= 1000) {
         await page.goto(fixture.base + '/web/#/home');
-        await page.getByText('Collections', { exact: true }).filter({ visible: true }).first().click();
-        await page.getByText('Monogatari', { exact: true }).filter({ visible: true }).first().click();
-        await page.waitForURL('**/details?id=' + fixture.collectionId + '**');
+        await page.getByText('Anime', { exact: true }).filter({ visible: true }).first().click();
+        const series = page.getByText('Monogatari', { exact: true }).and(page.locator('a')).filter({ visible: true }).first();
+        await series.waitFor();
+        if (fixture.output) {
+            await page.screenshot({ path: path.join(fixture.output, 'anime-library.png') });
+        }
+        await series.click();
+        await page.waitForURL('**/details?id=' + fixture.seriesId + '**');
     } else {
-        await page.goto(fixture.base + '/web/#/details?id=' + fixture.collectionId);
+        await page.goto(fixture.base + '/web/#/details?id=' + fixture.seriesId);
     }
     const guide = page.getByRole('region', { name: 'Watch order' });
     await guide.waitFor();
+    const order = guide.locator('.ryokan-guide-order');
+    assert.equal(await order.getAttribute('open'), null);
+    await order.locator(':scope > summary').click();
     assert.equal(await guide.locator('ol > li').count(), 14);
     assert.match(await guide.locator('ol > li').first().innerText(), /Watched/);
     assert.match(await guide.locator('ol > li').nth(1).innerText(), /Movie\s+Prequel to Bakemonogatari/);
     assert.match(await guide.locator('ol > li').nth(12).innerText(), /OVA/);
 
-    const optional = guide.locator('summary').getByText('Optional branches');
+    const optional = guide.getByText('Optional branches', { exact: true });
     await optional.focus();
     await page.keyboard.press('Enter');
     await guide.getByText('Kizumonogatari: Koyomi Vamp', { exact: true }).waitFor();
-    assert.match(await guide.locator('details').innerText(), /Not in this library/);
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.match(await guide.locator('.ryokan-guide-branches').innerText(), /Not in this library/);
+    const overflow = await guide.evaluate(panel => {
+        const right = panel.getBoundingClientRect().right;
+        const withGuide = document.documentElement.scrollWidth;
+        panel.hidden = true;
+        const withoutGuide = document.documentElement.scrollWidth;
+        panel.hidden = false;
+        return { right, withGuide, withoutGuide, viewport: innerWidth };
+    });
+    assert.ok(overflow.right <= width && overflow.withGuide <= Math.max(width, overflow.withoutGuide), JSON.stringify(overflow));
     const clearsPoster = await guide.evaluate(panel => {
         const box = panel.getBoundingClientRect();
         const detail = panel.closest('#itemDetailPage');

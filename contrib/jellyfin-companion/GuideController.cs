@@ -16,8 +16,8 @@ public sealed class GuideController(
 {
     private static readonly JsonSerializerOptions GuideJson = new(JsonSerializerDefaults.Web);
 
-    [Authorize, HttpGet("Guide/{collectionId:guid}")]
-    public async Task<IActionResult> Guide(Guid collectionId)
+    [Authorize, HttpGet("Guide/{itemId:guid}")]
+    public async Task<IActionResult> Guide(Guid itemId)
     {
         var identity = await auth.GetAuthorizationInfo(HttpContext).ConfigureAwait(false);
         if (!identity.IsAuthenticated || identity.IsApiKey || identity.UserId == Guid.Empty)
@@ -33,7 +33,7 @@ public sealed class GuideController(
 
         try
         {
-            var guide = library.GetGuide(collectionId, user);
+            var guide = library.GetGuide(itemId, user);
             return guide is null ? NotFound() : new JsonResult(guide, GuideJson);
         }
         catch (Exception error) when (error is IOException or InvalidDataException or JsonException or InvalidOperationException)
