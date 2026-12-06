@@ -5,19 +5,19 @@ use super::super::groups::Entry;
 const UNLIMITED_BLADE_WORKS: i64 = 19603;
 const BAKEMONOGATARI: i64 = 5081;
 
-pub(super) struct CuratedGuide {
+pub(in crate::handlers::library) struct CuratedGuide {
     pub first_watch: CuratedRoute,
     pub chronology: Option<CuratedRoute>,
     pub source_name: &'static str,
     pub source_url: &'static str,
 }
 
-pub(super) struct CuratedRoute {
+pub(in crate::handlers::library) struct CuratedRoute {
     pub note: &'static str,
     pub steps: &'static [CuratedStep],
 }
 
-pub(super) struct CuratedStep {
+pub(in crate::handlers::library) struct CuratedStep {
     pub id: i64,
     pub optional: bool,
     pub note: &'static str,
@@ -103,6 +103,22 @@ pub(super) fn for_entries(entries: &[Entry]) -> Option<&'static CuratedGuide> {
         (false, true) => Some(&MONOGATARI),
         _ => None,
     }
+}
+
+pub(in crate::handlers::library) fn verified_route(
+    entries: &[Entry],
+    route: &CuratedRoute,
+) -> bool {
+    route.steps.iter().any(|step| !step.optional)
+        && route
+            .steps
+            .iter()
+            .filter(|step| !step.optional)
+            .all(|step| entries.iter().any(|entry| entry.provider_id == step.id))
+}
+
+pub(in crate::handlers::library) fn available(entries: &[Entry]) -> Option<&'static CuratedGuide> {
+    for_entries(entries).filter(|guide| verified_route(entries, &guide.first_watch))
 }
 
 #[cfg(test)]

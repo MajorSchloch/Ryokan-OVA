@@ -6,8 +6,7 @@ Jellyfin scans a folder of symbolic links to the original media and reads local 
 
 ## Install from Jellyfin
 
-Native grouping requires Ryokan Companion 0.2.0. It was tested with Jellyfin 12.4.0.
-
+Library-wide grouping requires a Ryokan build that exports the franchise catalog and Companion 0.3.0. The companion was tested with Jellyfin 12.4.0.
 1. Open **Dashboard → Plugins → Repositories**.
 2. Add **Ryokan OVA** with this repository URL.
 
@@ -19,19 +18,24 @@ Native grouping requires Ryokan Companion 0.2.0. It was tested with Jellyfin 12.
 
 [Plugin releases](https://github.com/MajorSchloch/Ryokan-OVA/releases?q=jellyfin-companion)
 
-## Group one franchise
+## Group the Anime library
 
-1. Copy the example guide to `Jellyfin.Plugin.RyokanCompanion/franchise.json` under the Jellyfin plugin root. On the official container the root is `/config/plugins`. On the LinuxServer image it is usually `/config/data/plugins`. [Monogatari guide](examples/monogatari.json)
-2. Confirm that the releases in the guide have AniList IDs in the **Anime** Shows library. To use a Shows library with another name, set `LibraryName` in the plugin configuration.
-3. Run **Prepare Ryokan native franchise** under **Dashboard → Scheduled Tasks**. Review `native-franchise/layout.json` in the plugin data directory for the seasons and their source videos. The task prepares a preview before changing what Jellyfin lists.
-4. Back up the Jellyfin configuration and database. Stop playback in the franchise.
-5. Run **Activate Ryokan native franchise**, then open the franchise under **Anime → Shows**.
+1. Use Ryokan's shared Jellyfin compatibility view as a location in the **Anime** Shows library. Ryokan writes `.ryokan-franchises.json` there after setup, imports, or metadata refreshes. For a Shows library with another name, set `LibraryName` in the companion configuration. [Compatibility view setup](../../docs/franchise-folders.md)
+2. Run **Prepare Ryokan anime library groups** under **Dashboard → Scheduled Tasks**. Review `native-franchise/preview/plan.json` in the companion data directory. The preview lists eligible groups and the releases that need review.
+3. Back up the Jellyfin configuration and database. Stop playback in the titles that will move.
+4. Run **Activate Ryokan anime library groups**, then open a franchise under **Anime → Shows**.
 
-Activation verifies the new series and episode mapping, then transfers watched status, resume positions, play counts, last-played dates, and favourites. Jellyfin assigns new item IDs to the grouped items. Old links can stop working. The transfer receipt is saved in `native-franchise/playback-migration.json` with access restricted to the Jellyfin service account.
+Jellyfin shows one series for each verified franchise with two or more available releases. Movies, OVAs, and specials have their format in the named season. **Storylines** opens a compact guide in Jellyfin Web. It uses Ryokan's storyline sections, relationships, and first-watch advice when available.
 
-Once the new series and progress pass verification, the plugin hides the covered release folders and removes its matching pilot collection from 0.1.0. The original files and any existing external audio or subtitle files play through links. Manage the original media through Ryokan.
+The initial season order uses the first-watch route or a verified watch sequence when available. Otherwise, it follows Ryokan's storyline sections and premiere order. Later additions keep the assigned season numbers and use available next numbers. The guide can still show a release in its correct storyline position.
 
-The pilot prepares one guide at a time and groups the indexed releases with an exact video mapping. A source folder shared with another library or an overlapping episode mapping stops activation. A release with new video paths or broken links can reappear individually on the next scan so its media stays accessible. New releases remain available through their regular library entries until a later layout includes them.
+Activation verifies the original media paths, scans the new links, and transfers watched status, resume positions, play counts, last-played dates, and favourites. The original files and their external audio and subtitle tracks play through links. Jellyfin uses new item IDs for newly grouped items and keeps the IDs of active grouped items when episodes or releases are added.
+
+The first batch may take time because Jellyfin processes the media at its new paths. The prepared layout is applied only after confirmation. Run both tasks again to add new releases or episodes. Original folders with conflicting identities or changed mappings remain available for review.
+
+## Use a single guide
+
+For a library without the shared catalog, put a guide at `Jellyfin.Plugin.RyokanCompanion/franchise.json` in Jellyfin's plugin directory. Use **Prepare Ryokan native franchise** and **Activate Ryokan native franchise**. An active pilot can upgrade to the library tasks with its current native item IDs and manual watch route. [Monogatari guide](examples/monogatari.json)
 
 The Web entry loader uses the bounded response capture from WatchGuard. The guide reads data with the current Jellyfin user's library access. [WatchGuard](https://github.com/MajorSchloch/jellyfin-plugin-watchguard)
 
@@ -44,13 +48,14 @@ dotnet restore --locked-mode
 dotnet build -c Release --no-restore
 ```
 
-Run the test with a disposable Jellyfin server and generated media.
+Run the tests with a disposable Jellyfin server and generated media.
 
 ```sh
 python3 tests/verify.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/library.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll --legacy /path/to/0.2.0/Jellyfin.Plugin.RyokanCompanion.dll
 ```
 
-Pass `--legacy` with the 0.1.0 DLL to rehearse removing the old pilot collection. Pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory for the desktop and mobile Web checks. The browser test opens the named season and starts playback from the saved resume position.
+The single-guide test accepts the 0.1.0 DLL with `--legacy` to rehearse removal of the old pilot collection. The library test uses 0.2.0 to verify the native pilot upgrade. Pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory for the desktop and mobile Web checks. The browser test opens the named season and starts playback from the saved resume position.
 
 Pass `--catalog` with the published manifest to check that the plugin installer extracts the exact build.
 

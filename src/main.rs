@@ -1939,7 +1939,12 @@ async fn main() {
                                 match services::metadata_sync::refresh_all_series_metadata(&db)
                                     .await
                                 {
-                                    Ok(report) => (report.status(), report.detail(false)),
+                                    Ok(report) => {
+                                        if let Err(error) = services::jellyfin_view::refresh_companion_catalog(&db).await {
+                                            tracing::warn!(%error, "Could not refresh the Jellyfin franchise catalog");
+                                        }
+                                        (report.status(), report.detail(false))
+                                    }
                                     Err(busy) => ("warn", busy),
                                 };
                             let _ = models::scheduled_tasks::mark_finished(

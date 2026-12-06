@@ -979,3 +979,42 @@ async fn future_only_controls_preserve_existing_releases_choices_and_monitoring(
         assert_eq!(grabs, 0);
     }
 }
+
+#[tokio::test]
+async fn jellyfin_catalog_reuses_storylines_and_exact_library_aliases() {
+    let db = crate::test_support::in_memory_pool().await;
+    cache(&db, FIRST, &[("SEQUEL", SECOND)]).await;
+    cache(&db, SECOND, &[("PREQUEL", FIRST), ("ALTERNATIVE", SUNNY)]).await;
+    cache(&db, SUNNY, &[("ALTERNATIVE", SECOND)]).await;
+    let a = seed_series(&db, FIRST, TITLE).await;
+    let b = seed_series(&db, SECOND, SECOND_TITLE).await;
+    seed_series(&db, 99001, "Unrelated title").await;
+    for (id, name) in [(a, "TV Part One"), (b, "TV Part Two")] {
+        sqlx::query("INSERT INTO series_library_aliases(series_id,folder_name) VALUES(?,?)")
+            .bind(id)
+            .bind(name)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+
+    let payload = serde_json::to_value(companion::catalog(&db).await.unwrap()).unwrap();
+    assert_eq!(payload["schemaVersion"], 1);
+    let guides = payload["franchises"].as_array().unwrap();
+    assert_eq!(guides.len(), 1);
+    let guide = &guides[0];
+    assert_eq!(guide["routeLabel"], "Watch sequence");
+    assert_eq!(guide["releaseOrder"], json!([FIRST, SECOND, SUNNY]));
+    assert_eq!(guide["route"][0]["alias"], "TV Part One");
+    assert_eq!(guide["route"][1]["sourceProviderId"], SECOND);
+    let release = guide["storylines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|section| section["releases"].as_array().unwrap())
+        .find(|release| release["aniListId"] == SUNNY)
+        .unwrap();
+    assert_eq!(release["format"], "special");
+    assert_eq!(release["relation"], "alternate");
+    assert!(release["alias"].is_null());
+}

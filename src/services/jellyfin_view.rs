@@ -12,6 +12,7 @@ use std::{
 };
 
 const STATE: &str = ".ryokan-library-view.json";
+const COMPANION_CATALOG: &str = ".ryokan-franchises.json";
 const TEMP_LINK: &str = ".ryokan-library-view-link";
 const RELEASE_SCAN_DEPTH: usize = 8;
 const RELEASE_SCAN_ENTRIES: usize = 10_000;
@@ -334,6 +335,9 @@ fn sync_files(
         if name == STATE {
             continue;
         }
+        if name == COMPANION_CATALOG && entry.file_type().map_err(error)?.is_file() {
+            continue;
+        }
         let target = fs::read_link(entry.path())
             .map_err(|_| format!("Unmanaged file in Jellyfin view: {name}"))?;
         let owned = old
@@ -466,6 +470,34 @@ fn sync_files(
     Ok(changed)
 }
 
+async fn publish_catalog(db: &SqlitePool, view: PathBuf) -> Result<(), String> {
+    let catalog = crate::handlers::library::groups::companion::catalog(db)
+        .await
+        .map_err(error)?;
+    tokio::task::spawn_blocking(move || {
+        let path = view.join(COMPANION_CATALOG);
+        if path.is_symlink() {
+            return Err("The Jellyfin companion catalog cannot be a link".into());
+        }
+        let json = serde_json::to_vec(&catalog).map_err(error)?;
+        if fs::read(&path).is_ok_and(|old| old == json) {
+            return Ok(());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&view).map_err(error)?;
+        file.write_all(&json).map_err(error)?;
+        // The read-only Jellyfin mount can use a different service UID.
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))
+            .map_err(error)?;
+        file.as_file().sync_all().map_err(error)?;
+        file.persist(path).map_err(error)?;
+        Ok(())
+    })
+    .await
+    .map_err(error)?
+}
+
 pub async fn sync_with_paths(
     db: &SqlitePool,
     root: PathBuf,
@@ -474,9 +506,31 @@ pub async fn sync_with_paths(
 ) -> Result<bool, String> {
     let _lock = LOCK.lock().await;
     let (aliases, parents) = aliases(db, &root, &view).await?;
-    tokio::task::spawn_blocking(move || sync_files(&root, &view, &source, aliases, parents))
-        .await
-        .map_err(error)?
+    let target = view.clone();
+    let changed =
+        tokio::task::spawn_blocking(move || sync_files(&root, &view, &source, aliases, parents))
+            .await
+            .map_err(error)??;
+    if let Err(error) = publish_catalog(db, target).await {
+        tracing::warn!(%error, "Could not export the Jellyfin franchise catalog");
+    }
+    Ok(changed)
+}
+
+/// Refresh storylines after a metadata sweep without scanning the media folders.
+pub async fn refresh_companion_catalog(db: &SqlitePool) -> Result<(), String> {
+    let (Some(view), Some(_)) = (
+        super::paths::env_nonblank("RYOKAN_JELLYFIN_VIEW_ROOT"),
+        super::paths::env_nonblank("RYOKAN_JELLYFIN_VIEW_SOURCE"),
+    ) else {
+        return Ok(());
+    };
+    let view = PathBuf::from(view);
+    let _lock = LOCK.lock().await;
+    if view.join(STATE).is_file() {
+        publish_catalog(db, view).await?;
+    }
+    Ok(())
 }
 
 /// Both variables are required. The source root names the real-media mount

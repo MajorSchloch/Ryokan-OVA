@@ -43,12 +43,30 @@
 
         const panel = make('section', null, panelClass);
         const order = make('details', null, 'ryokan-guide-order');
-        const summary = make('summary', 'Watch order');
+        const storylines = guide.storylines || [];
+        const summary = make('summary', storylines.length ? 'Storylines' : 'Watch order');
         summary.id = 'ryokan-guide-heading';
         panel.setAttribute('aria-labelledby', summary.id);
         panel.append(order);
         order.append(summary);
-        if (guide.routeNote) order.append(make('p', guide.routeNote, 'ryokan-guide-note'));
+        if (storylines.length) {
+            if (guide.route.length) {
+                const route = make('details', null, 'ryokan-guide-section');
+                route.append(make('summary', guide.routeLabel || 'Watch sequence'));
+                if (guide.routeNote) route.append(make('p', guide.routeNote, 'ryokan-guide-note'));
+                route.append(releaseList(guide.route, true));
+                order.append(route);
+            }
+            for (const storyline of storylines) {
+                const section = make('details', null, 'ryokan-guide-section');
+                section.append(make('summary', storyline.title), releaseList(storyline.releases, false));
+                if (storylines.length === 1 && !guide.route.length) section.open = true;
+                order.append(section);
+            }
+        } else {
+            if (guide.routeNote) order.append(make('p', guide.routeNote, 'ryokan-guide-note'));
+            order.append(releaseList(guide.route, true));
+        }
 
         if (guide.optionalBranches.length) {
             const branches = make('details', null, 'ryokan-guide-branches');
@@ -58,7 +76,6 @@
             }
             order.append(branches);
         }
-        order.append(releaseList(guide.route, true));
         collectionItems.before(panel);
     }
 

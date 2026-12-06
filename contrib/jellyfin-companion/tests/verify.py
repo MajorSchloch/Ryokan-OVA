@@ -317,7 +317,7 @@ def verify(args, root, container, base):
     print("A new episode outside the saved layout stayed visible in Anime.", flush=True)
 
 
-def main():
+def main(check_fixture=verify):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
     parser.add_argument("--catalog", help="Install through Jellyfin and compare with the local DLL")
@@ -341,7 +341,7 @@ def main():
         try:
             docker("run", "-d", "--name", name, "-p", "127.0.0.1::8096",
                    "-v", f"{root}/config:/config", "-v", f"{root}/cache:/cache", "-v", f"{root}/media:/media", IMAGE)
-            verify(args, root, name, fixture_url(name))
+            check_fixture(args, root, name, fixture_url(name))
         finally:
             subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, check=False)
 

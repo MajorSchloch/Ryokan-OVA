@@ -154,7 +154,7 @@ struct Setup {
 
 pub(super) mod branch_map;
 pub(super) mod bulk;
-mod curated_guides;
+pub(super) mod curated_guides;
 mod discovery;
 pub(super) mod graph_view;
 use graph_view::Timeline;

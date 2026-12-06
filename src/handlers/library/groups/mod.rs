@@ -1,5 +1,6 @@
 //! Read-only library groups. Provider IDs connect the graph. Library row IDs
 //! identify folders and links, and never double as provider IDs.
+pub(crate) mod companion;
 pub mod follow;
 pub mod preview;
 pub(super) mod storylines;

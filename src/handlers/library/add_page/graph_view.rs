@@ -13,7 +13,7 @@ use crate::handlers::library::groups::{
 
 use super::{
     branch_map::{Navigation, TimelineRelease},
-    curated_guides::{self, CuratedGuide, CuratedRoute},
+    curated_guides::{self, verified_route},
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -165,21 +165,8 @@ pub(in crate::handlers::library) struct GuideLink {
     pub href: String,
 }
 
-fn verified_route(entries: &[Entry], route: &CuratedRoute) -> bool {
-    route.steps.iter().any(|step| !step.optional)
-        && route
-            .steps
-            .iter()
-            .filter(|step| !step.optional)
-            .all(|step| entries.iter().any(|entry| entry.provider_id == step.id))
-}
-
-fn available_guide(entries: &[Entry]) -> Option<&'static CuratedGuide> {
-    curated_guides::for_entries(entries).filter(|guide| verified_route(entries, &guide.first_watch))
-}
-
 pub(super) fn recommended_start(entries: &[Entry], timeline: Timeline) -> Option<i64> {
-    let guide = available_guide(entries);
+    let guide = curated_guides::available(entries);
     let route = match timeline {
         Timeline::Auto if guide.is_none() => {
             return groups::watch_sequence(entries)?.first().copied();
@@ -246,7 +233,7 @@ impl GraphView {
         focus: i64,
         release: impl Fn(i64) -> TimelineRelease,
     ) -> Self {
-        let guide = available_guide(entries);
+        let guide = curated_guides::available(entries);
         let first = guide.map(|guide| &guide.first_watch);
         let story = guide
             .and_then(|guide| guide.chronology.as_ref())
