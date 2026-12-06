@@ -1,0 +1,64 @@
+.ryokan-franchise-guide {
+    margin: 1.25em 0 2em;
+    max-width: 55em;
+    overflow-wrap: anywhere;
+}
+
+.ryokan-franchise-guide > h2 {
+    margin: 0 0 .5em;
+}
+
+.ryokan-guide-releases {
+    margin-block: .65em 1.25em;
+    padding-inline-start: 1.6em;
+}
+
+.ryokan-guide-releases > li {
+    padding: .6em .35em;
+}
+
+.ryokan-guide-releases > li + li {
+    border-top: 1px solid currentColor;
+    border-color: color-mix(in srgb, currentColor 16%, transparent);
+}
+
+.ryokan-guide-title {
+    color: inherit;
+    font-weight: 600;
+}
+
+a.ryokan-guide-title {
+    display: inline-block;
+    padding-block: .18em;
+    text-underline-offset: .18em;
+}
+
+.ryokan-guide-meta {
+    align-items: baseline;
+    display: flex;
+    flex-wrap: wrap;
+    font-size: .9em;
+    gap: .25em .8em;
+    margin-top: .25em;
+}
+
+.ryokan-guide-format {
+    font-weight: 600;
+}
+
+.ryokan-guide-note {
+    margin: .4em 0 0;
+    line-height: 1.45;
+}
+
+.ryokan-guide-branches > summary {
+    cursor: pointer;
+    font-weight: 600;
+    padding-block: .7em;
+}
+
+.ryokan-guide-title:focus-visible,
+.ryokan-guide-branches > summary:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: .15em;
+}
