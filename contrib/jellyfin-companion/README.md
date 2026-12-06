@@ -1,12 +1,12 @@
 # Ryokan Companion for Jellyfin
 
-The companion links existing anime items in one native Jellyfin collection. In Jellyfin Web, open the collection for the first-watch route and optional branches. Each guide link opens the existing release so Jellyfin can use its saved playback history.
+The companion presents a franchise as one series in your Jellyfin **Anime** library. Each release with media appears as a named season. A film appears as a season with one playable item. The watch guide labels TV series, films, OVAs, and specials and keeps optional branches separate from the main route.
 
-A release has a **format** and a **relation**. For example, Origins is a four-episode OVA and a prequel to Gemini of the Meteor. Its place in the main route is independent of its format. Koyomi Vamp is an optional compilation movie.
+Jellyfin scans a folder of symbolic links to the original media and reads local metadata for the series and its seasons. Jellyfin clients browse a standard series. Jellyfin Web also shows the watch guide next to the native season list. [Shoko virtual file system](https://docs.shokoanime.com/jellyfin/concepts/virtual-file-system)
 
 ## Install from Jellyfin
 
-The first release was tested on Jellyfin 12.4.0.
+Native grouping requires Ryokan Companion 0.2.0. It was tested with Jellyfin 12.4.0.
 
 1. Open **Dashboard → Plugins → Repositories**.
 2. Add **Ryokan OVA** with this repository URL.
@@ -15,22 +15,25 @@ The first release was tested on Jellyfin 12.4.0.
    https://raw.githubusercontent.com/MajorSchloch/Ryokan-OVA/jellyfin-plugins/manifest.json
    ```
 
-3. Open **Catalog** and install **Ryokan Companion**. Restart Jellyfin.
+3. Open **Catalog** and install or update **Ryokan Companion**. Restart Jellyfin.
 
-[Plugin releases and guide files](https://github.com/MajorSchloch/Ryokan-OVA/releases/tag/jellyfin-companion-v0.1.0)
+[Plugin releases](https://github.com/MajorSchloch/Ryokan-OVA/releases?q=jellyfin-companion)
 
-## Prepare one collection
+## Group one franchise
 
-1. Copy [monogatari.json](examples/monogatari.json) to `Jellyfin.Plugin.RyokanCompanion/franchise.json` under the Jellyfin plugin root. On the official container the root is `/config/plugins`. On the LinuxServer image it is usually `/config/data/plugins`.
-2. Confirm that the **Anime** library has scanned the releases with their AniList IDs. For a different library name, set `LibraryName` in the plugin configuration.
-3. Run **Sync Ryokan franchise collection** under **Dashboard → Scheduled Tasks**.
-4. Open **Monogatari** in **Collections**.
+1. Copy the example guide to `Jellyfin.Plugin.RyokanCompanion/franchise.json` under the Jellyfin plugin root. On the official container the root is `/config/plugins`. On the LinuxServer image it is usually `/config/data/plugins`. [Monogatari guide](examples/monogatari.json)
+2. Confirm that the releases in the guide have AniList IDs in the **Anime** Shows library. To use a Shows library with another name, set `LibraryName` in the plugin configuration.
+3. Run **Prepare Ryokan native franchise** under **Dashboard → Scheduled Tasks**. Review `native-franchise/layout.json` in the plugin data directory for the seasons and their source videos. The task prepares a preview before changing what Jellyfin lists.
+4. Back up the Jellyfin configuration and database. Stop playback in the franchise.
+5. Run **Activate Ryokan native franchise**, then open the franchise under **Anime → Shows**.
 
-The task resolves AniList IDs in the configured library. It skips ambiguous matches and leaves absent releases without a playback link. It updates only the links in its own collection and refuses to take over an existing collection with the same name. Run it again after a library scan or a guide change. The guide file supplies the route and relationship data for this first version.
+Activation verifies the new series and episode mapping, then transfers watched status, resume positions, play counts, last-played dates, and favourites. Jellyfin assigns new item IDs to the grouped items. Old links can stop working. The transfer receipt is saved in `native-franchise/playback-migration.json` with access restricted to the Jellyfin service account.
 
-Clients with Collections support can open the collection and its native items. The watch order and optional branches display in Jellyfin Web. The guide uses the current Jellyfin user’s library permissions.
+Once the new series and progress pass verification, the plugin hides the covered release folders and removes its matching pilot collection from 0.1.0. The original files and any existing external audio or subtitle files play through links. Manage the original media through Ryokan.
 
-The Web entry loader uses the bounded response capture from [WatchGuard](https://github.com/MajorSchloch/jellyfin-plugin-watchguard). The embedded script and stylesheet use the Jellyfin server’s origin.
+The pilot prepares one guide at a time and groups the indexed releases with an exact video mapping. A source folder shared with another library or an overlapping episode mapping stops activation. A release with new video paths or broken links can reappear individually on the next scan so its media stays accessible. New releases remain available through their regular library entries until a later layout includes them.
+
+The Web entry loader uses the bounded response capture from WatchGuard. The guide reads data with the current Jellyfin user's library access. [WatchGuard](https://github.com/MajorSchloch/jellyfin-plugin-watchguard)
 
 ## Build and verify
 
@@ -41,17 +44,14 @@ dotnet restore --locked-mode
 dotnet build -c Release --no-restore
 ```
 
-Run the catalog installer test with the public manifest.
+Run the test with a disposable Jellyfin server and generated media.
 
 ```sh
-python3 tests/verify.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll \
-  --catalog https://raw.githubusercontent.com/MajorSchloch/Ryokan-OVA/jellyfin-plugins/manifest.json
+python3 tests/verify.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 ```
 
-The test checks that the installer extracts the exact DLL from the build. Omit `--catalog` to test a local candidate before publication.
+Pass `--legacy` with the 0.1.0 DLL to rehearse removing the old pilot collection. Pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory for the desktop and mobile Web checks. The browser test opens the named season and starts playback from the saved resume position.
 
-Each test run creates one collection from generated clips on a loopback-only Jellyfin 12.4.0 container. It records a watched episode and resume position before installation and checks both after two syncs.
+Pass `--catalog` with the published manifest to check that the plugin installer extracts the exact build.
 
-For Web checks, pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory. The browser test uses desktop and mobile widths and opens the native Resume action.
-
-The Monogatari guide uses Ryokan’s existing starting route and the [published first-watch order](https://animeinorder.com/monogatari-watch-order#recommended). The compilation branch follows the [Koyomi Vamp entry](https://anilist.co/anime/181970). [Darker than Black](examples/darker-than-black.json) shows how to record an OVA that fits between two seasons, as described in the [Origins entry](https://anilist.co/anime/7338).
+The Monogatari example uses the published first-watch route. The Koyomi Vamp compilation is an optional branch. The Darker than Black example places the Origins OVA between the two TV seasons. [Monogatari watch order](https://animeinorder.com/monogatari-watch-order#recommended) · [Koyomi Vamp](https://anilist.co/anime/181970) · [Darker than Black guide](examples/darker-than-black.json) · [Origins](https://anilist.co/anime/7338)

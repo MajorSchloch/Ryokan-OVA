@@ -4,8 +4,8 @@
     overflow-wrap: anywhere;
 }
 
-.ryokan-franchise-guide > h2 {
-    margin: 0 0 .5em;
+.ryokan-guide-order > summary {
+    font-size: 1.1em;
 }
 
 .ryokan-guide-releases {
@@ -51,14 +51,14 @@ a.ryokan-guide-title {
     line-height: 1.45;
 }
 
-.ryokan-guide-branches > summary {
+.ryokan-franchise-guide summary {
     cursor: pointer;
     font-weight: 600;
     padding-block: .7em;
 }
 
 .ryokan-guide-title:focus-visible,
-.ryokan-guide-branches > summary:focus-visible {
+.ryokan-franchise-guide summary:focus-visible {
     outline: 2px solid currentColor;
     outline-offset: .15em;
 }

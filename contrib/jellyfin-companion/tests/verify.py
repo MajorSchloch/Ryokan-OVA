@@ -1,4 +1,4 @@
-"""Exercise one collection against a disposable Jellyfin 12.4.0 server."""
+"""Exercise a native franchise migration against a disposable Jellyfin 12.4.0 server."""
 import argparse
 import json
 import os
@@ -77,12 +77,17 @@ class Jellyfin:
                 self.call(f"/ScheduledTasks/{task['Id']}/Triggers", "POST", [], 204)
         return sign_in["User"]["Id"]
 
-    def sync_collection(self):
-        task = next(task for task in self.call("/ScheduledTasks") if task["Key"] == "RyokanCompanionSync")
+    def run_task(self, key, seconds=90, status="Completed"):
+        task = next(task for task in self.call("/ScheduledTasks") if task["Key"] == key)
+        previous = task.get("LastExecutionResult")
         self.call(f"/ScheduledTasks/Running/{task['Id']}", "POST", expected=204)
-        wait_for(lambda: self.call(f"/ScheduledTasks/{task['Id']}")["State"] == "Idle")
-        result = self.call(f"/ScheduledTasks/{task['Id']}")["LastExecutionResult"]
-        assert result["Status"] == "Completed", result.get("ErrorMessage")
+        def finished():
+            current = self.call(f"/ScheduledTasks/{task['Id']}")
+            result = current.get("LastExecutionResult")
+            return result if current["State"] == "Idle" and result != previous else None
+
+        result = wait_for(finished, seconds)
+        assert result["Status"] == status, result
 
     def items(self, item_types, **kwargs):
         params = urllib.parse.urlencode({"IncludeItemTypes": item_types, "Recursive": "true", **kwargs})
@@ -96,6 +101,10 @@ def write_media(root, container, releases):
         "-f", "lavfi", "-i", "color=c=steelblue:s=320x180:r=8:d=600",
         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", "/media/fixture.mp4",
     )
+    docker(
+        "exec", container, "/usr/lib/jellyfin-ffmpeg/ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=steelblue:s=200x300", "-frames:v", "1", "/media/poster.png",
+    )
     for release in releases:
         title = release["title"].replace(":", " -")
         folder = media / title
@@ -105,8 +114,22 @@ def write_media(root, container, releases):
         ET.SubElement(metadata, "title").text = release["title"]
         ET.SubElement(metadata, "uniqueid", type="AniList").text = str(release["aniListId"])
         ET.ElementTree(metadata).write(folder / "tvshow.nfo", encoding="utf-8")
-        os.link(media / "fixture.mp4", season / f"{title} S01E01.mp4")
+        match release["aniListId"]:
+            case 20918:  # Combined episode spans must survive the migration.
+                stem = f"{title} S01E01E02"
+                episode = ET.Element("episodedetails")
+                ET.SubElement(episode, "title").text = "Combined episode"
+                ET.SubElement(episode, "season").text = "1"
+                ET.SubElement(episode, "episode").text = "1"
+                ET.SubElement(episode, "episodenumberend").text = "2"
+                ET.ElementTree(episode).write(season / f"{stem}.nfo", encoding="utf-8")
+            case _:
+                stem = f"{title} S01E01"
+        os.link(media / "fixture.mp4", season / f"{stem}.mp4")
+        (season / f"{stem}.en.srt").write_text("1\n00:00:00,000 --> 00:00:02,000\nFixture subtitle\n")
+        os.link(media / "poster.png", folder / "poster.png")
     (media / "fixture.mp4").unlink()
+    (media / "poster.png").unlink()
 
 
 def verify(args, root, container, base):
@@ -118,7 +141,7 @@ def verify(args, root, container, base):
 
     sample = ROOT / "examples/monogatari.json"
     route = json.loads(sample.read_text())["route"]
-    write_media(root, container, route)
+    write_media(root, container, route + [{"title": "Unrelated Anime", "aniListId": 500000}])
     app.call(
         "/Library/VirtualFolders?name=Anime&collectionType=tvshows&paths=/media&refreshLibrary=false",
         "POST",
@@ -130,7 +153,9 @@ def verify(args, root, container, base):
     app.call("/Library/Refresh", "POST", expected=204)
     series = wait_for(lambda: {
         item["Name"]: item["Id"] for item in app.items("Series")
-    } if len(app.items("Series")) == len(route) and len(app.items("Episode")) == len(route) else None)
+    } if len(app.items("Series")) == len(route) + 1 and len(app.items("Episode")) == len(route) + 1 else None)
+    combined = app.items("Episode", ParentId=series["Tsukimonogatari"])[0]
+    assert combined["IndexNumber"] == 1 and combined["IndexNumberEnd"] == 2
     watched_release, resume_release = (series[route[index]["title"]] for index in (0, 1))
     watched_episode = app.items("Episode", ParentId=watched_release)[0]["Id"]
     resume_episode = app.items("Episode", ParentId=resume_release)[0]["Id"]
@@ -147,8 +172,23 @@ def verify(args, root, container, base):
     print("Stamped one watched episode and a 37-second resume point before installation.", flush=True)
 
     plugins = root / "config/plugins"
+    plugin_folder = plugins / "RyokanCompanion"
+    data_dir = plugins / ASSEMBLY
+    data_dir.mkdir(exist_ok=True)
+    shutil.copy2(sample, data_dir / "franchise.json")
+    if args.legacy:
+        app.run_task("RyokanCompanionSync")
+        assert [item["Name"] for item in app.items("BoxSet")] == ["Monogatari"]
+        docker("stop", container)
+        if args.catalog:
+            shutil.rmtree(plugin_folder)
+
     version = None
     if args.catalog:
+        if args.legacy:
+            docker("start", container)
+            app.base = fixture_url(container)
+            wait_for(lambda: app.call("/health", raw=True) == "Healthy")
         app.call("/Repositories", "POST", [{"Name": "Ryokan OVA", "Url": args.catalog, "Enabled": True}], 204)
         package = next(item for item in app.call("/Packages")
                        if str(item.get("guid", "")).lower().replace("-", "") == GUID.replace("-", ""))
@@ -156,13 +196,11 @@ def verify(args, root, container, base):
         version = package["versions"][0]["version"]
         query = urllib.parse.urlencode({"assemblyGuid": GUID, "version": version, "repositoryUrl": args.catalog})
         app.call("/Packages/Installed/Ryokan%20Companion?" + query, "POST", expected=204)
-        print(f"Installed Ryokan Companion {version} from the catalog.", flush=True)
     else:
-        (plugins / "RyokanCompanion").mkdir()
-        shutil.copy2(args.dll, plugins / "RyokanCompanion")
-    (plugins / ASSEMBLY).mkdir(exist_ok=True)
-    shutil.copy2(sample, plugins / ASSEMBLY / "franchise.json")
-    docker("restart", container)
+        plugin_folder.mkdir(exist_ok=True)
+        shutil.copy2(args.dll, plugin_folder)
+
+    docker("start" if args.legacy and not args.catalog else "restart", container)
     app.base = fixture_url(container)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
     if version:
@@ -170,22 +208,80 @@ def verify(args, root, container, base):
         assert active["Version"] == version and active["Status"] == "Active", active
         installed = list(plugins.glob(f"*/{ASSEMBLY}.dll"))
         assert len(installed) == 1 and installed[0].read_bytes() == args.dll.read_bytes()
-    app.sync_collection()
-    collection = app.items("BoxSet")
-    assert len(collection) == 1 and collection[0]["Name"] == "Monogatari", collection
-    collection_id = collection[0]["Id"]
-    app.sync_collection()
-    assert [item["Id"] for item in app.items("BoxSet")] == [collection_id]
 
-    details = f"/RyokanCompanion/Guide/{collection_id}"
+    app.run_task("RyokanCompanionSync")
+    assert len(app.items("Series")) == len(route) + 1, "Preparing must not replace the original releases."
+    layout = json.loads((data_dir / "native-franchise/layout.json").read_text())
+    assert len(layout["Seasons"]) == len(route)
+    print("Prepared all named seasons. The original Anime posters are still present.", flush=True)
+
+    # A bad native scan must detach the staged path and leave the original library usable.
+    metadata = root / "config" / layout["SeriesPath"].removeprefix("/config/") / "tvshow.nfo"
+    original_nfo = metadata.read_text()
+    metadata.write_text(original_nfo.replace("<title>Monogatari</title>", "<title>Invalid native title</title>"))
+    app.run_task("RyokanCompanionActivate", status="Failed")
+    wait_for(lambda: {item["Id"] for item in app.items("Series")} == set(series.values()))
+    anime = next(folder for folder in app.call("/Library/VirtualFolders") if folder["Name"] == "Anime")
+    assert anime["Locations"] == ["/media"]
+    assert not (data_dir / "native-franchise/active").exists()
+    assert {item: state(item) for item in before} == before
+    if args.legacy:
+        assert [item["Name"] for item in app.items("BoxSet")] == ["Monogatari"]
+    metadata.write_text(original_nfo)
+    print("A failed native scan restored the original library and kept playback state.", flush=True)
+
+    try:
+        app.run_task("RyokanCompanionActivate")
+    except AssertionError:
+        print("Fixture libraries:", [dict(name=f["Name"], paths=f["Locations"]) for f in app.call("/Library/VirtualFolders")], flush=True)
+        print("Fixture native series:", [(entry["Name"], entry.get("Path")) for entry in app.items("Series", Fields="Path") if entry["Name"] == "Monogatari"], "expected:", layout["SeriesPath"], flush=True)
+        native = next((entry for entry in app.items("Series") if entry["Name"] == "Monogatari"), None)
+        if native:
+            print("Fixture native children:", len(app.items("Season,Episode", ParentId=native["Id"])), flush=True)
+        logs = subprocess.run(["docker", "logs", "--tail", "160", container], text=True, capture_output=True)
+        lines = (logs.stdout + logs.stderr).splitlines()
+        print("\n".join(line for line in lines if any(word in line for word in ("native-franchise", "Scan Media Library", "NativeFranchise", "invalid")))[-7000:], flush=True)
+        raise
+    series_now = {item["Name"]: item for item in app.items("Series")}
+    assert set(series_now) == {"Monogatari", "Unrelated Anime"}, list(series_now)
+    anime = next(folder for folder in app.call("/Library/VirtualFolders") if folder["Name"] == "Anime")
+    assert {item["Name"] for item in app.items("Series", ParentId=anime["ItemId"])} == set(series_now)
+    assert series_now["Unrelated Anime"]["Id"] == series["Unrelated Anime"]
+    assert not app.items("BoxSet"), "Monogatari must be a Series in Anime."
+    native_id = series_now["Monogatari"]["Id"]
+    assert series_now["Monogatari"]["ImageTags"].get("Primary")
+    native_seasons = sorted(app.items("Season", ParentId=native_id), key=lambda item: item["IndexNumber"])
+    assert [item["Name"] for item in native_seasons] == [release["title"] for release in route]
+    combined_season = next(season for season in native_seasons if season["Name"] == "Tsukimonogatari")
+    combined = app.items("Episode", ParentId=combined_season["Id"])[0]
+    assert combined["IndexNumber"] == 1 and combined["IndexNumberEnd"] == 2
+    watched_native_id = app.items("Episode", ParentId=native_seasons[0]["Id"])[0]["Id"]
+    resume_release = native_seasons[1]["Id"]
+    resume_native_id = app.items("Episode", ParentId=resume_release)[0]["Id"]
+    assert watched_native_id != watched_episode and resume_native_id != resume_episode
+    assert state(watched_native_id) == before[watched_episode] and state(resume_native_id) == before[resume_episode]
+    for season in layout["Seasons"]:
+        for video in season["Videos"]:
+            target = root/"config"/video["TargetPath"].removeprefix("/config/")
+            assert target.is_symlink() and os.readlink(target) == video["SourcePath"]
+            assert (root / video["SourcePath"].lstrip("/")).is_file()
+            assert target.with_suffix(".en.srt").is_symlink(), target
+    print("One native series, 14 named seasons, original file links, and saved progress verified.", flush=True)
+
+    # A retry must leave playback after the cutover alone.
+    app.call(user_data(resume_native_id), "POST", {"Played": False, "PlaybackPositionTicks": 410000000})
+    app.run_task("RyokanCompanionActivate")
+    assert state(resume_native_id) == (False, 410000000)
+    app.call(user_data(resume_native_id), "POST", {"Played": False, "PlaybackPositionTicks": 370000000})
+
+    details = f"/RyokanCompanion/Guide/{native_id}"
     app.call(details, expected=401, token="")
     guide = app.call(details)
-    assert [step["itemId"].replace("-", "") for step in guide["route"]] == [series[r["title"]] for r in route]
+    assert [step["itemId"].replace("-", "") for step in guide["route"]] == [item["Id"] for item in native_seasons]
     assert guide["route"][1]["format"] == "Movie" and guide["route"][1]["relation"] == "Prequel to Bakemonogatari"
     assert guide["route"][12]["format"] == "OVA"
     assert guide["route"][0]["watched"] is True
     assert guide["optionalBranches"][0]["releases"][0]["itemId"] is None
-    assert {item: state(item) for item in before} == before
     denied_name, denied_password = "NoAnimeLibrary", uuid.uuid4().hex
     denied = app.call("/Users/New", "POST", {"Name": denied_name, "Password": denied_password})
     policy = denied["Policy"]
@@ -193,25 +289,39 @@ def verify(args, root, container, base):
     app.call(f"/Users/{denied['Id']}/Policy", "POST", policy, 204)
     denied_sign_in = app.call("/Users/AuthenticateByName", "POST", {"Username": denied_name, "Pw": denied_password}, token="")
     app.call(details, expected=404, token=denied_sign_in["AccessToken"])
-    print("One collection after two syncs. All 14 links, formats, optional branch and playback state verified.", flush=True)
+    print("Native watch guide, format labels, optional branch and viewer permissions verified.", flush=True)
 
     if args.playwright:
         assert args.watchguard, "Provide WatchGuard for the coexistence check."
         settings = root / "browser.json"
         settings.write_text(json.dumps({
-            "base": app.base, "username": username, "password": password, "collectionId": collection_id,
-            "watchedEpisodeId": watched_episode, "resumeEpisodeId": resume_episode,
+            "base": app.base, "username": username, "password": password, "seriesId": native_id,
+            "watchedEpisodeId": watched_native_id, "resumeEpisodeId": resume_native_id,
             "resumeReleaseId": resume_release, "playwright": str(args.playwright.resolve()),
             "output": str(args.output.resolve()) if args.output else None,
         }))
         settings.chmod(0o600)
         subprocess.run(["node", str(ROOT / "tests/browser.cjs"), str(settings)], check=True)
 
+    # The browser played the episode. Record current progress before testing the next scan.
+    resume_before_scan = state(resume_native_id)
+    # A source addition must remain discoverable even though the pilot has a saved layout.
+    source = root / layout["Seasons"][0]["Videos"][0]["SourcePath"].lstrip("/")
+    extra = source.with_name("Bakemonogatari S01E02.mp4")
+    os.link(source, extra)
+    app.run_task("RefreshLibrary")
+    releases = {item["Name"]: item for item in app.items("Series")}
+    assert set(releases) == {"Monogatari", "Bakemonogatari", "Unrelated Anime"}
+    assert any(item["IndexNumber"] == 2 for item in app.items("Episode", ParentId=releases["Bakemonogatari"]["Id"]))
+    assert state(resume_native_id) == resume_before_scan
+    print("A new episode outside the saved layout stayed visible in Anime.", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
     parser.add_argument("--catalog", help="Install through Jellyfin and compare with the local DLL")
+    parser.add_argument("--legacy", type=Path, help="Test the upgrade from a 0.1 collection")
     parser.add_argument("--watchguard", type=Path)
     parser.add_argument("--playwright", type=Path)
     parser.add_argument("--output", type=Path)
@@ -223,10 +333,11 @@ def main():
         root = Path(temporary).resolve()
         for folder in ("config/plugins", "cache", "media"):
             (root / folder).mkdir(parents=True, exist_ok=True)
-        if args.watchguard:
-            plugin = root / "config/plugins/WatchGuard"
-            plugin.mkdir()
-            shutil.copy2(args.watchguard, plugin)
+        for plugin_name, dll in (("WatchGuard", args.watchguard), ("RyokanCompanion", args.legacy)):
+            if dll:
+                plugin = root / "config/plugins" / plugin_name
+                plugin.mkdir()
+                shutil.copy2(dll, plugin)
         try:
             docker("run", "-d", "--name", name, "-p", "127.0.0.1::8096",
                    "-v", f"{root}/config:/config", "-v", f"{root}/cache:/cache", "-v", f"{root}/media:/media", IMAGE)
