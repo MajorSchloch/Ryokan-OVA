@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "jellyfin/jellyfin:12.4@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771"
 ASSEMBLY = "Jellyfin.Plugin.RyokanCompanion"
+GUID = "948884d3-3465-4b15-9b4a-3731b4d95cec"
 
 
 def docker(*args):
@@ -146,13 +147,29 @@ def verify(args, root, container, base):
     print("Stamped one watched episode and a 37-second resume point before installation.", flush=True)
 
     plugins = root / "config/plugins"
-    (plugins / "RyokanCompanion").mkdir()
-    shutil.copy2(args.dll, plugins / "RyokanCompanion")
+    version = None
+    if args.catalog:
+        app.call("/Repositories", "POST", [{"Name": "Ryokan OVA", "Url": args.catalog, "Enabled": True}], 204)
+        package = next(item for item in app.call("/Packages")
+                       if str(item.get("guid", "")).lower().replace("-", "") == GUID.replace("-", ""))
+        assert package["name"] == "Ryokan Companion"
+        version = package["versions"][0]["version"]
+        query = urllib.parse.urlencode({"assemblyGuid": GUID, "version": version, "repositoryUrl": args.catalog})
+        app.call("/Packages/Installed/Ryokan%20Companion?" + query, "POST", expected=204)
+        print(f"Installed Ryokan Companion {version} from the catalog.", flush=True)
+    else:
+        (plugins / "RyokanCompanion").mkdir()
+        shutil.copy2(args.dll, plugins / "RyokanCompanion")
     (plugins / ASSEMBLY).mkdir(exist_ok=True)
     shutil.copy2(sample, plugins / ASSEMBLY / "franchise.json")
     docker("restart", container)
     app.base = fixture_url(container)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
+    if version:
+        active = next(item for item in app.call("/Plugins") if item["Id"].lower().replace("-", "") == GUID.replace("-", ""))
+        assert active["Version"] == version and active["Status"] == "Active", active
+        installed = list(plugins.glob(f"*/{ASSEMBLY}.dll"))
+        assert len(installed) == 1 and installed[0].read_bytes() == args.dll.read_bytes()
     app.sync_collection()
     collection = app.items("BoxSet")
     assert len(collection) == 1 and collection[0]["Name"] == "Monogatari", collection
@@ -194,6 +211,7 @@ def verify(args, root, container, base):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
+    parser.add_argument("--catalog", help="Install through Jellyfin and compare with the local DLL")
     parser.add_argument("--watchguard", type=Path)
     parser.add_argument("--playwright", type=Path)
     parser.add_argument("--output", type=Path)
