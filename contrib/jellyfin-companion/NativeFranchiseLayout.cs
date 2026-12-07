@@ -376,6 +376,29 @@ internal static class NativeViewBuilder
         }
     }
 
+    internal static bool HasNewSourceVideos(NativeLayout layout)
+    {
+        var added = false;
+        try
+        {
+            foreach (var season in layout.Seasons)
+            {
+                var files = SourceVideos(season.SourceFolder);
+                if (!files.IsSupersetOf(season.Videos.Select(video => video.SourcePath)))
+                {
+                    return false;
+                }
+                added |= files.Count > season.Videos.Length;
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        return added;
+    }
+
     internal static bool IsBelow(string? path, string root) =>
         !string.IsNullOrWhiteSpace(path) && !string.IsNullOrWhiteSpace(root) && Path.IsPathFullyQualified(path)
         && Path.GetFullPath(path).StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar, StringComparison.Ordinal);

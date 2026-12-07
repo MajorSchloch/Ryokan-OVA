@@ -171,21 +171,17 @@ def run(args, root, container, base):
 
     registry = preview.parent / "library-groups.json"
 
-    def interrupt_cutover(cancel_activation):
-        for name in ("entered", "finished", "release"):
+    def during_scan(action, before_publish=False):
+        for name in ("entered", "finished", "release", "before-publish"):
             (gate / name).unlink(missing_ok=True)
+        if before_publish:
+            (gate / "before-publish").touch()
         (gate / "arm").write_text(plan["id"])
         task = next(task for task in app.call("/ScheduledTasks") if task["Key"] == ACTIVATE)
         route = f"/ScheduledTasks/Running/{task['Id']}"
         app.call(route, "POST", expected=204)
         wait_for(lambda: (gate / "entered").exists())
-        assert not app.items("Episode", Ids=",".join(prior_progress))
-        if cancel_activation:
-            app.call(route, "DELETE", expected=204)
-            wait_for(lambda: json.loads(registry.read_text())["revision"] == plan["previousRevision"])
-            (gate / "release").touch()
-        else:
-            app.call("/Library/Refresh", "POST", expected=204)
+        action(route)
 
         def finished():
             current = app.call(f"/ScheduledTasks/{task['Id']}")
@@ -193,6 +189,18 @@ def run(args, root, container, base):
             return result if current["State"] == "Idle" and result != task.get("LastExecutionResult") else None
 
         return wait_for(finished, seconds=90)
+
+    def interrupt_cutover(cancel_activation):
+        def interrupt(route):
+            assert not app.items("Episode", Ids=",".join(prior_progress))
+            if cancel_activation:
+                app.call(route, "DELETE", expected=204)
+                wait_for(lambda: json.loads(registry.read_text())["revision"] == plan["previousRevision"])
+                (gate / "release").touch()
+            else:
+                app.call("/Library/Refresh", "POST", expected=204)
+
+        return during_scan(interrupt)
 
     result = interrupt_cutover(cancel_activation=True)
     assert result["Status"] == "Cancelled", result
@@ -240,9 +248,15 @@ def run(args, root, container, base):
     print("Verified a scoped batch, rejection of a stale or conflicting preview, and activation of the remaining franchise.", flush=True)
     print("Verified multiple native franchises, film and OVA labels, pilot progress, and a held ambiguous group.", flush=True)
 
+    def add_episode(release, number):
+        title = release["alias"]
+        directory = f"/media/{title}/Season 01"
+        docker("exec", container, "ln", f"{directory}/{title} S01E01.mp4", f"{directory}/{title} S01E{number:02d}.mp4")
+
     originals = root / "media/Darker than Black/Season 01"
     example = next(originals.glob("*.mp4"))
-    os.link(example, originals / "Darker than Black S01E02.mp4")
+    add_episode(darker[0], 2)
+    add_episode(demon[0], 2)
     bonus_path = root / "media" / bonus["alias"] / "Season 01"
     bonus_path.mkdir(parents=True)
     os.link(example, bonus_path / "Darker than Black Bonus S01E01.mp4")
@@ -257,18 +271,56 @@ def run(args, root, container, base):
     assert source is not None, [(item["Name"], item["Path"]) for item in visible]
     new_watched = episodes(source["Id"])[2]["Id"]
     app.call(f"/UserPlayedItems/{new_watched}?userId={user}", "POST")
+    watched_before_append = progress(new_watched)
     first = episodes(dtb_seasons[1][1])[1]["Id"]
 
     app.run_task(PREPARE)
-    app.run_task(ACTIVATE)
+    plan = json.loads((preview / "plan.json").read_text())
+    (gate / "trace-enabled").touch()
+
+    def import_after_originals_retire(_):
+        assert not app.items("Episode", Ids=new_watched)
+        add_episode(darker[0], 3)
+        (gate / "release").touch()
+
+    result = during_scan(import_after_originals_retire)
+    assert result["Status"] == "Completed", result
+    trace = [json.loads(line) for line in docker("exec", container, "cat", "/config/cutover-test/trace").splitlines()]
+    (gate / "trace-enabled").unlink()
+    commit = next(index for index, state in enumerate(trace) if state["revision"] == plan["id"])
+
+    def video_count(state, title):
+        layout = next(group["layout"] for group in state["groups"] if group["layout"]["title"] == title)
+        return sum(len(season["videos"]) for season in layout["seasons"])
+
+    assert all(video_count(state, "Demon Slayer") == 3 for state in trace[commit:])
+    assert any(video_count(state, "Darker than Black") == 3 for state in trace[commit + 1:])
+    assert video_count(trace[-1], "Darker than Black") == 6 and trace[-1]["revision"] != plan["id"]
     appended = seasons(dtb)
     assert {index: appended[index] for index in dtb_seasons} == dtb_seasons
     assert appended[4][0] == "Darker than Black: Bonus (Special)"
     eps = episodes(dtb_seasons[1][1])
-    assert eps[1]["Id"] == first and app.call(userdata(eps[2]["Id"]))["Played"]
+    assert set(eps) == {1, 2, 3} and eps[1]["Id"] == first and progress(eps[2]["Id"]) == watched_before_append
     assert app.call(userdata(resumed))["PlaybackPositionTicks"] == 380000000
     assert {item["Name"]: item["Id"] for item in app.items("Series")} == after
-    print("Verified new releases and episodes append without changing existing IDs or progress.", flush=True)
+    print("Verified a late import retries only its franchise, restores its watched record, and keeps the other franchise active.", flush=True)
+
+    add_episode(darker[0], 4)
+    app.run_task("RefreshLibrary")
+    app.run_task(PREPARE)
+    plan = json.loads((preview / "plan.json").read_text())
+
+    def import_during_first_scan(_):
+        add_episode(darker[0], 5)
+        (gate / "release").touch()
+
+    result = during_scan(import_during_first_scan, before_publish=True)
+    assert result["Status"] == "Completed", result
+    final_episodes = episodes(dtb_seasons[1][1])
+    assert set(final_episodes) == {1, 2, 3, 4, 5}
+    assert all(final_episodes[number]["Id"] == item["Id"] for number, item in eps.items())
+    assert progress(final_episodes[2]["Id"]) == watched_before_append
+    print("Verified a new episode during the first scan is included in the one fresh retry.", flush=True)
 
     docker("restart", container)
     app.base = fixture_url(container)
