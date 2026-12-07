@@ -131,8 +131,8 @@ pub(crate) async fn retry_allowed(
     sid: i64,
     ep: i32,
 ) -> Result<bool, String> {
-    let last: Option<(String, String, bool)> = sqlx::query_as(
-        "SELECT g.state,COALESCE(g.failure_reason,''),
+    let last: Option<(i64, String, String, bool)> = sqlx::query_as(
+        "SELECT g.id,g.state,COALESCE(g.failure_reason,''),
          CASE WHEN g.failure_reason=?3 AND g.client_removed_at IS NOT NULL
            AND g.replacement_episode IS NULL AND COALESCE(g.verification,'')!='misgrab'
          THEN EXISTS(SELECT 1 FROM torrent_seed_reviews r
@@ -147,9 +147,14 @@ pub(crate) async fn retry_allowed(
           AND EXISTS(SELECT 1 FROM json_each(r.episode_numbers) WHERE value=?2))) ORDER BY g.grabbed_at DESC,g.id DESC LIMIT 1",
     ).bind(sid).bind(ep).bind(crate::services::post_processing::IMPORT_STALLED_REASON)
         .fetch_optional(db).await.map_err(|e| e.to_string())?;
-    if let Some((state, reason, retired_stall)) =
-        last.as_ref().filter(|(state, ..)| state != "pending")
+    let mut retry_partial_import = false;
+    if let Some((id, state, reason, retired_stall)) =
+        last.as_ref().filter(|(_, state, ..)| state != "pending")
     {
+        let partial_attempts = retry::partial_import_attempts(db, sid, ep)
+            .await
+            .map_err(|error| error.to_string())?;
+        let partial_miss = partial_attempts.iter().any(|attempt| attempt.id == *id);
         let retryable = *retired_stall
             || matches!(
                 reason.as_str(),
@@ -161,7 +166,7 @@ pub(crate) async fn retry_allowed(
         // download remains a hold for the episode.
         let duplicate = state == "removed"
             && reason == crate::models::grabbed_torrents::NZBGET_DUPLICATE_REASON;
-        if !(duplicate || state == "failed" && retryable) {
+        if !(duplicate || partial_miss || state == "failed" && retryable) {
             return Err(format!(
                 "Previous attempt is {state}; review it before another automatic download"
             ));
@@ -169,7 +174,8 @@ pub(crate) async fn retry_allowed(
         if !cfg.auto_redownload_failed {
             return Err(RETRY_DISABLED.into());
         }
-        if *retired_stall {
+        retry_partial_import = !partial_attempts.is_empty();
+        if *retired_stall || retry_partial_import {
             if has_pending(db, sid, ep).await?
                 || pending_grabs::has_selection_for_series(db, sid)
                     .await
@@ -192,10 +198,10 @@ pub(crate) async fn retry_allowed(
         .map_err(|error| error.to_string())?;
     // The existing RSS queue-revision path still owns pending jobs. The
     // episode's hourly rate limit applies even to a revised source.
-    if last.is_some_and(|(state, ..)| state == "pending") {
+    if last.is_some_and(|(_, state, ..)| state == "pending") {
         cooldowns.releases.remove(&sid);
     }
-    let needs_trial = cooldowns.needs_trial(sid, ep, now)?;
+    let needs_trial = cooldowns.needs_trial(sid, ep, now)? || retry_partial_import;
     if needs_trial && !cfg.auto_redownload_failed {
         return Err(RETRY_DISABLED.into());
     }

@@ -180,6 +180,101 @@ async fn retry_policy_preserves_manual_holds_and_failure_budget() {
     );
 }
 #[tokio::test]
+async fn partial_pack_retry_requires_failed_uncovered_slot_without_a_review_hold() {
+    use crate::models::{episode_tags, grabbed_torrents};
+    use crate::services::source::classify_release_sync;
+
+    let (db, mut cfg, target, _) = fixture().await;
+    let sid = target.series_id;
+    let ep = target.episode;
+    let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let title = "[Fixture] Test Series Complete (1080p)";
+    let id = grabbed_torrents::record_grab(&db, hash, title, sid, &[1, ep], true)
+        .await
+        .unwrap()
+        .unwrap();
+    let classification = classify_release_sync(title, Some("1080p"));
+    episode_tags::record_grab(&db, sid, ep, &classification, title, "Fixture", 100, true)
+        .await
+        .unwrap();
+    episode_tags::mark_grab_failed_for_episodes(&db, sid, title, &[ep])
+        .await
+        .unwrap();
+    grabbed_torrents::mark_imported(&db, id).await.unwrap();
+    grabbed_torrents::stamp_import_mode(&db, id, "partial")
+        .await
+        .unwrap();
+    for coverage in [
+        None,
+        Some("invalid".into()),
+        Some(serde_json::json!({sid.to_string(): [1, ep]}).to_string()),
+    ] {
+        sqlx::query("UPDATE grabbed_torrents SET imported_episode_coverage=? WHERE id=?")
+            .bind(coverage)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            retry_allowed(&db, &cfg, sid, ep)
+                .await
+                .unwrap_err()
+                .contains("review")
+        );
+    }
+    grabbed_torrents::stamp_imported_episode_coverage(
+        &db,
+        id,
+        &std::collections::BTreeMap::from([(sid, vec![1])]),
+    )
+    .await
+    .unwrap();
+    assert!(retry_allowed(&db, &cfg, sid, ep).await.unwrap());
+    assert!(retry_allowed(&db, &cfg, sid, 1).await.is_err());
+    let candidates = TrialSources::load(&db, sid, ep).await.unwrap();
+    let source = crate::models::grabbed_torrents::source_replay::SourceRef::default();
+    assert!(candidates.check(hash, "Renamed source", source).is_err());
+    assert!(
+        candidates
+            .check(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "Different source",
+                source
+            )
+            .is_ok()
+    );
+
+    cfg.auto_redownload_failed = false;
+    assert_eq!(
+        retry_allowed(&db, &cfg, sid, ep).await.unwrap_err(),
+        RETRY_DISABLED
+    );
+    cfg.auto_redownload_failed = true;
+    let mut hold = library_activity::Event::new(
+        "pack-review-hold",
+        "Held",
+        Some(sid),
+        title,
+        "Subtitle verification needs review",
+    );
+    hold.grab_id = Some(id);
+    hold.detail = serde_json::json!({"episodes": [ep]}).to_string();
+    library_activity::try_append(&db, hold).await.unwrap();
+    sqlx::query("UPDATE library_activity SET occurred_at=(SELECT imported_at FROM grabbed_torrents WHERE id=?) WHERE grab_id=?")
+        .bind(id)
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        retry_allowed(&db, &cfg, sid, ep)
+            .await
+            .unwrap_err()
+            .contains("review")
+    );
+}
+
+#[tokio::test]
 async fn nzbget_duplicate_keeps_the_missing_episode_eligible_for_another_source() {
     let (db, mut cfg, t, _root) = fixture().await;
     sqlx::query(
