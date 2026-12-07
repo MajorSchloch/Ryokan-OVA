@@ -35,6 +35,8 @@ If a refresh replaces the current scan, activation waits for a new scan to finis
 
 For a batch, set `PreviewFranchiseIds` in the Companion configuration to the IDs from `.ryokan-franchises.json`. Run Prepare again after each change to this setting. An empty list previews the full catalog. Activate applies the prepared scope, with the same checks for every franchise.
 
+If a franchise gains episodes during activation, Companion completes the other verified groups and prepares one fresh preview for the affected franchise. The retry requires the same releases and existing episode mappings. A franchise that changes again or fails the fresh checks is held for a new preview. See the Jellyfin log for the outcome.
+
 The first batch may take time because Jellyfin processes the media at its new paths. The prepared layout is applied only after confirmation. Run both tasks again to add new releases or episodes. Original folders with conflicting identities or changed mappings remain available for review.
 
 ## Use a single guide

@@ -31,16 +31,17 @@ internal sealed record NativeLibraryPlan(
         }
     }
 
-    internal NativeRegistry Registry(NativeRegistry current)
+    internal NativeRegistry Registry(NativeRegistry current, IReadOnlyCollection<FranchiseChange>? accepted = null)
     {
-        var changed = Changes.Select(change => change.Next.Layout.SeriesPath).ToHashSet(StringComparer.Ordinal);
+        accepted ??= Changes;
+        var changed = accepted.Select(change => change.Next.Layout.SeriesPath).ToHashSet(StringComparer.Ordinal);
         return new NativeRegistry(Id, current.Groups.Where(group => !changed.Contains(group.Layout.SeriesPath))
-            .Concat(Changes.Select(change => change.Next)).ToArray());
+            .Concat(accepted.Select(change => change.Next)).ToArray());
     }
 
     internal static NativeLibraryPlan Build(
         string name, string sourceRoot, FranchiseCatalog catalog, NativeRegistry active, string[] configuredIds,
-        IReadOnlyList<Series> sources, ILibraryManager library, ILogger log)
+        IReadOnlyList<Series> sources, ILibraryManager library, ILogger log, FranchiseChange[]? retry = null)
     {
         if (File.Exists(ApplyingPath) || File.Exists(RollbackPath))
         {
@@ -48,8 +49,10 @@ internal sealed record NativeLibraryPlan(
         }
 
         ArgumentNullException.ThrowIfNull(configuredIds);
-        var selected = configuredIds.ToHashSet(StringComparer.Ordinal);
-        if (selected.Count != configuredIds.Length || !selected.IsSubsetOf(catalog.Franchises.Select(guide => guide.FranchiseId)))
+        var known = catalog.Franchises.Select(guide => guide.FranchiseId).ToHashSet(StringComparer.Ordinal);
+        var requested = configuredIds.ToHashSet(StringComparer.Ordinal);
+        var retryLayouts = retry?.ToDictionary(change => change.Next.Guide!.FranchiseId, change => change.Next.Layout, StringComparer.Ordinal);
+        if (retryLayouts is null && (requested.Count != configuredIds.Length || !requested.IsSubsetOf(known)))
         {
             throw new InvalidOperationException("Each configured preview franchise ID must identify a different franchise in the Ryokan catalog.");
         }
@@ -59,6 +62,13 @@ internal sealed record NativeLibraryPlan(
         Directory.CreateDirectory(temporary);
         var changes = new List<FranchiseChange>();
         var held = new List<string>();
+        if (retryLayouts is not null)
+        {
+            foreach (var id in retryLayouts.Keys.Where(id => !known.Contains(id)))
+            {
+                held.Add($"{retryLayouts[id].Title}: The franchise is missing from the current Ryokan catalog.");
+            }
+        }
         var claimed = new HashSet<string>(StringComparer.Ordinal);
         var sharedAliases = catalog.Franchises.SelectMany(guide => guide.Releases)
             .Where(release => release.Alias is not null)
@@ -68,7 +78,8 @@ internal sealed record NativeLibraryPlan(
             .ToHashSet(StringComparer.Ordinal);
         try
         {
-            foreach (var guide in catalog.Franchises.Where(guide => selected.Count == 0 || selected.Contains(guide.FranchiseId)))
+            foreach (var guide in catalog.Franchises.Where(guide => retryLayouts is not null
+                ? retryLayouts.ContainsKey(guide.FranchiseId) : requested.Count == 0 || requested.Contains(guide.FranchiseId)))
             {
                 var stage = GroupPath(temporary, changes.Count);
                 try
@@ -96,6 +107,10 @@ internal sealed record NativeLibraryPlan(
                     }
 
                     var layout = NativeViewBuilder.BuildGroup(guide, name, target, stage, sources, library, sourceRoot, previous?.Layout);
+                    if (retryLayouts is not null && (layout is null || !PreservesApprovedReleases(retryLayouts[guide.FranchiseId], layout)))
+                    {
+                        throw new InvalidOperationException("The fresh preview changes an approved release or episode mapping.");
+                    }
                     if (layout is null)
                     {
                         RemoveStage(stage);
@@ -125,6 +140,18 @@ internal sealed record NativeLibraryPlan(
         {
             RemoveStage(temporary);
         }
+    }
+
+    private static bool PreservesApprovedReleases(NativeLayout approved, NativeLayout fresh)
+    {
+        return approved.FranchiseId == fresh.FranchiseId && approved.LibraryName == fresh.LibraryName
+            && approved.Title == fresh.Title && approved.SeriesPath == fresh.SeriesPath
+            && approved.Seasons.Length == fresh.Seasons.Length
+            && approved.Seasons.Zip(fresh.Seasons).All(pair =>
+                pair.First.AniListId == pair.Second.AniListId && pair.First.Number == pair.Second.Number
+                && pair.First.Title == pair.Second.Title && pair.First.SourceFolder == pair.Second.SourceFolder
+                && pair.First.SourceSeasonId == pair.Second.SourceSeasonId
+                && pair.First.Videos.ToHashSet().IsSubsetOf(pair.Second.Videos));
     }
 
     private static FranchiseGuide PreservePilotRoute(FranchiseGuide guide, NativeRegistration? previous)
@@ -172,5 +199,13 @@ internal sealed record NativeLibraryPlan(
         {
             Directory.Delete(path, true);
         }
+    }
+
+    internal static void Complete()
+    {
+        // Remove the plan and its recovery marker together from the active location.
+        var completed = Path.Combine(NativeLayoutState.Folder, ".completed-" + Guid.NewGuid().ToString("N"));
+        Directory.Move(NativeLayoutState.PreviewPath, completed);
+        RemoveStage(completed);
     }
 }

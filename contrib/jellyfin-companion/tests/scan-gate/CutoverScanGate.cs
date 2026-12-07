@@ -13,18 +13,33 @@ public sealed class ScanGatePlugin : BasePlugin
 public sealed class CutoverScanGate : ILibraryPostScanTask
 {
     private const string TestPath = "/config/cutover-test";
-    private const string RegistryPath = "/config/plugins/Jellyfin.Plugin.RyokanCompanion/native-franchise/library-groups.json";
+    private const string NativePath = "/config/plugins/Jellyfin.Plugin.RyokanCompanion/native-franchise";
 
     public async Task Run(IProgress<double> progress, CancellationToken cancellationToken)
     {
         var arm = Path.Combine(TestPath, "arm");
-        if (!File.Exists(arm) || !File.Exists(RegistryPath))
+        var registryPath = Path.Combine(NativePath, "library-groups.json");
+        if (!File.Exists(registryPath))
         {
             return;
         }
 
-        using var registry = JsonDocument.Parse(File.ReadAllText(RegistryPath));
-        if (registry.RootElement.GetProperty("revision").GetGuid() != Guid.Parse(File.ReadAllText(arm)))
+        using var registry = JsonDocument.Parse(File.ReadAllText(registryPath));
+        if (File.Exists(Path.Combine(TestPath, "trace-enabled")))
+        {
+            File.AppendAllText(Path.Combine(TestPath, "trace"), JsonSerializer.Serialize(registry.RootElement) + "\n");
+        }
+        if (!File.Exists(arm))
+        {
+            return;
+        }
+        var target = Guid.Parse(File.ReadAllText(arm));
+        var revision = registry.RootElement.GetProperty("revision").GetGuid();
+        var applying = Path.Combine(NativePath, "preview/applying");
+        var reached = File.Exists(Path.Combine(TestPath, "before-publish"))
+            ? revision != target && File.Exists(applying) && Guid.Parse(File.ReadAllText(applying)) == target
+            : revision == target;
+        if (!reached)
         {
             return;
         }
