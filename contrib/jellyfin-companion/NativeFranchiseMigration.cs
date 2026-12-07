@@ -15,7 +15,18 @@ using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-internal sealed record PlaybackRecord(Guid UserId, Guid OriginalId, Guid NativeId, UpdateUserItemDataDto Data);
+internal sealed record PlaybackSource(string Path, int? Number, int? End, int? ParentNumber, bool IsEpisode)
+{
+    internal static PlaybackSource From(BaseItem item) => item switch
+    {
+        Episode episode => new(episode.Path, episode.IndexNumber, episode.IndexNumberEnd, episode.ParentIndexNumber, true),
+        Season season => new(season.Path, season.IndexNumber, null, null, false),
+        _ => throw new InvalidOperationException("The original playback item is not a season or episode.")
+    };
+}
+
+internal sealed record PlaybackRecord(Guid UserId, Guid OriginalId, Guid NativeId, UpdateUserItemDataDto Data, PlaybackSource? Source = null);
+internal sealed record LibraryRollback(Guid PlanId, NativeRegistry Previous, bool RootWasAttached, bool RestorePlayback);
 
 public sealed class NativeFranchiseMigration(
     ILibraryManager library, IUserManager users, IUserDataManager userData, ISessionManager sessions,
@@ -128,7 +139,8 @@ public sealed class NativeFranchiseMigration(
                 GroupByPresentationUniqueKey = false,
                 IncludeItemTypes = [BaseItemKind.Series]
             }).OfType<Series>().Where(item => NativeViewBuilder.IsBelow(item.Path, source)).ToArray();
-            var plan = NativeLibraryPlan.Build(name, source, catalog, state.Registry(), candidates, library, log);
+            var plan = NativeLibraryPlan.Build(name, source, catalog, state.Registry(),
+                Plugin.Instance.Configuration.PreviewFranchiseIds, candidates, library, log);
             log.LogInformation("Prepared {Franchises} native franchises with {Held} held for review. Preview: {File}",
                 plan.Changes.Length, plan.Held.Length, NativeLibraryPlan.PlanPath);
         }
@@ -150,6 +162,19 @@ public sealed class NativeFranchiseMigration(
                 throw new InvalidOperationException("The prepared franchise catalog belongs to another library.");
             }
             var current = state.Registry();
+            if (File.Exists(NativeLibraryPlan.RollbackPath))
+            {
+                var pending = FranchiseGuide.ReadJson<LibraryRollback>(NativeLibraryPlan.RollbackPath, 64 * 1024 * 1024);
+                if (pending.PlanId != plan.Id || pending.Previous.Revision != plan.PreviousRevision
+                    || (current.Revision != plan.Id && current.Revision != plan.PreviousRevision))
+                {
+                    throw new InvalidOperationException("The pending rollback belongs to another library preview.");
+                }
+
+                await RestoreLibrary(plan, pending, LibraryMoves(plan)).ConfigureAwait(false);
+                log.LogWarning("Recovered the previous Anime library. Run Activate again to apply the prepared preview.");
+                return;
+            }
             if (current.Revision == plan.Id)
             {
                 await VerifyLibraryCutover(plan, cancellationToken).ConfigureAwait(false);
@@ -160,6 +185,7 @@ public sealed class NativeFranchiseMigration(
             {
                 throw new InvalidOperationException("Prepare a fresh preview for the current library.");
             }
+            plan.VerifyScope(Plugin.Instance.Configuration.PreviewFranchiseIds);
 
             var next = plan.Registry(current);
             var hasChanges = plan.Changes.Any(change => change.Moves.Length > 0);
@@ -178,6 +204,7 @@ public sealed class NativeFranchiseMigration(
             }
 
             var attached = locations.Contains(NativeLayoutState.LibraryPath, StringComparer.Ordinal);
+            var rollback = new LibraryRollback(plan.Id, current, attached, RestorePlayback: false);
             File.WriteAllText(NativeLibraryPlan.ApplyingPath, plan.Id.ToString("N"));
             try
             {
@@ -205,44 +232,67 @@ public sealed class NativeFranchiseMigration(
                     .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
                 var identities = originals.ToDictionary(pair => pair.Key, pair => indexed[pair.Value]);
                 var records = TransferSnapshot(identities, cancellationToken, plan.Id);
+                // A scan can remove the original Jellyfin items as soon as the registry becomes active.
+                rollback = rollback with { RestorePlayback = true };
+                NativeLayoutState.WriteJson(NativeLibraryPlan.RollbackPath, rollback);
                 state.SaveRegistry(next);
                 await VerifyLibraryCutover(plan, cancellationToken).ConfigureAwait(false);
                 VerifyProgress(records);
+                cancellationToken.ThrowIfCancellationRequested();
                 log.LogInformation("Activated {Franchises} native franchises and verified {Count} playback records",
                     plan.Changes.Length, records.Length);
             }
-            catch
+            catch (Exception activationError)
             {
-                state.SaveRegistry(current);
                 try
                 {
-                    if (!attached && Library().Locations.Contains(NativeLayoutState.LibraryPath, StringComparer.Ordinal))
-                    {
-                        library.RemoveMediaPath(name, NativeLayoutState.LibraryPath);
-                    }
-
-                    foreach (var move in moves.Reverse())
-                    {
-                        if (!Exists(move.From) && Exists(move.To))
-                        {
-                            MoveFile(move.To, move.From, move.Directory);
-                        }
-                    }
-                    File.Delete(NativeLibraryPlan.ApplyingPath);
+                    await RestoreLibrary(plan, rollback, moves).ConfigureAwait(false);
                 }
-                finally
+                catch (Exception recoveryError)
                 {
-                    library.QueueLibraryScan();
+                    throw new InvalidOperationException("Anime library recovery is incomplete. Run Activate again to resume it.",
+                        new AggregateException(activationError, recoveryError));
                 }
                 throw;
             }
 
+            File.Delete(NativeLibraryPlan.RollbackPath);
             NativeLibraryPlan.RemoveStage(NativeLayoutState.PreviewPath);
         }
         finally
         {
             operation.Release();
         }
+    }
+
+    private async Task RestoreLibrary(NativeLibraryPlan plan, LibraryRollback rollback,
+        (string From, string To, bool Directory)[] moves)
+    {
+        NativeLayoutState.WriteJson(NativeLibraryPlan.RollbackPath, rollback);
+        state.SaveRegistry(rollback.Previous);
+        if (!rollback.RootWasAttached && Library().Locations.Contains(NativeLayoutState.LibraryPath, StringComparer.Ordinal))
+        {
+            library.RemoveMediaPath(plan.LibraryName, NativeLayoutState.LibraryPath);
+        }
+
+        foreach (var move in moves.Reverse())
+        {
+            if (!Exists(move.From) && Exists(move.To))
+            {
+                MoveFile(move.To, move.From, move.Directory);
+            }
+        }
+
+        // Recovery must finish even if the caller stopped the activation task.
+        await ScanLibrary(CancellationToken.None).ConfigureAwait(false);
+        if (rollback.RestorePlayback)
+        {
+            var records = FranchiseGuide.ReadJson<PlaybackRecord[]>(PlaybackPath(plan.Id), 64 * 1024 * 1024);
+            RestoreProgress(records);
+        }
+
+        File.Delete(NativeLibraryPlan.ApplyingPath);
+        File.Delete(NativeLibraryPlan.RollbackPath);
     }
 
     private static (string From, string To, bool Directory)[] LibraryMoves(NativeLibraryPlan plan) =>
@@ -294,9 +344,7 @@ public sealed class NativeFranchiseMigration(
     {
         RequireIdle(identities.Keys.Concat(identities.Values.Select(item => item.Id)));
         var records = Snapshot(identities);
-        var path = batch is Guid id
-            ? Path.Combine(Directory.CreateDirectory(Path.Combine(NativeLayoutState.Folder, "playback")).FullName, id.ToString("N") + ".json")
-            : null;
+        var path = batch is Guid id ? PlaybackPath(id) : null;
         SaveReceipt(records, path);
         TransferProgress(records, cancellationToken);
         RequireIdle(identities.Keys.Concat(identities.Values.Select(item => item.Id)));
@@ -310,6 +358,9 @@ public sealed class NativeFranchiseMigration(
 
         return records;
     }
+
+    private static string PlaybackPath(Guid id) =>
+        Path.Combine(NativeLayoutState.Folder, "playback", id.ToString("N") + ".json");
 
     private static IEnumerable<NativeSeason> ChangedSeasons(NativeLayout layout, NativeLayout? previous)
     {
@@ -389,17 +440,34 @@ public sealed class NativeFranchiseMigration(
     private async Task ScanLibrary(CancellationToken cancellationToken)
     {
         var scan = tasks.ScheduledTasks.Single(task => task.ScheduledTask.Key == "RefreshLibrary");
-        while (scan.State != TaskState.Idle)
+        var requestedAt = DateTime.UtcNow;
+        var completion = new TaskCompletionSource<TaskResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void ScanCompleted(object? sender, TaskCompletionEventArgs args)
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(300), cancellationToken).ConfigureAwait(false);
+            if (ReferenceEquals(args.Task, scan) && args.Result.StartTimeUtc >= requestedAt
+                && args.Result.Status != TaskCompletionStatus.Cancelled)
+            {
+                completion.TrySetResult(args.Result);
+            }
         }
 
-        var previous = scan.LastExecutionResult;
-        await tasks.Execute(scan, new TaskOptions()).WaitAsync(cancellationToken).ConfigureAwait(false);
-        if (scan.LastExecutionResult is not { Status: TaskCompletionStatus.Completed } completed
-            || ReferenceEquals(previous, completed))
+        tasks.TaskCompleted += ScanCompleted;
+        try
         {
-            throw new InvalidOperationException("The Jellyfin library scan did not finish successfully.");
+            cancellationToken.ThrowIfCancellationRequested();
+            // Jellyfin replaces a running scan when a client requests a library refresh.
+            tasks.QueueScheduledTask(scan.ScheduledTask, new TaskOptions());
+            var result = await completion.Task.WaitAsync(TimeSpan.FromHours(4), cancellationToken).ConfigureAwait(false);
+            if (result.Status != TaskCompletionStatus.Completed)
+            {
+                throw new InvalidOperationException($"The Jellyfin library scan ended with status {result.Status}.");
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        finally
+        {
+            tasks.TaskCompleted -= ScanCompleted;
         }
     }
 
@@ -502,6 +570,46 @@ public sealed class NativeFranchiseMigration(
         }
     }
 
+    private void RestoreProgress(PlaybackRecord[] records)
+    {
+        RequireIdle(records.Select(record => record.OriginalId));
+        var unresolved = 0;
+        foreach (var record in records)
+        {
+            var viewer = users.GetUserById(record.UserId);
+            var original = library.GetItemById(record.OriginalId);
+            if (viewer is null || original is not (Season or Episode) || record.Source is null
+                || PlaybackSource.From(original) != record.Source)
+            {
+                unresolved++;
+                continue;
+            }
+
+            var existing = Capture(userData.GetUserData(viewer, original));
+            if (EqualProgress(existing, record.Data))
+            {
+                continue;
+            }
+            if (HasHistory(existing))
+            {
+                unresolved++;
+                continue;
+            }
+
+            userData.SaveUserData(viewer, original, record.Data, UserDataSaveReason.Import);
+            if (!EqualProgress(Capture(userData.GetUserData(viewer, original)), record.Data))
+            {
+                unresolved++;
+            }
+        }
+
+        if (unresolved > 0)
+        {
+            throw new InvalidOperationException($"Could not restore {unresolved} original playback records. The saved receipt is still available.");
+        }
+        log.LogInformation("Verified {Count} original playback records after restoring the Anime library", records.Length);
+    }
+
     private PlaybackRecord[] Snapshot(IReadOnlyDictionary<Guid, BaseItem> identities)
     {
         var records = new List<PlaybackRecord>();
@@ -514,7 +622,7 @@ public sealed class NativeFranchiseMigration(
                 var value = Capture(userData.GetUserData(viewer, original));
                 if (HasHistory(value))
                 {
-                    records.Add(new PlaybackRecord(viewer.Id, originalId, native.Id, value));
+                    records.Add(new PlaybackRecord(viewer.Id, originalId, native.Id, value, PlaybackSource.From(original)));
                 }
             }
         }
@@ -550,6 +658,7 @@ public sealed class NativeFranchiseMigration(
     private static void SaveReceipt(PlaybackRecord[] records, string? path = null)
     {
         path ??= Path.Combine(NativeLayoutState.Folder, "playback-migration.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var pending = path + ".tmp";
         using (var stream = File.Create(pending))
         {
