@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.3.2.0",
+        "changelog": "Keep verified franchise groups active and retry only the affected group when more episodes arrive during a scan.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.3.2/Jellyfin.Plugin.RyokanCompanion-v0.3.2.zip",
+        "checksum": "3e96c6ba75642e5fe9a382391f9a3bed",
+        "timestamp": "2026-12-07T13:22:04Z"
+      },
+      {
         "version": "0.3.1.0",
         "changelog": "Prepare scoped franchise batches, continue after a replacement library scan, and recover original playback records after a failed activation.",
         "targetAbi": "12.4.0.0",
