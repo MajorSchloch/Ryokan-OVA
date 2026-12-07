@@ -619,7 +619,7 @@ async fn ordinary_episode_batch_fallback_checks_tracks_and_resolution_before_imp
 }
 
 #[tokio::test]
-async fn scheduled_finished_backfill_covers_a_gap_with_a_deferred_individual_search() {
+async fn scheduled_backfill_retries_only_the_episode_rejected_during_partial_import() {
     let _gate = ENV_LOCK.lock().await;
     let id = 99_837;
     let title = "Harbor Lanterns";
@@ -650,6 +650,7 @@ async fn scheduled_finished_backfill_covers_a_gap_with_a_deferred_individual_sea
         .unwrap();
     cfg.rss_master_enabled = true;
     cfg.recent_episode_search_enabled = true;
+    cfg.auto_redownload_failed = true;
     cfg.media_requirements_enabled = true;
     cfg.minimum_resolution = "720".into();
     cfg.target_resolution = "1080".into();
@@ -716,7 +717,111 @@ async fn scheduled_finished_backfill_covers_a_gap_with_a_deferred_individual_sea
         {"index":1,"codec_type":"audio","codec_name":"aac","tags":{"language":"jpn"}},
         {"index":2,"codec_type":"subtitle","codec_name":"ass","tags":{"language":"eng","title":"Full subtitles"},"disposition":{"forced":0}}
     ]});
-    finish_with_probe(&state, &client, Some(&probe)).await;
+    let mut wrong_audio = probe.clone();
+    wrong_audio["streams"][1]["tags"]["language"] = serde_json::json!("eng");
+    for path in complete_wanted_files(&client) {
+        let facts = if path.ends_with(&source.files[3]) {
+            &wrong_audio
+        } else {
+            &probe
+        };
+        seed_probe(&state, &path, facts).await;
+    }
+    ryokan::services::post_processing::run_once(&state).await;
+    let tags = episode_tags::get_for_series(&state.db, sid).await.unwrap();
+    assert_eq!(tags[&2].state, "completed");
+    assert_eq!(tags[&4].state, "failed");
+    let sibling = incumbent.with_file_name(format!("{title} - S01E02.mkv"));
+    let sibling_bytes = std::fs::read(&sibling).unwrap();
+    let (imported, coverage): (i64, String) = sqlx::query_as(
+        "SELECT id,imported_episode_coverage FROM grabbed_torrents WHERE hash=? AND state='imported' AND import_mode='partial'",
+    )
+    .bind(&source.hash)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&coverage).unwrap(),
+        serde_json::json!({sid.to_string(): [2]})
+    );
+
+    let alternate = "9393939393939393939393939393939393939393";
+    let alternate_name = format!("[Other] {title} - 04 [BD 1080p].mkv");
+    let rows = nyaa_row(
+        &source.hash,
+        source.view,
+        &format!("[Fixture] {title} - 04 [BD Remux 1080p].mkv"),
+        "2 GiB",
+        500,
+    ) + &nyaa_row(alternate, 99_838, &alternate_name, "1 GiB", 30);
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .mount(&server)
+        .await;
+    let next_client = install_recording_default_torrent_client(&state).await;
+    let summary = ryokan::services::recent_episodes::run_once(&state, &mut turn)
+        .await
+        .unwrap();
+    assert!(
+        summary.contains("1 queued, 0 held, 0 errors"),
+        "{summary}\n{}",
+        dump_logs(&state.db).await
+    );
+    let calls = next_client.add_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, alternate);
+    let pending = grabbed_torrents::get_all_pending(&state.db).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].episode_numbers, [4]);
+
+    let retry_dir = temp.path().join("retry");
+    std::fs::create_dir(&retry_dir).unwrap();
+    let payload = retry_dir.join(&alternate_name);
+    std::fs::write(&payload, b"different eligible source").unwrap();
+    seed_probe(&state, &payload, &probe).await;
+    let dir = retry_dir.to_string_lossy().into_owned();
+    next_client.completed_for_import.lock().unwrap().push((
+        DownloadItem {
+            hash: alternate.into(),
+            name: alternate_name.clone(),
+            size: 25,
+            progress: 1.0,
+            dlspeed: 0,
+            state: "seeding".into(),
+            category: "anime".into(),
+            eta: 0,
+            save_path: dir,
+            content_path: payload.to_string_lossy().into_owned(),
+            state_kind: DownloadItemState::Seeding,
+            seeding_done: false,
+        },
+        vec![DownloadFile {
+            name: alternate_name,
+            size: 25,
+            progress: 1.0,
+            wanted: true,
+        }],
+    ));
+    ryokan::services::post_processing::run_once(&state).await;
+    let retry_import: String = sqlx::query_scalar(
+        "SELECT detail FROM library_activity WHERE grab_id=? AND action='Imported'",
+    )
+    .bind(pending[0].id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let retry_import: serde_json::Value = serde_json::from_str(&retry_import).unwrap();
+    let rules = &retry_import["rules_at_import"];
+    assert_eq!(retry_import["episodes"], serde_json::json!([4]));
+    assert_eq!(rules["quality_gates_enabled"], true);
+    assert_eq!(rules["minimum"], "720");
+    assert_eq!(rules["target"], "1080");
+    assert_eq!(rules["required_audio"], "ja");
+    assert_eq!(rules["required_subtitles"], "en");
+    assert_eq!(rules["minimum_selectable_subtitles"], true);
+    assert_eq!(std::fs::read(&sibling).unwrap(), sibling_bytes);
     assert_eq!(std::fs::read(&incumbent).unwrap(), b"existing episode");
     let videos = structural_season_numbering::library_videos(&temp.path().join("library"));
     assert_eq!(
@@ -735,12 +840,6 @@ async fn scheduled_finished_backfill_covers_a_gap_with_a_deferred_individual_sea
         );
     }
     assert!(!tags.contains_key(&3));
-    let imported: i64 =
-        sqlx::query_scalar("SELECT id FROM grabbed_torrents WHERE hash=? AND state='imported'")
-            .bind(&source.hash)
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
     assert_eq!(
         grabbed_torrents::get_release_mapping(&state.db, imported)
             .await

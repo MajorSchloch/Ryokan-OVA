@@ -132,6 +132,64 @@ pub(crate) async fn release_on_hold(db: &SqlitePool, sid: i64) -> Result<bool, s
     )
 }
 
+#[derive(sqlx::FromRow)]
+pub(super) struct AttemptedSource {
+    pub(super) id: i64,
+    hash: String,
+    torrent_name: String,
+    source_url: String,
+    source_identity: Option<String>,
+    failure_reason: String,
+}
+
+/// A terminal pack can have both successful imports and failed slots. Use its
+/// actual coverage and the failed history written during that attempt. Keep
+/// explicit review holds and older packs without a coverage receipt held.
+pub(super) async fn partial_import_attempts(
+    db: &SqlitePool,
+    sid: i64,
+    ep: i32,
+) -> Result<Vec<AttemptedSource>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH partial AS (
+            SELECT g.*, CASE WHEN json_valid(g.imported_episode_coverage)
+                THEN g.imported_episode_coverage ELSE '{}' END AS coverage
+            FROM grabbed_torrents g
+            WHERE g.state='imported' AND g.is_batch=1 AND g.import_mode='partial'
+              AND g.replacement_episode IS NULL AND g.library_migration_bridge IS NULL
+              AND COALESCE(g.verification,'')!='misgrab'
+              AND ((g.series_id=?1 AND NOT EXISTS(SELECT 1 FROM grabbed_torrent_series r WHERE r.grab_id=g.id)
+                    AND EXISTS(SELECT 1 FROM json_each(g.episode_numbers) WHERE value=?2))
+                   OR EXISTS(SELECT 1 FROM grabbed_torrent_series r WHERE r.grab_id=g.id AND r.series_id=?1
+                      AND EXISTS(SELECT 1 FROM json_each(r.episode_numbers) WHERE value=?2)))
+        )
+        SELECT g.id,g.hash,g.torrent_name,g.source_url,g.source_identity,COALESCE(g.failure_reason,'') AS failure_reason
+        FROM partial g
+        WHERE json_type(g.coverage, '$.\"' || ?1 || '\"')='array'
+          AND json_array_length(g.coverage, '$.\"' || ?1 || '\"')>0
+          AND NOT EXISTS(SELECT 1 FROM json_each(g.coverage, '$.\"' || ?1 || '\"')
+                         WHERE type!='integer' OR value<1 OR value=?2)
+          AND EXISTS(SELECT 1 FROM episode_grab_history h
+                     WHERE h.series_id=?1 AND h.episode_number=?2 AND h.is_batch=1
+                       AND h.release_title=g.torrent_name AND h.state='failed'
+                       AND h.grabbed_at BETWEEN g.grabbed_at AND g.imported_at)
+          AND NOT EXISTS(SELECT 1 FROM episode_edition_reviews r WHERE r.grab_id=g.id
+                         AND r.grabbed_at=g.grabbed_at AND r.series_id=?1 AND r.episode=?2)
+          AND NOT EXISTS(SELECT 1 FROM library_activity a
+                         WHERE a.series_id=?1 AND a.grab_id=g.id AND a.action='Held'
+                           AND a.occurred_at BETWEEN g.grabbed_at AND g.imported_at
+                           AND CASE WHEN json_valid(a.detail) THEN
+                               CASE WHEN json_type(a.detail,'$.episodes')='array'
+                                    THEN EXISTS(SELECT 1 FROM json_each(a.detail,'$.episodes') WHERE value=?2)
+                                    ELSE 1 END
+                               ELSE 1 END)",
+    )
+    .bind(sid)
+    .bind(ep)
+    .fetch_all(db)
+    .await
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct TrialIdentity {
     key: String,
@@ -176,8 +234,8 @@ impl TrialSources {
             urls: HashSet::new(),
             indexers: HashMap::new(),
         };
-        let failures: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
-            "SELECT g.hash,g.torrent_name,g.source_url,g.source_identity,g.failure_reason FROM grabbed_torrents g
+        let failures: Vec<AttemptedSource> = sqlx::query_as(
+            "SELECT g.id,g.hash,g.torrent_name,g.source_url,g.source_identity,g.failure_reason FROM grabbed_torrents g
              WHERE g.state='failed' AND (g.series_id=?1 OR EXISTS(
                  SELECT 1 FROM grabbed_torrent_series r JOIN json_each(CASE WHEN json_valid(r.episode_numbers) THEN r.episode_numbers ELSE '[]' END) e
                  WHERE r.grab_id=g.id AND r.series_id=?1 AND e.value=?2
@@ -188,13 +246,16 @@ impl TrialSources {
         .fetch_all(db)
         .await
         .map_err(|error| error.to_string())?;
-        for (hash, title, url, identity, reason) in failures {
-            sources.keys.extend(normalize_info_hash(&hash));
-            sources.keys.extend(identity);
-            if reason != crate::models::grabbed_torrents::stalled::REASON {
-                sources.titles.insert(title_key(&title));
+        let partial = partial_import_attempts(db, sid, ep)
+            .await
+            .map_err(|error| error.to_string())?;
+        for attempt in failures.into_iter().chain(partial) {
+            sources.keys.extend(normalize_info_hash(&attempt.hash));
+            sources.keys.extend(attempt.source_identity);
+            if attempt.failure_reason != crate::models::grabbed_torrents::stalled::REASON {
+                sources.titles.insert(title_key(&attempt.torrent_name));
             }
-            sources.urls.extend(url_key(&url));
+            sources.urls.extend(url_key(&attempt.source_url));
         }
         let leases: Vec<String> = sqlx::query_scalar(
             "SELECT a.detail FROM library_activity a JOIN series s ON s.id=a.series_id AND s.anilist_id=a.provider_id
