@@ -249,7 +249,7 @@ pub(crate) async fn run_failed_download_search(
 pub(crate) async fn run_recent_missing_target(
     state: &AppState,
     target: crate::services::recent_episodes::Target,
-    backfill_candidates: Vec<crate::services::recent_episodes::Target>,
+    check_finished_pack: bool,
 ) -> Result<auto_search::AutoSearchReport, String> {
     let sid = target.series_id;
     let ep = target.episode;
@@ -290,7 +290,7 @@ pub(crate) async fn run_recent_missing_target(
         Some(sid),
         UpgradeContext {
             recent_demand: Some(demand),
-            backfill_candidates,
+            check_finished_pack,
             ..Default::default()
         },
     )
@@ -304,7 +304,7 @@ pub(crate) async fn run_recent_missing_target(
 #[derive(Default)]
 pub(crate) struct UpgradeContext {
     pub recent_demand: Option<crate::services::recent_episodes::Demand>,
-    backfill_candidates: Vec<crate::services::recent_episodes::Target>,
+    check_finished_pack: bool,
     added_release: Option<(i64, i64)>,
     pub automatic_retry: bool,
     /// The existing classification per upgrade-target episode.
@@ -909,13 +909,9 @@ async fn run_auto_search_targets_with_upgrades(
         if choices.occupied.is_empty() {
             choices.backfill_episodes = if let Some(demand) = &mut upgrades.recent_demand
                 && trial_sources.is_none()
-                && !upgrades.backfill_candidates.is_empty()
+                && std::mem::take(&mut upgrades.check_finished_pack)
             {
-                let candidates = std::mem::take(&mut upgrades.backfill_candidates);
-                match demand
-                    .admit_backfill(state, &cfg, &detail, candidates)
-                    .await
-                {
+                match demand.admit_backfill(state, &cfg, &detail, None).await {
                     Ok(episodes) => episodes,
                     Err(reason) => {
                         logger::warn(
@@ -2221,7 +2217,7 @@ async fn search_series(
     // policy gate reads the revision, group, and score from.
     let upgrades = UpgradeContext {
         recent_demand: None,
-        backfill_candidates: Vec::new(),
+        check_finished_pack: false,
         added_release: expected,
         automatic_retry,
         classifications: upgrade_targets

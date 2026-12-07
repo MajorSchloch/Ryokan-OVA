@@ -408,7 +408,7 @@ impl Demand {
         };
         let mut demand = Self::capture_for(state, target.clone(), DemandOrigin::Add).await?;
         let episodes = demand
-            .admit_backfill(state, cfg, detail, candidates)
+            .admit_backfill(state, cfg, detail, Some(wanted))
             .await?;
         Ok((!episodes.is_empty()).then_some(demand))
     }
@@ -417,14 +417,15 @@ impl Demand {
         self.backfill.iter().map(|target| target.episode).collect()
     }
 
-    /// Probe packs when at least two episodes of a finished release are
-    /// missing and due. A retry that needs a one-file trial stays a single.
+    /// One due episode can start a pack search for a finished release.
+    /// The verified pack can fill other missing slots without a search
+    /// for each one. Media-failure retries still use one-file trials.
     pub(crate) async fn admit_backfill(
         &mut self,
         state: &AppState,
         cfg: &config::Config,
         detail: &crate::services::anilist::AnimeDetail,
-        candidates: Vec<Target>,
+        wanted: Option<&[i32]>,
     ) -> Result<Vec<i32>, String> {
         self.origin.check(cfg)?;
         if self.settings != serde_json::to_value(cfg).map_err(|e| e.to_string())? {
@@ -433,7 +434,6 @@ impl Demand {
         let total = detail.episodes.unwrap_or_default();
         let finished = |status: &str| matches!(status, "FINISHED" | "FINISHED_AIRING");
         if total < 2
-            || candidates.len() < 2
             || self.target.provider_id != detail.id
             || !finished(&detail.status)
             || !self.identity["status"].as_str().is_some_and(finished)
@@ -456,18 +456,22 @@ impl Demand {
         }
         let slots = DemandSlots::load(&state.db, cfg, &self.target).await?;
         let mut backfill = Vec::new();
-        for t in candidates {
-            if t.series_id == self.target.series_id
-                && t.provider_id == self.target.provider_id
-                && t.folder_name == self.target.folder_name
-                && (1..=total).contains(&t.episode)
-                && matches!(slots.check(&state.db, cfg, &t).await, Ok(false))
+        for (&episode, &airing_at) in &slots.aired {
+            if !(1..=total).contains(&episode)
+                || wanted.is_some_and(|episodes| !episodes.contains(&episode))
             {
-                backfill.push(t);
+                continue;
+            }
+            let target = Target {
+                episode,
+                airing_at,
+                ..self.target.clone()
+            };
+            if matches!(slots.check(&state.db, cfg, &target).await, Ok(false)) {
+                backfill.push(target);
             }
         }
         backfill.sort_unstable_by_key(|t| t.episode);
-        backfill.dedup_by_key(|t| t.episode);
         if backfill.len() < 2 || !backfill.iter().any(|t| t.episode == self.target.episode) {
             return Ok(Vec::new());
         }
@@ -695,22 +699,13 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
         }
         checked += 1;
         turn.0 = (turn.0 + 1) % PRIORITY_SHARE;
-        let backfill = if t.airing_at < recent_cutoff && pack_checks.insert(t.series_id) {
-            std::iter::once(&t)
-                .chain(older.iter().filter(|other| other.series_id == t.series_id))
-                .filter(|candidate| {
-                    !slots
-                        .get(&candidate.folder_name)
-                        .is_some_and(|have| have.contains(&candidate.episode))
-                })
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let outcome =
-            crate::handlers::library::search::run_recent_missing_target(state, t.clone(), backfill)
-                .await;
+        let check_finished_pack = t.airing_at < recent_cutoff && pack_checks.insert(t.series_id);
+        let outcome = crate::handlers::library::search::run_recent_missing_target(
+            state,
+            t.clone(),
+            check_finished_pack,
+        )
+        .await;
         let (status, reason) = match outcome {
             Ok(report) if !report.grabbed.is_empty() => {
                 queued += 1;
@@ -767,7 +762,9 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
     );
     if deferred > 0 {
         let noun = if deferred == 1 { "episode" } else { "episodes" };
-        summary.push_str(&format!(" {deferred} {noun} in retry backoff."));
+        summary.push_str(&format!(
+            " Skipped individual searches for {deferred} {noun} in retry backoff."
+        ));
     }
     if cooldown_episodes > 0 {
         let noun = if cooldown_episodes == 1 {

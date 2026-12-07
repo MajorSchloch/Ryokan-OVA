@@ -619,7 +619,7 @@ async fn ordinary_episode_batch_fallback_checks_tracks_and_resolution_before_imp
 }
 
 #[tokio::test]
-async fn scheduled_finished_backfill_selects_two_of_four_missing_monitored_episodes() {
+async fn scheduled_finished_backfill_covers_a_gap_with_a_deferred_individual_search() {
     let _gate = ENV_LOCK.lock().await;
     let id = 99_837;
     let title = "Harbor Lanterns";
@@ -678,11 +678,30 @@ async fn scheduled_finished_backfill_selects_two_of_four_missing_monitored_episo
     std::fs::create_dir_all(incumbent.parent().unwrap()).unwrap();
     std::fs::write(&incumbent, b"existing episode").unwrap();
 
+    let mut hold = ryokan::models::library_activity::Event::new(
+        "prior-episode-check",
+        "Automatic episode check finished",
+        Some(sid),
+        title,
+        "No eligible release found",
+    );
+    hold.provider_id = Some(id);
+    hold.detail = serde_json::json!({
+        "episode": 2, "airing_at": 0, "outcome": "held",
+        "retry_at": chrono::Utc::now().timestamp() + 3600
+    })
+    .to_string();
+    ryokan::models::library_activity::append(&state.db, hold).await;
+
     let mut turn = ryokan::services::recent_episodes::SearchTurn::default();
     let summary = ryokan::services::recent_episodes::run_once(&state, &mut turn)
         .await
         .unwrap();
     assert!(summary.contains("1 queued, 0 held, 0 errors"), "{summary}");
+    assert!(
+        summary.contains("Skipped individual searches for 1 episode"),
+        "{summary}"
+    );
     assert_eq!(client.adds.load(Ordering::SeqCst), 1);
     assert_eq!(client.resumes.load(Ordering::SeqCst), 1);
     let mapping = saved(&state, &source, &wanted).await;

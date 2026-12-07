@@ -1,5 +1,7 @@
 use super::*;
-use crate::services::download_client::{AddOutcome, DownloadFile, DownloadItem, SelectiveOutcome};
+use crate::services::download_client::{
+    AddOutcome, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
+};
 use crate::services::source_numbering::tests::{lagoon_files, lagoon_proof};
 use std::sync::Mutex;
 
@@ -10,6 +12,8 @@ struct StrictClient {
     fail_priority: bool,
     ignore_priority: bool,
     preexisting_on_add: bool,
+    existing_hash: Option<String>,
+    recoverable_metadata: bool,
     change_selection_on_finish: bool,
 }
 
@@ -32,6 +36,8 @@ impl StrictClient {
             fail_priority: false,
             ignore_priority: false,
             preexisting_on_add: false,
+            existing_hash: None,
+            recoverable_metadata: false,
             change_selection_on_finish: false,
         }
     }
@@ -100,8 +106,44 @@ impl DownloadClient for StrictClient {
         }
         Ok(())
     }
+    async fn recover_torrent_metadata_only(
+        &self,
+        hash: &str,
+        _: &str,
+    ) -> Result<Option<MetadataRecovery>, String> {
+        assert_eq!(self.existing_hash.as_deref(), Some(hash));
+        self.events.lock().unwrap().push("recover metadata");
+        if !self.recoverable_metadata {
+            return Ok(None);
+        }
+        Ok(Some(MetadataRecovery {
+            isolated_path: None,
+            marker: "fixture".into(),
+            added_on: 1,
+            _permit: std::sync::Arc::new(tokio::sync::Mutex::new(()))
+                .lock_owned()
+                .await,
+        }))
+    }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        Ok(vec![])
+        Ok(self
+            .existing_hash
+            .iter()
+            .map(|hash| DownloadItem {
+                hash: hash.clone(),
+                name: "Fixture".into(),
+                size: 0,
+                progress: 0.0,
+                dlspeed: 0,
+                state: "stoppedDL".into(),
+                category: "anime".into(),
+                eta: 0,
+                save_path: String::new(),
+                content_path: String::new(),
+                state_kind: DownloadItemState::Paused,
+                seeding_done: false,
+            })
+            .collect())
     }
     async fn get_files(&self, _: &str) -> Result<Vec<DownloadFile>, String> {
         self.events.lock().unwrap().push("read files");
@@ -150,6 +192,92 @@ fn mapping() -> ReleaseMapping {
 
 fn source_url() -> String {
     format!("magnet:?xt=urn:btih:{}", lagoon_proof().info_hash)
+}
+
+#[rstest::rstest]
+#[case::recoverable(true, false)]
+#[case::unowned(false, false)]
+#[case::edited(true, true)]
+#[tokio::test]
+async fn missing_backfill_reuses_only_its_owned_empty_attempt(
+    #[case] recoverable: bool,
+    #[case] edited: bool,
+) {
+    use crate::services::source_numbering::{
+        DomainEntry,
+        automatic::{DomainCandidate, resolve_unique},
+        tests::domain,
+    };
+
+    let root = 99_838;
+    let title = "Harbor Lanterns";
+    let hash = "8585858585858585858585858585858585858585";
+    let files: Vec<_> = (1..=4)
+        .map(|episode| format!("[Fixture] {title} - {episode:02} [1080p].mkv"))
+        .collect();
+    let candidate = DomainCandidate {
+        root_anilist_id: root,
+        domain: Ok(domain(
+            root,
+            title,
+            4,
+            vec![DomainEntry {
+                anilist_id: root,
+                title: title.into(),
+                format: "TV".into(),
+                episodes: Some(4),
+                provider_episodes: None,
+            }],
+        )),
+    };
+    let proof = resolve_unique(hash, &files, &[root], &[candidate])
+        .unwrap()
+        .build_proof_for_owner(root, "https://nyaa.si/view/99838")
+        .unwrap()
+        .unwrap()
+        .narrow_to(&[files[1].clone(), files[3].clone()])
+        .unwrap();
+    let mapping = ReleaseMapping::from_bound_source(&proof)
+        .unwrap()
+        .into_missing_backfill()
+        .unwrap();
+    let url = format!("magnet:?xt=urn:btih:{hash}");
+    let client = StrictClient {
+        existing_hash: Some(hash.into()),
+        recoverable_metadata: recoverable,
+        files: Mutex::new(
+            files
+                .into_iter()
+                .enumerate()
+                .map(|(index, name)| DownloadFile {
+                    name,
+                    size: 100,
+                    progress: 0.0,
+                    wanted: !edited || index != 0,
+                })
+                .collect(),
+        ),
+        ..StrictClient::fixture()
+    };
+    let prepared = add_new_bound(&client, &url, hash, &mapping).await.unwrap();
+    if recoverable && !edited {
+        let prepared = prepared.expect("the verified metadata attempt is recoverable");
+        assert_eq!(prepared.kept, Some(vec![1, 3]));
+        assert!(prepared.newly_added);
+        let events = client.events();
+        assert!(events.contains(&"exclude"));
+        assert!(!events.contains(&"add paused") && !events.contains(&"resume"));
+        prepared.resume_after_record(&client).await.unwrap();
+        assert_eq!(client.events().last(), Some(&"resume"));
+    } else {
+        assert!(prepared.is_none());
+        let expected = if edited {
+            vec!["read files"]
+        } else {
+            vec!["read files", "recover metadata"]
+        };
+        assert_eq!(client.events(), expected);
+    }
 }
 
 #[tokio::test]

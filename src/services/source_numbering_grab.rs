@@ -122,8 +122,8 @@ pub(crate) async fn add_bound(
         })
 }
 
-/// A fallback may retry another source only after a definite existing job.
-/// `None` means the client already owns it and kept its selection.
+/// A fallback can recover a verified metadata-only attempt. `None` means
+/// the client already owns the source and kept its selection.
 pub(crate) async fn add_new_bound(
     client: &dyn DownloadClient,
     url: &str,
@@ -164,7 +164,8 @@ async fn prepare_bound(
             .await?
             .iter()
             .any(|item| item.hash.eq_ignore_ascii_case(info_hash));
-    if already_present && (require_new || mapping.missing_backfill()) {
+    let preserve_existing = require_new || mapping.missing_backfill();
+    if already_present && preserve_existing && proof.publication_url().is_none() {
         return Ok(None);
     }
     let (outcome, recovery) = if isolated {
@@ -181,7 +182,13 @@ async fn prepare_bound(
         }
         prepared
     } else if already_present {
-        let files = client.get_files(info_hash).await?;
+        let files = match client.get_files(info_hash).await {
+            Ok(files) => files,
+            Err(_) if preserve_existing => return Ok(None),
+            Err(reason) => return Err(reason),
+        };
+        // A client must prove ownership of an empty metadata-only attempt
+        // before the fallback can select any files in an existing job.
         let recovery = if files.iter().all(|file| file.wanted && file.progress == 0.0)
             && let Some(publication_url) = proof.publication_url()
         {
@@ -192,6 +199,9 @@ async fn prepare_bound(
             None
         };
         if recovery.is_none() {
+            if preserve_existing {
+                return Ok(None);
+            }
             let actual: Vec<_> = files
                 .iter()
                 .map(|file| (file.name.as_str(), file.wanted))
@@ -225,7 +235,7 @@ async fn prepare_bound(
         }
     };
     match outcome {
-        AddOutcome::AlreadyPresent if require_new => return Ok(None),
+        AddOutcome::AlreadyPresent if preserve_existing => return Ok(None),
         AddOutcome::AlreadyPresent => {
             // The scoped list may miss another category or a concurrent add.
             // Never pause, reselect, or resume a job we did not create.
