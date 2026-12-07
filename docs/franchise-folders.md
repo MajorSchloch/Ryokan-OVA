@@ -127,7 +127,7 @@ To reverse a move, stop the writers and use the same move command with the origi
 
 ## Native franchise groups in Jellyfin
 
-Ryokan exports a franchise catalog into the shared compatibility view. The Jellyfin companion uses it to prepare native series with named seasons and a compact storyline guide. Review and activate the view in Jellyfin after the regular compatibility view works. [Companion setup](../contrib/jellyfin-companion/README.md)
+Ryokan exports a franchise catalog into the shared compatibility view. The Jellyfin companion uses it to prepare native series with named seasons and a compact storyline guide. Review and activate the view in Jellyfin after the regular compatibility view works. [Companion setup](https://github.com/MajorSchloch/Ryokan-OVA/blob/main/contrib/jellyfin-companion/README.md#group-the-anime-library)
 
 If you must use a Ryokan build from before the catalog export, move `.ryokan-franchises.json` out of the managed view before startup. Older builds check that this directory contains only their own files.
 
