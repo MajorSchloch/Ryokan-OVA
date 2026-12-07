@@ -88,6 +88,7 @@ class Jellyfin:
 
         result = wait_for(finished, seconds)
         assert result["Status"] == status, result
+        return result
 
     def items(self, item_types, **kwargs):
         params = urllib.parse.urlencode({"IncludeItemTypes": item_types, "Recursive": "true", **kwargs})

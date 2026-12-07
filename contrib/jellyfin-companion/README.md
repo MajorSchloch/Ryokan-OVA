@@ -6,7 +6,7 @@ Jellyfin scans a folder of symbolic links to the original media and reads local 
 
 ## Install from Jellyfin
 
-Library-wide grouping requires a Ryokan build that exports the franchise catalog and Companion 0.3.0. The companion was tested with Jellyfin 12.4.0.
+Library-wide grouping requires a Ryokan build that exports the franchise catalog and Companion 0.3.0 or later. Scoped previews and playback recovery require Companion 0.3.1. The companion was tested with Jellyfin 12.4.0.
 1. Open **Dashboard → Plugins → Repositories**.
 2. Add **Ryokan OVA** with this repository URL.
 
@@ -30,6 +30,10 @@ Jellyfin shows one series for each verified franchise with two or more available
 The initial season order uses the first-watch route or a verified watch sequence when available. Otherwise, it follows Ryokan's storyline sections and premiere order. Later additions keep the assigned season numbers and use available next numbers. The guide can still show a release in its correct storyline position.
 
 Activation verifies the original media paths, scans the new links, and transfers watched status, resume positions, play counts, last-played dates, and favourites. The original files and their external audio and subtitle tracks play through links. Jellyfin uses new item IDs for newly grouped items and keeps the IDs of active grouped items when episodes or releases are added.
+
+If a refresh replaces the current scan, activation waits for a new scan to finish. If activation fails after it records playback data, Companion restores the original view and checks the saved data against its original items. If recovery is incomplete, run **Activate Ryokan anime library groups** again to resume recovery. Start a new preview after recovery finishes.
+
+For a batch, set `PreviewFranchiseIds` in the Companion configuration to the IDs from `.ryokan-franchises.json`. Run Prepare again after each change to this setting. An empty list previews the full catalog. Activate applies the prepared scope, with the same checks for every franchise.
 
 The first batch may take time because Jellyfin processes the media at its new paths. The prepared layout is applied only after confirmation. Run both tasks again to add new releases or episodes. Original folders with conflicting identities or changed mappings remain available for review.
 
@@ -55,7 +59,7 @@ python3 tests/verify.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/library.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll --legacy /path/to/0.2.0/Jellyfin.Plugin.RyokanCompanion.dll
 ```
 
-The single-guide test accepts the 0.1.0 DLL with `--legacy` to rehearse removal of the old pilot collection. The library test uses 0.2.0 to verify the native pilot upgrade. Pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory for the desktop and mobile Web checks. The browser test opens the named season and starts playback from the saved resume position.
+The single-guide test accepts the 0.1.0 DLL with `--legacy` to rehearse removal of the old pilot collection. The library test uses 0.2.0 to verify the native pilot upgrade. It also replaces a scan during activation and cancels activation after Jellyfin removes the original items. Pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory for the desktop and mobile Web checks. The browser test opens the named season and starts playback from the saved resume position.
 
 Pass `--catalog` with the published manifest to check that the plugin installer extracts the exact build.
 

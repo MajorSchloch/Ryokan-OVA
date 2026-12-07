@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import uuid
 
-from verify import ASSEMBLY, ROOT, Jellyfin, docker, fixture_url, main, wait_for, write_media
+from verify import ASSEMBLY, GUID, ROOT, Jellyfin, docker, fixture_url, main, wait_for, write_media
 
 PREPARE = "RyokanCompanionPrepareLibrary"
 ACTIVATE = "RyokanCompanionActivateLibrary"
@@ -67,7 +67,15 @@ def run(args, root, container, base):
         return f"/UserItems/{id}/UserData?userId={user}"
 
     old_resume = episodes(original["Darker than Black: Origins"])[1]["Id"]
-    app.call(userdata(old_resume), "POST", {"Played": False, "PlaybackPositionTicks": 380000000})
+    old_watched = episodes(original["Darker than Black: Gemini of the Meteor"])[1]["Id"]
+    app.call(userdata(old_resume), "POST", {"Played": False, "PlaybackPositionTicks": 380000000, "IsFavorite": True})
+    app.call(f"/UserPlayedItems/{old_watched}?userId={user}", "POST")
+
+    def progress(id):
+        data = app.call(userdata(id))
+        return {key: data.get(key) for key in ("Played", "PlaybackPositionTicks", "PlayCount", "LastPlayedDate", "IsFavorite")}
+
+    prior_progress = {id: progress(id) for id in (old_resume, old_watched)}
     app.run_task("RyokanCompanionSync")
     app.run_task("RyokanCompanionActivate")
     native = {item["Name"]: item["Id"] for item in app.items("Series")}
@@ -84,10 +92,23 @@ def run(args, root, container, base):
         group(101922, "Demon Slayer", [{"title": "Story sequence", "releases": demon}], demon),
         group(550001, "Ambiguous Franchise", [{"title": "Related releases", "releases": held}]),
     ]}
-    manifest = root / "media/.ryokan-franchises.json"
-    manifest.write_text(json.dumps(catalog))
+    def write_catalog():
+        # Publish from inside the container so the scanner sees a complete new catalog.
+        subprocess.run(["docker", "exec", "-i", container, "sh", "-c",
+                        "cat > /media/.ryokan-franchises.tmp && mv -f /media/.ryokan-franchises.tmp /media/.ryokan-franchises.json"],
+                       input=json.dumps(catalog), text=True, check=True)
+
+    write_catalog()
+    gate_build = root / "scan-gate"
+    subprocess.run(["dotnet", "build", str(ROOT / "tests/scan-gate/ScanGate.csproj"),
+                    "-c", "Release", "--artifacts-path", str(root / "artifacts"), "-o", str(gate_build)], check=True)
+    test_plugin = plugins / "RyokanScanGate"
+    gate = root / "config/cutover-test"
     docker("stop", container)
     shutil.copy2(args.dll, plugin)
+    test_plugin.mkdir()
+    gate.mkdir()
+    shutil.copy2(gate_build / "ScanGate.dll", test_plugin / "ScanGate.dll")
     docker("start", container)
     app.base = fixture_url(container)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
@@ -98,6 +119,39 @@ def run(args, root, container, base):
     assert len(plan["changes"]) == 3 and len(plan["held"]) == 1, plan["held"]
     assert "Ambiguous Franchise" in plan["held"][0]
     assert {item["Name"]: item["Id"] for item in app.items("Series")} == native
+
+    config_path = f"/Plugins/{GUID}/Configuration"
+
+    def set_scope(ids):
+        config = app.call(config_path)
+        config["PreviewFranchiseIds"] = ids
+        app.call(config_path, "POST", config, 204)
+        assert app.call(config_path)["PreviewFranchiseIds"] == ids
+
+    scope = [catalog["franchises"][1]["franchiseId"]]
+    set_scope(["anilist:900000"])
+    result = app.run_task(PREPARE, status="Failed")
+    assert "franchise in the Ryokan catalog" in result["ErrorMessage"]
+    assert json.loads((preview / "plan.json").read_text()) == plan
+    set_scope(scope)
+    result = app.run_task(ACTIVATE, status="Failed")
+    assert "configured franchise scope" in result["ErrorMessage"]
+    assert {item["Name"]: item["Id"] for item in app.items("Series")} == native
+
+    # An unselected franchise can still share an original folder with the selected one.
+    held_alias = held[0]["alias"]
+    held[0]["alias"] = darker[0]["alias"]
+    write_catalog()
+    app.run_task(PREPARE)
+    conflicted = json.loads((preview / "plan.json").read_text())
+    assert not conflicted["changes"] and "alias appears more than once" in conflicted["held"][0]
+    held[0]["alias"] = held_alias
+    write_catalog()
+
+    app.run_task(PREPARE)
+    plan = json.loads((preview / "plan.json").read_text())
+    assert plan["previewFranchiseIds"] == scope
+    assert [entry["next"]["guide"]["franchiseId"] for entry in plan["changes"]] == scope
 
     staged = next(index for index, entry in enumerate(plan["changes"])
                   if entry["next"]["layout"]["title"] == "Darker than Black")
@@ -115,10 +169,54 @@ def run(args, root, container, base):
     assert app.call(userdata(watched_pilot))["Played"]
     nfo.write_text(original_nfo)
 
+    registry = preview.parent / "library-groups.json"
+
+    def interrupt_cutover(cancel_activation):
+        for name in ("entered", "finished", "release"):
+            (gate / name).unlink(missing_ok=True)
+        (gate / "arm").write_text(plan["id"])
+        task = next(task for task in app.call("/ScheduledTasks") if task["Key"] == ACTIVATE)
+        route = f"/ScheduledTasks/Running/{task['Id']}"
+        app.call(route, "POST", expected=204)
+        wait_for(lambda: (gate / "entered").exists())
+        assert not app.items("Episode", Ids=",".join(prior_progress))
+        if cancel_activation:
+            app.call(route, "DELETE", expected=204)
+            wait_for(lambda: json.loads(registry.read_text())["revision"] == plan["previousRevision"])
+            (gate / "release").touch()
+        else:
+            app.call("/Library/Refresh", "POST", expected=204)
+
+        def finished():
+            current = app.call(f"/ScheduledTasks/{task['Id']}")
+            result = current.get("LastExecutionResult")
+            return result if current["State"] == "Idle" and result != task.get("LastExecutionResult") else None
+
+        return wait_for(finished, seconds=90)
+
+    result = interrupt_cutover(cancel_activation=True)
+    assert result["Status"] == "Cancelled", result
+    assert not (preview / "applying").exists() and not (preview / "rollback.json").exists()
+    assert {item["Name"]: item["Id"] for item in app.items("Series")} == native
+    assert {id: progress(id) for id in prior_progress} == prior_progress
+    print("Verified rollback after Jellyfin removed originals, including exact watched and resume state.", flush=True)
+
+    result = interrupt_cutover(cancel_activation=False)
+    assert result["Status"] == "Completed", result
+    assert (gate / "finished").read_text() == "cancelled"
+    print("Verified that a replacement library refresh completes the cutover.", flush=True)
+
+    scoped = {item["Name"]: item["Id"] for item in app.items("Series")}
+    assert scoped["Darker than Black"] != native["Darker than Black"]
+    assert all(scoped[release["title"]] == native[release["title"]] for release in demon + held)
+    assert scoped["Monogatari"] == pilot
+    set_scope([])
+    app.run_task(PREPARE)
     app.run_task(ACTIVATE)
     after = {item["Name"]: item["Id"] for item in app.items("Series")}
     assert set(after) == {"Monogatari", "Darker than Black", "Demon Slayer", "Unrelated Anime", "Held Release A", "Held Release B"}
     assert after["Monogatari"] == pilot and after["Unrelated Anime"] == original["Unrelated Anime"]
+    assert after["Darker than Black"] == scoped["Darker than Black"]
     assert {item["Id"] for item in app.items("Episode", ParentId=pilot)} == pilot_episodes
     assert app.call(userdata(watched_pilot))["Played"]
     assert not app.items("BoxSet")
@@ -131,13 +229,15 @@ def run(args, root, container, base):
     assert [dtb_seasons[slot][0] for slot in (1, 2, 3)] == [darker[0]["title"], darker[1]["title"] + " (OVA)", darker[2]["title"]]
     assert seasons(after["Demon Slayer"])[2][0] == "Demon Slayer: Mugen Train (Movie)"
     resumed = episodes(dtb_seasons[2][1])[1]["Id"]
-    assert app.call(userdata(resumed))["PlaybackPositionTicks"] == 380000000
+    watched = episodes(dtb_seasons[3][1])[1]["Id"]
+    assert progress(resumed) == prior_progress[old_resume] and progress(watched) == prior_progress[old_watched]
 
     guide = app.call(f"/RyokanCompanion/Guide/{dtb}")
     assert [section["title"] for section in guide["storylines"]] == ["Main story", "Side stories and recaps"]
     assert guide["storylines"][0]["releases"][1]["format"] == "OVA"
     assert guide["storylines"][1]["releases"][0]["itemId"] is None
     assert app.call(f"/RyokanCompanion/Guide/{pilot}")["routeLabel"] == "First watch"
+    print("Verified a scoped batch, rejection of a stale or conflicting preview, and activation of the remaining franchise.", flush=True)
     print("Verified multiple native franchises, film and OVA labels, pilot progress, and a held ambiguous group.", flush=True)
 
     originals = root / "media/Darker than Black/Season 01"
@@ -150,7 +250,7 @@ def run(args, root, container, base):
         '<tvshow><title>Darker than Black: Bonus</title><uniqueid type="AniList">4182</uniqueid></tvshow>'
     )
     catalog["franchises"][1]["releaseOrder"] = [4182, 2025, 7338, 6573]
-    manifest.write_text(json.dumps(catalog))
+    write_catalog()
     app.run_task("RefreshLibrary")
     visible = app.items("Series", Fields="Path")
     source = next((item for item in visible if item["Path"] == "/media/Darker than Black"), None)

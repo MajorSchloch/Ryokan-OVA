@@ -12,6 +12,7 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 public sealed class CompanionConfiguration : BasePluginConfiguration
 {
     public string LibraryName { get; set; } = "Anime";
+    public string[] PreviewFranchiseIds { get; set; } = [];
 }
 
 public sealed class Plugin : BasePlugin<CompanionConfiguration>

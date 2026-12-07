@@ -9,16 +9,27 @@ internal sealed record FranchiseChange(NativeRegistration? Previous, NativeRegis
 
 internal sealed record NativeLibraryPlan(
     Guid Id, Guid PreviousRevision, string LibraryName, string SourceRoot,
-    FranchiseChange[] Changes, string[] Held)
+    FranchiseChange[] Changes, string[] Held, string[]? PreviewFranchiseIds = null)
 {
     internal static string PlanPath => Path.Combine(NativeLayoutState.PreviewPath, "plan.json");
     internal static string ApplyingPath => Path.Combine(NativeLayoutState.PreviewPath, "applying");
+    internal static string RollbackPath => Path.Combine(NativeLayoutState.PreviewPath, "rollback.json");
 
     internal static string? FindSource(IEnumerable<string> locations) =>
         locations.Where(location => File.Exists(Path.Combine(location, FranchiseCatalog.FileName))).SingleOrDefault();
 
     internal static NativeLibraryPlan Read() =>
         FranchiseGuide.ReadJson<NativeLibraryPlan>(PlanPath, 64 * 1024 * 1024);
+
+    internal void VerifyScope(string[] configuredIds)
+    {
+        var selected = (PreviewFranchiseIds ?? []).ToHashSet(StringComparer.Ordinal);
+        if (configuredIds is null || !selected.SetEquals(configuredIds) || (selected.Count > 0 &&
+            Changes.Any(change => change.Next.Guide is not { } guide || !selected.Contains(guide.FranchiseId))))
+        {
+            throw new InvalidOperationException("The library preview does not match the configured franchise scope. Prepare a fresh preview.");
+        }
+    }
 
     internal NativeRegistry Registry(NativeRegistry current)
     {
@@ -28,12 +39,19 @@ internal sealed record NativeLibraryPlan(
     }
 
     internal static NativeLibraryPlan Build(
-        string name, string sourceRoot, FranchiseCatalog catalog, NativeRegistry active,
+        string name, string sourceRoot, FranchiseCatalog catalog, NativeRegistry active, string[] configuredIds,
         IReadOnlyList<Series> sources, ILibraryManager library, ILogger log)
     {
-        if (File.Exists(ApplyingPath))
+        if (File.Exists(ApplyingPath) || File.Exists(RollbackPath))
         {
             throw new InvalidOperationException("Finish the previous library activation before preparing another preview.");
+        }
+
+        ArgumentNullException.ThrowIfNull(configuredIds);
+        var selected = configuredIds.ToHashSet(StringComparer.Ordinal);
+        if (selected.Count != configuredIds.Length || !selected.IsSubsetOf(catalog.Franchises.Select(guide => guide.FranchiseId)))
+        {
+            throw new InvalidOperationException("Each configured preview franchise ID must identify a different franchise in the Ryokan catalog.");
         }
 
         Directory.CreateDirectory(NativeLayoutState.Folder);
@@ -50,7 +68,7 @@ internal sealed record NativeLibraryPlan(
             .ToHashSet(StringComparer.Ordinal);
         try
         {
-            foreach (var guide in catalog.Franchises)
+            foreach (var guide in catalog.Franchises.Where(guide => selected.Count == 0 || selected.Contains(guide.FranchiseId)))
             {
                 var stage = GroupPath(temporary, changes.Count);
                 try
@@ -97,7 +115,7 @@ internal sealed record NativeLibraryPlan(
                 }
             }
 
-            var plan = new NativeLibraryPlan(Guid.NewGuid(), active.Revision, name, sourceRoot, changes.ToArray(), held.ToArray());
+            var plan = new NativeLibraryPlan(Guid.NewGuid(), active.Revision, name, sourceRoot, changes.ToArray(), held.ToArray(), configuredIds);
             NativeLayoutState.WriteJson(Path.Combine(temporary, "plan.json"), plan);
             RemoveStage(NativeLayoutState.PreviewPath);
             Directory.Move(temporary, NativeLayoutState.PreviewPath);
