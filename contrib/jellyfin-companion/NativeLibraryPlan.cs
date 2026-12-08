@@ -150,7 +150,7 @@ internal sealed record NativeLibraryPlan(
             && approved.Seasons.Zip(fresh.Seasons).All(pair =>
                 pair.First.AniListId == pair.Second.AniListId && pair.First.Number == pair.Second.Number
                 && pair.First.Title == pair.Second.Title && pair.First.SourceFolder == pair.Second.SourceFolder
-                && pair.First.SourceSeasonId == pair.Second.SourceSeasonId
+                && pair.First.SourceSeasonId == pair.Second.SourceSeasonId && pair.First.IsSpecials == pair.Second.IsSpecials
                 && pair.First.Videos.ToHashSet().IsSubsetOf(pair.Second.Videos));
     }
 
