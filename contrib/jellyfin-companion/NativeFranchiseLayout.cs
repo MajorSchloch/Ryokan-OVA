@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Xml.Linq;
 using Emby.Naming.Common;
 using Jellyfin.Data.Enums;
@@ -7,13 +8,15 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Resolvers;
+using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.IO;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
 internal sealed record NativeVideo(Guid SourceId, string SourcePath, string TargetPath, int Number, int? End);
-internal sealed record NativeSeason(int AniListId, int Number, string Title, string SourceFolder, Guid? SourceSeasonId, NativeVideo[] Videos);
+internal sealed record NativeSeason(int AniListId, int Number, string Title, string SourceFolder, Guid? SourceSeasonId, NativeVideo[] Videos,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool IsSpecials = false);
 internal sealed record NativeLayout(string FranchiseId, string LibraryName, string Title, string SeriesPath, NativeSeason[] Seasons);
 
 internal sealed record NativeRegistration(NativeLayout Layout, FranchiseGuide? Guide);
@@ -23,7 +26,7 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
 {
     private readonly object sync = new();
     private NativeRegistry? catalog;
-    private Dictionary<string, NativeSeason>? hidden;
+    private Dictionary<string, NativeSeason[]>? hidden;
     internal static string Folder => Path.Combine(Plugin.Instance.DataFolderPath, "native-franchise");
     internal static string LibraryPath => Path.Combine(Folder, "library");
     internal static string LayoutPath => Path.Combine(Folder, "layout.json");
@@ -106,22 +109,23 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
 
     internal bool Hides(string path)
     {
-        NativeSeason? season;
+        NativeSeason[]? seasons;
         lock (sync)
         {
             hidden ??= ReadActiveSources();
-            hidden.TryGetValue(path, out season);
+            hidden.TryGetValue(path, out seasons);
         }
 
-        return season is not null && NativeViewBuilder.StillCoversSource(season);
+        return seasons is not null && NativeViewBuilder.StillCoversSource(path, seasons);
     }
 
-    private Dictionary<string, NativeSeason> ReadActiveSources()
+    private Dictionary<string, NativeSeason[]> ReadActiveSources()
     {
         try
         {
-            return Registry().Groups.SelectMany(group => group.Layout.Seasons)
-                .ToDictionary(season => season.SourceFolder, StringComparer.Ordinal);
+            return Registry().Groups
+                .SelectMany(group => group.Layout.Seasons.GroupBy(season => season.SourceFolder, StringComparer.Ordinal))
+                .ToDictionary(seasons => seasons.Key, seasons => seasons.ToArray(), StringComparer.Ordinal);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
         {
@@ -189,8 +193,8 @@ internal static class NativeViewBuilder
     {
         var legacy = sourceRoot is null;
         var title = previous?.Title ?? guide.Title;
-        var existing = previous?.Seasons.ToDictionary(season => season.AniListId) ?? [];
-        var seasons = existing.Values.OrderBy(season => season.Number).ToList();
+        var seasons = (previous?.Seasons ?? []).OrderBy(season => season.Number).ToList();
+        var existing = seasons.ToLookup(season => season.AniListId);
         var slot = seasons.LastOrDefault()?.Number ?? 0;
         var claimed = seasons.Select(season => season.SourceFolder).ToHashSet(StringComparer.Ordinal);
         var sources = guide.Releases.ToDictionary(release => release.AniListId, release =>
@@ -221,12 +225,12 @@ internal static class NativeViewBuilder
                 continue;
             }
 
-            existing.TryGetValue(release.AniListId, out var oldSeason);
-            if (oldSeason is null && !claimed.Add(source.Path))
+            var oldSeasons = existing[release.AniListId].ToArray();
+            if (oldSeasons.Length == 0 && !claimed.Add(source.Path))
             {
                 throw new InvalidOperationException("Two releases claim the same original folder.");
             }
-            if (oldSeason is not null && oldSeason.SourceFolder != source.Path)
+            if (oldSeasons.Any(season => season.SourceFolder != source.Path))
             {
                 throw new InvalidOperationException("An active release changed its original folder.");
             }
@@ -244,84 +248,49 @@ internal static class NativeViewBuilder
                 continue;
             }
 
-            var sourceSeasons = children.OfType<Season>().ToArray();
-            if (sourceSeasons.Length != 1 || episodes.Any(item =>
-                item.IndexNumber is null or <= 0 || item.ParentIndexNumber != sourceSeasons[0].IndexNumber
-                || !IsBelow(item.Path, source.Path) || !File.Exists(item.Path)))
+            var episodesBySeason = episodes.ToLookup(episode => episode.ParentIndexNumber);
+            var sourceSeasons = children.OfType<Season>().Where(season => episodesBySeason.Contains(season.IndexNumber))
+                .OrderBy(season => season.IndexNumber == 0).ToArray();
+            // A release can have one regular season and an accompanying Season 0.
+            if (sourceSeasons.Length is 0 or > 2
+                || (sourceSeasons.Length == 2 && (sourceSeasons[0].IndexNumber is null or <= 0 || sourceSeasons[1].IndexNumber != 0))
+                || episodes.Any(item => item.IndexNumber is null or <= 0 || !IsBelow(item.Path, source.Path) || !File.Exists(item.Path)
+                    || sourceSeasons.All(season => season.IndexNumber != item.ParentIndexNumber)))
             {
                 throw new InvalidOperationException($"Provider ID {release.AniListId} has an unresolved season or video.");
             }
 
-            var number = oldSeason?.Number ?? ++slot;
-            var seasonName = "Season " + number.ToString("00", CultureInfo.InvariantCulture);
-            var seasonPath = Path.Combine(stage, seasonName);
-            var seasonTitle = oldSeason?.Title ?? (legacy ? release.Title : SeasonTitle(release));
-            var priorVideos = oldSeason?.Videos.ToDictionary(video => video.Number) ?? [];
-            var numbers = new HashSet<int>();
-            var paths = new HashSet<string>(StringComparer.Ordinal);
-            var videos = new List<NativeVideo>();
-            foreach (var episode in episodes.OrderBy(item => item.IndexNumber))
+            if (oldSeasons.Any(old => sourceSeasons.All(season => season.Id != old.SourceSeasonId)))
             {
-                var first = episode.IndexNumber!.Value;
-                var end = episode.IndexNumberEnd;
-                var last = end ?? first;
-                if (last < first || last - first > 100 || !paths.Add(episode.Path)
-                    || Enumerable.Range(first, last - first + 1).Any(index => !numbers.Add(index)))
-                {
-                    throw new InvalidOperationException($"Provider ID {release.AniListId} has overlapping or alternate videos.");
-                }
-                if (priorVideos.Remove(first, out var prior))
-                {
-                    if (prior.SourcePath != episode.Path || prior.End != end)
-                    {
-                        throw new InvalidOperationException("An active episode changed its source path or episode range.");
-                    }
-                    videos.Add(prior);
-                    continue;
-                }
-
-                Directory.CreateDirectory(seasonPath);
-                var stem = $"S{number:00}E{first:00}";
-                if (last > first)
-                {
-                    stem += $"E{last:00}";
-                }
-
-                var name = stem + Path.GetExtension(episode.Path);
-                File.CreateSymbolicLink(Path.Combine(seasonPath, name), episode.Path);
-                LinkCompanions(episode.Path, seasonPath, stem);
-                WriteNfo(Path.Combine(seasonPath, stem + ".nfo"), new XElement("episodedetails",
-                    new XElement("title", episode.Name), new XElement("season", number),
-                    new XElement("episode", first), new XElement("plot", episode.Overview),
-                    last > first ? new XElement("episodenumberend", last) : null,
-                    ContentTags(episode, source),
-                    episode.PremiereDate is DateTime date ? new XElement("aired", date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) : null));
-                videos.Add(new NativeVideo(episode.Id, episode.Path, Path.Combine(finalSeries, seasonName, name), first, end));
+                throw new InvalidOperationException("An active release changed its original season.");
             }
 
-            if (priorVideos.Count != 0 || !SourceVideos(source.Path).SetEquals(videos.Select(video => video.SourcePath)))
+            var declared = episodes.Select(episode => episode.Path).ToHashSet(StringComparer.Ordinal);
+            if (declared.Count != episodes.Length || !SourceVideos(source.Path).SetEquals(declared))
             {
                 throw new InvalidOperationException("The indexed videos do not cover the original release folder.");
             }
 
-            if (oldSeason is null)
+            foreach (var sourceSeason in sourceSeasons)
             {
-                var provider = release.SourceProviderId ?? release.AniListId;
-                WriteNfo(Path.Combine(seasonPath, "season.nfo"), new XElement("season",
-                    new XElement("title", seasonTitle), new XElement("seasonnumber", number),
-                    new XElement("plot", source.Overview), ContentTags(source),
-                    new XElement("uniqueid", new XAttribute("type", provider > 0 ? "AniList" : "MyAnimeList"), Math.Abs((long)provider))));
-                LinkPoster(sourceSeasons[0].Path, seasonPath);
+                var oldSeason = oldSeasons.SingleOrDefault(season => season.SourceSeasonId == sourceSeason.Id);
+                var specials = sourceSeasons.Length == 2 && sourceSeason.IndexNumber == 0;
+                if (oldSeason is not null)
+                {
+                    if (oldSeason.IsSpecials != specials)
+                    {
+                        throw new InvalidOperationException("An active release changed the role of an original season.");
+                    }
+                    seasons.Remove(oldSeason);
+                }
+                var number = oldSeason?.Number ?? ++slot;
+                var seasonTitle = oldSeason?.Title ?? (specials ? $"{release.Title} (Specials)" : legacy ? release.Title : SeasonTitle(release));
+                seasons.Add(BuildSeason(release, source, sourceSeason, episodesBySeason[sourceSeason.IndexNumber], oldSeason,
+                    finalSeries, stage, number, seasonTitle, specials));
             }
-            else
-            {
-                seasons.Remove(oldSeason);
-            }
-
-            seasons.Add(new NativeSeason(release.AniListId, number, seasonTitle, source.Path, sourceSeasons[0].Id, videos.ToArray()));
         }
 
-        if (seasons.Count == 0 || (!legacy && previous is null && seasons.Count < 2))
+        if (seasons.Count == 0 || (!legacy && previous is null && seasons.Count(season => !season.IsSpecials) < 2))
         {
             return null;
         }
@@ -332,11 +301,74 @@ internal static class NativeViewBuilder
                 new XElement("title", title), new XElement("plot", owner?.Overview),
                 owner?.Genres.Select(genre => new XElement("genre", genre)),
                 new XElement("uniqueid", new XAttribute("type", "RyokanFranchise"), guide.FranchiseId)));
-            LinkPoster(owner?.Path ?? seasons[0].SourceFolder, stage);
+            CopyPoster(owner ?? sources.GetValueOrDefault(seasons[0].AniListId), stage);
         }
 
         return new NativeLayout(previous?.FranchiseId ?? guide.FranchiseId, libraryName, title, finalSeries,
             seasons.OrderBy(season => season.Number).ToArray());
+    }
+
+    private static NativeSeason BuildSeason(GuideRelease release, Series source, Season sourceSeason, IEnumerable<Episode> episodes,
+        NativeSeason? previous, string finalSeries, string stage, int number, string title, bool specials)
+    {
+        var seasonName = "Season " + number.ToString("00", CultureInfo.InvariantCulture);
+        var seasonPath = Path.Combine(stage, seasonName);
+        var priorVideos = previous?.Videos.ToDictionary(video => video.Number) ?? [];
+        var numbers = new HashSet<int>();
+        var videos = new List<NativeVideo>();
+        foreach (var episode in episodes.OrderBy(item => item.IndexNumber))
+        {
+            var first = episode.IndexNumber!.Value;
+            var end = episode.IndexNumberEnd;
+            var last = end ?? first;
+            if (last < first || last - first > 100 || Enumerable.Range(first, last - first + 1).Any(index => !numbers.Add(index)))
+            {
+                throw new InvalidOperationException($"Provider ID {release.AniListId} has overlapping or alternate videos.");
+            }
+            if (priorVideos.Remove(first, out var prior))
+            {
+                if (prior.SourcePath != episode.Path || prior.End != end)
+                {
+                    throw new InvalidOperationException("An active episode changed its source path or episode range.");
+                }
+                videos.Add(prior);
+                continue;
+            }
+
+            Directory.CreateDirectory(seasonPath);
+            var stem = $"S{number:00}E{first:00}";
+            if (last > first)
+            {
+                stem += $"E{last:00}";
+            }
+
+            var name = stem + Path.GetExtension(episode.Path);
+            File.CreateSymbolicLink(Path.Combine(seasonPath, name), episode.Path);
+            LinkCompanions(episode.Path, seasonPath, stem);
+            WriteNfo(Path.Combine(seasonPath, stem + ".nfo"), new XElement("episodedetails",
+                new XElement("title", episode.Name), new XElement("season", number),
+                new XElement("episode", first), new XElement("plot", episode.Overview),
+                last > first ? new XElement("episodenumberend", last) : null,
+                ContentTags(episode, source),
+                episode.PremiereDate is DateTime date ? new XElement("aired", date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) : null));
+            videos.Add(new NativeVideo(episode.Id, episode.Path, Path.Combine(finalSeries, seasonName, name), first, end));
+        }
+
+        if (priorVideos.Count != 0)
+        {
+            throw new InvalidOperationException("An active season lost an original episode.");
+        }
+        if (previous is null)
+        {
+            var provider = release.SourceProviderId ?? release.AniListId;
+            WriteNfo(Path.Combine(seasonPath, "season.nfo"), new XElement("season",
+                new XElement("title", title), new XElement("seasonnumber", number),
+                new XElement("plot", source.Overview), ContentTags(source),
+                new XElement("uniqueid", new XAttribute("type", provider > 0 ? "AniList" : "MyAnimeList"), Math.Abs((long)provider))));
+            CopyPoster(sourceSeason, seasonPath);
+        }
+
+        return new NativeSeason(release.AniListId, number, title, source.Path, sourceSeason.Id, videos.ToArray(), specials);
     }
 
     private static string SeasonTitle(GuideRelease release) => release.Format switch
@@ -363,12 +395,13 @@ internal static class NativeViewBuilder
             AttributesToSkip = 0
         }).Where(file => VideoExtensions.Contains(Path.GetExtension(file))).ToHashSet(StringComparer.Ordinal);
 
-    internal static bool StillCoversSource(NativeSeason season)
+    internal static bool StillCoversSource(string folder, IEnumerable<NativeSeason> seasons)
     {
         try
         {
-            return SourceVideos(season.SourceFolder).SetEquals(season.Videos.Select(video => video.SourcePath))
-                && season.Videos.All(video => File.Exists(video.TargetPath) && new FileInfo(video.TargetPath).LinkTarget == video.SourcePath);
+            var videos = seasons.SelectMany(season => season.Videos).ToArray();
+            return SourceVideos(folder).SetEquals(videos.Select(video => video.SourcePath))
+                && videos.All(video => File.Exists(video.TargetPath) && new FileInfo(video.TargetPath).LinkTarget == video.SourcePath);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -381,14 +414,15 @@ internal static class NativeViewBuilder
         var added = false;
         try
         {
-            foreach (var season in layout.Seasons)
+            foreach (var seasons in layout.Seasons.GroupBy(season => season.SourceFolder, StringComparer.Ordinal))
             {
-                var files = SourceVideos(season.SourceFolder);
-                if (!files.IsSupersetOf(season.Videos.Select(video => video.SourcePath)))
+                var prior = seasons.SelectMany(season => season.Videos).Select(video => video.SourcePath).ToHashSet(StringComparer.Ordinal);
+                var files = SourceVideos(seasons.Key);
+                if (!files.IsSupersetOf(prior))
                 {
                     return false;
                 }
-                added |= files.Count > season.Videos.Length;
+                added |= files.Count > prior.Count;
             }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -436,18 +470,30 @@ internal static class NativeViewBuilder
 
     private static void WriteNfo(string path, XElement root) => new XDocument(root).Save(path);
 
-    private static void LinkPoster(string source, string destination)
+    private static void CopyPoster(BaseItem? source, string destination)
     {
-        if (string.IsNullOrEmpty(source) || !Directory.Exists(source))
+        if (source is null)
         {
             return;
         }
 
-        var poster = new[] { "folder.jpg", "poster.jpg", "folder.png", "poster.png" }
-            .Select(name => Path.Combine(source, name)).FirstOrDefault(File.Exists);
+        // Copy the image Jellyfin actually displays, including library metadata artwork.
+        var poster = source.GetImagePath(ImageType.Primary);
+        if (!File.Exists(poster))
+        {
+            poster = new[] { "folder.jpg", "poster.jpg", "folder.png", "poster.png", "folder.webp", "poster.webp" }
+                .Select(name => Path.Combine(source.Path, name)).FirstOrDefault(File.Exists);
+        }
         if (poster is not null)
         {
-            File.CreateSymbolicLink(Path.Combine(destination, "folder" + Path.GetExtension(poster)), poster);
+            try
+            {
+                File.Copy(poster, Path.Combine(destination, "folder" + Path.GetExtension(poster)));
+            }
+            catch (FileNotFoundException)
+            {
+                // The source image can disappear during a metadata refresh.
+            }
         }
     }
 

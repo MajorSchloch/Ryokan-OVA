@@ -515,18 +515,23 @@ public sealed class NativeFranchiseMigration(
         var priorSeasons = previous?.Seasons.Select(season => season.Number).ToHashSet() ?? [];
         var priorPaths = previous?.Seasons.SelectMany(season => season.Videos).Select(video => video.TargetPath)
             .ToHashSet(StringComparer.Ordinal) ?? [];
-        foreach (var season in ChangedSeasons(layout, previous))
+        var changed = ChangedSeasons(layout, previous).ToArray();
+        var sources = layout.Seasons.ToLookup(season => season.SourceFolder, StringComparer.Ordinal);
+        foreach (var folder in changed.Select(season => season.SourceFolder).Distinct(StringComparer.Ordinal))
         {
-            if (otherRoots.Any(root => Path.TrimEndingDirectorySeparator(root) == season.SourceFolder
-                || NativeViewBuilder.IsBelow(season.SourceFolder, root)))
+            if (otherRoots.Any(root => Path.TrimEndingDirectorySeparator(root) == folder
+                || NativeViewBuilder.IsBelow(folder, root)))
             {
                 throw new InvalidOperationException("An original release folder is shared with another Jellyfin library.");
             }
-            if (!NativeViewBuilder.StillCoversSource(season))
+            if (!NativeViewBuilder.StillCoversSource(folder, sources[folder]))
             {
                 throw new InvalidOperationException("The source inventory changed after the native view was prepared.");
             }
+        }
 
+        foreach (var season in changed)
+        {
             if (!priorSeasons.Contains(season.Number) && season.SourceSeasonId is Guid seasonId)
             {
                 result.Add(seasonId, Path.GetDirectoryName(season.Videos[0].TargetPath)!);

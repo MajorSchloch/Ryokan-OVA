@@ -48,7 +48,8 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
         });
         var byNumber = visible.OfType<Season>().Where(season => season.IndexNumber.HasValue)
             .ToDictionary(season => season.IndexNumber!.Value);
-        var assignments = layout.Seasons.ToDictionary(season => season.AniListId, season => season.Number);
+        var assignments = layout.Seasons.Where(season => !season.IsSpecials)
+            .ToDictionary(season => season.AniListId, season => season.Number);
         var titles = guide.Releases.ToDictionary(release => release.AniListId, release => release.Title);
         var watched = dto.GetBaseItemDtos(visible, new DtoOptions(false)
         {

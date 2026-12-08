@@ -1,9 +1,11 @@
 """Verify multiple native franchises, a pilot upgrade, and append-only changes."""
+import base64
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+from urllib.request import Request, urlopen
 import uuid
 
 from verify import ASSEMBLY, GUID, ROOT, Jellyfin, docker, fixture_url, main, wait_for, write_media
@@ -43,6 +45,17 @@ def run(args, root, container, base):
     unrelated = [release(500000, "Unrelated Anime")]
     held = [release(550001, "Held Release A"), release(550002, "Held Release B", source=550003)]
     write_media(root, container, monogatari + darker + demon + unrelated + held)
+    special_owner = root / "media" / demon[0]["alias"]
+    special = special_owner / "Specials" / "Bonus ending S00E01.mp4"
+    special.parent.mkdir()
+    os.link(next((special_owner / "Season 01").glob("*.mp4")), special)
+    special.with_suffix(".nfo").write_text(
+        "<episodedetails><title>Bonus ending</title><season>0</season><episode>1</episode></episodedetails>"
+    )
+    # Exercise the metadata cache path without providing any source sidecar.
+    poster = special_owner / "poster.png"
+    poster_bytes = poster.read_bytes()
+    poster.unlink()
     plugins = root / "config/plugins"
     data_dir = plugins / ASSEMBLY
     data_dir.mkdir(exist_ok=True)
@@ -51,7 +64,7 @@ def run(args, root, container, base):
     app.call(
         "/Library/VirtualFolders?name=Anime&collectionType=tvshows&paths=/media&refreshLibrary=false",
         "POST",
-        {"LibraryOptions": {"EnableRealtimeMonitor": False, "EnableInternetProviders": False,
+        {"LibraryOptions": {"EnableRealtimeMonitor": False, "EnableInternetProviders": False, "SaveLocalMetadata": False,
                             "EnableAutomaticSeriesGrouping": False,
                             "TypeOptions": [{"Type": kind, "MetadataFetchers": [], "ImageFetchers": []}
                                             for kind in ("Series", "Season", "Episode")]}},
@@ -59,6 +72,13 @@ def run(args, root, container, base):
     )
     app.run_task("RefreshLibrary")
     original = {item["Name"]: item["Id"] for item in app.items("Series")}
+    special_series = original[demon[0]["title"]]
+    request = Request(f"{base}/Items/{special_series}/Images/Primary", data=base64.b64encode(poster_bytes), method="POST",
+                      headers={"Authorization": f'MediaBrowser Token="{app.token}"', "Content-Type": "image/png"})
+    with urlopen(request, timeout=10) as response:
+        assert response.status == 204
+    image, = (item for item in app.call(f"/Items/{special_series}/Images") if item["ImageType"] == "Primary")
+    assert image["Path"].startswith("/config/") and not poster.exists()
 
     def episodes(id):
         return {item["IndexNumber"]: item for item in app.items("Episode", ParentId=id)}
@@ -75,6 +95,9 @@ def run(args, root, container, base):
         data = app.call(userdata(id))
         return {key: data.get(key) for key in ("Played", "PlaybackPositionTicks", "PlayCount", "LastPlayedDate", "IsFavorite")}
 
+    old_special, = (item for item in app.items("Episode", ParentId=special_series) if item["ParentIndexNumber"] == 0)
+    app.call(userdata(old_special["Id"]), "POST", {"Played": False, "PlaybackPositionTicks": 120000000})
+    special_progress = progress(old_special["Id"])
     prior_progress = {id: progress(id) for id in (old_resume, old_watched)}
     app.run_task("RyokanCompanionSync")
     app.run_task("RyokanCompanionActivate")
@@ -118,6 +141,12 @@ def run(args, root, container, base):
     plan = json.loads((preview / "plan.json").read_text())
     assert len(plan["changes"]) == 3 and len(plan["held"]) == 1, plan["held"]
     assert "Ambiguous Franchise" in plan["held"][0]
+    special_stage, special_layout = next((index, entry["next"]["layout"]) for index, entry in enumerate(plan["changes"])
+                                         if entry["next"]["layout"]["title"] == "Demon Slayer")
+    copied_poster = preview / f"{special_stage:04d}/folder.png"
+    assert not copied_poster.is_symlink() and copied_poster.read_bytes() == poster_bytes
+    bonus_season, = (season for season in special_layout["seasons"] if season.get("isSpecials"))
+    assert bonus_season["aniListId"] == demon[0]["aniListId"] and len(bonus_season["videos"]) == 1
     assert {item["Name"]: item["Id"] for item in app.items("Series")} == native
 
     config_path = f"/Plugins/{GUID}/Configuration"
@@ -235,7 +264,14 @@ def run(args, root, container, base):
     dtb = after["Darker than Black"]
     dtb_seasons = seasons(dtb)
     assert [dtb_seasons[slot][0] for slot in (1, 2, 3)] == [darker[0]["title"], darker[1]["title"] + " (OVA)", darker[2]["title"]]
-    assert seasons(after["Demon Slayer"])[2][0] == "Demon Slayer: Mugen Train (Movie)"
+    demon_seasons = seasons(after["Demon Slayer"])
+    assert demon_seasons[2][0] == "Demon Slayer (Specials)" and demon_seasons[3][0] == "Demon Slayer: Mugen Train (Movie)"
+    special_episode = episodes(demon_seasons[2][1])[1]
+    assert special_episode["Name"] == "Bonus ending" and progress(special_episode["Id"]) == special_progress
+    demon_poster, = (image for image in app.call(f"/Items/{after['Demon Slayer']}/Images") if image["ImageType"] == "Primary")
+    assert demon_poster["Path"].endswith("/folder.png")
+    guide_target = app.call(f"/RyokanCompanion/Guide/{after['Demon Slayer']}")["storylines"][0]["releases"][0]["itemId"]
+    assert guide_target and uuid.UUID(guide_target) == uuid.UUID(demon_seasons[1][1])
     resumed = episodes(dtb_seasons[2][1])[1]["Id"]
     watched = episodes(dtb_seasons[3][1])[1]["Id"]
     assert progress(resumed) == prior_progress[old_resume] and progress(watched) == prior_progress[old_watched]
@@ -293,7 +329,7 @@ def run(args, root, container, base):
         layout = next(group["layout"] for group in state["groups"] if group["layout"]["title"] == title)
         return sum(len(season["videos"]) for season in layout["seasons"])
 
-    assert all(video_count(state, "Demon Slayer") == 3 for state in trace[commit:])
+    assert all(video_count(state, "Demon Slayer") == 4 for state in trace[commit:])
     assert any(video_count(state, "Darker than Black") == 3 for state in trace[commit + 1:])
     assert video_count(trace[-1], "Darker than Black") == 6 and trace[-1]["revision"] != plan["id"]
     appended = seasons(dtb)
@@ -303,6 +339,8 @@ def run(args, root, container, base):
     assert set(eps) == {1, 2, 3} and eps[1]["Id"] == first and progress(eps[2]["Id"]) == watched_before_append
     assert app.call(userdata(resumed))["PlaybackPositionTicks"] == 380000000
     assert {item["Name"]: item["Id"] for item in app.items("Series")} == after
+    assert seasons(after["Demon Slayer"]) == demon_seasons
+    assert progress(special_episode["Id"]) == special_progress
     print("Verified a late import retries only its franchise, restores its watched record, and keeps the other franchise active.", flush=True)
 
     add_episode(darker[0], 4)
