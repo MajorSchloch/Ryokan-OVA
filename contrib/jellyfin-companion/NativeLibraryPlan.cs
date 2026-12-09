@@ -23,11 +23,19 @@ internal sealed record NativeLibraryPlan(
 
     internal void VerifyScope(string[] configuredIds)
     {
+        ArgumentNullException.ThrowIfNull(configuredIds);
         var selected = (PreviewFranchiseIds ?? []).ToHashSet(StringComparer.Ordinal);
-        if (configuredIds is null || (Automatic
-            ? selected.Count == 0 || (configuredIds.Length > 0 && !selected.IsSubsetOf(configuredIds))
-            : !selected.SetEquals(configuredIds)) || (selected.Count > 0 &&
-            Changes.Any(change => change.Next.Guide is not { } guide || !selected.Contains(guide.FranchiseId))))
+        var permitted = configuredIds.ToHashSet(StringComparer.Ordinal);
+        if (Automatic && permitted.Count > 0)
+        {
+            foreach (var change in Changes)
+                if (change.Next.Guide is { ParentFranchiseId: { } parent } child && permitted.Contains(parent))
+                    permitted.Add(child.FranchiseId);
+        }
+        var valid = Automatic ? selected.Count > 0 && (permitted.Count == 0 || selected.IsSubsetOf(permitted))
+            : selected.SetEquals(permitted);
+        if (!valid || (selected.Count > 0 && Changes.Any(change => change.Next.Guide is not { } guide
+            || (!selected.Contains(guide.FranchiseId) && (guide.ParentFranchiseId is null || !selected.Contains(guide.ParentFranchiseId))))))
         {
             throw new InvalidOperationException("The library preview does not match the configured franchise scope. Prepare a fresh preview.");
         }
@@ -81,7 +89,7 @@ internal sealed record NativeLibraryPlan(
         try
         {
             foreach (var guide in catalog.Franchises.Where(guide => retryLayouts is not null
-                ? retryLayouts.ContainsKey(guide.FranchiseId) : requested.Count == 0 || requested.Contains(guide.FranchiseId)))
+                ? retryLayouts.ContainsKey(guide.FranchiseId) : requested.Count == 0 || requested.Contains(guide.FranchiseId) || (guide.ParentFranchiseId is { } parent && requested.Contains(parent))))
             {
                 var stage = GroupPath(temporary, changes.Count);
                 try

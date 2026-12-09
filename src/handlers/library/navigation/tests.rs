@@ -246,6 +246,93 @@ async fn library_watch_guide_keeps_simple_sequence_and_branch_in_the_franchise()
 }
 
 #[tokio::test]
+async fn named_storyline_groups_the_same_releases_in_the_page_and_catalog() {
+    let db = in_memory_pool().await;
+    for (id, title) in [
+        (19603, "Main route"),
+        (97815, "First Order"),
+        (103276, "Camelot I"),
+        (103277, "Camelot II"),
+        (103275, "Babylonia"),
+        (116756, "Solomon"),
+        (21318, "Alternate ending"),
+    ] {
+        release(&db, id, title, "Fate").await;
+    }
+    let detail = anilist::parse_media_node(&json!({
+        "id":116756, "type":"ANIME", "title":{"english":"Solomon"}, "format":"MOVIE",
+        "relations":{"edges":[{"relationType":"SEQUEL","node":{"id":991122,"type":"ANIME",
+            "title":{"english":"Independent new title"},"format":"TV"}}]}
+    }))
+    .unwrap();
+    metadata_cache::upsert_provider(&db, 116756, None, &detail)
+        .await
+        .unwrap();
+    let (id, _) = library_layout::page_for_provider(&db, 19603)
+        .await
+        .unwrap()
+        .unwrap();
+    let render = |filters| {
+        page(
+            State(build_test_app_state(db.clone(), None)),
+            Path(id.clone()),
+            Query(filters),
+        )
+    };
+    let html = render(FranchiseFilters::default()).await.unwrap().0;
+    let doc = scraper::Html::parse_document(&html);
+    let select = |s| scraper::Selector::parse(s).unwrap();
+    let section = doc
+        .select(&select("details[data-franchise-section]"))
+        .find(|s| {
+            s.select(&select("summary"))
+                .next()
+                .unwrap()
+                .text()
+                .any(|t| t == "Fate/Grand Order")
+        })
+        .unwrap();
+    let labels: Vec<_> = section
+        .select(&select(
+            "[data-franchise-release] h5 a, [data-franchise-release] h4 a",
+        ))
+        .map(|a| a.text().collect::<String>())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "First Order",
+            "Camelot I",
+            "Camelot II",
+            "Babylonia",
+            "Solomon",
+            "Independent new title"
+        ]
+    );
+    assert_eq!(doc.select(&select("[data-franchise-release]")).count(), 8);
+    let export = serde_json::to_value(groups::companion::catalog(&db).await.unwrap()).unwrap();
+    let child = &export["franchises"][0]["playbackStorylines"][0];
+    assert_eq!(
+        child["releaseIds"],
+        json!([97815, 103276, 103277, 103275, 116756, 991122])
+    );
+    assert_eq!(child["routeIds"], child["releaseIds"]);
+    let flat = render(FranchiseFilters {
+        f_order: "premiere".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(
+        scraper::Html::parse_document(&flat)
+            .select(&select("details[data-franchise-section]"))
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn release_rows_support_watch_order_and_hiding_unfollowed() {
     let db = in_memory_pool().await;
     let original = release(&db, 100, "Original", "Franchise").await;
@@ -948,6 +1035,10 @@ async fn navigation_browser_preview() {
             0,
         ),
         (600, "BOCCHI THE ROCK!", "BOCCHI THE ROCK!", "TV", 12, 12),
+        (19603, "Main Fate story", "Fate", "TV", 12, 1),
+        (97815, "First Order", "Fate", "SPECIAL", 1, 1),
+        (103276, "Camelot I", "Fate", "MOVIE", 1, 0),
+        (116756, "Solomon", "Fate", "MOVIE", 1, 1),
         (
             800,
             "Delicious in Dungeon",

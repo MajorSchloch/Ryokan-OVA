@@ -17,13 +17,17 @@ public sealed record GuideRelease(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Episodes = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SpecialSource? SpecialSource = null);
 
+public sealed record PlaybackStoryline(int AnchorId, string Title, int[] ReleaseIds, int[] RouteIds);
+
 public sealed record GuideBranch(string Title, IReadOnlyList<GuideRelease> Releases);
 
 public sealed record FranchiseGuide(
     int SchemaVersion, string FranchiseId, string Title, string? RouteNote,
     IReadOnlyList<GuideRelease> Route, IReadOnlyList<GuideBranch> OptionalBranches,
     int? OwnerId = null, string? RouteLabel = null, IReadOnlyList<GuideBranch>? Storylines = null,
-    IReadOnlyList<int>? ReleaseOrder = null)
+    IReadOnlyList<int>? ReleaseOrder = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] PlaybackStoryline[]? PlaybackStorylines = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ParentFranchiseId = null)
 {
     internal static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -122,7 +126,7 @@ public sealed record FranchiseGuide(
         var value = id[(separator + 1)..];
         return id[..separator] switch
         {
-            "anilist" or "mal" => int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var number) && number > 0,
+            "anilist" or "mal" or "storyline" => int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var number) && number > 0,
             "ryokan" => Guid.TryParseExact(value, "N", out _),
             _ => false
         };
@@ -133,7 +137,50 @@ internal sealed record FranchiseCatalog(int SchemaVersion, FranchiseGuide[] Fran
 {
     internal const string FileName = ".ryokan-franchises.json";
 
-    internal static FranchiseCatalog Read(string path)
+    private static IEnumerable<FranchiseGuide> PlaybackGroups(FranchiseGuide whole)
+    {
+        if (whole.ParentFranchiseId is not null || whole.FranchiseId.StartsWith("storyline:", StringComparison.Ordinal))
+            throw new InvalidDataException("A catalog franchise cannot impersonate a playback storyline.");
+        if (whole.PlaybackStorylines is not { Length: > 0 } sections) return [whole];
+        var releases = whole.Releases.ToDictionary(r => r.AniListId);
+        var remaining = releases.Keys.ToHashSet();
+        var result = new List<FranchiseGuide>();
+        foreach (var section in sections)
+        {
+            if (section is null || section.AnchorId <= 0 || string.IsNullOrWhiteSpace(section.Title)
+                || section.ReleaseIds is not { Length: > 0 } || section.RouteIds is not { Length: > 0 }
+                || section.RouteIds[0] != section.AnchorId || section.ReleaseIds.Contains(whole.Owner)
+                || section.ReleaseIds.Any(id => !remaining.Remove(id)))
+                throw new InvalidDataException("A playback storyline has an invalid anchor or overlapping releases.");
+            var members = section.ReleaseIds.ToHashSet();
+            if (section.RouteIds.Distinct().Count() != section.RouteIds.Length || section.RouteIds.Any(id => !members.Contains(id)))
+                throw new InvalidDataException("A playback storyline has an invalid watch route.");
+            var route = section.RouteIds.Select(id => Local(releases[id], members)).ToArray();
+            var extra = section.ReleaseIds.Except(section.RouteIds).Select(id => Local(releases[id], members)).ToArray();
+            var child = new FranchiseGuide(1, FormattableString.Invariant($"storyline:{section.AnchorId}"), section.Title, null, route,
+                extra.Length == 0 ? [] : [new GuideBranch("Other releases", extra)], section.AnchorId, "Watch sequence",
+                ReleaseOrder: section.ReleaseIds, ParentFranchiseId: whole.FranchiseId);
+            child.Validate();
+            result.Add(child);
+        }
+        GuideRelease[] Keep(IEnumerable<GuideRelease> rows) => rows.Where(r => remaining.Contains(r.AniListId)).Select(r => Local(r, remaining)).ToArray();
+        GuideBranch[] KeepBranches(IEnumerable<GuideBranch> rows) => rows.Select(s => s with { Releases = Keep(s.Releases) }).Where(s => s.Releases.Count > 0).ToArray();
+        var parent = whole with { PlaybackStorylines = null, Route = Keep(whole.Route), OptionalBranches = KeepBranches(whole.OptionalBranches),
+            Storylines = KeepBranches(whole.Storylines ?? []), ReleaseOrder = whole.Releases.Select(r => r.AniListId).Where(remaining.Contains).ToArray() };
+        parent.Validate();
+        result.Insert(0, parent);
+        return result;
+    }
+
+    private static GuideRelease Local(GuideRelease release, HashSet<int> members)
+    {
+        if (release.SpecialSource is { } source && !members.Contains(source.ParentId))
+            throw new InvalidDataException("A storyline cannot separate an attached special from its source.");
+        return release.RelatedTo is int id && !members.Contains(id)
+            ? release with { RelatedTo = null, Relation = ReleaseRelation.Main } : release;
+    }
+
+    internal static FranchiseCatalog Read(string path, NativeRegistry? registered = null)
     {
         var catalog = FranchiseGuide.ReadJson<FranchiseCatalog>(path, 8 * 1024 * 1024);
         if (catalog.SchemaVersion != 1 || catalog.Franchises is null)
@@ -150,6 +197,24 @@ internal sealed record FranchiseCatalog(int SchemaVersion, FranchiseGuide[] Fran
                 throw new InvalidDataException("A franchise is listed twice in the catalog.");
             }
         }
-        return catalog;
+        // Finish an ordinary in-flight import under its existing owner first.
+        // A later inventory pass can then transfer the complete registered release.
+        var projected = catalog.Franchises.SelectMany(guide =>
+        {
+            if (guide.PlaybackStorylines is { Length: > 0 } sections && registered?.Groups
+                .SingleOrDefault(g => g.Layout.FranchiseId == guide.FranchiseId) is { } previous
+                && NativeViewBuilder.HasNewSourceVideos(previous.Layout))
+            {
+                var embedded = previous.Layout.Seasons.Select(s => s.AniListId).ToHashSet();
+                if (sections.Any(s => s is null || s.ReleaseIds is null))
+                    throw new InvalidDataException("Invalid published storyline membership.");
+                var settled = sections.Where(s => !s.ReleaseIds.Any(embedded.Contains)).ToArray();
+                return PlaybackGroups(guide with { PlaybackStorylines = settled.Length == 0 ? null : settled });
+            }
+            return PlaybackGroups(guide);
+        }).ToArray();
+        if (projected.Select(guide => guide.FranchiseId).Distinct(StringComparer.Ordinal).Count() != projected.Length)
+            throw new InvalidDataException("Two franchises claim the same playback storyline.");
+        return catalog with { Franchises = projected };
     }
 }

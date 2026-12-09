@@ -25,6 +25,8 @@ struct Guide {
     optional_branches: Vec<Section>,
     storylines: Vec<Section>,
     release_order: Vec<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    playback_storylines: Vec<super::playback_storylines::PlaybackStoryline>,
 }
 
 #[derive(Clone, Serialize)]
@@ -236,6 +238,7 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         optional_branches,
         storylines: sections,
         release_order,
+        playback_storylines: super::playback_storylines::groups(&entries, owner_id),
     })
 }
 

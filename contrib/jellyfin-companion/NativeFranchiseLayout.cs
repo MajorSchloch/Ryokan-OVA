@@ -303,7 +303,7 @@ internal static class NativeViewBuilder
             }
         }
 
-        if (seasons.Count == 0 || (!legacy && previous is null && seasons.Count(season => !season.IsSpecials) < 2))
+        if (seasons.Count == 0 || (!legacy && previous is null && guide.ParentFranchiseId is null && seasons.Count(season => !season.IsSpecials) < 2))
         {
             return null;
         }
@@ -322,7 +322,8 @@ internal static class NativeViewBuilder
     }
 
     private static NativeSeason BuildSeason(GuideRelease release, Series source, Season sourceSeason, IEnumerable<Episode> episodes,
-        NativeSeason? previous, string finalSeries, string stage, int number, string title, bool specials)
+        NativeSeason? previous, string finalSeries, string stage, int number, string title, bool specials,
+        IReadOnlyDictionary<string, NativeVideo>? relocating = null)
     {
         var seasonName = "Season " + number.ToString("00", CultureInfo.InvariantCulture);
         var seasonPath = Path.Combine(stage, seasonName);
@@ -359,15 +360,17 @@ internal static class NativeViewBuilder
             }
 
             var name = stem + Path.GetExtension(episode.Path);
-            File.CreateSymbolicLink(Path.Combine(seasonPath, name), episode.Path);
-            LinkCompanions(episode.Path, seasonPath, stem);
+            var original = relocating is null ? null : relocating[episode.Path];
+            var sourcePath = original?.SourcePath ?? episode.Path;
+            File.CreateSymbolicLink(Path.Combine(seasonPath, name), sourcePath);
+            LinkCompanions(sourcePath, seasonPath, stem);
             WriteNfo(Path.Combine(seasonPath, stem + ".nfo"), new XElement("episodedetails",
                 new XElement("title", episode.Name), new XElement("season", number),
                 new XElement("episode", first), new XElement("plot", episode.Overview),
                 last > first ? new XElement("episodenumberend", last) : null,
                 ContentTags(episode, source),
                 episode.PremiereDate is DateTime date ? new XElement("aired", date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) : null));
-            videos.Add(new NativeVideo(episode.Id, episode.Path, Path.Combine(finalSeries, seasonName, name), first, end, specialId));
+            videos.Add(new NativeVideo(original?.SourceId ?? episode.Id, sourcePath, Path.Combine(finalSeries, seasonName, name), first, end, original?.SpecialAniListId ?? specialId));
         }
 
         if (priorVideos.Count != 0)
@@ -379,12 +382,44 @@ internal static class NativeViewBuilder
             var provider = release.SourceProviderId ?? release.AniListId;
             WriteNfo(Path.Combine(seasonPath, "season.nfo"), new XElement("season",
                 new XElement("title", title), new XElement("seasonnumber", number),
-                new XElement("plot", source.Overview), ContentTags(source),
+                new XElement("plot", relocating is null ? source.Overview : sourceSeason.Overview),
+                relocating is null ? ContentTags(source) : ContentTags(sourceSeason, source),
                 new XElement("uniqueid", new XAttribute("type", provider > 0 ? "AniList" : "MyAnimeList"), Math.Abs((long)provider))));
             CopyPoster(sourceSeason, seasonPath);
         }
 
         return new NativeSeason(release.AniListId, number, title, source.Path, sourceSeason.Id, videos.ToArray(), specials);
+    }
+
+    internal static NativeLayout StageStoryline(FranchiseGuide guide, NativeLayout old, string stage,
+        string target, Series parent, IReadOnlyDictionary<string, BaseItem> indexed)
+    {
+        Directory.CreateDirectory(stage);
+        var seasons = new List<NativeSeason>();
+        Season? cover = null;
+        foreach (var release in guide.Releases)
+        {
+            foreach (var previous in old.Seasons.Where(s => s.AniListId == release.AniListId).OrderBy(s => s.Number))
+            {
+                var source = (Season)indexed[Path.GetDirectoryName(previous.Videos[0].TargetPath)!];
+                cover ??= source;
+                var originals = previous.Videos.ToDictionary(v => v.TargetPath, StringComparer.Ordinal);
+                foreach (var video in previous.Videos)
+                {
+                    if (!IsBelow(video.SourcePath, previous.SourceFolder) || !File.Exists(video.SourcePath)
+                        || new FileInfo(video.TargetPath).LinkTarget != video.SourcePath)
+                        throw new InvalidOperationException("A registered episode no longer links to its original media.");
+                }
+                var season = BuildSeason(release, parent, source, previous.Videos.Select(v => (Episode)indexed[v.TargetPath]),
+                    null, target, stage, seasons.Count + 1, previous.Title, previous.IsSpecials, originals);
+                seasons.Add(season with { SourceFolder = previous.SourceFolder, SourceSeasonId = previous.SourceSeasonId });
+            }
+        }
+        WriteNfo(Path.Combine(stage, "tvshow.nfo"), new XElement("tvshow", new XElement("title", guide.Title),
+            new XElement("plot", cover?.Overview), ContentTags(parent),
+            new XElement("uniqueid", new XAttribute("type", "RyokanFranchise"), guide.FranchiseId)));
+        CopyPoster(cover, stage);
+        return new NativeLayout(guide.FranchiseId, old.LibraryName, guide.Title, target, seasons.ToArray());
     }
 
     private static string SeasonTitle(GuideRelease release) => release.Format switch

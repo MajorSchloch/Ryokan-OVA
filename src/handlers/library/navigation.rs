@@ -409,7 +409,7 @@ impl FranchiseFilters {
             ),
             (&mut self.f_type, &["tv", "movie", "ova", "other"][..]),
             (&mut self.f_status, &availability::OVERVIEW_STATUSES[..]),
-            (&mut self.f_order, &["watch", "storylines"][..]),
+            (&mut self.f_order, &["watch", "storylines", "premiere"][..]),
             (&mut self.f_hide_unfollowed, &["1"][..]),
         ] {
             if !allowed.contains(&value.as_str()) {
@@ -455,6 +455,13 @@ struct ReleaseSection {
 }
 
 impl ReleaseSection {
+    fn releases_with_files(&self) -> usize {
+        self.releases
+            .iter()
+            .filter(|r| r.progress.downloaded > 0)
+            .count()
+    }
+
     fn matching_count(&self) -> usize {
         self.releases
             .iter()
@@ -577,6 +584,7 @@ struct FranchisePage {
     releases_path: String,
     watch_map: Option<branch_map::BranchMap>,
     watch_fallback: bool,
+    has_playback_storylines: bool,
     filters: FranchiseFilters,
     total_releases: usize,
     visible_releases: usize,
@@ -867,8 +875,34 @@ pub async fn page(
                 },
             )
         });
-    let release_sections =
-        release_sections(&group.entries, storylines, releases, &filters.f_order, seed);
+    let named = groups::playback_storylines::groups(&group.entries, seed);
+    let has_playback_storylines = !named.is_empty();
+    let release_sections = if has_playback_storylines && filters.f_order.is_empty() {
+        let member_ids: HashSet<_> = named
+            .iter()
+            .flat_map(|s| s.release_ids.iter().copied())
+            .collect();
+        let mut sections = vec![groups::storylines::Storyline {
+            title: "Other franchise releases".into(),
+            releases: group
+                .entries
+                .iter()
+                .map(|e| e.provider_id)
+                .filter(|id| !member_ids.contains(id))
+                .collect(),
+            kind: StorylineKind::Related,
+            links: Vec::new(),
+        }];
+        sections.extend(named.into_iter().map(|s| groups::storylines::Storyline {
+            title: s.title.into(),
+            releases: s.release_ids,
+            kind: StorylineKind::Related,
+            links: Vec::new(),
+        }));
+        release_sections(&group.entries, sections, releases, "storylines", seed)
+    } else {
+        release_sections(&group.entries, storylines, releases, &filters.f_order, seed)
+    };
     let watch_fallback = filters.f_order == "watch"
         && release_sections
             .first()
@@ -889,6 +923,7 @@ pub async fn page(
         releases_path,
         watch_map,
         watch_fallback,
+        has_playback_storylines,
         filters,
         total_releases: group.entries.len(),
         visible_releases,
