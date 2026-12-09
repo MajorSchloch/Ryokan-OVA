@@ -80,27 +80,45 @@ static FATE: CuratedGuide = CuratedGuide {
     source_url: "https://www.animechrono.com/franchise/fate",
 };
 
-static MONOGATARI: CuratedGuide = CuratedGuide {
+const MONOGATARI_STEPS: &[CuratedStep] = &[
+    step(
+        BAKEMONOGATARI,
+        "Begin with the series introduction and its first five arcs.",
+    ),
+    step(9260, "Go back to the events that precede Bakemonogatari."),
+    step(21399, ""),
+    step(21400, ""),
+    step(
+        11597,
+        "Return to the main story after the events of Bakemonogatari.",
+    ),
+    step(
+        15689,
+        "Watch this earlier story before Monogatari Series: Second Season.",
+    ),
+    step(17074, ""),
+    step(20593, ""),
+    step(20918, ""),
+    step(
+        21520,
+        "The final short leads into Owarimonogatari Second Season.",
+    ),
+    step(21262, ""),
+    step(21745, ""),
+    step(100815, "An epilogue to Final Season."),
+    step(173533, ""),
+    CuratedStep {
+        id: 181970,
+        optional: true,
+        note: "Koyomi Vamp condenses the three Kizumonogatari films.",
+    },
+];
+
+const MONOGATARI_OPENING: CuratedGuide = CuratedGuide {
     special_sources: &[],
     first_watch: CuratedRoute {
         note: "This guide covers the opening releases. Start with Bakemonogatari and then watch the three films for the earlier story.",
-        steps: &[
-            step(
-                BAKEMONOGATARI,
-                "Begin with the series introduction and its first five arcs.",
-            ),
-            step(9260, "Go back to the events that precede Bakemonogatari."),
-            step(21399, ""),
-            step(21400, ""),
-            step(
-                11597,
-                "Return to the main story after the events of Bakemonogatari.",
-            ),
-            step(
-                15689,
-                "Watch this earlier story before Monogatari Series: Second Season.",
-            ),
-        ],
+        steps: MONOGATARI_STEPS.split_at(6).0,
     },
     chronology: Some(CuratedRoute {
         note: "This order follows the events of the same opening releases. The films and Nekomonogatari Black occur before Bakemonogatari.",
@@ -115,6 +133,16 @@ static MONOGATARI: CuratedGuide = CuratedGuide {
     }),
     source_name: "Crunchyroll News’ Monogatari guide",
     source_url: "https://www.crunchyroll.com/news/guides/2024/3/10/a-guide-to-all-monogatari-arcs-in-order",
+};
+
+static MONOGATARI: CuratedGuide = CuratedGuide {
+    first_watch: CuratedRoute {
+        note: "Start with Bakemonogatari and the three Kizumonogatari films. The route continues through Off & Monster Season.",
+        steps: MONOGATARI_STEPS,
+    },
+    source_name: "Anime In Order’s Monogatari guide",
+    source_url: "https://animeinorder.com/monogatari-watch-order#recommended",
+    ..MONOGATARI_OPENING
 };
 
 static DARKER: CuratedGuide = CuratedGuide {
@@ -142,9 +170,15 @@ static DARKER: CuratedGuide = CuratedGuide {
 
 pub(super) fn for_entries(entries: &[Entry]) -> Option<&'static CuratedGuide> {
     let contains = |id| entries.iter().any(|entry| entry.provider_id == id);
+    let monogatari = if contains(BAKEMONOGATARI) && verified_route(entries, &MONOGATARI.first_watch)
+    {
+        &MONOGATARI
+    } else {
+        &MONOGATARI_OPENING
+    };
     let mut guides = [
         (UNLIMITED_BLADE_WORKS, &FATE),
-        (BAKEMONOGATARI, &MONOGATARI),
+        (BAKEMONOGATARI, monogatari),
         (DARKER_THAN_BLACK, &DARKER),
     ]
     .into_iter()

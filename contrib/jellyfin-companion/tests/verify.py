@@ -323,7 +323,7 @@ def verify(args, root, container, base):
     print("A new episode outside the saved layout stayed visible in Anime.", flush=True)
 
 
-def main(check_fixture=verify):
+def main(check_fixture=verify, install_current=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
     parser.add_argument("--catalog", help="Install through Jellyfin and compare with the local DLL")
@@ -339,13 +339,14 @@ def main(check_fixture=verify):
         root = Path(temporary).resolve()
         for folder in ("config/plugins", "cache", "media"):
             (root / folder).mkdir(parents=True, exist_ok=True)
-        for plugin_name, dll in (("WatchGuard", args.watchguard), ("RyokanCompanion", args.legacy)):
+        for plugin_name, dll in (("WatchGuard", args.watchguard), ("RyokanCompanion", args.dll if install_current else args.legacy)):
             if dll:
                 plugin = root / "config/plugins" / plugin_name
                 plugin.mkdir()
                 shutil.copy2(dll, plugin)
         try:
-            docker("run", "-d", "--name", name, "-p", "127.0.0.1::8096",
+            identity = ["--user", f"{os.getuid()}:{os.getgid()}"] if os.uname().sysname == "Linux" else []
+            docker("run", "-d", "--name", name, *identity, "-p", "127.0.0.1::8096",
                    "-v", f"{root}/config:/config", "-v", f"{root}/cache:/cache", "-v", f"{root}/media:/media", IMAGE)
             check_fixture(args, root, name, fixture_url(name))
         finally:

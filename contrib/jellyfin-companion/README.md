@@ -49,7 +49,7 @@ Automatic updates start after the first successful library activation. Set `Enab
 
 ## Use a single guide
 
-For a library without the shared catalog, put a guide at `Jellyfin.Plugin.RyokanCompanion/franchise.json` in Jellyfin's plugin directory. Use **Prepare Ryokan native franchise** and **Activate Ryokan native franchise**. An active pilot can upgrade to the library tasks with its current native item IDs and manual watch route. [Monogatari guide](examples/monogatari.json)
+For a library without the shared catalog, put a guide at `Jellyfin.Plugin.RyokanCompanion/franchise.json` in Jellyfin's plugin directory. Use **Prepare Ryokan native franchise** and **Activate Ryokan native franchise**. When you connect the library to Ryokan's catalog, the same native items use Ryokan's published watch route. [Monogatari guide](examples/monogatari.json)
 
 ## Follow the watch order
 
@@ -60,6 +60,16 @@ Open **First watch**, **Watch sequence**, or **Release order** to see the basis 
 **Optional branches** contains bonus stories and alternate endings. An attached special can link to a catalog release through its own AniList ID or an exact parent, episode number and indexed title. Additional specials with unknown placement stay playable there. **Other storylines** lists the remaining releases. Jellyfin's standard **Next Up** and the season list use its native ordering. The Web guide sends its viewing route to Jellyfin's player when you press its playback button.
 
 The Web entry loader uses the bounded response capture from WatchGuard. The guide reads data with the current Jellyfin user's library access. [WatchGuard](https://github.com/MajorSchloch/jellyfin-plugin-watchguard)
+
+### Use the same route on native TV clients
+
+Companion 0.6 can apply Ryokan's published watch route to an enrolled franchise. In the plugin configuration, add its catalog ID to `NativeWatchOrderFranchiseIds`. Keep automatic updates enabled. The default list is empty.
+
+For Darker than Black, the route is the original series, the four Origins episodes, then Gemini. Jellyfin includes Origins in **Next Up** and **Play All**. **Beneath Cherry Blossoms** appears under **Special Features**. Each viewer controls autoplay in their Jellyfin client.
+
+Companion checks the native season order and requires every episode on the main route. It can place an explicitly optional, single-episode OVA or special under **Special Features**. An incomplete season, a different season order, or an ambiguous branch produces a hold. The Web guide explains when to use **Watch next**. The administrator can find the reason in `native-franchise/automatic-review.json`.
+
+Companion checks the route again after library scans. A change to the Ryokan route can return a bonus to its regular season. Removing the franchise ID from the setting also restores the regular season. The transfer preserves each viewer's watched status, resume position, play count, favorite and last-played date. If two copies have independent viewer changes, Companion keeps them for review.
 
 ## Build and verify
 
@@ -75,6 +85,7 @@ Run the tests with a disposable Jellyfin server and generated media.
 ```sh
 python3 tests/verify.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/library.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll --legacy /path/to/0.2.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 ```
 
 The single-guide test accepts the 0.1.0 DLL with `--legacy` to rehearse removal of the old pilot collection. The library test uses 0.2.0 to verify the native pilot upgrade. It also replaces a scan during activation and cancels activation after Jellyfin removes the original items. Pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory for the desktop and mobile Web checks. The browser test opens the named season and starts playback from the saved resume position.

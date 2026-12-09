@@ -330,7 +330,9 @@ def run(args, root, container, base):
     print("Stock Next Up with a missing required episode:", [(s["Name"], s["ParentIndexNumber"], s["IndexNumber"]) for s in stock],
           "; the guide stopped at the gap.", flush=True)
     print("Verified four story OVAs in order, exact attached special identity, per-viewer resume and a required episode gap.", flush=True)
-    assert app.call(f"/RyokanCompanion/Guide/{pilot}")["routeLabel"] == "First watch"
+    saved_guide = app.call(f"/RyokanCompanion/Guide/{pilot}")
+    assert saved_guide["routeLabel"] == catalog["franchises"][0]["routeLabel"]
+    assert [r["releaseId"] for r in saved_guide["route"]] == [r["aniListId"] for r in catalog["franchises"][0]["route"]]
     print("Verified a scoped batch, rejection of a stale or conflicting preview, and activation of the remaining franchise.", flush=True)
     print("Verified multiple native franchises, film and OVA labels, pilot progress, and a held ambiguous group.", flush=True)
 

@@ -1,0 +1,30 @@
+name: Companion native TV
+
+on:
+  push:
+    branches: [main]
+    paths: ['contrib/jellyfin-companion/**', '.github/workflows/companion-native-tv.yml']
+  pull_request:
+    branches: [main]
+    paths: ['contrib/jellyfin-companion/**', '.github/workflows/companion-native-tv.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  watch-route:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: contrib/jellyfin-companion
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet restore --locked-mode
+      - run: dotnet build -c Release --no-restore
+      - run: python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll

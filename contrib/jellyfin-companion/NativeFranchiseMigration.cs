@@ -21,6 +21,7 @@ internal sealed record PlaybackSource(string Path, int? Number, int? End, int? P
     {
         Episode episode => new(episode.Path, episode.IndexNumber, episode.IndexNumberEnd, episode.ParentIndexNumber, true),
         Season season => new(season.Path, season.IndexNumber, null, null, false),
+        Video { ExtraType: not null } extra => new(extra.Path, null, null, null, false),
         _ => throw new InvalidOperationException("The original playback item is not a season or episode.")
     };
 }
@@ -39,6 +40,7 @@ public sealed partial class NativeFranchiseMigration(
         await operation.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureNoWatchOrderChange();
             var guide = FranchiseLibrary.ReadGuide()
                 ?? throw new InvalidOperationException("Save the franchise.json guide before preparing a native view.");
             var (name, id, _) = Library();
@@ -58,6 +60,7 @@ public sealed partial class NativeFranchiseMigration(
         await operation.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureNoWatchOrderChange();
             var guide = FranchiseLibrary.ReadGuide() ?? throw new InvalidOperationException("The franchise guide is unavailable.");
             var layout = NativeLayoutState.Read() ?? throw new InvalidOperationException("Prepare the native franchise view first.");
             var (name, _, locations) = Library();
@@ -127,6 +130,7 @@ public sealed partial class NativeFranchiseMigration(
         await operation.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureNoWatchOrderChange();
             var (name, id, locations) = Library();
             var source = NativeLibraryPlan.FindSource(locations)
                 ?? throw new InvalidOperationException("The Anime library needs Ryokan's shared franchise catalog.");
@@ -162,6 +166,7 @@ public sealed partial class NativeFranchiseMigration(
         await operation.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureNoWatchOrderChange();
             await ActivateLibraryUnderLock(NativeLibraryPlan.Read(), cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -478,16 +483,17 @@ public sealed partial class NativeFranchiseMigration(
         }
     }
 
-    private PlaybackRecord[] TransferSnapshot(Dictionary<Guid, BaseItem> identities, CancellationToken cancellationToken, Guid? batch = null)
+    private PlaybackRecord[] TransferSnapshot(Dictionary<Guid, BaseItem> identities, CancellationToken cancellationToken, Guid? batch = null,
+        IReadOnlyDictionary<(Guid Viewer, Guid Target), UpdateUserItemDataDto>? priorTransfer = null)
     {
         RequireIdle(identities.Keys.Concat(identities.Values.Select(item => item.Id)));
-        var records = Snapshot(identities);
+        var records = Snapshot(identities, includeEmpty: priorTransfer is not null);
         var path = batch is Guid id ? PlaybackPath(id) : null;
         SaveReceipt(records, path);
-        TransferProgress(records, cancellationToken);
+        TransferProgress(records, cancellationToken, priorTransfer);
         RequireIdle(identities.Keys.Concat(identities.Values.Select(item => item.Id)));
         var recorded = records.ToDictionary(record => (record.UserId, record.OriginalId));
-        var current = Snapshot(identities);
+        var current = Snapshot(identities, includeEmpty: priorTransfer is not null);
         if (current.Length != records.Length || current.Any(record =>
             !recorded.TryGetValue((record.UserId, record.OriginalId), out var prior) || !EqualProgress(record.Data, prior.Data)))
         {
@@ -630,11 +636,22 @@ public sealed partial class NativeFranchiseMigration(
             IsVirtualItem = false
         });
         var indexed = children.ToDictionary(item => item.Path, StringComparer.Ordinal);
-        if (indexed.Count != layout.Seasons.Sum(season => season.Videos.Length + 1))
+        var features = (state.Find(layout.SeriesPath)?.Features ?? []).ToDictionary(feature => feature.ReleaseId);
+        var normal = layout.Seasons.Where(season => !features.ContainsKey(season.AniListId)).ToArray();
+        var expected = normal.Sum(season => season.Videos.Length + 1);
+        if (indexed.Count != expected)
         {
-            throw new InvalidOperationException($"Jellyfin indexed {children.Count} native items. The layout expects {layout.Seasons.Sum(season => season.Videos.Length + 1)}.");
+            throw new InvalidOperationException($"Jellyfin indexed {children.Count} native items. The layout expects {expected}.");
         }
-        foreach (var season in layout.Seasons)
+        foreach (var feature in features.Values)
+        {
+            var extra = GetFeature(group, feature);
+            if (indexed.ContainsKey(feature.EpisodePath) || !File.Exists(feature.ExtraPath)
+                || new FileInfo(feature.ExtraPath).LinkTarget != feature.EpisodePath)
+                throw new InvalidOperationException("The optional release has an unexpected native item or file.");
+            indexed.Add(feature.EpisodePath, extra);
+        }
+        foreach (var season in normal)
         {
             var path = Path.GetDirectoryName(season.Videos[0].TargetPath)!;
             if (!indexed.TryGetValue(path, out var seasonItem) || seasonItem is not Season indexedSeason
@@ -679,14 +696,16 @@ public sealed partial class NativeFranchiseMigration(
         }
     }
 
-    private void TransferProgress(IEnumerable<PlaybackRecord> records, CancellationToken cancellationToken)
+    private void TransferProgress(IEnumerable<PlaybackRecord> records, CancellationToken cancellationToken,
+        IReadOnlyDictionary<(Guid Viewer, Guid Target), UpdateUserItemDataDto>? priorTransfer = null)
     {
         foreach (var record in records)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var (viewer, target) = PlaybackTarget(record);
             var existing = Capture(userData.GetUserData(viewer, target));
-            if (HasHistory(existing) && !EqualProgress(existing, record.Data))
+            if (HasHistory(existing) && !EqualProgress(existing, record.Data)
+                && !(priorTransfer?.TryGetValue((record.UserId, record.NativeId), out var baseline) == true && EqualProgress(existing, baseline)))
             {
                 throw new InvalidOperationException("A native item already has different playback progress.");
             }
@@ -721,7 +740,7 @@ public sealed partial class NativeFranchiseMigration(
         {
             var viewer = users.GetUserById(record.UserId);
             var original = library.GetItemById(record.OriginalId);
-            if (viewer is null || original is not (Season or Episode) || record.Source is null
+            if (viewer is null || original is not (Season or Episode or Video { ExtraType: not null }) || record.Source is null
                 || PlaybackSource.From(original) != record.Source)
             {
                 unresolved++;
@@ -753,7 +772,7 @@ public sealed partial class NativeFranchiseMigration(
         log.LogInformation("Verified {Count} original playback records after restoring the Anime library", records.Length);
     }
 
-    private PlaybackRecord[] Snapshot(IReadOnlyDictionary<Guid, BaseItem> identities)
+    private PlaybackRecord[] Snapshot(IReadOnlyDictionary<Guid, BaseItem> identities, bool includeEmpty = false)
     {
         var records = new List<PlaybackRecord>();
         foreach (var viewer in users.GetUsers())
@@ -763,7 +782,7 @@ public sealed partial class NativeFranchiseMigration(
                 var original = library.GetItemById(originalId)
                     ?? throw new InvalidOperationException("An original item disappeared during the migration.");
                 var value = Capture(userData.GetUserData(viewer, original));
-                if (HasHistory(value))
+                if (includeEmpty || HasHistory(value))
                 {
                     records.Add(new PlaybackRecord(viewer.Id, originalId, native.Id, value, PlaybackSource.From(original)));
                 }

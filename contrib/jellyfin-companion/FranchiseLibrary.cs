@@ -10,7 +10,7 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 public sealed record ReleaseView(string Title, string Format, string? Relation, string? Note, Guid? ItemId, bool Watched, int? ReleaseId);
 public sealed record BranchView(string Title, IReadOnlyList<ReleaseView> Releases);
 public sealed record GuideView(string? RouteLabel, string? RouteNote, IReadOnlyList<ReleaseView> Route,
-    IReadOnlyList<BranchView> OptionalBranches, IReadOnlyList<BranchView> Storylines, WatchPlan Playback);
+    IReadOnlyList<BranchView> OptionalBranches, IReadOnlyList<BranchView> Storylines, WatchPlan Playback, string? NativeTvNote);
 
 public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, NativeLayoutState state)
 {
@@ -60,6 +60,18 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
         var episodes = visible.OfType<Episode>().Where(item => !string.IsNullOrEmpty(item.Path))
             .ToDictionary(item => item.Path, StringComparer.Ordinal);
         var files = new Dictionary<int, IReadOnlyList<WatchFile>>();
+        var features = entry?.Features ?? [];
+        var featureItems = new Dictionary<int, (Guid Id, bool Played)>();
+        if (features.Length > 0)
+        {
+            var extras = series.GetExtras(user).ToDictionary(item => item.Path, StringComparer.Ordinal);
+            foreach (var feature in features)
+            {
+                if (!extras.TryGetValue(feature.ExtraPath, out var extra)) continue;
+                var info = dto.GetBaseItemDtos([extra], new DtoOptions(false) { EnableImages = false, EnableUserData = true }, user).Single();
+                featureItems.Add(feature.ReleaseId, (info.Id, info.UserData?.Played == true));
+            }
+        }
         var specials = new List<(int Parent, WatchFile File)>();
         foreach (var season in layout.Seasons)
         {
@@ -100,6 +112,9 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
 
         ReleaseView View(GuideRelease release)
         {
+            if (featureItems.TryGetValue(release.AniListId, out var feature))
+                return new ReleaseView(release.Title, FormatLabel(release.Format), RelationLabel(release, titles),
+                    release.Note, feature.Id, feature.Played, release.AniListId);
             var item = assignments.TryGetValue(release.AniListId, out var number) ? byNumber.GetValueOrDefault(number) : null;
             var special = attached.GetValueOrDefault(release.AniListId);
             return new ReleaseView(release.Title, FormatLabel(release.Format), RelationLabel(release, titles),
@@ -115,9 +130,23 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
                 s.File.Id, s.File.Played, null)).ToArray();
         if (unplaced.Length > 0) branches.Add(new BranchView("Additional specials", unplaced));
         IReadOnlyList<GuideRelease> route = guide.Route.Count > 0 ? guide.Route : [releases[guide.Owner]];
+        string? nativeTvNote = null;
+        if (entry is not null && NativeWatchOrder.Enrolled(guide.FranchiseId))
+        {
+            try
+            {
+                if (!NativeWatchOrder.Desired(guide, entry).SequenceEqual(features) || guide.Route.Any(release =>
+                    (files.GetValueOrDefault(release.AniListId) ?? []).Sum(file => file.End - file.Number + 1) != release.Episodes))
+                    nativeTvNote = "Jellyfin's native order has a pending update. Use Watch next for the Ryokan route.";
+            }
+            catch (InvalidOperationException error)
+            {
+                nativeTvNote = error.Message + " Use Watch next for the Ryokan route.";
+            }
+        }
         return new GuideView(guide.Route.Count > 0 ? guide.RouteLabel : "Release order", guide.RouteNote,
             route.Select(View).ToArray(), branches, (guide.Storylines ?? []).Select(Section).ToArray(),
-            WatchRoute.For(route, release => files.GetValueOrDefault(release.AniListId) ?? []));
+            WatchRoute.For(route, release => files.GetValueOrDefault(release.AniListId) ?? []), nativeTvNote);
     }
 
     private static bool MatchesSpecial(GuideRelease release, int parent, WatchFile file)
