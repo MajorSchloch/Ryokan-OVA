@@ -13,6 +13,8 @@ public sealed class CompanionConfiguration : BasePluginConfiguration
 {
     public string LibraryName { get; set; } = "Anime";
     public string[] PreviewFranchiseIds { get; set; } = [];
+    public bool EnableAutomaticUpdates { get; set; } = true;
+    public string[] AutomaticFranchiseIds { get; set; } = [];
 }
 
 public sealed class Plugin : BasePlugin<CompanionConfiguration>
@@ -32,6 +34,7 @@ public sealed class ServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<FranchiseLibrary>();
         services.AddSingleton<NativeLayoutState>();
         services.AddSingleton<NativeFranchiseMigration>();
+        services.AddHostedService<AutomaticFranchiseUpdates>();
         services.AddSingleton<IStartupFilter, WebLoader>();
     }
 }

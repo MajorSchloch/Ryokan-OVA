@@ -35,9 +35,17 @@ If a refresh replaces the current scan, activation waits for a new scan to finis
 
 For a batch, set `PreviewFranchiseIds` in the Companion configuration to the IDs from `.ryokan-franchises.json`. Run Prepare again after each change to this setting. An empty list previews the full catalog. Activate applies the prepared scope, with the same checks for every franchise.
 
-If a franchise gains episodes during activation, Companion completes the other verified groups and prepares one fresh preview for the affected franchise. The retry requires the same releases and existing episode mappings. A franchise that changes again or fails the fresh checks is held for a new preview. See the Jellyfin log for the outcome.
+If a franchise gains episodes during activation, Companion completes the other verified groups and prepares one fresh preview for the affected franchise. The retry requires the same releases and existing episode mappings.
 
-The first batch may take time because Jellyfin processes the media at its new paths. The prepared layout is applied only after confirmation. Run both tasks again to add new releases or episodes. Original folders with conflicting identities or changed mappings remain available for review.
+The first batch may take time because Jellyfin processes the media at its new paths.
+
+## Automatic updates
+
+Companion 0.4 updates an enrolled Anime library after ordinary Jellyfin scans, at startup, and every 15 minutes. Ryokan requests an ordinary scan after an import. Companion checks the source files even when the franchise catalog is identical. A new episode, release, or attached special can join its franchise automatically. A newly eligible franchise appears as one entry once two releases have playable media.
+
+Companion waits while someone plays the affected franchise and checks again when playback stops. An update keeps the item IDs of previously grouped episodes. If the source and Jellyfin index disagree, Companion can request a scan. Repeated checks of the same incomplete inventory share that request. Uncertain mappings appear in the Jellyfin log and in the plugin’s `native-franchise/automatic-review.json`. Companion retains the registered mapping when a source disappears or changes identity.
+
+Automatic updates start after the first successful library activation. Set `EnableAutomaticUpdates` to `false` to pause them. For a limited rollout, set `AutomaticFranchiseIds` to the catalog IDs to update. An empty list covers the enrolled library. An outstanding manual preview or a nonempty `PreviewFranchiseIds` reserves the library for the operator.
 
 ## Use a single guide
 

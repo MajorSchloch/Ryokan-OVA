@@ -388,10 +388,11 @@ internal static class NativeViewBuilder
             && value == Math.Abs((long)id);
     }
 
-    private static HashSet<string> SourceVideos(string folder) =>
+    internal static HashSet<string> SourceVideos(string folder) =>
         Directory.EnumerateFiles(folder, "*", new EnumerationOptions
         {
             RecurseSubdirectories = true,
+            IgnoreInaccessible = false,
             AttributesToSkip = 0
         }).Where(file => VideoExtensions.Contains(Path.GetExtension(file))).ToHashSet(StringComparer.Ordinal);
 

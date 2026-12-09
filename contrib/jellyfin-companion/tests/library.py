@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 from urllib.request import Request, urlopen
 import uuid
 
@@ -136,6 +137,11 @@ def run(args, root, container, base):
     app.base = fixture_url(container)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
 
+    # The next checks deliberately leave human previews open and interrupt activations.
+    config_path = f"/Plugins/{GUID}/Configuration"
+    config = app.call(config_path)
+    assert config["EnableAutomaticUpdates"]
+    app.call(config_path, "POST", dict(config, EnableAutomaticUpdates=False), 204)
     app.run_task(PREPARE)
     preview = data_dir / "native-franchise/preview"
     plan = json.loads((preview / "plan.json").read_text())
@@ -148,8 +154,6 @@ def run(args, root, container, base):
     bonus_season, = (season for season in special_layout["seasons"] if season.get("isSpecials"))
     assert bonus_season["aniListId"] == demon[0]["aniListId"] and len(bonus_season["videos"]) == 1
     assert {item["Name"]: item["Id"] for item in app.items("Series")} == native
-
-    config_path = f"/Plugins/{GUID}/Configuration"
 
     def set_scope(ids):
         config = app.call(config_path)
@@ -367,6 +371,81 @@ def run(args, root, container, base):
     assert {item["Name"]: item["Id"] for item in app.items("Series")} == after
     assert app.call(userdata(eps[2]["Id"]))["Played"] and app.call(userdata(resumed))["PlaybackPositionTicks"] == 380000000
     print("Verified the library groups and saved progress after a server restart.", flush=True)
+
+    # A normal import requests a Jellyfin scan but does not change the franchise catalog.
+    new_movie = release(500001, "Unrelated Anime Movie", "movie", "sequel", 500000)
+    catalog["franchises"].append(group(500000, "Newly eligible franchise",
+        [{"title": "Story sequence", "releases": [*unrelated, new_movie]}]))
+    write_catalog()
+    original_single = episodes(original["Unrelated Anime"])[1]["Id"]
+    app.call(userdata(original_single), "POST", {"Played": False, "PlaybackPositionTicks": 210000000})
+    single_progress = progress(original_single)
+    config = app.call(config_path)
+    app.call(config_path, "POST", dict(config, EnableAutomaticUpdates=True), 204)
+    catalog_before = (root / "media/.ryokan-franchises.json").read_bytes()
+    stable = {episode["Id"]: progress(episode["Id"]) for episode in final_episodes.values()}
+    stable[resumed] = progress(resumed)
+    add_episode(darker[0], 6)
+    app.run_task("RefreshLibrary")
+
+    def automatic_import():
+        matches = [episode for episode in app.items("Episode", ParentId=dtb_seasons[1][1])
+                   if episode["IndexNumber"] == 6]
+        visible = app.items("Series", Fields="Path")
+        return matches[0] if (len(matches) == 1 and all(item["Path"] != "/media/Darker than Black" for item in visible)
+                              and not (preview / "plan.json").exists()) else None
+
+    unattended = wait_for(automatic_import, seconds=150)
+    assert (root / "media/.ryokan-franchises.json").read_bytes() == catalog_before
+    assert seasons(dtb) == appended
+    assert all(progress(item_id) == saved for item_id, saved in stable.items())
+    assert stable[resumed]["PlaybackPositionTicks"] > 0 and stable[eps[2]["Id"]]["Played"]
+    expected_ids = {item["Id"] for item in final_episodes.values()} | {unattended["Id"]}
+    assert {item["Id"] for item in app.items("Episode", ParentId=dtb_seasons[1][1])} == expected_ids
+    revision = json.loads(registry.read_text())["revision"]
+    app.run_task("RefreshLibrary")
+    time.sleep(7)
+    assert json.loads(registry.read_text())["revision"] == revision
+    assert automatic_import()["Id"] == unattended["Id"]
+    print("Verified an unattended import after an ordinary scan, unchanged catalog, exactly one grouped episode,"
+          " stable IDs, watched state, resume position and an idempotent repeat.", flush=True)
+
+    # Offline arrivals exercise catch-up without an operator starting any scan.
+    # Limit the first pass to one franchise, as for a live pilot.
+    config = app.call(config_path)
+    app.call(config_path, "POST", dict(config, AutomaticFranchiseIds=scope), 204)
+    docker("stop", container)
+    os.link(example, originals / "Darker than Black S01E07.mp4")
+    os.link(special, special.with_name("Second bonus S00E02.mp4"))
+    sequel_dir = root / "media" / new_movie["alias"]
+    (sequel_dir / "Season 01").mkdir(parents=True)
+    (sequel_dir / "tvshow.nfo").write_text(
+        '<tvshow><title>Unrelated Anime Movie</title><uniqueid type="AniList">500001</uniqueid></tvshow>')
+    os.link(example, sequel_dir / "Season 01" / "Unrelated Anime Movie S01E01.mp4")
+    docker("start", container)
+    app.base = fixture_url(container)
+    wait_for(lambda: app.call("/health", raw=True) == "Healthy")
+
+    def indexed_once(parent, number):
+        matches = [row for row in app.items("Episode", ParentId=parent) if row["IndexNumber"] == number]
+        return len(matches) == 1 and not (preview / "plan.json").exists()
+
+    wait_for(lambda: indexed_once(dtb_seasons[1][1], 7), seconds=150)
+    assert not indexed_once(demon_seasons[2][1], 2)
+    assert all(item["Name"] != "Newly eligible franchise" for item in app.items("Series"))
+    assert all(progress(item_id) == saved for item_id, saved in stable.items())
+    app.call(config_path, "POST", config, 204)
+    app.run_task("RefreshLibrary")
+    wait_for(lambda: indexed_once(demon_seasons[2][1], 2), seconds=150)
+    assert progress(special_episode["Id"]) == special_progress
+    new_group, = [item for item in app.items("Series") if item["Name"] == "Newly eligible franchise"]
+    new_seasons = seasons(new_group["Id"])
+    assert len(new_seasons) == 2 and new_seasons[2][0] == "Unrelated Anime Movie (Movie)"
+    assert progress(episodes(new_seasons[1][1])[1]["Id"]) == single_progress
+    assert not {unrelated[0]["title"], new_movie["title"]}.intersection(item["Name"] for item in app.items("Series"))
+    assert (root / "media/.ryokan-franchises.json").read_bytes() == catalog_before
+    print("Verified scoped startup catch-up, an attached special and automatic grouping after a second release,"
+          " with saved playback state.", flush=True)
 
     if args.playwright:
         settings = root / "library-browser.json"

@@ -9,7 +9,7 @@ internal sealed record FranchiseChange(NativeRegistration? Previous, NativeRegis
 
 internal sealed record NativeLibraryPlan(
     Guid Id, Guid PreviousRevision, string LibraryName, string SourceRoot,
-    FranchiseChange[] Changes, string[] Held, string[]? PreviewFranchiseIds = null)
+    FranchiseChange[] Changes, string[] Held, string[]? PreviewFranchiseIds = null, bool Automatic = false)
 {
     internal static string PlanPath => Path.Combine(NativeLayoutState.PreviewPath, "plan.json");
     internal static string ApplyingPath => Path.Combine(NativeLayoutState.PreviewPath, "applying");
@@ -24,7 +24,9 @@ internal sealed record NativeLibraryPlan(
     internal void VerifyScope(string[] configuredIds)
     {
         var selected = (PreviewFranchiseIds ?? []).ToHashSet(StringComparer.Ordinal);
-        if (configuredIds is null || !selected.SetEquals(configuredIds) || (selected.Count > 0 &&
+        if (configuredIds is null || (Automatic
+            ? selected.Count == 0 || (configuredIds.Length > 0 && !selected.IsSubsetOf(configuredIds))
+            : !selected.SetEquals(configuredIds)) || (selected.Count > 0 &&
             Changes.Any(change => change.Next.Guide is not { } guide || !selected.Contains(guide.FranchiseId))))
         {
             throw new InvalidOperationException("The library preview does not match the configured franchise scope. Prepare a fresh preview.");
@@ -41,7 +43,7 @@ internal sealed record NativeLibraryPlan(
 
     internal static NativeLibraryPlan Build(
         string name, string sourceRoot, FranchiseCatalog catalog, NativeRegistry active, string[] configuredIds,
-        IReadOnlyList<Series> sources, ILibraryManager library, ILogger log, FranchiseChange[]? retry = null)
+        IReadOnlyList<Series> sources, ILibraryManager library, ILogger log, FranchiseChange[]? retry = null, bool automatic = false)
     {
         if (File.Exists(ApplyingPath) || File.Exists(RollbackPath))
         {
@@ -88,16 +90,7 @@ internal sealed record NativeLibraryPlan(
                     {
                         throw new InvalidOperationException("An original release alias appears more than once.");
                     }
-                    var ids = guide.Releases.Select(release => release.AniListId).ToHashSet();
-                    var matches = active.Groups.Where(group => group.Layout.FranchiseId == guide.FranchiseId
-                        || group.Layout.Seasons.Any(season => ids.Contains(season.AniListId))).ToArray();
-                    if (matches.Length > 1 || matches.Any(group => group.Layout.LibraryName != name
-                        || group.Layout.Seasons.Any(season => !ids.Contains(season.AniListId))))
-                    {
-                        throw new InvalidOperationException("The catalog changes an active franchise boundary.");
-                    }
-
-                    var previous = matches.SingleOrDefault();
+                    var previous = PreviousRegistration(guide, active, name);
                     var target = previous?.Layout.SeriesPath ??
                         Path.Combine(NativeLayoutState.LibraryPath, guide.FranchiseId.Replace(':', '-'));
                     if (!NativeViewBuilder.IsBelow(target, NativeLayoutState.LibraryPath)
@@ -126,11 +119,14 @@ internal sealed record NativeLibraryPlan(
                 {
                     RemoveStage(stage);
                     held.Add($"{guide.Title}: {error.Message}");
-                    log.LogWarning("Held native franchise {Id} during preview: {Reason}", guide.FranchiseId, error.Message);
+                    if (!automatic)
+                    {
+                        log.LogWarning("Held native franchise {Id} during preview: {Reason}", guide.FranchiseId, error.Message);
+                    }
                 }
             }
 
-            var plan = new NativeLibraryPlan(Guid.NewGuid(), active.Revision, name, sourceRoot, changes.ToArray(), held.ToArray(), configuredIds);
+            var plan = new NativeLibraryPlan(Guid.NewGuid(), active.Revision, name, sourceRoot, changes.ToArray(), held.ToArray(), configuredIds, automatic);
             NativeLayoutState.WriteJson(Path.Combine(temporary, "plan.json"), plan);
             RemoveStage(NativeLayoutState.PreviewPath);
             Directory.Move(temporary, NativeLayoutState.PreviewPath);
@@ -154,7 +150,20 @@ internal sealed record NativeLibraryPlan(
                 && pair.First.Videos.ToHashSet().IsSubsetOf(pair.Second.Videos));
     }
 
-    private static FranchiseGuide PreservePilotRoute(FranchiseGuide guide, NativeRegistration? previous)
+    internal static NativeRegistration? PreviousRegistration(FranchiseGuide guide, NativeRegistry active, string name)
+    {
+        var ids = guide.Releases.Select(release => release.AniListId).ToHashSet();
+        var matches = active.Groups.Where(group => group.Layout.FranchiseId == guide.FranchiseId
+            || group.Layout.Seasons.Any(season => ids.Contains(season.AniListId))).ToArray();
+        if (matches.Length > 1 || matches.Any(group => group.Layout.LibraryName != name
+            || group.Layout.Seasons.Any(season => !ids.Contains(season.AniListId))))
+        {
+            throw new InvalidOperationException("The catalog changes an active franchise boundary.");
+        }
+        return matches.SingleOrDefault();
+    }
+
+    internal static FranchiseGuide PreservePilotRoute(FranchiseGuide guide, NativeRegistration? previous)
     {
         var saved = previous is not null &&
             previous.Layout.FranchiseId.StartsWith("anilist:", StringComparison.Ordinal)
