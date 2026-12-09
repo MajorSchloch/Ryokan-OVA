@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.4.0.0",
+        "changelog": "Update enrolled anime franchises automatically after library scans. New episodes, releases, and attached specials keep their franchise and existing playback progress.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.4.0/Jellyfin.Plugin.RyokanCompanion-v0.4.0.zip",
+        "checksum": "e42cbca97838757a869d325b255f7fc3",
+        "timestamp": "2026-12-09T10:43:53Z"
+      },
+      {
         "version": "0.3.3.0",
         "changelog": "Keep Season 0 videos in a named Specials season and preserve the main release's cached poster in the franchise.",
         "targetAbi": "12.4.0.0",
