@@ -28,7 +28,7 @@ internal sealed record PlaybackSource(string Path, int? Number, int? End, int? P
 internal sealed record PlaybackRecord(Guid UserId, Guid OriginalId, Guid NativeId, UpdateUserItemDataDto Data, PlaybackSource? Source = null);
 internal sealed record LibraryRollback(Guid PlanId, NativeRegistry Previous, bool RootWasAttached, bool RestorePlayback);
 
-public sealed class NativeFranchiseMigration(
+public sealed partial class NativeFranchiseMigration(
     ILibraryManager library, IUserManager users, IUserDataManager userData, ISessionManager sessions,
     ICollectionManager collections, ITaskManager tasks, NativeLayoutState state, ILogger<NativeFranchiseMigration> log)
 {
@@ -140,10 +140,8 @@ public sealed class NativeFranchiseMigration(
         }
     }
 
-    private NativeLibraryPlan BuildLibraryPreview(string name, Guid id, string source, string[] configuredIds, FranchiseChange[]? retry = null)
-    {
-        var catalog = FranchiseCatalog.Read(Path.Combine(source, FranchiseCatalog.FileName));
-        var candidates = library.GetItemList(new InternalItemsQuery
+    private Series[] SourceSeries(Guid id, string source) =>
+        library.GetItemList(new InternalItemsQuery
         {
             ParentId = id,
             Recursive = true,
@@ -151,7 +149,12 @@ public sealed class NativeFranchiseMigration(
             GroupByPresentationUniqueKey = false,
             IncludeItemTypes = [BaseItemKind.Series]
         }).OfType<Series>().Where(item => NativeViewBuilder.IsBelow(item.Path, source)).ToArray();
-        return NativeLibraryPlan.Build(name, source, catalog, state.Registry(), configuredIds, candidates, library, log, retry);
+
+    private NativeLibraryPlan BuildLibraryPreview(string name, Guid id, string source, string[] configuredIds,
+        FranchiseChange[]? retry = null, bool automatic = false)
+    {
+        var catalog = FranchiseCatalog.Read(Path.Combine(source, FranchiseCatalog.FileName));
+        return NativeLibraryPlan.Build(name, source, catalog, state.Registry(), configuredIds, SourceSeries(id, source), library, log, retry, automatic);
     }
 
     public async Task ActivateLibrary(CancellationToken cancellationToken)
@@ -159,67 +162,84 @@ public sealed class NativeFranchiseMigration(
         await operation.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var plan = NativeLibraryPlan.Read();
-            var (name, id, locations) = Library();
-            if (plan.LibraryName != name || !locations.Contains(plan.SourceRoot, StringComparer.Ordinal))
-            {
-                throw new InvalidOperationException("The prepared franchise catalog belongs to another library.");
-            }
-            var current = state.Registry();
-            if (File.Exists(NativeLibraryPlan.RollbackPath))
-            {
-                var pending = FranchiseGuide.ReadJson<LibraryRollback>(NativeLibraryPlan.RollbackPath, 64 * 1024 * 1024);
-                if (pending.PlanId != plan.Id || pending.Previous.Revision != plan.PreviousRevision
-                    || (current.Revision != plan.Id && current.Revision != plan.PreviousRevision))
-                {
-                    throw new InvalidOperationException("The pending rollback belongs to another library preview.");
-                }
-
-                await RestoreLibrary(plan, pending, LibraryMoves(plan)).ConfigureAwait(false);
-                log.LogWarning("Recovered the previous Anime library. Run Activate again to apply the prepared preview.");
-                return;
-            }
-            if (current.Revision == plan.Id)
-            {
-                await VerifyLibraryCutover(plan, cancellationToken).ConfigureAwait(false);
-                NativeLibraryPlan.Complete();
-                return;
-            }
-            if (plan.PreviousRevision != current.Revision)
-            {
-                throw new InvalidOperationException("Prepare a fresh preview for the current library.");
-            }
-            plan.VerifyScope(Plugin.Instance.Configuration.PreviewFranchiseIds);
-
-            var deferred = await ApplyLibraryPlan(plan, locations, cancellationToken).ConfigureAwait(false);
-            if (deferred.Length == 0)
-            {
-                return;
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-            var updatedLibrary = Library();
-            if (updatedLibrary.Id != id || updatedLibrary.Name != name || !updatedLibrary.Locations.Contains(plan.SourceRoot, StringComparer.Ordinal))
-            {
-                throw new InvalidOperationException("The Anime library changed before the franchise retry.");
-            }
-
-            var retry = BuildLibraryPreview(name, id, plan.SourceRoot, plan.PreviewFranchiseIds ?? [], deferred);
-            log.LogInformation("Prepared a fresh preview for {Count} changed native franchises", retry.Changes.Length);
-            foreach (var reason in retry.Held)
-            {
-                log.LogWarning("The franchise needs a new preview before activation. {Reason}", reason);
-            }
-            var stillChanging = await ApplyLibraryPlan(retry, updatedLibrary.Locations, cancellationToken).ConfigureAwait(false);
-            foreach (var change in stillChanging)
-            {
-                log.LogWarning("Held native franchise {FranchiseId} because more videos appeared during its retry. Prepare a fresh preview.",
-                    change.Next.Layout.FranchiseId);
-            }
+            await ActivateLibraryUnderLock(NativeLibraryPlan.Read(), cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             operation.Release();
+        }
+    }
+
+    private async Task ActivateLibraryUnderLock(NativeLibraryPlan plan, CancellationToken cancellationToken)
+    {
+        var (name, id, locations) = Library();
+        if (plan.LibraryName != name || !locations.Contains(plan.SourceRoot, StringComparer.Ordinal))
+        {
+            throw new InvalidOperationException("The prepared franchise catalog belongs to another library.");
+        }
+        var current = state.Registry();
+        if (File.Exists(NativeLibraryPlan.RollbackPath))
+        {
+            var pending = FranchiseGuide.ReadJson<LibraryRollback>(NativeLibraryPlan.RollbackPath, 64 * 1024 * 1024);
+            if (pending.PlanId != plan.Id || pending.Previous.Revision != plan.PreviousRevision
+                || (current.Revision != plan.Id && current.Revision != plan.PreviousRevision))
+            {
+                throw new InvalidOperationException("The pending rollback belongs to another library preview.");
+            }
+
+            await RestoreLibrary(plan, pending, LibraryMoves(plan)).ConfigureAwait(false);
+            if (plan.Automatic)
+            {
+                NativeLibraryPlan.Complete();
+                log.LogWarning("Recovered the previous Anime library. Automatic updates will check it again.");
+            }
+            else
+            {
+                log.LogWarning("Recovered the previous Anime library. Run Activate again to apply the prepared preview.");
+            }
+            return;
+        }
+        if (current.Revision == plan.Id)
+        {
+            await VerifyLibraryCutover(plan, cancellationToken).ConfigureAwait(false);
+            NativeLibraryPlan.Complete();
+            return;
+        }
+        if (plan.PreviousRevision != current.Revision)
+        {
+            throw new InvalidOperationException("Prepare a fresh preview for the current library.");
+        }
+        var configuration = Plugin.Instance.Configuration;
+        if (plan.Automatic && (!configuration.EnableAutomaticUpdates || configuration.PreviewFranchiseIds is not { Length: 0 }))
+        {
+            throw new InvalidOperationException("The automatic update settings changed before activation.");
+        }
+        plan.VerifyScope(plan.Automatic ? configuration.AutomaticFranchiseIds : configuration.PreviewFranchiseIds);
+
+        var deferred = await ApplyLibraryPlan(plan, locations, cancellationToken).ConfigureAwait(false);
+        if (deferred.Length == 0)
+        {
+            return;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var updatedLibrary = Library();
+        if (updatedLibrary.Id != id || updatedLibrary.Name != name || !updatedLibrary.Locations.Contains(plan.SourceRoot, StringComparer.Ordinal))
+        {
+            throw new InvalidOperationException("The Anime library changed before the franchise retry.");
+        }
+
+        var retry = BuildLibraryPreview(name, id, plan.SourceRoot, plan.PreviewFranchiseIds ?? [], deferred, plan.Automatic);
+        log.LogInformation("Prepared a fresh preview for {Count} changed native franchises", retry.Changes.Length);
+        foreach (var reason in retry.Held)
+        {
+            log.LogWarning("The franchise needs a new preview before activation. {Reason}", reason);
+        }
+        var stillChanging = await ApplyLibraryPlan(retry, updatedLibrary.Locations, cancellationToken).ConfigureAwait(false);
+        foreach (var change in stillChanging)
+        {
+            log.LogWarning("Held native franchise {FranchiseId} because more videos appeared during its retry. Prepare a fresh preview.",
+                change.Next.Layout.FranchiseId);
         }
     }
 
