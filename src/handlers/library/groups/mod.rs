@@ -2,6 +2,7 @@
 //! identify folders and links, and never double as provider IDs.
 pub(crate) mod companion;
 pub mod follow;
+pub(super) mod playback_storylines;
 pub mod preview;
 pub(super) mod storylines;
 

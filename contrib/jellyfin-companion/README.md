@@ -71,6 +71,14 @@ Companion checks the native season order and requires every episode on the main 
 
 Companion checks the route again after library scans. A change to the Ryokan route can return a bonus to its regular season. Removing the franchise ID from the setting also restores the regular season. The transfer preserves each viewer's watched status, resume position, play count, favorite and last-played date. If two copies have independent viewer changes, Companion keeps them for review.
 
+## Independent storylines
+
+Ryokan keeps the franchise and its follow in one place. On the Releases tab, a franchise with a named independent storyline has expandable sections. Each section shows how many releases have files. Premiere date still shows a flat list.
+
+With Companion 0.7.0 and automatic updates enabled, an independent storyline gets its own native series in the Anime library. The initial definition is **Fate/Grand Order**. Its five main releases with media appear as named seasons. A new release with a verified connection to that storyline joins it on a later scan. Shared-universe links and similar titles alone do not assign a release. Alternate endings stay with their associated story.
+
+When releases already belong to a grouped series, Companion verifies the new links and transfers each viewer’s watched status, play count, favorite, last-played date and resume position. It retains the previous generated season directories under its private data folder. A conflicting viewer record or changed source holds the change for review. The original media paths stay in place.
+
 ## Build and verify
 
 Build the plugin with the .NET 10 SDK.

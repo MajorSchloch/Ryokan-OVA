@@ -20,6 +20,19 @@ public sealed partial class NativeFranchiseMigration
         }
         try
         {
+            if (File.Exists(StorylineJournal))
+            {
+                if (tasks.ScheduledTasks.Any(t => t.ScheduledTask.Key == "RefreshLibrary" && t.State != TaskState.Idle)) return;
+                try
+                {
+                    await RestoreStoryline().ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
+                {
+                    RecordAutomaticHolds([$"Storyline recovery: {error.Message}"]);
+                }
+                return;
+            }
             NativeWatchChange? pendingWatch = null;
             if (File.Exists(WatchChangePath))
             {
@@ -72,7 +85,7 @@ public sealed partial class NativeFranchiseMigration
                 return;
             }
 
-            var catalog = FranchiseCatalog.Read(Path.Combine(root, FranchiseCatalog.FileName));
+            var catalog = FranchiseCatalog.Read(Path.Combine(root, FranchiseCatalog.FileName), current);
             var scope = Plugin.Instance.Configuration.AutomaticFranchiseIds.ToHashSet(StringComparer.Ordinal);
             var candidates = SourceSeries(id, root);
             var indexed = candidates.ToLookup(item => item.Path, StringComparer.Ordinal);
@@ -82,7 +95,13 @@ public sealed partial class NativeFranchiseMigration
             var needsScan = new Dictionary<string, string>(StringComparer.Ordinal);
             var held = new List<string>();
             if (watchRecovery.Reason is { } reason) held.Add(reason);
-            foreach (var guide in catalog.Franchises.Where(g => scope.Count == 0 || scope.Contains(g.FranchiseId)))
+            if (pendingWatch is null && await UpdateStorylines(catalog, root, scope, held, token).ConfigureAwait(false))
+            {
+                RecordAutomaticHolds(held);
+                return;
+            }
+            foreach (var guide in catalog.Franchises.Where(g => scope.Count == 0 || scope.Contains(g.FranchiseId)
+                || (g.ParentFranchiseId is { } parent && scope.Contains(parent))))
             {
                 token.ThrowIfCancellationRequested();
                 try
@@ -208,7 +227,7 @@ public sealed partial class NativeFranchiseMigration
                 waitingForIndex.AddRange(indexedFiles.Except(files, StringComparer.Ordinal).Select(path => "-" + path));
             }
         }
-        if (previous is null && available < 2)
+        if (previous is null && available < (guide.ParentFranchiseId is null ? 2 : 1))
         {
             return Availability.Current;
         }

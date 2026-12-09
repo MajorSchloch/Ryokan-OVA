@@ -20,6 +20,8 @@ public sealed partial class NativeFranchiseMigration
 
     private static void EnsureNoWatchOrderChange()
     {
+        if (File.Exists(StorylineJournal))
+            throw new InvalidOperationException("A native storyline update is in progress. Let the automatic check finish it.");
         if (File.Exists(WatchChangePath))
             throw new InvalidOperationException("A native watch-order update is in progress. Let the automatic check finish it.");
     }

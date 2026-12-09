@@ -157,7 +157,7 @@ public sealed partial class NativeFranchiseMigration(
     private NativeLibraryPlan BuildLibraryPreview(string name, Guid id, string source, string[] configuredIds,
         FranchiseChange[]? retry = null, bool automatic = false)
     {
-        var catalog = FranchiseCatalog.Read(Path.Combine(source, FranchiseCatalog.FileName));
+        var catalog = FranchiseCatalog.Read(Path.Combine(source, FranchiseCatalog.FileName), state.Registry());
         return NativeLibraryPlan.Build(name, source, catalog, state.Registry(), configuredIds, SourceSeries(id, source), library, log, retry, automatic);
     }
 
