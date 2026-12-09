@@ -3,10 +3,18 @@
     "guid": "948884d3-3465-4b15-9b4a-3731b4d95cec",
     "name": "Ryokan Companion",
     "overview": "Native anime franchises and personal watch order in Jellyfin.",
-    "description": "Group TV seasons, films, and OVAs into one entry in Anime. Continue your watch route in Jellyfin Web and open optional branches when you want to explore.",
+    "description": "Group TV seasons, films, and OVAs into one entry in Anime. Follow Ryokan’s watch route in Jellyfin Web and on supported native TV routes, with optional branches available separately.",
     "owner": "MajorSchloch",
     "category": "General",
     "versions": [
+      {
+        "version": "0.6.0.0",
+        "changelog": "Use Ryokan’s watch order in Jellyfin Web and, for enrolled franchises, native TV. Next Up follows complete main routes. Confirmed single-episode bonuses stay playable under Special Features.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.6.0/Jellyfin.Plugin.RyokanCompanion-v0.6.0.zip",
+        "checksum": "e6e3eafe40312501038805d173e1e7a8",
+        "timestamp": "2026-12-09T14:29:43Z"
+      },
       {
         "version": "0.5.0.0",
         "changelog": "Play the next episode or resume your franchise watch route in Jellyfin Web. Required gaps stop autoplay. Optional endings and side stories stay available separately.",
