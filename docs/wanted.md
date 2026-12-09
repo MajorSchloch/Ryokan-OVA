@@ -20,7 +20,7 @@ The **Search for** menu at the top of that window decides what is listed:
 - **Episodes 3-11** (the whole wanted range, the default when more than one episode is wanted) runs one search and lists every single-episode release for those episodes, with an Episode column and the list ordered by episode. Batches are left out of this list on purpose, so a season pack only shows up when you ask for one. The first twelve wanted episodes each get their own query; past that only the series-wide search runs, so a series missing hundreds of episodes is a batch case. The per-episode entries stay the thorough option for one gap.
 - **Episode N** searches that one episode, as on the series page.
 
-Press **Grab** on the release you want. A grabbed episode leaves the list once it is downloading.
+Press **Grab** on the release you want. A queued episode moves to **Awaiting import**. This section shows the last client or import status and the next expected import check. An episode that needs a source-identity decision links to Review. Search actions apply only to the episodes still listed for search.
 
 Tick several rows and press **Search selected**, or press **Search all** for every row on the current tab. Both run the automatic search. The searches run one series at a time in the background, and the toast in the corner follows along and reports how many releases were grabbed at the end. Only one such run goes at a time; a second request while one is running is refused rather than queued.
 

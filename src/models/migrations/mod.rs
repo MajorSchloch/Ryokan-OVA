@@ -2980,6 +2980,13 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         sqlx::query(sql).execute(db).await.ok();
     }
 
+    // The importer records the last observed blocker for the current attempt.
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('grabbed_torrents') WHERE name='import_wait')",
+    ).fetch_one(db).await? {
+        sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN import_wait TEXT").execute(db).await?;
+    }
+
     // Import robustness (#205). `completed_seen_at` is stamped by the
     // first post-processing tick that saw the download client report
     // the grab complete, so the "complete but never imported" timer

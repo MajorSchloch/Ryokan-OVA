@@ -251,3 +251,9 @@
         justify-content: flex-end;
     }
 }
+
+
+.wanted-transfers { margin-block-end: 1.5rem; }
+.wanted-transfers h3, .wanted-transfers li p { margin: 0; }
+.wanted-transfers li p { margin-block-start: .25rem; }
+.wanted-transfers .wanted-row-content { overflow-wrap: anywhere; }

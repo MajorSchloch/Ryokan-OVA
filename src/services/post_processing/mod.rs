@@ -24,6 +24,7 @@ mod nzbget_cleanup_files;
 mod single_source;
 mod special_source;
 mod stalled_downloads;
+pub const POLL_SECONDS: u64 = 60;
 mod state;
 pub(crate) mod subtitle_guard;
 pub mod temp_sweep;
@@ -1356,6 +1357,7 @@ async fn load_series_import_ctx(
 ///   all files were handled; missing slots in a skipped video or other failures
 ///   require review and retain the download.
 enum ImportOutcome {
+    WaitingForFileList,
     NotReady,
     WaitingForManualImport,
     Imported(Option<nzbget_cleanup::Receipt>),
@@ -1428,10 +1430,18 @@ async fn import_torrent(
     let mut retained_coverage: std::collections::BTreeMap<i64, Vec<i32>> =
         std::collections::BTreeMap::new();
     let replacement_episode = grabbed_torrents::get_replacement_episode(&state.db, grab.id).await?;
-    let mut files = client
-        .get_files(torrent_hash)
-        .await
-        .map_err(|e| format!("get torrent files: {}", e))?;
+    let mut files = match client.get_files(torrent_hash).await {
+        Ok(files) => files,
+        Err(error) => {
+            tracing::warn!(grab_id=grab.id, %error, "Could not read the download file list");
+            return Ok(ImportOutcome::WaitingForFileList);
+        }
+    };
+    if files.is_empty() && client.protocol() == "torrent" {
+        // Only a Usenet job has an extracted directory that can replace its
+        // manifest. A torrent save path may contain other jobs' files.
+        return Ok(ImportOutcome::NotReady);
+    }
 
     // Phase 2: look up per-file routing rows written by the auto-expand
     // path. A non-empty result means this grab was an auto-expanded
@@ -1483,7 +1493,7 @@ async fn import_torrent(
         .is_some_and(|mapping| mapping.missing_backfill());
     // The automatic sweep already holds POST_PROC_LOCK. Do not wait for
     // the manual importer, which may need that lock to classify its files.
-    let _manual_import = if missing_backfill || reviewed_pack.is_some() {
+    let mut _manual_import = if missing_backfill || reviewed_pack.is_some() {
         match crate::services::manual_import::import::IMPORT_LOCK.try_lock() {
             Ok(guard) => Some(guard),
             Err(_) => return Ok(ImportOutcome::WaitingForManualImport),
@@ -1731,17 +1741,64 @@ async fn import_torrent(
             return Ok(ImportOutcome::NotReady);
         }
     };
-    let video_files: Vec<(usize, &crate::services::download_client::DownloadFile)> =
+    let mut video_files: Vec<(usize, &crate::services::download_client::DownloadFile)> =
         wanted_video_indices
             .iter()
             .map(|file_idx| (*file_idx, &files[*file_idx]))
             .collect();
+    // A provider episode listing may point to a native season pack. Use
+    // only its proven episode and retain the whole source outside cleanup.
+    let mut retained_pack_videos = 0;
+    if video_files.len() > 1
+        && !grab.is_batch
+        && grab.download_client_id.is_some()
+        && crate::services::download_client::normalize_info_hash(&grab.hash)
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(torrent_hash))
+        && client.protocol() == "torrent"
+        && !files_from_walk
+        && matches!(cfg.post_processing_mode.as_str(), "copy" | "hardlink")
+        && routes.is_empty()
+        && numbering_snapshot.is_none()
+        && replacement_episode.is_none()
+        && edition_review.is_none()
+        && unsafe_video_indices.is_empty()
+        && let Some(mapping) = &release_mapping
+        && let Some(position) = mapping.provider_pack_member(
+            video_files.iter().map(|(_, file)| file.name.as_str()),
+            &grab.episode_numbers,
+        )
+    {
+        _manual_import = match crate::services::manual_import::import::IMPORT_LOCK.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(_) => return Ok(ImportOutcome::WaitingForManualImport),
+        };
+        // File priorities can change after the first client read. Verify the
+        // same manifest and selection before accepting this exceptional case.
+        let Ok(current) = client.get_files(torrent_hash).await else {
+            return Ok(ImportOutcome::WaitingForFileList);
+        };
+        if current.len() != files.len()
+            || !current.iter().zip(&files).all(|(now, old)| {
+                now.name == old.name
+                    && now.size == old.size
+                    && now.wanted == old.wanted
+                    && (!now.wanted || !is_video_file(&now.name) || now.progress == 1.0)
+            })
+        {
+            return Err("Import protection: the season pack file list or selection changed".into());
+        }
+        retained_pack_videos = video_files.len() - 1;
+        let selected = video_files[position];
+        video_files.clear();
+        video_files.push(selected);
+    }
     let reviewable_mapping = match (grab.is_batch, release_mapping.as_ref()) {
         (_, Some(mapping)) if mapping.is_single_episode_pack() => true,
         (true, _) => false,
         (false, mapping) => mapping.is_none_or(|mapping| mapping.bound_source().is_none()),
     };
-    let exact_single = reviewable_mapping
+    let exact_single = retained_pack_videos == 0
+        && reviewable_mapping
         && grab.episode_numbers.len() == 1
         && grab.download_client_id.is_some()
         && video_files.len() == 1
@@ -2623,8 +2680,8 @@ async fn import_torrent(
             .existing_tags
             .get(&ep_num)
             .is_some_and(|tag| tag.manual_override);
-        let backfill_slot_changed =
-            missing_backfill && (!existing_for_ep.is_empty() || manual_override);
+        let backfill_slot_changed = (missing_backfill || retained_pack_videos > 0)
+            && (!existing_for_ep.is_empty() || manual_override);
         let mut approved_pack_movie = false;
         let mut reviewed_slot_changed = false;
         if let Some(plan) = &reviewed_pack {
@@ -2976,6 +3033,11 @@ async fn import_torrent(
                         .await
                     {
                         tracing::warn!(grab_id = grab.id, %error, "Could not record the upgrade rejection");
+                    }
+                    if retained_pack_videos > 0 {
+                        return Err(format!(
+                            "Import protection: selected pack episode did not pass verification. {reason}"
+                        ));
                     }
                     if content_rejection {
                         requirements_rejected_episode_count += refused.len();
@@ -3752,6 +3814,9 @@ async fn import_torrent(
     {
         return Err(reason.clone());
     }
+    if retained_pack_videos > 0 && imported_count == 0 && protected_count == 0 {
+        return Err("Import protection: could not place the selected season pack episode in the library; source retained for retry".into());
+    }
     for (series_id, episodes, reason) in subtitle_holds {
         let mut event = crate::models::library_activity::Event::new(
             format!(
@@ -4016,11 +4081,14 @@ async fn import_torrent(
         crate::models::library_activity::append(&state.db, event).await;
     }
 
-    if protected_count > 0 {
+    if protected_count > 0 || retained_pack_videos > 0 {
         Ok(ImportOutcome::Protected {
             imported_files: imported_count,
-            skipped_files: protected_count,
-            needs_review: protected_missing || !failed_episodes.is_empty() || specials_refused > 0,
+            skipped_files: protected_count + retained_pack_videos,
+            needs_review: retained_pack_videos > 0
+                || protected_missing
+                || !failed_episodes.is_empty()
+                || specials_refused > 0,
             failed_episodes,
         })
     } else if failed_episodes.is_empty() && specials_refused == 0 {
@@ -4437,6 +4505,14 @@ pub async fn run_once(state: &AppState) {
         }
     }
     if needed_ids.is_empty() {
+        for grab in &pending {
+            grabbed_torrents::record_import_wait(
+                &state.db,
+                grab,
+                "Waiting for a configured download client",
+            )
+            .await;
+        }
         // No clients in pool at all — neither default nor any
         // pinned grab has somewhere to go. Same posture as the
         // pre-PR-F early return when default_download_client
@@ -4506,10 +4582,6 @@ pub async fn run_once(state: &AppState) {
                 // others still get processed.
             }
         }
-    }
-
-    if clients.is_empty() {
-        return;
     }
 
     let mut any_imported = false;
@@ -4585,6 +4657,12 @@ pub async fn run_once(state: &AppState) {
                 .find(|cid| clients.contains_key(cid))
                 .copied()
         }) else {
+            grabbed_torrents::record_import_wait(
+                &state.db,
+                grab,
+                "Waiting for the download client to respond",
+            )
+            .await;
             continue;
         };
         let Some(client) = clients.get(&grab_client_id).cloned() else {
@@ -4596,6 +4674,12 @@ pub async fn run_once(state: &AppState) {
             hit.as_ref().map(|(_, _, t)| t);
 
         let Some(torrent) = matched else {
+            grabbed_torrents::record_import_wait(
+                &state.db,
+                grab,
+                "Waiting for the job to appear in the download client",
+            )
+            .await;
             // Item not found in any configured download client. If the
             // grab is old enough (> 60 seconds), the user likely
             // deleted it from the client — mark as removed. The grace
@@ -4656,6 +4740,12 @@ pub async fn run_once(state: &AppState) {
                 .signed_duration_since(state.start_time)
                 .num_seconds();
             if uptime_secs < IMPORT_STALL_BOOT_GRACE_SECS {
+                grabbed_torrents::record_import_wait(
+                    &state.db,
+                    grab,
+                    "Client error. Waiting for the startup grace period to end",
+                )
+                .await;
                 logger::debug(
                     &state.db,
                     LogCategory::PostProcess,
@@ -4719,6 +4809,15 @@ pub async fn run_once(state: &AppState) {
         }
 
         if !torrent.state_kind.is_complete() {
+            let wait = match torrent.state_kind {
+                DownloadItemState::DownloadingQueued => "Queued in the download client",
+                DownloadItemState::DownloadingStalled => "Download stalled in the client",
+                DownloadItemState::CheckingDownload => "The client is checking the download",
+                DownloadItemState::Paused => "Paused in the download client",
+                DownloadItemState::Warning => "The download client reports a warning",
+                _ => "Waiting for the download to finish",
+            };
+            grabbed_torrents::record_import_wait(&state.db, grab, wait).await;
             if let Err(error) =
                 stalled_downloads::pause_if_idle(state, grab, grab_client_id, &client, torrent)
                     .await
@@ -4980,7 +5079,21 @@ pub async fn run_once(state: &AppState) {
                 .await;
                 let _ = grabbed_torrents::mark_failed(&state.db, grab.id).await;
             }
+            Ok(ImportOutcome::WaitingForFileList) => {
+                grabbed_torrents::record_import_wait(
+                    &state.db,
+                    grab,
+                    "Waiting for the client file list",
+                )
+                .await;
+            }
             Ok(ImportOutcome::NotReady) => {
+                grabbed_torrents::record_import_wait(
+                    &state.db,
+                    grab,
+                    "Waiting for the selected video files to be ready",
+                )
+                .await;
                 // Torrent complete but no video files yet — leave as pending.
                 // The caller (qBit) might still be finalizing the files,
                 // or the torrent could be all samples/.nfo (pathological).
@@ -4989,7 +5102,14 @@ pub async fn run_once(state: &AppState) {
                 // longer than `cfg.import_stall_hours`.
                 escalate_if_stalled(state, &cfg, grab).await;
             }
-            Ok(ImportOutcome::WaitingForManualImport) => {}
+            Ok(ImportOutcome::WaitingForManualImport) => {
+                grabbed_torrents::record_import_wait(
+                    &state.db,
+                    grab,
+                    "Waiting for the manual library import to finish",
+                )
+                .await;
+            }
             Err(e) => {
                 // A numbering conflict is not evidence of a bad download.
                 // Keep its source and active grab for review/retry; marking
@@ -4997,6 +5117,7 @@ pub async fn run_once(state: &AppState) {
                 // under the same unresolved numbering. Do not run the generic
                 // import-stall timer for this explicit mapping hold.
                 if e.starts_with("Episode mapping:") || e.starts_with("Import protection:") {
+                    grabbed_torrents::record_import_wait(&state.db, grab, &e).await;
                     // Keep retrying every tick. A new reason needs immediate attention,
                     // but an unchanged hold only needs an hourly reminder in System.
                     let mut event = crate::models::library_activity::Event::new(

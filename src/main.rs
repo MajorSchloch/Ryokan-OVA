@@ -2494,7 +2494,9 @@ async fn main() {
             supervise(&registry, "post_processing", move || {
                 let pp_state = pp_state.clone();
                 async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                        services::post_processing::POLL_SECONDS,
+                    ));
                     loop {
                         interval.tick().await;
                         let enabled = models::config::get_config(&pp_state.db)

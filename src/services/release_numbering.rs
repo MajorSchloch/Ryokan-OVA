@@ -416,6 +416,60 @@ impl ReleaseMapping {
         self.provider_heading.as_deref()
     }
 
+    /// A listing for one provider episode can deliver a complete season. Accept
+    /// only distinct single episodes with the same explicit title and season.
+    /// Keep the native selection intact. Duplicate editions remain a hold.
+    pub(crate) fn provider_pack_member<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+        claimed: &[i32],
+    ) -> Option<usize> {
+        let expected = self.provider_heading()?;
+        if self.basis != NumberingBasis::ProviderSeason || claimed != [self.target_first] {
+            return None;
+        }
+        let mut parent = None;
+        let mut numbers = std::collections::HashSet::new();
+        let mut selected = None;
+        for (position, name) in names.enumerate() {
+            let path = std::path::Path::new(name);
+            let folder = path.parent()?;
+            if parent
+                .replace(folder)
+                .is_some_and(|previous| previous != folder)
+                || media::path_names_specials(path)
+            {
+                return None;
+            }
+            if numbers.is_empty() {
+                for segment in folder.components() {
+                    if validated_source_folder_season(segment.as_os_str().to_str()?)
+                        .ok()?
+                        .is_some_and(|n| Some(n) != self.source_season)
+                    {
+                        return None;
+                    }
+                }
+            }
+            let base = path.file_name()?.to_str()?;
+            let (span, season) = validated_source_file_span(base).ok()?;
+            if season != self.source_season
+                || span.season != season
+                || span.special
+                || span.first != span.last
+                || !numbers.insert(span.first)
+                || source_identity_name(base, true).ok()? != expected
+            {
+                return None;
+            }
+            if span.first == self.source_first {
+                self.resolve_named_file(base).ok()?;
+                selected = Some(position);
+            }
+        }
+        selected
+    }
+
     pub(crate) fn requires_single_video(&self) -> bool {
         matches!(
             self.basis,
