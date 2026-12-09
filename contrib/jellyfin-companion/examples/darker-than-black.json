@@ -4,15 +4,15 @@
   "title": "Darker than Black",
   "routeNote": "Watch Origins between the original series and Gemini of the Meteor.",
   "route": [
-    { "aniListId": 2025, "title": "Darker than Black", "format": "tv", "relation": "main" },
-    { "aniListId": 7338, "title": "Darker than Black: Origins", "format": "ova", "relation": "prequel", "relatedTo": 6573, "note": "This four-episode story follows Yin and Hei between the two TV seasons." },
-    { "aniListId": 6573, "title": "Darker than Black: Gemini of the Meteor", "format": "tv", "relation": "sequel", "relatedTo": 2025 }
+    { "aniListId": 2025, "title": "Darker than Black", "format": "tv", "relation": "main", "episodes": 25 },
+    { "aniListId": 7338, "title": "Darker than Black: Origins", "format": "ova", "relation": "prequel", "relatedTo": 6573, "episodes": 4, "note": "This four-episode story follows Yin and Hei between the two TV seasons." },
+    { "aniListId": 6573, "title": "Darker than Black: Gemini of the Meteor", "format": "tv", "relation": "sequel", "relatedTo": 2025, "episodes": 12 }
   ],
   "optionalBranches": [
     {
       "title": "Season 1 bonus episode",
       "releases": [
-        { "aniListId": 4182, "title": "Darker than Black: Beneath Cherry Blossoms in Full Bloom", "format": "special", "relation": "side-story", "relatedTo": 2025 }
+        { "aniListId": 4182, "title": "Darker than Black: Beneath Cherry Blossoms in Full Bloom", "format": "special", "relation": "side-story", "relatedTo": 2025, "episodes": 1 }
       ]
     }
   ]

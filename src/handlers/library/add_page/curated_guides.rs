@@ -4,9 +4,21 @@ use super::super::groups::Entry;
 
 const UNLIMITED_BLADE_WORKS: i64 = 19603;
 const BAKEMONOGATARI: i64 = 5081;
+const DARKER_THAN_BLACK: i64 = 2025;
+
+/// A provider release that also circulates as a numbered special of another release.
+/// All three source fields must match the indexed episode before the companion can link it.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::handlers::library) struct SpecialSource {
+    pub parent_id: i64,
+    pub episode: i32,
+    pub title: &'static str,
+}
 
 pub(in crate::handlers::library) struct CuratedGuide {
     pub first_watch: CuratedRoute,
+    pub special_sources: &'static [(i64, SpecialSource)],
     pub chronology: Option<CuratedRoute>,
     pub source_name: &'static str,
     pub source_url: &'static str,
@@ -32,6 +44,14 @@ const fn step(id: i64, note: &'static str) -> CuratedStep {
 }
 
 static FATE: CuratedGuide = CuratedGuide {
+    special_sources: &[(
+        21318,
+        SpecialSource {
+            parent_id: 20792,
+            episode: 1,
+            title: "Sunny Day",
+        },
+    )],
     first_watch: CuratedRoute {
         note: "This guide covers the core anime routes. Start with the 2014 series and save Fate/Zero until after the films to preserve their reveals.",
         steps: &[
@@ -61,6 +81,7 @@ static FATE: CuratedGuide = CuratedGuide {
 };
 
 static MONOGATARI: CuratedGuide = CuratedGuide {
+    special_sources: &[],
     first_watch: CuratedRoute {
         note: "This guide covers the opening releases. Start with Bakemonogatari and then watch the three films for the earlier story.",
         steps: &[
@@ -96,13 +117,40 @@ static MONOGATARI: CuratedGuide = CuratedGuide {
     source_url: "https://www.crunchyroll.com/news/guides/2024/3/10/a-guide-to-all-monogatari-arcs-in-order",
 };
 
+static DARKER: CuratedGuide = CuratedGuide {
+    first_watch: CuratedRoute {
+        note: "Watch the four Origins episodes between the two TV seasons. The first season also has a standalone bonus episode.",
+        steps: &[
+            step(DARKER_THAN_BLACK, ""),
+            CuratedStep {
+                id: 4182,
+                optional: true,
+                note: "A bonus story from the first season.",
+            },
+            step(
+                7338,
+                "These four episodes follow Hei and Yin between the TV seasons.",
+            ),
+            step(6573, ""),
+        ],
+    },
+    special_sources: &[],
+    chronology: None,
+    source_name: "Darker than Black: Origins on AniList",
+    source_url: "https://anilist.co/anime/7338",
+};
+
 pub(super) fn for_entries(entries: &[Entry]) -> Option<&'static CuratedGuide> {
     let contains = |id| entries.iter().any(|entry| entry.provider_id == id);
-    match (contains(UNLIMITED_BLADE_WORKS), contains(BAKEMONOGATARI)) {
-        (true, false) => Some(&FATE),
-        (false, true) => Some(&MONOGATARI),
-        _ => None,
-    }
+    let mut guides = [
+        (UNLIMITED_BLADE_WORKS, &FATE),
+        (BAKEMONOGATARI, &MONOGATARI),
+        (DARKER_THAN_BLACK, &DARKER),
+    ]
+    .into_iter()
+    .filter(|(id, _)| contains(*id));
+    let (_, guide) = guides.next()?;
+    guides.next().is_none().then_some(guide)
 }
 
 pub(in crate::handlers::library) fn verified_route(

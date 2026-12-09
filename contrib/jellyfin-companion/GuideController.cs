@@ -3,6 +3,8 @@ using Jellyfin.Data;
 using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Net;
+using MediaBrowser.Controller.Session;
+using MediaBrowser.Model.Session;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
@@ -12,12 +14,17 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 [ApiController, Route("RyokanCompanion")]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 public sealed class GuideController(
-    IAuthorizationContext auth, IUserManager users, FranchiseLibrary library, ILogger<GuideController> log) : ControllerBase
+    IAuthorizationContext auth, IUserManager users, FranchiseLibrary library, ISessionManager sessions, ILogger<GuideController> log) : ControllerBase
 {
     private static readonly JsonSerializerOptions GuideJson = new(JsonSerializerDefaults.Web);
 
     [Authorize, HttpGet("Guide/{itemId:guid}")]
-    public async Task<IActionResult> Guide(Guid itemId)
+    public Task<IActionResult> Guide(Guid itemId) => OpenGuide(itemId, play: false);
+
+    [Authorize, HttpPost("Guide/{itemId:guid}/Play")]
+    public Task<IActionResult> Play(Guid itemId) => OpenGuide(itemId, play: true);
+
+    private async Task<IActionResult> OpenGuide(Guid itemId, bool play)
     {
         var identity = await auth.GetAuthorizationInfo(HttpContext).ConfigureAwait(false);
         if (!identity.IsAuthenticated || identity.IsApiKey || identity.UserId == Guid.Empty)
@@ -34,7 +41,23 @@ public sealed class GuideController(
         try
         {
             var guide = library.GetGuide(itemId, user);
-            return guide is null ? NotFound() : new JsonResult(guide, GuideJson);
+            if (guide is null) return NotFound();
+            if (!play) return new JsonResult(guide, GuideJson);
+            if (!user.HasPermission(PermissionKind.EnableMediaPlayback)) return Forbid();
+            if (guide.Playback.Next is not { ItemId: not null } next || guide.Playback.Queue.Length == 0) return Conflict();
+
+            var session = await sessions.GetSessionByAuthenticationToken(identity.Token, identity.DeviceId,
+                HttpContext.Connection.RemoteIpAddress?.ToString() ?? string.Empty).ConfigureAwait(false);
+            if (session.UserId != user.Id || !session.SupportsRemoteControl || session.NowPlayingItem is not null)
+                return Conflict();
+            await sessions.SendPlayCommand(session.Id, session.Id, new PlayRequest
+            {
+                ItemIds = guide.Playback.Queue,
+                StartPositionTicks = next.PositionTicks,
+                PlayCommand = PlayCommand.PlayNow,
+                ControllingUserId = user.Id
+            }, HttpContext.RequestAborted).ConfigureAwait(false);
+            return NoContent();
         }
         catch (Exception error) when (error is IOException or InvalidDataException or JsonException or InvalidOperationException)
         {
