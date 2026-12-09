@@ -7,11 +7,15 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 public enum ReleaseFormat { Tv, Ona, Ova, Movie, Special, Other }
 public enum ReleaseRelation { Main, Prequel, Sequel, SideStory, SpinOff, Recap, Compilation, Alternate, SharedUniverse }
 
+public sealed record SpecialSource(int ParentId, int Episode, string Title);
+
 public sealed record GuideRelease(
     int AniListId, string Title,
     [property: JsonRequired] ReleaseFormat Format,
     [property: JsonRequired] ReleaseRelation Relation,
-    int? RelatedTo, string? Note, int? SourceProviderId = null, string? Alias = null);
+    int? RelatedTo, string? Note, int? SourceProviderId = null, string? Alias = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Episodes = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SpecialSource? SpecialSource = null);
 
 public sealed record GuideBranch(string Title, IReadOnlyList<GuideRelease> Releases);
 
@@ -96,8 +100,11 @@ public sealed record FranchiseGuide(
             ids.TryAdd(release.AniListId, release);
         }
 
-        if (!ids.ContainsKey(Owner) || ids.Values.Any(release =>
+        if (!ids.ContainsKey(Owner) || ids.Values.Any(release => release.Episodes is <= 0 ||
+                release.SpecialSource is { } source && (source.ParentId == release.AniListId
+                    || !ids.ContainsKey(source.ParentId) || source.Episode < 1 || string.IsNullOrWhiteSpace(source.Title)) ||
                 release.RelatedTo is int target && (target == release.AniListId || !ids.ContainsKey(target)))
+            || Route.Select(release => release.AniListId).Distinct().Count() != Route.Count
             || (ReleaseOrder is not null &&
                 (ReleaseOrder.Count != ids.Count || !ids.Keys.ToHashSet().SetEquals(ReleaseOrder))))
         {

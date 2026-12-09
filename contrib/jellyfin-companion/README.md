@@ -25,7 +25,7 @@ Library-wide grouping requires a Ryokan build that exports the franchise catalog
 3. Back up the Jellyfin configuration and database. Stop playback in the titles that will move.
 4. Run **Activate Ryokan anime library groups**, then open a franchise under **Anime → Shows**.
 
-Jellyfin shows one series for each verified franchise with two or more available releases. Movies, OVAs, and specials have their format in the named season. **Storylines** opens a compact guide in Jellyfin Web. It uses Ryokan's storyline sections, relationships, and first-watch advice when available.
+Jellyfin shows one series for each verified franchise with two or more available releases. Movies, OVAs, and specials have their format in the named season. Jellyfin Web also shows Ryokan's watch guide beside the season list.
 
 The initial season order uses the first-watch route or a verified watch sequence when available. Otherwise, it follows Ryokan's storyline sections and premiere order. Later additions keep the assigned season numbers and use available next numbers. The guide can still show a release in its correct storyline position.
 
@@ -50,6 +50,14 @@ Automatic updates start after the first successful library activation. Set `Enab
 ## Use a single guide
 
 For a library without the shared catalog, put a guide at `Jellyfin.Plugin.RyokanCompanion/franchise.json` in Jellyfin's plugin directory. Use **Prepare Ryokan native franchise** and **Activate Ryokan native franchise**. An active pilot can upgrade to the library tasks with its current native item IDs and manual watch route. [Monogatari guide](examples/monogatari.json)
+
+## Follow the watch order
+
+In Companion 0.5, open a franchise in Jellyfin Web. **Watch next** plays the first unwatched episode on its route. **Resume** continues your most recently started episode on that route at your saved position. The player queues the following unwatched episodes up to the next gap. Each viewer has a separate route through the same files.
+
+Open **First watch**, **Watch sequence**, or **Release order** to see the basis for the route. A required episode gap stops the queue and shows which episode is unavailable. If the catalog lacks an episode total, the queue stops at the end of that release's available files. Update Ryokan as well as Companion to receive episode totals and the latest routes.
+
+**Optional branches** contains bonus stories and alternate endings. An attached special can link to a catalog release through its own AniList ID or an exact parent, episode number and indexed title. Additional specials with unknown placement stay playable there. **Other storylines** lists the remaining releases. Jellyfin's standard **Next Up** and the season list use its native ordering. The Web guide sends its viewing route to Jellyfin's player when you press its playback button.
 
 The Web entry loader uses the bounded response capture from WatchGuard. The guide reads data with the current Jellyfin user's library access. [WatchGuard](https://github.com/MajorSchloch/jellyfin-plugin-watchguard)
 

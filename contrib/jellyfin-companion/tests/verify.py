@@ -282,6 +282,8 @@ def verify(args, root, container, base):
     assert guide["route"][1]["format"] == "Movie" and guide["route"][1]["relation"] == "Prequel to Bakemonogatari"
     assert guide["route"][12]["format"] == "OVA"
     assert guide["route"][0]["watched"] is True
+    next_step = guide["playback"]["next"]
+    assert uuid.UUID(next_step["itemId"]) == uuid.UUID(resume_native_id) and next_step["positionTicks"] == 370000000
     assert guide["optionalBranches"][0]["releases"][0]["itemId"] is None
     denied_name, denied_password = "NoAnimeLibrary", uuid.uuid4().hex
     denied = app.call("/Users/New", "POST", {"Name": denied_name, "Password": denied_password})
@@ -290,6 +292,8 @@ def verify(args, root, container, base):
     app.call(f"/Users/{denied['Id']}/Policy", "POST", policy, 204)
     denied_sign_in = app.call("/Users/AuthenticateByName", "POST", {"Username": denied_name, "Pw": denied_password}, token="")
     app.call(details, expected=404, token=denied_sign_in["AccessToken"])
+    app.call(details + "/Play", "POST", expected=404, token=denied_sign_in["AccessToken"])
+    app.call(details + "/Play", "POST", expected=401, token="")
     print("Native watch guide, format labels, optional branch and viewer permissions verified.", flush=True)
 
     if args.playwright:
@@ -298,7 +302,8 @@ def verify(args, root, container, base):
         settings.write_text(json.dumps({
             "base": app.base, "username": username, "password": password, "seriesId": native_id,
             "watchedEpisodeId": watched_native_id, "resumeEpisodeId": resume_native_id,
-            "resumeReleaseId": resume_release, "playwright": str(args.playwright.resolve()),
+            "resumeReleaseId": resume_release, "nextFilmId": app.items("Episode", ParentId=native_seasons[2]["Id"])[0]["Id"],
+            "playwright": str(args.playwright.resolve()),
             "output": str(args.output.resolve()) if args.output else None,
         }))
         settings.chmod(0o600)

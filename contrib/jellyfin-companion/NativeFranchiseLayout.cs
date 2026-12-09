@@ -14,7 +14,8 @@ using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-internal sealed record NativeVideo(Guid SourceId, string SourcePath, string TargetPath, int Number, int? End);
+internal sealed record NativeVideo(Guid SourceId, string SourcePath, string TargetPath, int Number, int? End,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? SpecialAniListId = null);
 internal sealed record NativeSeason(int AniListId, int Number, string Title, string SourceFolder, Guid? SourceSeasonId, NativeVideo[] Videos,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool IsSpecials = false);
 internal sealed record NativeLayout(string FranchiseId, string LibraryName, string Title, string SeriesPath, NativeSeason[] Seasons);
@@ -321,6 +322,7 @@ internal static class NativeViewBuilder
             var first = episode.IndexNumber!.Value;
             var end = episode.IndexNumberEnd;
             var last = end ?? first;
+            var specialId = specials ? SpecialReleaseId(episode, release) : null;
             if (last < first || last - first > 100 || Enumerable.Range(first, last - first + 1).Any(index => !numbers.Add(index)))
             {
                 throw new InvalidOperationException($"Provider ID {release.AniListId} has overlapping or alternate videos.");
@@ -331,7 +333,9 @@ internal static class NativeViewBuilder
                 {
                     throw new InvalidOperationException("An active episode changed its source path or episode range.");
                 }
-                videos.Add(prior);
+                if (specialId.HasValue && prior.SpecialAniListId.HasValue && specialId != prior.SpecialAniListId)
+                    throw new InvalidOperationException("An attached special changed its release identity.");
+                videos.Add(prior with { SpecialAniListId = specialId ?? prior.SpecialAniListId });
                 continue;
             }
 
@@ -351,7 +355,7 @@ internal static class NativeViewBuilder
                 last > first ? new XElement("episodenumberend", last) : null,
                 ContentTags(episode, source),
                 episode.PremiereDate is DateTime date ? new XElement("aired", date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) : null));
-            videos.Add(new NativeVideo(episode.Id, episode.Path, Path.Combine(finalSeries, seasonName, name), first, end));
+            videos.Add(new NativeVideo(episode.Id, episode.Path, Path.Combine(finalSeries, seasonName, name), first, end, specialId));
         }
 
         if (priorVideos.Count != 0)
@@ -378,6 +382,14 @@ internal static class NativeViewBuilder
         ReleaseFormat.Special => release.Title + " (Special)",
         _ => release.Title
     };
+
+    private static int? SpecialReleaseId(Episode episode, GuideRelease parent)
+    {
+        var ids = episode.ProviderIds.Where(pair => pair.Key.Equals("AniList", StringComparison.OrdinalIgnoreCase))
+            .Select(pair => pair.Value).Distinct().ToArray();
+        return ids.Length == 1 && int.TryParse(ids[0], NumberStyles.None, CultureInfo.InvariantCulture, out var id)
+            && id > 0 && id != parent.AniListId && id != parent.SourceProviderId ? id : null;
+    }
 
     private static bool HasProvider(BaseItem item, int id)
     {

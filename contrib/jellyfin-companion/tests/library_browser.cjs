@@ -15,17 +15,18 @@ const { chromium } = require(fixture.playwright);
             await page.getByRole('button', { name: 'Sign In', exact: true }).click();
             await page.waitForURL('**/home');
             await page.goto(fixture.base + '/web/#/details?id=' + fixture.seriesId);
-            const panel = page.getByRole('region', { name: 'Storylines' });
+            const panel = page.getByRole('region', { name: 'Watch order' });
             await panel.waitFor();
-            const toggle = panel.getByText('Storylines', { exact: true });
+            const toggle = panel.getByText('Watch sequence', { exact: true });
             assert.equal(await panel.locator('.ryokan-guide-order').getAttribute('open'), null);
             await toggle.focus();
             await page.keyboard.press('Enter');
-            const main = panel.getByText('Main story', { exact: true });
-            await main.click();
-            const section = panel.locator('.ryokan-guide-section').filter({ has: page.getByText('Main story', { exact: true }) });
+            const section = panel.locator('.ryokan-guide-order');
             const ova = section.getByRole('link', { name: 'Darker than Black: Origins', exact: true });
             assert.match(await section.innerText(), /OVA\s+Prequel to Darker than Black: Gemini/);
+            assert.equal(await section.getByText('Darker than Black: Bonus').count(), 0);
+            await panel.getByText('Optional branches', { exact: true }).click();
+            await panel.getByRole('link', { name: 'Darker than Black: Bonus', exact: true }).waitFor();
             assert.equal(await panel.evaluate(element => element.getBoundingClientRect().right <= innerWidth), true);
             if (fixture.output) {
                 await panel.screenshot({ path: path.join(fixture.output, 'jellyfin-storylines-' + width + '.png') });
@@ -35,7 +36,7 @@ const { chromium } = require(fixture.playwright);
             await panel.waitFor({ state: 'detached' });
             await page.close();
         }
-        console.log('Desktop and mobile storylines opened by keyboard and linked to the native OVA season.');
+        console.log('Desktop and mobile watch routes opened by keyboard, separated the bonus and linked to the native OVA season.');
     } finally {
         await browser.close();
     }

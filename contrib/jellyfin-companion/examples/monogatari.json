@@ -4,26 +4,26 @@
   "title": "Monogatari",
   "routeNote": "Start with Bakemonogatari, then watch the three films for Koyomi and Shinobu’s earlier story.",
   "route": [
-    { "aniListId": 5081, "title": "Bakemonogatari", "format": "tv", "relation": "main" },
-    { "aniListId": 9260, "title": "Kizumonogatari Part 1: Tekketsu", "format": "movie", "relation": "prequel", "relatedTo": 5081 },
-    { "aniListId": 21399, "title": "Kizumonogatari Part 2: Nekketsu", "format": "movie", "relation": "sequel", "relatedTo": 9260 },
-    { "aniListId": 21400, "title": "Kizumonogatari Part 3: Reiketsu", "format": "movie", "relation": "sequel", "relatedTo": 21399 },
-    { "aniListId": 11597, "title": "Nisemonogatari", "format": "tv", "relation": "sequel", "relatedTo": 5081 },
-    { "aniListId": 15689, "title": "Nekomonogatari Black", "format": "tv", "relation": "prequel", "relatedTo": 5081, "note": "Watch before Second Season for Hanekawa’s earlier story." },
-    { "aniListId": 17074, "title": "Monogatari Series Second Season", "format": "tv", "relation": "main" },
-    { "aniListId": 20593, "title": "Hanamonogatari", "format": "tv", "relation": "main" },
-    { "aniListId": 20918, "title": "Tsukimonogatari", "format": "tv", "relation": "main" },
-    { "aniListId": 21520, "title": "Koyomimonogatari", "format": "ona", "relation": "main", "note": "The last short sets up Owarimonogatari Second Season." },
-    { "aniListId": 21262, "title": "Owarimonogatari", "format": "tv", "relation": "main" },
-    { "aniListId": 21745, "title": "Owarimonogatari Second Season", "format": "tv", "relation": "sequel", "relatedTo": 21262 },
-    { "aniListId": 100815, "title": "Zoku Owarimonogatari", "format": "ova", "relation": "sequel", "relatedTo": 21745, "note": "An epilogue to Final Season." },
-    { "aniListId": 173533, "title": "Monogatari Series: Off & Monster Season", "format": "ona", "relation": "sequel", "relatedTo": 100815 }
+    { "aniListId": 5081, "title": "Bakemonogatari", "format": "tv", "episodes": 15, "relation": "main" },
+    { "aniListId": 9260, "title": "Kizumonogatari Part 1: Tekketsu", "format": "movie", "episodes": 1, "relation": "prequel", "relatedTo": 5081 },
+    { "aniListId": 21399, "title": "Kizumonogatari Part 2: Nekketsu", "format": "movie", "episodes": 1, "relation": "sequel", "relatedTo": 9260 },
+    { "aniListId": 21400, "title": "Kizumonogatari Part 3: Reiketsu", "format": "movie", "episodes": 1, "relation": "sequel", "relatedTo": 21399 },
+    { "aniListId": 11597, "title": "Nisemonogatari", "format": "tv", "episodes": 11, "relation": "sequel", "relatedTo": 5081 },
+    { "aniListId": 15689, "title": "Nekomonogatari Black", "format": "tv", "episodes": 4, "relation": "prequel", "relatedTo": 5081, "note": "Watch before Second Season for Hanekawa’s earlier story." },
+    { "aniListId": 17074, "title": "Monogatari Series Second Season", "format": "tv", "episodes": 26, "relation": "main" },
+    { "aniListId": 20593, "title": "Hanamonogatari", "format": "tv", "episodes": 5, "relation": "main" },
+    { "aniListId": 20918, "title": "Tsukimonogatari", "format": "tv", "episodes": 4, "relation": "main" },
+    { "aniListId": 21520, "title": "Koyomimonogatari", "format": "ona", "episodes": 12, "relation": "main", "note": "The last short sets up Owarimonogatari Second Season." },
+    { "aniListId": 21262, "title": "Owarimonogatari", "format": "tv", "episodes": 12, "relation": "main" },
+    { "aniListId": 21745, "title": "Owarimonogatari Second Season", "format": "tv", "episodes": 7, "relation": "sequel", "relatedTo": 21262 },
+    { "aniListId": 100815, "title": "Zoku Owarimonogatari", "format": "ova", "episodes": 6, "relation": "sequel", "relatedTo": 21745, "note": "An epilogue to Final Season." },
+    { "aniListId": 173533, "title": "Monogatari Series: Off & Monster Season", "format": "ona", "episodes": 14, "relation": "sequel", "relatedTo": 100815 }
   ],
   "optionalBranches": [
     {
       "title": "Alternate cut of the prequel films",
       "releases": [
-        { "aniListId": 181970, "title": "Kizumonogatari: Koyomi Vamp", "format": "movie", "relation": "compilation", "note": "This film condenses the trilogy. Skip it if you watched the three films." }
+        { "aniListId": 181970, "title": "Kizumonogatari: Koyomi Vamp", "format": "movie", "episodes": 1, "relation": "compilation", "note": "This film condenses the trilogy. Skip it if you watched the three films." }
       ]
     }
   ]

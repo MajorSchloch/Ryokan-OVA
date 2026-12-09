@@ -65,28 +65,25 @@ async function check(browser, width, height) {
         await page.screenshot({ path: path.join(fixture.output, 'monogatari-' + width + '.png'), fullPage: true });
     }
 
-    await guide.getByRole('link', { name: 'Kizumonogatari Part 1: Tekketsu', exact: true }).click();
-    await page.waitForURL('**/details?id=' + fixture.resumeReleaseId);
-    await guide.waitFor({ state: 'detached' });
-    assert.equal(await page.evaluate(() => window.WatchGuardPoc.isInstalled()), true);
-    await page.goto(fixture.base + '/web/#/details?id=' + fixture.resumeEpisodeId);
-    const detail = page.locator('#itemDetailPage:not(.hide)').filter({
-        has: page.locator('.btnPlaystate[data-id="' + fixture.resumeEpisodeId + '"]')
-    });
-    await detail.waitFor();
-    const resume = detail.locator('.mainDetailButtons .btnResume:visible, .mainDetailButtons .btnPlay:visible').first();
-    await resume.waitFor();
     if (width >= 1000) {
-        const action = await resume.evaluate(button => button.getAttribute('title') || button.textContent.trim());
-        await resume.click();
-        try {
-            await page.waitForFunction(() => [...document.querySelectorAll('video')].some(video => video.currentTime >= 36), undefined, { timeout: 15000 });
-        } catch (error) {
-            const times = await page.locator('video').evaluateAll(videos => videos.map(video => video.currentTime));
-            console.error('Native playback diagnostic', { action, times });
-            throw error;
-        }
+        const sent = page.waitForResponse(response => response.url().endsWith('/Play') && response.request().method() === 'POST');
+        await guide.getByRole('button', { name: /Resume Kizumonogatari Part 1/ }).click();
+        assert.equal((await sent).status(), 204);
+        await page.waitForFunction(() => [...document.querySelectorAll('video')].some(video => video.currentTime >= 36));
+        const playing = async id => {
+            const api = window.ApiClient;
+            const rows = await api.ajax({url: api.getUrl('Sessions', {deviceId: api.deviceId()}), type:'GET',dataType:'json'});
+            return rows.some(session => session.NowPlayingItem?.Id === id);
+        };
+        await page.waitForFunction(playing, fixture.resumeEpisodeId, { polling: 500 });
+        await page.locator('video').first().evaluate(video => { video.currentTime = video.duration - 1; });
+        await page.waitForFunction(playing, fixture.nextFilmId, { polling: 500, timeout: 30000 });
+    } else {
+        await guide.getByRole('link', { name: 'Kizumonogatari Part 1: Tekketsu', exact: true }).click();
+        await page.waitForURL('**/details?id=' + fixture.resumeReleaseId);
+        await guide.waitFor({ state: 'detached' });
     }
+    assert.equal(await page.evaluate(() => window.WatchGuardPoc.isInstalled()), true);
     await page.close();
 }
 
@@ -95,7 +92,7 @@ async function check(browser, width, height) {
     try {
         await check(browser, 1280, 960);
         await check(browser, 390, 844);
-        console.log('Desktop and mobile Jellyfin Web passed. WatchGuard loaded and native Resume opened at the saved position.');
+        console.log('Desktop and mobile Jellyfin Web passed. The guide resumed the saved episode and Jellyfin Web played the next film.');
     } finally {
         await browser.close();
     }

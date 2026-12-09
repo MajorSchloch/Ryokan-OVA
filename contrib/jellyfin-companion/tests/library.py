@@ -46,6 +46,13 @@ def run(args, root, container, base):
     unrelated = [release(500000, "Unrelated Anime")]
     held = [release(550001, "Held Release A"), release(550002, "Held Release B", source=550003)]
     write_media(root, container, monogatari + darker + demon + unrelated + held)
+    for entry, count in zip(darker, (1, 4, 1)):
+        entry["episodes"] = count
+    demon[0]["episodes"] = 3
+    ova_folder = root / "media" / darker[1]["alias"] / "Season 01"
+    first_ova, = ova_folder.glob("*.mp4")
+    for number in (2, 3, 4):
+        os.link(first_ova, ova_folder / first_ova.name.replace("S01E01", f"S01E{number:02}"))
     special_owner = root / "media" / demon[0]["alias"]
     special = special_owner / "Specials" / "Bonus ending S00E01.mp4"
     special.parent.mkdir()
@@ -116,6 +123,16 @@ def run(args, root, container, base):
         group(101922, "Demon Slayer", [{"title": "Story sequence", "releases": demon}], demon),
         group(550001, "Ambiguous Franchise", [{"title": "Related releases", "releases": held}]),
     ]}
+    catalog["franchises"][1]["optionalBranches"] = [{"title": "Optional on this route", "releases": [bonus]}]
+    matched = release(580001, "Alternate ending", "special", "alternate", 101922)
+    unmatched = release(580002, "Different ending", "special", "alternate", 101922)
+    identified = release(580003, "Indexed special", "special", "side-story", 101922)
+    identified["episodes"] = 1
+    for entry, title in [(matched, "Bonus ending"), (unmatched, "A different title")]:
+        entry["specialSource"] = {"parentId": 101922, "episode": 1, "title": title}
+    special_releases = [matched, unmatched, identified]
+    catalog["franchises"][2]["optionalBranches"] = [{"title": "Endings", "releases": special_releases}]
+    catalog["franchises"][2]["releaseOrder"].extend(r["aniListId"] for r in special_releases)
     def write_catalog():
         # Publish from inside the container so the scanner sees a complete new catalog.
         subprocess.run(["docker", "exec", "-i", container, "sh", "-c",
@@ -267,6 +284,7 @@ def run(args, root, container, base):
 
     dtb = after["Darker than Black"]
     dtb_seasons = seasons(dtb)
+    initial_dtb_count = sum(len(episodes(season_id)) for _, season_id in dtb_seasons.values())
     assert [dtb_seasons[slot][0] for slot in (1, 2, 3)] == [darker[0]["title"], darker[1]["title"] + " (OVA)", darker[2]["title"]]
     demon_seasons = seasons(after["Demon Slayer"])
     assert demon_seasons[2][0] == "Demon Slayer (Specials)" and demon_seasons[3][0] == "Demon Slayer: Mugen Train (Movie)"
@@ -284,6 +302,34 @@ def run(args, root, container, base):
     assert [section["title"] for section in guide["storylines"]] == ["Main story", "Side stories and recaps"]
     assert guide["storylines"][0]["releases"][1]["format"] == "OVA"
     assert guide["storylines"][1]["releases"][0]["itemId"] is None
+    assert uuid.UUID(guide["playback"]["next"]["itemId"]) == uuid.UUID(resumed)
+    assert guide["playback"]["next"]["positionTicks"] == 380000000
+    new_password = uuid.uuid4().hex
+    second = app.call("/Users/New", "POST", {"Name": "SecondViewer", "Password": new_password})["Id"]
+    token = app.call("/Users/AuthenticateByName", "POST", {"Username": "SecondViewer", "Pw": new_password}, token="")["AccessToken"]
+    def next_for_second(series):
+        return app.call(f"/RyokanCompanion/Guide/{series}", token=token)["playback"]["next"]
+    def mark(item):
+        app.call(f"/UserPlayedItems/{item}?userId={second}", "POST", token=token)
+    regular = episodes(dtb_seasons[1][1])[1]["Id"]
+    assert uuid.UUID(next_for_second(dtb)["itemId"]) == uuid.UUID(regular)
+    mark(regular)
+    for number in range(1, 5):
+        current_ova = episodes(dtb_seasons[2][1])[number]["Id"]
+        assert uuid.UUID(next_for_second(dtb)["itemId"]) == uuid.UUID(current_ova)
+        mark(current_ova)
+    assert uuid.UUID(next_for_second(dtb)["itemId"]) == uuid.UUID(watched)
+    other_guide = app.call(f"/RyokanCompanion/Guide/{after['Demon Slayer']}", token=token)
+    endings = other_guide["optionalBranches"][0]["releases"]
+    assert uuid.UUID(endings[0]["itemId"]) == uuid.UUID(special_episode["Id"]) and endings[1]["itemId"] is None
+    mark(episodes(demon_seasons[1][1])[1]["Id"])
+    missing = next_for_second(after["Demon Slayer"])
+    assert missing["itemId"] is None and missing["episode"] == 2 and missing["hold"]
+    app.call(f"/RyokanCompanion/Guide/{after['Demon Slayer']}/Play", "POST", expected=409, token=token)
+    stock = app.call(f"/Shows/NextUp?userId={second}&seriesId={after['Demon Slayer']}&limit=1", token=token)["Items"]
+    print("Stock Next Up with a missing required episode:", [(s["Name"], s["ParentIndexNumber"], s["IndexNumber"]) for s in stock],
+          "; the guide stopped at the gap.", flush=True)
+    print("Verified four story OVAs in order, exact attached special identity, per-viewer resume and a required episode gap.", flush=True)
     assert app.call(f"/RyokanCompanion/Guide/{pilot}")["routeLabel"] == "First watch"
     print("Verified a scoped batch, rejection of a stale or conflicting preview, and activation of the remaining franchise.", flush=True)
     print("Verified multiple native franchises, film and OVA labels, pilot progress, and a held ambiguous group.", flush=True)
@@ -334,8 +380,8 @@ def run(args, root, container, base):
         return sum(len(season["videos"]) for season in layout["seasons"])
 
     assert all(video_count(state, "Demon Slayer") == 4 for state in trace[commit:])
-    assert any(video_count(state, "Darker than Black") == 3 for state in trace[commit + 1:])
-    assert video_count(trace[-1], "Darker than Black") == 6 and trace[-1]["revision"] != plan["id"]
+    assert any(video_count(state, "Darker than Black") == initial_dtb_count for state in trace[commit + 1:])
+    assert video_count(trace[-1], "Darker than Black") == initial_dtb_count + 3 and trace[-1]["revision"] != plan["id"]
     appended = seasons(dtb)
     assert {index: appended[index] for index in dtb_seasons} == dtb_seasons
     assert appended[4][0] == "Darker than Black: Bonus (Special)"
@@ -416,7 +462,11 @@ def run(args, root, container, base):
     app.call(config_path, "POST", dict(config, AutomaticFranchiseIds=scope), 204)
     docker("stop", container)
     os.link(example, originals / "Darker than Black S01E07.mp4")
-    os.link(special, special.with_name("Second bonus S00E02.mp4"))
+    direct = special.with_name("Second bonus S00E02.mp4")
+    os.link(special, direct)
+    direct.with_suffix(".nfo").write_text('<episodedetails><title>Second bonus</title><season>0</season><episode>2</episode>'
+                                         '<uniqueid type="AniList">580003</uniqueid></episodedetails>')
+    os.link(special, special.with_name("Third bonus S00E03.mp4"))
     sequel_dir = root / "media" / new_movie["alias"]
     (sequel_dir / "Season 01").mkdir(parents=True)
     (sequel_dir / "tvshow.nfo").write_text(
@@ -437,6 +487,10 @@ def run(args, root, container, base):
     app.call(config_path, "POST", config, 204)
     app.run_task("RefreshLibrary")
     wait_for(lambda: indexed_once(demon_seasons[2][1], 2), seconds=150)
+    branches = app.call(f"/RyokanCompanion/Guide/{after['Demon Slayer']}")["optionalBranches"]
+    assert uuid.UUID(branches[0]["releases"][2]["itemId"]) == uuid.UUID(episodes(demon_seasons[2][1])[2]["Id"])
+    extra, = next(b["releases"] for b in branches if b["title"] == "Additional specials")
+    assert uuid.UUID(extra["itemId"]) == uuid.UUID(episodes(demon_seasons[2][1])[3]["Id"]) and extra["note"] == "Watch position unknown."
     assert progress(special_episode["Id"]) == special_progress
     new_group, = [item for item in app.items("Series") if item["Name"] == "Newly eligible franchise"]
     new_seasons = seasons(new_group["Id"])

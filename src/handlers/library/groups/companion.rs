@@ -35,6 +35,9 @@ struct Release {
     alias: Option<String>,
     title: String,
     format: &'static str,
+    episodes: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    special_source: Option<&'static curated_guides::SpecialSource>,
     relation: &'static str,
     related_to: Option<i64>,
     note: Option<&'static str>,
@@ -69,6 +72,8 @@ fn release(entry: &Entry, aliases: &HashMap<i64, String>, members: &HashSet<i64>
         source_provider_id: entry.library_provider_id,
         alias: entry.series_id.and_then(|id| aliases.get(&id)).cloned(),
         title: entry.title.clone(),
+        episodes: entry.episodes.filter(|count| *count > 0),
+        special_source: None,
         format: match entry.format.as_str() {
             "TV" | "TV_SHORT" => "tv",
             "ONA" => "ona",
@@ -104,15 +109,29 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         None if owner_id > 0 => format!("anilist:{owner_id}"),
         None => format!("mal:{}", owner_id.unsigned_abs()),
     };
+    let curated = curated_guides::available(&entries);
     let releases: Vec<_> = entries
         .iter()
-        .map(|entry| release(entry, aliases, &members))
+        .map(|entry| {
+            let mut release = release(entry, aliases, &members);
+            release.special_source = curated.and_then(|guide| {
+                guide
+                    .special_sources
+                    .iter()
+                    .find(|(id, source)| {
+                        *id == entry.provider_id && members.contains(&source.parent_id)
+                    })
+                    .map(|(_, source)| source)
+            });
+            release
+        })
         .collect();
     let by_id: HashMap<_, _> = releases.iter().map(|r| (r.ani_list_id, r)).collect();
-    let sections: Vec<_> = storylines::sections(&entries)
-        .into_iter()
+    let storylines = storylines::sections(&entries);
+    let sections: Vec<_> = storylines
+        .iter()
         .map(|section| Section {
-            title: section.title,
+            title: section.title.clone(),
             releases: section
                 .releases
                 .iter()
@@ -122,24 +141,82 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         .collect();
 
     let mut route = Vec::new();
-    let mut route_label = None;
+    let route_label;
     let mut route_note = None;
-    if let Some(curated) = curated_guides::available(&entries) {
+    let mut optional_branches = Vec::new();
+    if let Some(curated) = curated {
         route_label = Some("First watch");
         route_note = Some(curated.first_watch.note);
-        route.extend(curated.first_watch.steps.iter().filter_map(|step| {
-            if step.optional {
-                return None;
+        let mut optional = Vec::new();
+        for step in curated.first_watch.steps {
+            if let Some(&release) = by_id.get(&step.id) {
+                let mut release = release.clone();
+                release.note = (!step.note.is_empty()).then_some(step.note);
+                if step.optional {
+                    optional.push(release);
+                } else {
+                    route.push(release);
+                }
             }
-            let mut release = (**by_id.get(&step.id)?).clone();
-            release.note = (!step.note.is_empty()).then_some(step.note);
-            Some(release)
-        }));
-    } else if let Some(sequence) = watch_sequence(&entries) {
+        }
+        if !optional.is_empty() {
+            optional_branches.push(Section {
+                title: "Optional on this route".into(),
+                releases: optional,
+            });
+        }
+    } else if let Some(sequence) = watch_sequence(&entries).filter(|ids| ids.contains(&owner_id)) {
         route_label = Some("Watch sequence");
         route.extend(sequence.iter().map(|id| by_id[id].clone()));
+    } else {
+        // A branching graph does not establish a single watch order. The owner's
+        // verified sequence can be viewed by premiere date without mixing continuities.
+        route_label = Some("Release order");
+        let main = storylines.iter().find(|s| {
+            s.releases.contains(&owner_id)
+                && matches!(
+                    s.kind,
+                    storylines::StorylineKind::Sequence | storylines::StorylineKind::Continuation
+                )
+        });
+        let mut dated: Vec<_> = entries
+            .iter()
+            .filter(|e| {
+                e.provider_id == owner_id
+                    || main.is_some_and(|s| s.releases.contains(&e.provider_id))
+                        && !e.date.is_empty()
+            })
+            .collect();
+        dated.sort_by_key(|e| (e.date.is_empty(), &e.date, e.provider_id));
+        route.extend(dated.into_iter().map(|e| by_id[&e.provider_id].clone()));
     }
 
+    let mut assigned: HashSet<_> = route
+        .iter()
+        .chain(optional_branches.iter().flat_map(|s| &s.releases))
+        .map(|r| r.ani_list_id)
+        .collect();
+    for section in &storylines {
+        if matches!(
+            section.kind,
+            storylines::StorylineKind::Extras
+                | storylines::StorylineKind::SpinOff
+                | storylines::StorylineKind::Alternative
+        ) {
+            let remaining: Vec<_> = section
+                .releases
+                .iter()
+                .filter(|id| assigned.insert(**id))
+                .map(|id| by_id[id].clone())
+                .collect();
+            if !remaining.is_empty() {
+                optional_branches.push(Section {
+                    title: section.title.clone(),
+                    releases: remaining,
+                });
+            }
+        }
+    }
     let mut placed = HashSet::new();
     let release_order = route
         .iter()
@@ -156,7 +233,7 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         route_label,
         route_note,
         route,
-        optional_branches: Vec::new(),
+        optional_branches,
         storylines: sections,
         release_order,
     })
@@ -179,4 +256,80 @@ pub(crate) async fn catalog(db: &SqlitePool) -> Result<Catalog, sqlx::Error> {
             .filter_map(|g| guide(g, &aliases))
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(ids: &[i64]) -> Group {
+        Group {
+            owner: Some(ids[0]),
+            page_id: None,
+            title: "Fixture".into(),
+            tracked: ids.len(),
+            outside: 0,
+            entries: ids
+                .iter()
+                .map(|id| Entry {
+                    provider_id: *id,
+                    series_id: Some(*id),
+                    title: format!("Release {id}"),
+                    episodes: Some(4),
+                    ..Entry::default()
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn first_watch_places_origins_between_tv_seasons_and_preserves_the_bonus() {
+        let projected = guide(sample(&[2025, 4182, 7338, 6573]), &HashMap::new()).unwrap();
+        assert_eq!(
+            projected
+                .route
+                .iter()
+                .map(|r| r.ani_list_id)
+                .collect::<Vec<_>>(),
+            [2025, 7338, 6573]
+        );
+        assert_eq!(projected.route[1].episodes, Some(4));
+        assert_eq!(projected.optional_branches[0].releases[0].ani_list_id, 4182);
+    }
+
+    #[test]
+    fn unknown_order_keeps_separate_branches_out_of_the_play_queue() {
+        let projected = guide(sample(&[700001, 700002]), &HashMap::new()).unwrap();
+        assert_eq!(projected.route_label, Some("Release order"));
+        assert_eq!(projected.route.len(), 1);
+        assert_eq!(projected.release_order.len(), 2);
+    }
+
+    #[test]
+    fn a_chain_within_a_separate_storyline_does_not_replace_the_main_route() {
+        let mut group = sample(&[111, 222, 333]);
+        group.entries[2].watch_predecessors = vec![222];
+        let projected = guide(group, &HashMap::new()).unwrap();
+        assert_eq!(projected.route_label, Some("Release order"));
+        assert_eq!(projected.route.len(), 1);
+        assert_eq!(projected.route[0].ani_list_id, 111);
+        assert_eq!(projected.release_order.len(), 3);
+    }
+
+    #[test]
+    fn alternate_ending_exports_its_exact_special_reference_and_stays_optional() {
+        let projected = guide(
+            sample(&[19603, 20792, 21318, 20791, 21718, 21719, 10087, 11741]),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(!projected.route.iter().any(|r| r.ani_list_id == 21318));
+        let source = projected.optional_branches[0].releases[0]
+            .special_source
+            .unwrap();
+        assert_eq!(
+            (source.parent_id, source.episode, source.title),
+            (20792, 1, "Sunny Day")
+        );
+    }
 }
