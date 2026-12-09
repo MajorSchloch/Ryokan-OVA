@@ -213,8 +213,10 @@ async fn ownership_rows(db: &sqlx::SqlitePool) -> Vec<Vec<String>> {
                 .iter()
                 .all(|c| c.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         );
+        // The last client observation may change while ownership must stay exact.
         let fields = columns
             .iter()
+            .filter(|c| table != "grabbed_torrents" || c.as_str() != "import_wait")
             .map(|c| format!("'{c}',\"{c}\""))
             .collect::<Vec<_>>()
             .join(",");

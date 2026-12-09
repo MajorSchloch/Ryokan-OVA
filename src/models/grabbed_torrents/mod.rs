@@ -325,7 +325,7 @@ async fn record_grab_in_connection(
         let id: i64 = row.get("id");
         sqlx::query(
             "UPDATE grabbed_torrents SET state='pending', imported_at=NULL,
-            client_content_path='', completed_seen_at=NULL, client_removed_at=NULL,
+            client_content_path='', completed_seen_at=NULL, import_wait=NULL, client_removed_at=NULL,
             grabbed_at=CURRENT_TIMESTAMP, replacement_episode=?,
             import_mode=NULL, nzbget_cleanup_receipt=NULL, failure_reason='' WHERE id=?",
         )
@@ -487,6 +487,7 @@ async fn record_grab_in_connection(
              imported_at = NULL,
              client_content_path = '',
              completed_seen_at = NULL,
+             import_wait = NULL,
              client_removed_at = NULL,
              grabbed_at = CURRENT_TIMESTAMP,
              series_id = ?,
@@ -748,6 +749,22 @@ pub async fn get_is_batch_by_name(
     .ok()
     .flatten()
     .map(|v| v != 0)
+}
+
+pub(crate) async fn record_import_wait(db: &SqlitePool, grab: &GrabbedTorrent, reason: &str) {
+    let result = sqlx::query(
+        "UPDATE grabbed_torrents SET import_wait=?1
+        WHERE id=?2 AND grabbed_at=?3 AND hash=?4 AND state='pending' AND import_wait IS NOT ?1",
+    )
+    .bind(reason)
+    .bind(grab.id)
+    .bind(&grab.grabbed_at)
+    .bind(&grab.hash)
+    .execute(db)
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(grab_id=grab.id, %error, "Could not record import wait");
+    }
 }
 
 /// Get all grabs that have not yet been processed.
@@ -1207,7 +1224,7 @@ pub(crate) async fn fail_pending_fetch(
 /// Reactivating an imported row (`record_grab`) clears it again.
 pub async fn stamp_completed_seen(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE grabbed_torrents SET completed_seen_at = CURRENT_TIMESTAMP \
+        "UPDATE grabbed_torrents SET completed_seen_at = CURRENT_TIMESTAMP, import_wait=NULL \
          WHERE id = ? AND completed_seen_at IS NULL",
     )
     .bind(id)

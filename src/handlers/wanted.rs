@@ -15,6 +15,9 @@
 //! when several episodes of one season are missing, an episode search
 //! otherwise; here the per-series auto-search makes that choice.
 
+mod transfers;
+use transfers::Transfers;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -680,6 +683,7 @@ struct WantedPageTemplate {
     grab_preview_mode: String,
     requirements_enabled: bool,
     recovery_unavailable: bool,
+    transfers: Transfers,
 }
 
 #[derive(Template)]
@@ -690,6 +694,7 @@ struct WantedListPartial {
     library_is_empty: bool,
     requirements_enabled: bool,
     recovery_unavailable: bool,
+    transfers: Transfers,
 }
 
 /// `GET /wanted?tab=missing|cutoff`. An HTMX (non-boost) request gets
@@ -708,7 +713,10 @@ pub async fn page(
         .unwrap_or_default();
     let library = series::get_all(&state.db).await.unwrap_or_default();
     let library_is_empty = library.is_empty();
-    let mut rows = rows_for(&state, &cfg, &library, &tab).await;
+    let (mut rows, transfers) = tokio::join!(
+        rows_for(&state, &cfg, &library, &tab),
+        transfers::load(&state.db, &cfg, &library)
+    );
     let mut recovery_unavailable = false;
     if !rows.is_empty() {
         let series_ids: Vec<_> = rows.iter().map(|row| row.series_id).collect();
@@ -737,6 +745,7 @@ pub async fn page(
             library_is_empty,
             requirements_enabled: cfg.media_requirements_enabled,
             recovery_unavailable,
+            transfers,
         };
         return Html(partial.render().unwrap_or_default());
     }
@@ -749,6 +758,7 @@ pub async fn page(
         grab_preview_mode: cfg.grab_preview_mode.clone(),
         requirements_enabled: cfg.media_requirements_enabled,
         recovery_unavailable,
+        transfers,
     };
     Html(tmpl.render().unwrap_or_default())
 }
@@ -1128,6 +1138,7 @@ mod tests {
                 library_is_empty: false,
                 requirements_enabled: true,
                 recovery_unavailable: false,
+                transfers: Transfers::default(),
             }
             .render()
             .unwrap()
@@ -1255,6 +1266,7 @@ mod tests {
             library_is_empty: false,
             requirements_enabled: false,
             recovery_unavailable: false,
+            transfers: Transfers::default(),
         }
         .render()
         .unwrap();

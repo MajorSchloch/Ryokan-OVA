@@ -475,6 +475,8 @@ async fn migration_replay_guard_keeps_source_and_library_unchanged_across_ticks(
 /// Everything else is inert. `save_path` points at a real temp dir the
 /// test populated, so `import_torrent` walks and moves real files.
 struct BatchClient {
+    protocol: &'static str,
+    file_list_unavailable: bool,
     torrent: DownloadItem,
     files: Vec<DownloadFile>,
     /// `delete` calls seen, so an upgrade test can assert the old
@@ -485,6 +487,8 @@ struct BatchClient {
 impl BatchClient {
     fn new(torrent: DownloadItem, files: Vec<DownloadFile>) -> Self {
         Self {
+            protocol: "torrent",
+            file_list_unavailable: false,
             torrent,
             files,
             deleted: AtomicUsize::new(0),
@@ -494,6 +498,9 @@ impl BatchClient {
 
 #[async_trait]
 impl DownloadClient for BatchClient {
+    fn protocol(&self) -> &'static str {
+        self.protocol
+    }
     async fn test(&self) -> Result<String, String> {
         Ok("mock".into())
     }
@@ -512,6 +519,9 @@ impl DownloadClient for BatchClient {
         Ok(vec![self.torrent.clone()])
     }
     async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+        if self.file_list_unavailable {
+            return Err("File list temporarily unavailable".into());
+        }
         Ok(self.files.clone())
     }
     async fn pause(&self, _hash: &str) -> Result<(), String> {
@@ -2315,10 +2325,14 @@ async fn required_subtitles_use_each_source_folder_for_clientless_imports() {
     .await
     .unwrap()
     .unwrap();
-    let client = Arc::new(BatchClient::new(
-        complete_torrent("subtitle-source-scope", &downloads),
-        Vec::new(),
-    ));
+    // Completed Usenet jobs may supply an isolated extraction directory only.
+    let client = Arc::new(BatchClient {
+        protocol: "usenet",
+        ..BatchClient::new(
+            complete_torrent("subtitle-source-scope", &downloads),
+            Vec::new(),
+        )
+    });
     let state = build_test_app_state(db.clone(), Some(client));
     post_processing::run_once(&state).await;
     assert_eq!(grab_state(&db, grab_id).await, "imported");

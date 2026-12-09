@@ -1,6 +1,25 @@
 {# Wanted list partial. Returned on its own for the tab swap
    (HX-Request without hx-boost) and embedded by wanted.html. #}
 {% if recovery_unavailable %}<p class="form-hint">Automatic check details are unavailable.</p>{% endif %}
+{% if transfers.unavailable %}<p class="form-hint">Active download details are unavailable.</p>{% endif %}
+{% if !transfers.rows.is_empty() %}
+<section class="wanted-transfers" aria-labelledby="transfer-heading">
+    <h3 id="transfer-heading">Awaiting import</h3>
+    {% if !transfers.cadence.is_empty() %}<p class="form-hint">{{ transfers.cadence }}{% if let Some(time) = transfers.next %} <time datetime="{{ time.to_rfc3339() }}">{{ time.format("%b %-d at %H:%M:%S UTC") }}</time>{% endif %}</p>{% endif %}
+    <ul class="wanted-rows">
+    {% for job in transfers.rows %}
+        <li class="wanted-row">
+            <div class="wanted-row-content">
+                <a class="link-accent" href="/series/{{ job.series_id }}">{{ job.title }}</a>
+                {% if !job.episodes.is_empty() %}<strong>{{ job.episodes }}</strong>{% endif %}
+                <p>{{ job.reason }}</p>
+            </div>
+            {% if job.review %}<a href="/review">Review</a>{% else %}<a href="/downloads">Downloads</a>{% endif %}
+        </li>
+    {% endfor %}
+    </ul>
+</section>
+{% endif %}
 {% if rows.is_empty() %}
 <div class="wanted-empty">
     {% if library_is_empty %}
@@ -10,7 +29,7 @@
     <p>{% if requirements_enabled %}No files with verified capabilities are below the good enough target. Unreadable files cannot be assessed.{% else %}Nothing is below the cutoff.{% endif %}</p>
     <p class="form-hint">Every file on disk meets the quality cutoff, or its series does not allow upgrades.</p>
     {% else %}
-    <p>Nothing is missing.</p>
+    <p>{% if transfers.rows.is_empty() %}Nothing is missing.{% else %}No other episodes are waiting for a search.{% endif %}</p>
     <p class="form-hint">Every monitored episode that has aired is on disk or downloading.</p>
     {% endif %}
 </div>
