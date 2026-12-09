@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Jellyfin.Data.Enums;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
@@ -15,12 +14,35 @@ public sealed partial class NativeFranchiseMigration
 
     internal async Task UpdateAutomatic(CancellationToken token)
     {
-        if (!Plugin.Instance.Configuration.EnableAutomaticUpdates || !await operation.WaitAsync(0, token).ConfigureAwait(false))
+        if (!await operation.WaitAsync(0, token).ConfigureAwait(false))
         {
             return;
         }
         try
         {
+            NativeWatchChange? pendingWatch = null;
+            if (File.Exists(WatchChangePath))
+            {
+                var working = FranchiseGuide.ReadJson<NativeWatchChange>(WatchChangePath, 16 * 1024 * 1024);
+                pendingWatch = working;
+                if (tasks.ScheduledTasks.Any(t => t.ScheduledTask.Key == "RefreshLibrary" && t.State != TaskState.Idle)) return;
+                if (DateTime.UtcNow >= watchRecovery.Retry)
+                {
+                    try
+                    {
+                        await FinishWatchChange(working, token).ConfigureAwait(false);
+                        watchRecovery = default;
+                        if (!File.Exists(WatchChangePath)) pendingWatch = null;
+                    }
+                    catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
+                    {
+                        watchRecovery = (DateTime.UtcNow + AutomaticFranchiseUpdates.CatchUpInterval,
+                            $"{state.Find(working.SeriesPath)?.Layout.Title} (native TV): {error.Message}");
+                        log.LogWarning("Native watch-order recovery needs another check: {Reason}", watchRecovery.Reason);
+                    }
+                }
+            }
+            if (!Plugin.Instance.Configuration.EnableAutomaticUpdates) return;
             var current = state.Registry();
             if (!current.Groups.Any(group => group.Guide is not null))
             {
@@ -59,12 +81,14 @@ public sealed partial class NativeFranchiseMigration
             var ready = new List<string>();
             var needsScan = new Dictionary<string, string>(StringComparer.Ordinal);
             var held = new List<string>();
+            if (watchRecovery.Reason is { } reason) held.Add(reason);
             foreach (var guide in catalog.Franchises.Where(g => scope.Count == 0 || scope.Contains(g.FranchiseId)))
             {
                 token.ThrowIfCancellationRequested();
                 try
                 {
                     var previous = NativeLibraryPlan.PreviousRegistration(guide, current, name);
+                    if (pendingWatch is not null && previous?.Layout.SeriesPath == pendingWatch.SeriesPath) continue;
                     var availability = CheckAvailability(guide, previous, root, indexed, playing, out var inventory);
                     if (availability == Availability.Indexing)
                     {
@@ -105,7 +129,6 @@ public sealed partial class NativeFranchiseMigration
                         string.Join(", ", plan.Changes.Select(change => change.Next.Layout.Title)));
                 }
             }
-            RecordAutomaticHolds(held);
             if (needsScan.Count > 0)
             {
                 if (!scanned)
@@ -117,6 +140,8 @@ public sealed partial class NativeFranchiseMigration
                     indexRequested[franchise] = inventory;
                 }
             }
+            if (pendingWatch is null) await UpdateWatchOrder(catalog, held, token).ConfigureAwait(false);
+            RecordAutomaticHolds(held);
         }
         finally
         {
@@ -187,8 +212,7 @@ public sealed partial class NativeFranchiseMigration
         {
             return Availability.Current;
         }
-        if (!newFiles && JsonSerializer.Serialize(previous?.Guide, FranchiseGuide.JsonOptions)
-            == JsonSerializer.Serialize(NativeLibraryPlan.PreservePilotRoute(guide, previous), FranchiseGuide.JsonOptions))
+        if (!newFiles && previous?.Guide is { } registered && SameGuide(registered, guide))
         {
             return Availability.Current;
         }

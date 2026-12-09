@@ -15,6 +15,7 @@ public sealed class CompanionConfiguration : BasePluginConfiguration
     public string[] PreviewFranchiseIds { get; set; } = [];
     public bool EnableAutomaticUpdates { get; set; } = true;
     public string[] AutomaticFranchiseIds { get; set; } = [];
+    public string[] NativeWatchOrderFranchiseIds { get; set; } = [];
 }
 
 public sealed class Plugin : BasePlugin<CompanionConfiguration>

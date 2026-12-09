@@ -298,6 +298,41 @@ mod tests {
     }
 
     #[test]
+    fn complete_monogatari_guide_keeps_the_published_route_and_optional_compilation() {
+        let pilot: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contrib/jellyfin-companion/examples/monogatari.json"
+        ))
+        .unwrap();
+        let route: Vec<_> = pilot["route"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|release| release["aniListId"].as_i64().unwrap())
+            .collect();
+        let compilation = pilot["optionalBranches"][0]["releases"][0]["aniListId"]
+            .as_i64()
+            .unwrap();
+        let mut ids = route.clone();
+        ids.push(compilation);
+        let exported = guide(sample(&ids), &HashMap::new()).unwrap();
+        assert_eq!(
+            exported
+                .route
+                .iter()
+                .map(|release| release.ani_list_id)
+                .collect::<Vec<_>>(),
+            route
+        );
+        assert_eq!(
+            exported.optional_branches[0].releases[0].ani_list_id,
+            compilation
+        );
+        let opening = guide(sample(&ids[..6]), &HashMap::new()).unwrap();
+        assert_eq!(opening.route.len(), 6);
+        assert_eq!(opening.route_label, Some("First watch"));
+    }
+
+    #[test]
     fn unknown_order_keeps_separate_branches_out_of_the_play_queue() {
         let projected = guide(sample(&[700001, 700002]), &HashMap::new()).unwrap();
         assert_eq!(projected.route_label, Some("Release order"));

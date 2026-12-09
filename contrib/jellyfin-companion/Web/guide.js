@@ -95,6 +95,7 @@
         panel.setAttribute('aria-labelledby', heading.id);
         panel.append(heading);
         nextStep(panel);
+        if (guide.nativeTvNote) panel.append(make('p', guide.nativeTvNote, 'ryokan-guide-note'));
         const order = make('details', null, 'ryokan-guide-order');
         order.append(make('summary', guide.routeLabel || 'Viewing sequence'));
         if (guide.routeNote) order.append(make('p', guide.routeNote, 'ryokan-guide-note'));

@@ -110,10 +110,9 @@ internal sealed record NativeLibraryPlan(
                         continue;
                     }
 
-                    var presentation = PreservePilotRoute(guide, previous);
                     NativeMove[] moves = !Directory.Exists(stage) ? []
                         : previous is null ? [new NativeMove("", true)] : GetMoves(stage, target, "").ToArray();
-                    changes.Add(new FranchiseChange(previous, new NativeRegistration(layout, presentation), moves));
+                    changes.Add(new FranchiseChange(previous, new NativeRegistration(layout, guide, previous?.Features), moves));
                 }
                 catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException or ArgumentException)
                 {
@@ -161,22 +160,6 @@ internal sealed record NativeLibraryPlan(
             throw new InvalidOperationException("The catalog changes an active franchise boundary.");
         }
         return matches.SingleOrDefault();
-    }
-
-    internal static FranchiseGuide PreservePilotRoute(FranchiseGuide guide, NativeRegistration? previous)
-    {
-        var saved = previous is not null &&
-            previous.Layout.FranchiseId.StartsWith("anilist:", StringComparison.Ordinal)
-            ? FranchiseLibrary.ReadGuide() : null;
-        if (saved?.FranchiseId != previous?.Layout.FranchiseId || saved?.Route.Count is not > 0)
-        {
-            return guide;
-        }
-
-        var releases = guide.Releases.ToDictionary(release => release.AniListId);
-        var route = saved.Route.Where(release => releases.ContainsKey(release.AniListId))
-            .Select(release => releases[release.AniListId] with { Note = release.Note }).ToArray();
-        return route.Length == 0 ? guide : guide with { Route = route, RouteLabel = saved.RouteLabel ?? "First watch", RouteNote = saved.RouteNote };
     }
 
     internal static string GroupPath(string preview, int index) => Path.Combine(preview, index.ToString("D4", System.Globalization.CultureInfo.InvariantCulture));

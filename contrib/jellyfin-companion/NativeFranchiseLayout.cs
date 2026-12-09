@@ -20,7 +20,8 @@ internal sealed record NativeSeason(int AniListId, int Number, string Title, str
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool IsSpecials = false);
 internal sealed record NativeLayout(string FranchiseId, string LibraryName, string Title, string SeriesPath, NativeSeason[] Seasons);
 
-internal sealed record NativeRegistration(NativeLayout Layout, FranchiseGuide? Guide);
+internal sealed record NativeRegistration(NativeLayout Layout, FranchiseGuide? Guide,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] NativeFeature[]? Features = null);
 internal sealed record NativeRegistry(Guid Revision, NativeRegistration[] Groups);
 
 public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
@@ -28,6 +29,7 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
     private readonly object sync = new();
     private NativeRegistry? catalog;
     private Dictionary<string, NativeSeason[]>? hidden;
+    private Dictionary<string, NativeFeature>? featureSeasons;
     internal static string Folder => Path.Combine(Plugin.Instance.DataFolderPath, "native-franchise");
     internal static string LibraryPath => Path.Combine(Folder, "library");
     internal static string LayoutPath => Path.Combine(Folder, "layout.json");
@@ -71,6 +73,7 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
             WriteJson(CatalogPath, registry);
             catalog = registry;
             hidden = null;
+            featureSeasons = null;
         }
     }
 
@@ -105,6 +108,7 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
 
             catalog = null;
             hidden = null;
+            featureSeasons = null;
         }
     }
 
@@ -114,6 +118,10 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
         lock (sync)
         {
             hidden ??= ReadActiveSources();
+            featureSeasons ??= [];
+            if (featureSeasons.TryGetValue(path, out var feature))
+                return File.Exists(feature.ExtraPath) && new FileInfo(feature.ExtraPath).LinkTarget == feature.EpisodePath
+                    && NativeViewBuilder.SourceVideos(path).SetEquals([feature.EpisodePath]);
             hidden.TryGetValue(path, out seasons);
         }
 
@@ -124,13 +132,17 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
     {
         try
         {
-            return Registry().Groups
+            var groups = Registry().Groups;
+            featureSeasons = groups.SelectMany(group => group.Features ?? [])
+                .ToDictionary(feature => Path.GetDirectoryName(feature.EpisodePath)!, StringComparer.Ordinal);
+            return groups
                 .SelectMany(group => group.Layout.Seasons.GroupBy(season => season.SourceFolder, StringComparer.Ordinal))
                 .ToDictionary(seasons => seasons.Key, seasons => seasons.ToArray(), StringComparer.Ordinal);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
         {
             log.LogWarning(error, "The native franchise layout is unreadable. Original releases will be scanned.");
+            featureSeasons = [];
             return [];
         }
     }
@@ -450,7 +462,7 @@ internal static class NativeViewBuilder
         !string.IsNullOrWhiteSpace(path) && !string.IsNullOrWhiteSpace(root) && Path.IsPathFullyQualified(path)
         && Path.GetFullPath(path).StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar, StringComparison.Ordinal);
 
-    private static string PathSegment(string name)
+    internal static string PathSegment(string name)
     {
         var value = new string(name.Select(c => c is '/' or '\\' or ':' || char.IsControl(c) ? '-' : c).ToArray()).Trim();
         if (value is "" or "." or ".." || value.Length > 170)
@@ -510,7 +522,7 @@ internal static class NativeViewBuilder
         }
     }
 
-    private static void LinkCompanions(string source, string destination, string targetStem)
+    internal static IEnumerable<(string Source, string Target)> Companions(string source, string destination, string targetStem)
     {
         var sourceStem = Path.GetFileNameWithoutExtension(source);
         foreach (var sibling in Directory.EnumerateFiles(Path.GetDirectoryName(source)!))
@@ -519,8 +531,14 @@ internal static class NativeViewBuilder
             if (name.StartsWith(sourceStem + ".", StringComparison.Ordinal)
                 && CompanionExtensions.Contains(Path.GetExtension(name)))
             {
-                File.CreateSymbolicLink(Path.Combine(destination, targetStem + name[sourceStem.Length..]), sibling);
+                yield return (sibling, Path.Combine(destination, targetStem + name[sourceStem.Length..]));
             }
         }
+    }
+
+    private static void LinkCompanions(string source, string destination, string targetStem)
+    {
+        foreach (var link in Companions(source, destination, targetStem))
+            File.CreateSymbolicLink(link.Target, link.Source);
     }
 }
