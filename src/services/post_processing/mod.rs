@@ -2069,11 +2069,17 @@ async fn import_torrent(
             .as_ref()
             .is_none_or(|mapping| mapping.bound_source().is_none())
     {
+        let single_fallback = video_files.len() == 1
+            && routes_by_file.is_empty()
+            && span_from_grab_episodes(&grab.episode_numbers).is_some();
         special_source::validate(
             &state.db,
+            &grab.episode_numbers,
             video_files.iter().filter_map(|(index, file)| {
                 if batch_episode_plan.superseded.contains_key(index)
-                    || (preflight_ran && !batch_episode_plan.slots.contains_key(index))
+                    || (preflight_ran
+                        && !batch_episode_plan.slots.contains_key(index)
+                        && (!single_fallback || batch_episode_plan.specials.contains(index)))
                 {
                     return None;
                 }
@@ -2082,7 +2088,18 @@ async fn import_torrent(
                 // A pack listing can name its parent. Only the file itself
                 // can contradict the owner of a separately routed file.
                 let listing = (target == grab.series_id).then_some(grab.torrent_name.as_str());
-                Some((target, file.name.as_str(), listing))
+                Some((
+                    target,
+                    special_source::Candidate {
+                        name: &file.name,
+                        listing,
+                        mapped_end: batch_episode_plan
+                            .slots
+                            .get(index)
+                            .map(|slot| slot.episode_last),
+                        has_route: route.is_some(),
+                    },
+                ))
             }),
         )
         .await?;

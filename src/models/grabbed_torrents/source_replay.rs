@@ -278,7 +278,26 @@ pub async fn record(
         };
         (id, true, canonical)
     } else {
-        if replacement.is_some_and(|ep| !(1..=5000).contains(&ep) || !episodes.contains(&ep)) {
+        // A standalone film can be numbered among its franchise's specials.
+        // Publish its local claim with the decision that validates the actual file.
+        let movie = if mapping.is_none() && !is_batch {
+            crate::services::release_numbering::ReleaseMapping::movie_for_listing(
+                &mut tx, series_id, title, episodes,
+            )
+            .await?
+        } else {
+            None
+        };
+        let mapping = mapping.or(movie.as_ref());
+        let canonical = mapping
+            .map(|m| m.episodes())
+            .unwrap_or_else(|| episodes.to_vec());
+        let requested = if movie.is_some() {
+            &canonical
+        } else {
+            episodes
+        };
+        if replacement.is_some_and(|ep| !(1..=5000).contains(&ep) || !requested.contains(&ep)) {
             return Err(fail("replacement episode is outside the request"));
         }
         // A hash-bound replay must not acquire a different source identity.
@@ -301,9 +320,6 @@ pub async fn record(
             replacement,
         )
         .await?;
-        let canonical = mapping
-            .map(|m| m.episodes())
-            .unwrap_or_else(|| episodes.to_vec());
         (id, false, canonical)
     };
     if let Some(id) = id {

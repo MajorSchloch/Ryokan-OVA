@@ -157,7 +157,7 @@ static EPISODE: LazyLock<Regex> = LazyLock::new(|| {
 static CHECKSUM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^[0-9a-f]{8}$").expect("valid checksum pattern"));
 
-fn identity(title: &str) -> String {
+pub(super) fn identity(title: &str) -> String {
     let title = title.to_lowercase();
     let mut ordered = title.chars().peekable();
     let mut name = String::new();
@@ -182,7 +182,7 @@ fn identity(title: &str) -> String {
         .replace("+ ", "+")
 }
 
-fn release_tag(text: &str) -> bool {
+pub(super) fn release_tag(text: &str) -> bool {
     CHECKSUM.is_match(text)
         || text.split_whitespace().next().is_some()
             && text.split_whitespace().all(|token| {

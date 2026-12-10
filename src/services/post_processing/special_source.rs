@@ -1,4 +1,4 @@
-//! Filename identity guard for special and OVA imports without a source proof.
+//! Filename and slot guards for special, OVA and movie imports without a source proof.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -22,29 +22,75 @@ fn canonical_heading(title: &str) -> Option<String> {
     source_identity_name(title, false).ok()
 }
 
+pub(super) struct Candidate<'a> {
+    pub name: &'a str,
+    pub listing: Option<&'a str>,
+    pub mapped_end: Option<i32>,
+    pub has_route: bool,
+}
+
+impl Candidate<'_> {
+    fn validate_movie(&self, row: &series::Series, claimed: &[i32]) -> Result<(), String> {
+        use crate::services::media::parse_episode_span;
+        let base = Path::new(self.name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(self.name);
+        let span = parse_episode_span(&base.to_lowercase());
+        if !self.has_route
+            && (span.is_some_and(|s| s.season == Some(0))
+                || self
+                    .listing
+                    .and_then(|name| parse_episode_span(&name.to_lowercase()))
+                    .is_some_and(|s| s.season == Some(0)))
+        {
+            return Err(format!(
+                "Episode mapping: no verified feature assignment for '{base}'; review its source numbering"
+            ));
+        }
+        let end = if let Some(end) = self.mapped_end {
+            Some(end)
+        } else {
+            span.or_else(|| super::span_from_grab_episodes(claimed))
+                .map(|span| {
+                    super::resolve_episode(span, None, row.cumulative_prior_episodes, claimed, 1)
+                })
+                .transpose()?
+                .map(|slot| slot.episode_last)
+        };
+        if end.is_some_and(|end| end != 1) {
+            return Err(format!(
+                "Episode mapping: '{base}' exceeds this movie's single local episode; review its source numbering"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A series title in a filename is stronger evidence than a label on the
 /// indexer. Preserve the existing path for files without a distinct title
 /// and for explicit routes whose files actually name their destination.
 pub(super) async fn validate<'a>(
     db: &SqlitePool,
-    files: impl Iterator<Item = (i64, &'a str, Option<&'a str>)>,
+    claimed: &[i32],
+    files: impl Iterator<Item = (i64, Candidate<'a>)>,
 ) -> Result<(), String> {
-    let mut by_series = BTreeMap::<i64, Vec<(&str, Option<&str>)>>::new();
-    for (series_id, name, listing) in files {
-        by_series
-            .entry(series_id)
-            .or_default()
-            .push((name, listing));
+    let mut by_series = BTreeMap::<i64, Vec<Candidate>>::new();
+    for (series_id, candidate) in files {
+        by_series.entry(series_id).or_default().push(candidate);
     }
 
     let mut special_entries = Vec::new();
-    for series_id in by_series.keys().copied() {
+    for (&series_id, files) in &by_series {
         let row = series::get_by_id(db, series_id)
             .await
             .map_err(|e| format!("Episode mapping: cannot check the special's owner: {e}"))?;
-        if let Some(row) = row
-            && matches!(row.format.as_str(), "OVA" | "SPECIAL")
-        {
+        let Some(row) = row else { continue };
+        if row.format.eq_ignore_ascii_case("MOVIE") && row.episodes == Some(1) {
+            for candidate in files {
+                candidate.validate_movie(&row, claimed)?;
+            }
+        } else if matches!(row.format.as_str(), "OVA" | "SPECIAL") {
             special_entries.push(row);
         }
     }
@@ -87,7 +133,7 @@ pub(super) async fn validate<'a>(
                     .filter_map(|title| canonical_heading(title)),
             );
         }
-        for &(name, listing) in &by_series[&target.id] {
+        for &Candidate { name, listing, .. } in &by_series[&target.id] {
             let filename = Path::new(name).file_name().and_then(|name| name.to_str());
             let heading = filename
                 .and_then(|name| source_identity_name(name, true).ok())

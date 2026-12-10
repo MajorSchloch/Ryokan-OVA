@@ -176,7 +176,10 @@ pub async fn get_all(db: &SqlitePool) -> Result<Vec<Series>, sqlx::Error> {
     Ok(rows.into_iter().map(map_series_row).collect())
 }
 
-pub async fn get_by_id(db: &SqlitePool, id: i64) -> Result<Option<Series>, sqlx::Error> {
+pub async fn get_by_id<'a>(
+    db: impl sqlx::Executor<'a, Database = sqlx::Sqlite>,
+    id: i64,
+) -> Result<Option<Series>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, cumulative_prior_episodes, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE id = ?",
     )
