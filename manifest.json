@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.8.1.0",
+        "changelog": "The compact Watch order panel in Jellyfin Web opens to Order, Up next, and a Branches tab for franchises with extra releases. It supports keyboard navigation and narrow phone layouts.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.8.1/Jellyfin.Plugin.RyokanCompanion-v0.8.1.zip",
+        "checksum": "bd68bf881ae7f66fe5ef0bedd1b7efa6",
+        "timestamp": "2026-12-10T11:21:03Z"
+      },
+      {
         "version": "0.8.0.0",
         "changelog": "Managed release posters show the format and reviewed optional labels. The standard season shelf follows reviewed watch order, including later imports. Companion preserves original artwork and playback records.",
         "targetAbi": "12.4.0.0",
