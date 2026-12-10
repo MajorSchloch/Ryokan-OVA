@@ -1,0 +1,56 @@
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Querying;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ApplicationModels;
+using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.Extensions.Logging;
+
+namespace Jellyfin.Plugin.RyokanCompanion;
+
+// Register on the one stock endpoint at MVC startup. Other item listings and
+// playback requests do not run the filter or resolve its dependencies.
+internal sealed class SeasonDisplayConvention : IApplicationModelConvention
+{
+    public void Apply(ApplicationModel application)
+    {
+        foreach (var action in application.Controllers.Where(controller => controller.ControllerName == "TvShows")
+            .SelectMany(controller => controller.Actions).Where(action => action.ActionName == "GetSeasons"))
+            action.Filters.Add(new TypeFilterAttribute(typeof(SeasonDisplayOrder)));
+    }
+}
+
+// Sort the stock season shelf after Jellyfin has checked visibility. Physical season
+// slots also identify episodes and playback records, so they stay stable on late imports.
+public sealed class SeasonDisplayOrder(NativeLayoutState state, ILibraryManager library,
+    ILogger<SeasonDisplayOrder> log) : IResultFilter
+{
+    public void OnResultExecuting(ResultExecutingContext context)
+    {
+        var query = context.HttpContext.Request.Query;
+        if (context.Result is not ObjectResult { Value: QueryResult<BaseItemDto> result }
+            || result.Items.Count < 2 || result.StartIndex > 0
+            || query.ContainsKey("adjacentTo") || query.ContainsKey("sortBy") || query.ContainsKey("sortOrder")
+            || query.ContainsKey("startIndex") || query.ContainsKey("limit")
+            || !Guid.TryParse(context.RouteData.Values["seriesId"]?.ToString(), out var id)
+            || library.GetItemById(id) is not Series series
+            || !NativeViewBuilder.IsBelow(series.Path, NativeLayoutState.LibraryPath)) return;
+        try
+        {
+            if (state.Find(series.Path) is not { Guide: { CuratedReleaseOrder: true, ReleaseOrder: { } order } } group) return;
+            var positions = order.Select((releaseId, index) => (releaseId, index)).ToDictionary(pair => pair.releaseId, pair => pair.index);
+            var bySlot = group.Layout.Seasons.ToDictionary(season => season.Number);
+            if (result.Items.Any(item => item.IndexNumber is not int number || !bySlot.TryGetValue(number, out var season)
+                || !positions.ContainsKey(season.AniListId))) return;
+            result.Items = result.Items.OrderBy(item => positions[bySlot[item.IndexNumber!.Value].AniListId])
+                .ThenBy(item => bySlot[item.IndexNumber!.Value].IsSpecials).ToArray();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException or ArgumentException or InvalidOperationException)
+        {
+            log.LogWarning(error, "Could not read the Ryokan season display order for {SeriesId}", id);
+        }
+    }
+
+    public void OnResultExecuted(ResultExecutedContext context) { }
+}

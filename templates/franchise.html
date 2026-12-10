@@ -13,6 +13,7 @@
             <div class="release-monitoring-badges">
                 {% if release.in_library %}<span class="chip chip-dim">{{ release.monitoring_label }}</span>{% else %}<span class="chip chip-dim">Outside library</span>{% endif %}
                 {% if release.progress.following %}<span class="chip">Selected in follow</span>{% endif %}
+                {% if release.guide_optional %}<span class="chip">Optional</span>{% endif %}
                 {% if release.upcoming %}<span class="chip">Upcoming</span>{% endif %}
             </div>
             {% if !release.next_airing.is_empty() && release.next_airing.as_str() != "Finished" && release.next_airing.as_str() != "TBA" && !release.next_airing.starts_with("Premiere") %}<p class="card-date"><strong>Next episode</strong> {{ release.next_airing }}</p>{% endif %}
@@ -114,23 +115,24 @@
         <label class="form-group">Monitoring<select name="f_monitor"><option value="">All releases</option>{% for (key, label) in [("monitored", "Monitored"), ("unmonitored", "Unmonitored"), ("outside", "Outside library")] %}<option value="{{ key }}"{% if filters.f_monitor == *key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
         <label class="form-group">Format<select name="f_type"><option value="">All formats</option>{% for (key, label) in [("tv", "TV / online series"), ("movie", "Movies"), ("ova", "OVAs"), ("other", "Other")] %}<option value="{{ key }}"{% if filters.f_type == *key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
         <label class="form-group">Status<select name="f_status"><option value="">All states</option>{% for (key, label) in [("following", "Selected in follow"), ("available", "Has downloads"), ("downloading", "Downloading"), ("missing", "Missing"), ("upcoming", "Upcoming"), ("review", "Needs review"), ("attention", "Quality or metadata checks")] %}<option value="{{ key }}"{% if filters.f_status == *key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-        <label class="form-group">Release order<select name="f_order">{% if has_playback_storylines %}<option value="">Storylines</option><option value="premiere"{% if filters.f_order == "premiere" %} selected{% endif %}>Premiere date</option>{% else %}<option value="">Premiere date</option>{% endif %}<option value="watch"{% if filters.f_order == "watch" %} selected{% endif %}>Watch order</option><option value="storylines"{% if filters.f_order == "storylines" %} selected{% endif %}>{% if has_playback_storylines %}Provider relationships{% else %}Storylines{% endif %}</option></select></label>
+        <label class="form-group">Release order<select name="f_order">{% if has_grouped_order %}<option value="">{% if partial_guide %}Guide order (partial){% else if source.is_some() %}Recommended order{% else %}Storylines{% endif %}</option><option value="premiere"{% if filters.f_order == "premiere" %} selected{% endif %}>Premiere date</option>{% else %}<option value="">Premiere date</option>{% endif %}{% if source.is_none() || filters.f_order == "watch" %}<option value="watch"{% if filters.f_order == "watch" %} selected{% endif %}>Watch order</option>{% endif %}<option value="storylines"{% if filters.f_order == "storylines" %} selected{% endif %}>{% if has_grouped_order %}Provider relationships{% else %}Storylines{% endif %}</option></select></label>
         <label class="checkbox-row franchise-hide-unfollowed"><input type="checkbox" name="f_hide_unfollowed" value="1"{% if filters.f_hide_unfollowed == "1" %} checked{% endif %}> Hide releases with no monitoring or follow</label>
         <noscript><button type="submit" class="btn btn-secondary">Apply filters</button></noscript>
         <a href="?tab=releases" class="btn btn-secondary" data-franchise-reset hx-boost="false">Reset filters</a>
         <span data-franchise-count role="status">{{ visible_releases }} of {{ total_releases }} releases</span>
     </form>
+    {% if showing_guide_order %}{% if let Some((name, url)) = source %}<p class="form-hint">{% if partial_guide %}Showing the entries Ryokan can identify in this guide. {% endif %}Watch order from <a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ name }}</a>.</p>{% endif %}{% endif %}
     {% if watch_fallback %}<p class="form-hint">Ryokan could not identify one watch sequence. Releases appear in premiere order.</p>{% endif %}
     {% if search_on_monitoring_change && tracked > 0 %}<p class="form-hint" id="franchise-monitoring-hint">Changing episode monitoring can start an automatic search for that release.</p>{% endif %}
     {% for section in release_sections %}
     {% let shown = section.matching_count() %}
     {% if let Some(kind) = section.kind %}
-        <details class="library-franchise-section storyline-outline" data-franchise-section{% if shown == 0 %} hidden{% else if !filters.f_q.is_empty() %} open{% endif %}>
+        <details class="library-franchise-section storyline-outline" data-franchise-section{% if shown == 0 %} hidden{% else if !filters.f_q.is_empty() || (showing_guide_order && kind == &StorylineKind::Sequence) %} open{% endif %}>
             <summary class="storyline-outline__summary" id="franchise-storyline-{{ loop.index }}">
                 <span class="storyline-outline__heading">{{ section.title }}</span>
-                {% if !(has_playback_storylines && filters.f_order.is_empty()) && section.title.as_str() != kind.label() %}<span class="storyline-outline__kind">{{ kind.label() }}</span>{% endif %}
+                {% if showing_guide_order && kind == &StorylineKind::SpinOff %}<span class="storyline-outline__kind">Side story</span>{% else if !showing_guide_order && section.title.as_str() != kind.label() %}<span class="storyline-outline__kind">{{ kind.label() }}</span>{% endif %}
                 <span class="storyline-outline__count" data-storyline-count="{{ section.releases.len() }}">{% if shown != section.releases.len() %}{{ shown }} of {% endif %}{{ section.releases.len() }} release{% if section.releases.len() != 1 %}s{% endif %}</span>
-                {% if has_playback_storylines && filters.f_order.is_empty() %}<span class="storyline-outline__count">{{ section.releases_with_files() }} with files</span>{% endif %}
+                {% if showing_guide_order %}<span class="storyline-outline__count">{{ section.releases_with_files() }} with files</span>{% endif %}
             </summary>
             <div class="storyline-outline__body">
                 {% if !section.links.is_empty() || section.selection_path.is_some() %}

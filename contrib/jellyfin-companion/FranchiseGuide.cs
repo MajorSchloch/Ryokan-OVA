@@ -15,7 +15,8 @@ public sealed record GuideRelease(
     [property: JsonRequired] ReleaseRelation Relation,
     int? RelatedTo, string? Note, int? SourceProviderId = null, string? Alias = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Episodes = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SpecialSource? SpecialSource = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SpecialSource? SpecialSource = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Optional = false);
 
 public sealed record PlaybackStoryline(int AnchorId, string Title, int[] ReleaseIds, int[] RouteIds);
 
@@ -27,7 +28,8 @@ public sealed record FranchiseGuide(
     int? OwnerId = null, string? RouteLabel = null, IReadOnlyList<GuideBranch>? Storylines = null,
     IReadOnlyList<int>? ReleaseOrder = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] PlaybackStoryline[]? PlaybackStorylines = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ParentFranchiseId = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ParentFranchiseId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CuratedReleaseOrder = false)
 {
     internal static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {

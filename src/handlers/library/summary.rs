@@ -449,7 +449,7 @@ pub(super) fn franchise_display_aliases(
     group: &super::groups::Group,
     owner_titles: &HashMap<i64, String>,
 ) -> Vec<String> {
-    let mut seen = HashSet::from([group.title.trim().to_lowercase()]);
+    let mut seen = HashSet::from([group.display_title().trim().to_lowercase()]);
     franchise_title_provider(group)
         .and_then(|id| owner_titles.get(&id))
         .into_iter()

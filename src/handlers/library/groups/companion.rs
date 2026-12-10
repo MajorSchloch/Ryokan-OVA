@@ -25,6 +25,8 @@ struct Guide {
     optional_branches: Vec<Section>,
     storylines: Vec<Section>,
     release_order: Vec<i64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    curated_release_order: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     playback_storylines: Vec<super::playback_storylines::PlaybackStoryline>,
 }
@@ -40,6 +42,9 @@ struct Release {
     episodes: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     special_source: Option<&'static curated_guides::SpecialSource>,
+    // Only an explicit guide decision can mark a release as skippable.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    optional: bool,
     relation: &'static str,
     related_to: Option<i64>,
     note: Option<&'static str>,
@@ -76,6 +81,7 @@ fn release(entry: &Entry, aliases: &HashMap<i64, String>, members: &HashSet<i64>
         title: entry.title.clone(),
         episodes: entry.episodes.filter(|count| *count > 0),
         special_source: None,
+        optional: false,
         format: match entry.format.as_str() {
             "TV" | "TV_SHORT" => "tv",
             "ONA" => "ona",
@@ -91,6 +97,7 @@ fn release(entry: &Entry, aliases: &HashMap<i64, String>, members: &HashSet<i64>
 }
 
 fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
+    let title = group.display_title().to_owned();
     let entries: Vec<_> = group
         .entries
         .into_iter()
@@ -111,11 +118,16 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         None if owner_id > 0 => format!("anilist:{owner_id}"),
         None => format!("mal:{}", owner_id.unsigned_abs()),
     };
-    let curated = curated_guides::available(&entries);
+    let matched = curated_guides::for_entries(&entries);
+    let curated =
+        matched.filter(|guide| curated_guides::verified_route(&entries, &guide.first_watch));
     let releases: Vec<_> = entries
         .iter()
         .map(|entry| {
             let mut release = release(entry, aliases, &members);
+            release.optional = matched
+                .and_then(|guide| guide.step(entry.provider_id))
+                .is_some_and(|step| step.optional);
             release.special_source = curated.and_then(|guide| {
                 guide
                     .special_sources
@@ -150,7 +162,7 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         route_label = Some("First watch");
         route_note = Some(curated.first_watch.note);
         let mut optional = Vec::new();
-        for step in curated.first_watch.steps {
+        for step in curated.first_watch.playback_steps(&entries) {
             if let Some(&release) = by_id.get(&step.id) {
                 let mut release = release.clone();
                 release.note = (!step.note.is_empty()).then_some(step.note);
@@ -220,8 +232,17 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         }
     }
     let mut placed = HashSet::new();
-    let release_order = route
-        .iter()
+    // The ordered shelf includes bonus releases where the guide places them.
+    // The playback route above contains only recommended steps.
+    let editorial_order = curated.into_iter().flat_map(|guide| {
+        guide
+            .first_watch
+            .steps
+            .iter()
+            .filter_map(|step| by_id.get(&step.id).copied())
+    });
+    let release_order = editorial_order
+        .chain(&route)
         .chain(sections.iter().flat_map(|section| &section.releases))
         .chain(&releases)
         .map(|r| r.ani_list_id)
@@ -231,13 +252,14 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         schema_version: 1,
         franchise_id,
         owner_id,
-        title: group.title,
+        title,
         route_label,
         route_note,
         route,
         optional_branches,
         storylines: sections,
         release_order,
+        curated_release_order: curated.is_some(),
         playback_storylines: super::playback_storylines::groups(&entries, owner_id),
     })
 }
@@ -333,6 +355,119 @@ mod tests {
         let opening = guide(sample(&ids[..6]), &HashMap::new()).unwrap();
         assert_eq!(opening.route.len(), 6);
         assert_eq!(opening.route_label, Some("First watch"));
+    }
+
+    #[test]
+    fn konosuba_places_the_movie_and_megumin_between_seasons_and_marks_only_the_bonus_episodes() {
+        let projected = guide(
+            sample(&[
+                21202, 136804, 21699, 150075, 181244, 102976, 97996, 21574, 187924,
+            ]),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            projected
+                .route
+                .iter()
+                .map(|r| r.ani_list_id)
+                .collect::<Vec<_>>(),
+            [21202, 21699, 102976, 150075, 136804]
+        );
+        assert_eq!(
+            projected.release_order,
+            [
+                21202, 21574, 21699, 97996, 102976, 150075, 136804, 181244, 187924
+            ]
+        );
+        assert_eq!(
+            projected.optional_branches[0]
+                .releases
+                .iter()
+                .filter(|r| r.optional)
+                .map(|r| r.ani_list_id)
+                .collect::<Vec<_>>(),
+            [21574, 97996, 181244]
+        );
+        assert!(projected.route.iter().all(|r| !r.optional));
+        assert!(projected.playback_storylines.is_empty());
+        let without_bonus = guide(
+            sample(&[21202, 21699, 102976, 150075, 136804]),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(without_bonus.route.len(), 5);
+        assert_eq!(
+            serde_json::to_value(without_bonus).unwrap()["curatedReleaseOrder"],
+            true
+        );
+    }
+
+    #[test]
+    fn an_announced_continuation_joins_the_recommended_route_only_once_it_airs() {
+        for (status, on_route) in [
+            ("NOT_YET_RELEASED", false),
+            ("RELEASING", true),
+            ("FINISHED", true),
+        ] {
+            let mut group = sample(&[21202, 21699, 102976, 150075, 136804]);
+            let detail = crate::services::anilist::parse_media_node(&serde_json::json!({
+                "id": 187924, "title": {"english": "Fixture season 4"}, "type": "ANIME",
+                "format": "TV", "status": status
+            }))
+            .unwrap();
+            let mut cache = super::super::Catalog::default();
+            cache.remember_detail(&detail, "english");
+            group
+                .entries
+                .extend(cache.group(Some(detail.id)).pop().unwrap().entries);
+            let projected = guide(group, &HashMap::new()).unwrap();
+            assert!(projected.curated_release_order);
+            assert_eq!(projected.release_order.last(), Some(&187924));
+            assert_eq!(
+                projected.route.iter().any(|r| r.ani_list_id == 187924),
+                on_route
+            );
+        }
+    }
+
+    #[test]
+    fn evangelion_keeps_the_theatrical_ending_and_rebuild_in_one_franchise() {
+        let projected = guide(
+            sample(&[30, 31, 32, 3786, 2759, 3784, 3785]),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            projected
+                .route
+                .iter()
+                .map(|r| r.ani_list_id)
+                .collect::<Vec<_>>(),
+            [30, 32, 2759, 3784, 3785, 3786]
+        );
+        assert_eq!(projected.optional_branches[0].releases[0].ani_list_id, 31);
+        assert!(projected.optional_branches[0].releases[0].optional);
+        assert!(projected.playback_storylines.is_empty());
+    }
+
+    #[test]
+    fn partial_metadata_labels_known_bonuses_and_leaves_unclassified_releases_unmarked() {
+        let projected = guide(sample(&[21202, 181244, 777777]), &HashMap::new()).unwrap();
+        assert_ne!(projected.route_label, Some("First watch"));
+        let json = serde_json::to_value(projected).unwrap();
+        assert!(json.get("curatedReleaseOrder").is_none());
+        let rows = json["storylines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|section| section["releases"].as_array().unwrap());
+        let by_id: HashMap<_, _> = rows
+            .map(|row| (row["aniListId"].as_i64().unwrap(), row))
+            .collect();
+        assert_eq!(by_id[&181244]["optional"], true);
+        assert!(by_id[&21202].get("optional").is_none());
+        assert!(by_id[&777777].get("optional").is_none());
     }
 
     #[test]

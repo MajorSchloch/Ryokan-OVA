@@ -264,9 +264,12 @@ impl GraphView {
         })
         .collect();
 
+        let playback_steps: Vec<_> = route
+            .into_iter()
+            .flat_map(|r| r.playback_steps(entries))
+            .collect();
         let positions: HashMap<_, _> = match route {
-            Some(route) => route
-                .steps
+            Some(_) => playback_steps
                 .iter()
                 .filter(|step| !step.optional)
                 .enumerate()
@@ -296,9 +299,9 @@ impl GraphView {
             }
         };
         let next_for = |id| {
-            if let Some(route) = route.filter(|_| timeline == Timeline::FirstWatch) {
-                let position = route.steps.iter().position(|step| step.id == id)?;
-                return route.steps[position + 1..]
+            if timeline == Timeline::FirstWatch {
+                let position = playback_steps.iter().position(|step| step.id == id)?;
+                return playback_steps[position + 1..]
                     .iter()
                     .find(|step| !step.optional)
                     .map(|step| step.id);
@@ -354,8 +357,7 @@ impl GraphView {
                 let mut preview_entries = String::new();
                 if is_first_watch {
                     use std::fmt::Write;
-                    for step in route
-                        .steps
+                    for step in playback_steps
                         .iter()
                         .filter(|step| entries.iter().any(|entry| entry.provider_id == step.id))
                     {

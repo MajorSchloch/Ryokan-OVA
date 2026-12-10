@@ -5,6 +5,8 @@ use super::super::groups::Entry;
 const UNLIMITED_BLADE_WORKS: i64 = 19603;
 const BAKEMONOGATARI: i64 = 5081;
 const DARKER_THAN_BLACK: i64 = 2025;
+const KONOSUBA_SEASON_1: i64 = 21202;
+const EVANGELION_TV: i64 = 30;
 
 /// A provider release that also circulates as a numbered special of another release.
 /// All three source fields must match the indexed episode before the companion can link it.
@@ -18,10 +20,17 @@ pub(in crate::handlers::library) struct SpecialSource {
 
 pub(in crate::handlers::library) struct CuratedGuide {
     pub first_watch: CuratedRoute,
+    display_title: Option<&'static str>,
     pub special_sources: &'static [(i64, SpecialSource)],
     pub chronology: Option<CuratedRoute>,
     pub source_name: &'static str,
     pub source_url: &'static str,
+}
+
+impl CuratedGuide {
+    pub(in crate::handlers::library) fn step(&self, id: i64) -> Option<&CuratedStep> {
+        self.first_watch.steps.iter().find(|step| step.id == id)
+    }
 }
 
 pub(in crate::handlers::library) struct CuratedRoute {
@@ -29,9 +38,27 @@ pub(in crate::handlers::library) struct CuratedRoute {
     pub steps: &'static [CuratedStep],
 }
 
+impl CuratedRoute {
+    pub(in crate::handlers::library) fn playback_steps<'a>(
+        &'a self,
+        entries: &'a [Entry],
+    ) -> impl Iterator<Item = &'static CuratedStep> + 'a {
+        self.steps.iter().filter(move |step| {
+            !step.when_aired
+                || entries.iter().any(|entry| {
+                    entry.provider_id == step.id
+                        && entry.related.as_ref().is_some_and(|release| {
+                            matches!(release.status.as_str(), "FINISHED" | "RELEASING")
+                        })
+                })
+        })
+    }
+}
+
 pub(in crate::handlers::library) struct CuratedStep {
     pub id: i64,
     pub optional: bool,
+    when_aired: bool,
     pub note: &'static str,
 }
 
@@ -39,11 +66,29 @@ const fn step(id: i64, note: &'static str) -> CuratedStep {
     CuratedStep {
         id,
         optional: false,
+        when_aired: false,
         note,
     }
 }
 
+const fn optional(id: i64, note: &'static str) -> CuratedStep {
+    CuratedStep {
+        optional: true,
+        ..step(id, note)
+    }
+}
+
+// The catalog can already place an announced sequel on the shelf before a
+// provider confirms it has aired. Missing upcoming metadata never blocks the core guide.
+const fn once_aired(id: i64, note: &'static str) -> CuratedStep {
+    CuratedStep {
+        when_aired: true,
+        ..step(id, note)
+    }
+}
+
 static FATE: CuratedGuide = CuratedGuide {
+    display_title: Some("Fate"),
     special_sources: &[(
         21318,
         SpecialSource {
@@ -53,18 +98,14 @@ static FATE: CuratedGuide = CuratedGuide {
         },
     )],
     first_watch: CuratedRoute {
-        note: "This guide covers the core anime routes. Start with the 2014 series and save Fate/Zero until after the films to preserve their reveals.",
+        note: "Start with Unlimited Blade Works, then watch the Heaven’s Feel trilogy and Fate/Zero. Grand Order follows a separate story.",
         steps: &[
             step(
                 UNLIMITED_BLADE_WORKS,
                 "Start with the 2014 television adaptation.",
             ),
             step(20792, "Finish the television route before the films."),
-            CuratedStep {
-                id: 21318,
-                optional: true,
-                note: "An alternate ending to the television route.",
-            },
+            optional(21318, "An alternate ending to the television route."),
             step(
                 20791,
                 "The trilogy follows a different route through the same war.",
@@ -73,11 +114,69 @@ static FATE: CuratedGuide = CuratedGuide {
             step(21719, ""),
             step(10087, "The prequel provides context for both routes."),
             step(11741, ""),
+            optional(
+                356,
+                "The 2006 adaptation offers another view of Saber’s route.",
+            ),
         ],
     },
     chronology: None,
-    source_name: "AnimeChrono’s Fate guide",
-    source_url: "https://www.animechrono.com/franchise/fate",
+    source_name: "Anime In Order’s Fate guide",
+    source_url: "https://animeinorder.com/fate-watch-order#recommended",
+};
+
+static KONOSUBA: CuratedGuide = CuratedGuide {
+    display_title: Some("KonoSuba"),
+    first_watch: CuratedRoute {
+        note: "After season 2, watch Legend of Crimson and then Megumin’s prequel before season 3. Each season also has optional bonus episodes.",
+        steps: &[
+            step(KONOSUBA_SEASON_1, ""),
+            optional(21574, "A bonus episode from season 1."),
+            step(21699, ""),
+            optional(97996, "A bonus episode from season 2."),
+            step(
+                102976,
+                "The party visits Megumin’s home village after season 2.",
+            ),
+            step(
+                150075,
+                "Megumin’s prequel fits here once you know her village.",
+            ),
+            step(136804, "Return to Kazuma and the party."),
+            optional(181244, "Two bonus episodes after season 3."),
+            once_aired(187924, "Season 4 continues the main series."),
+        ],
+    },
+    special_sources: &[],
+    chronology: None,
+    source_name: "Anime In Order’s KonoSuba guide",
+    source_url: "https://animeinorder.com/konosuba-watch-order#recommended",
+};
+
+static EVANGELION: CuratedGuide = CuratedGuide {
+    display_title: Some("Evangelion"),
+    first_watch: CuratedRoute {
+        note: "Finish the TV series and its theatrical ending, then watch the four Rebuild films in order.",
+        steps: &[
+            step(EVANGELION_TV, "Watch all 26 episodes."),
+            optional(
+                31,
+                "Death & Rebirth recaps the series and previews the theatrical ending.",
+            ),
+            step(
+                32,
+                "The End of Evangelion gives the series its theatrical ending.",
+            ),
+            step(2759, "The Rebuild films begin here."),
+            step(3784, ""),
+            step(3785, ""),
+            step(3786, ""),
+        ],
+    },
+    special_sources: &[],
+    chronology: None,
+    source_name: "Anime In Order’s Evangelion guide",
+    source_url: "https://animeinorder.com/evangelion-watch-order#recommended",
 };
 
 const MONOGATARI_STEPS: &[CuratedStep] = &[
@@ -107,14 +206,14 @@ const MONOGATARI_STEPS: &[CuratedStep] = &[
     step(21745, ""),
     step(100815, "An epilogue to Final Season."),
     step(173533, ""),
-    CuratedStep {
-        id: 181970,
-        optional: true,
-        note: "Koyomi Vamp condenses the three Kizumonogatari films.",
-    },
+    optional(
+        181970,
+        "Koyomi Vamp condenses the three Kizumonogatari films.",
+    ),
 ];
 
 const MONOGATARI_OPENING: CuratedGuide = CuratedGuide {
+    display_title: None,
     special_sources: &[],
     first_watch: CuratedRoute {
         note: "This guide covers the opening releases. Start with Bakemonogatari and then watch the three films for the earlier story.",
@@ -146,15 +245,12 @@ static MONOGATARI: CuratedGuide = CuratedGuide {
 };
 
 static DARKER: CuratedGuide = CuratedGuide {
+    display_title: None,
     first_watch: CuratedRoute {
         note: "Watch the four Origins episodes between the two TV seasons. The first season also has a standalone bonus episode.",
         steps: &[
             step(DARKER_THAN_BLACK, ""),
-            CuratedStep {
-                id: 4182,
-                optional: true,
-                note: "A bonus story from the first season.",
-            },
+            optional(4182, "A bonus story from the first season."),
             step(
                 7338,
                 "These four episodes follow Hei and Yin between the TV seasons.",
@@ -168,7 +264,9 @@ static DARKER: CuratedGuide = CuratedGuide {
     source_url: "https://anilist.co/anime/7338",
 };
 
-pub(super) fn for_entries(entries: &[Entry]) -> Option<&'static CuratedGuide> {
+pub(in crate::handlers::library) fn for_entries(
+    entries: &[Entry],
+) -> Option<&'static CuratedGuide> {
     let contains = |id| entries.iter().any(|entry| entry.provider_id == id);
     let monogatari = if contains(BAKEMONOGATARI) && verified_route(entries, &MONOGATARI.first_watch)
     {
@@ -180,6 +278,8 @@ pub(super) fn for_entries(entries: &[Entry]) -> Option<&'static CuratedGuide> {
         (UNLIMITED_BLADE_WORKS, &FATE),
         (BAKEMONOGATARI, monogatari),
         (DARKER_THAN_BLACK, &DARKER),
+        (KONOSUBA_SEASON_1, &KONOSUBA),
+        (EVANGELION_TV, &EVANGELION),
     ]
     .into_iter()
     .filter(|(id, _)| contains(*id));
@@ -187,15 +287,23 @@ pub(super) fn for_entries(entries: &[Entry]) -> Option<&'static CuratedGuide> {
     guides.next().is_none().then_some(guide)
 }
 
+/// A franchise label can be known before every recommended release is cached.
+pub(in crate::handlers::library) fn display_title(entries: &[Entry]) -> Option<&'static str> {
+    for_entries(entries)?.display_title
+}
+
 pub(in crate::handlers::library) fn verified_route(
     entries: &[Entry],
     route: &CuratedRoute,
 ) -> bool {
-    route.steps.iter().any(|step| !step.optional)
+    route
+        .steps
+        .iter()
+        .any(|step| !step.optional && !step.when_aired)
         && route
             .steps
             .iter()
-            .filter(|step| !step.optional)
+            .filter(|step| !step.optional && !step.when_aired)
             .all(|step| entries.iter().any(|entry| entry.provider_id == step.id))
 }
 
@@ -259,6 +367,7 @@ mod tests {
                 (21719, false),
                 (10087, false),
                 (11741, false),
+                (356, true),
             ],
         );
     }

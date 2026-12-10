@@ -8,7 +8,7 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 
 /// <summary>Ryokan requests a Jellyfin scan after import. A periodic check also covers missed notifications.</summary>
 public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManager sessions, NativeFranchiseMigration migration,
-    ILogger<AutomaticFranchiseUpdates> log) : BackgroundService
+    SeasonPosters posters, ILogger<AutomaticFranchiseUpdates> log) : BackgroundService
 {
     internal static readonly TimeSpan CatchUpInterval = TimeSpan.FromMinutes(15);
     private readonly Channel<bool> changes = Channel.CreateBounded<bool>(
@@ -36,6 +36,7 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
                 try
                 {
                     await migration.UpdateAutomatic(stoppingToken).ConfigureAwait(false);
+                    await migration.RefreshSeasonPosters(posters, stoppingToken).ConfigureAwait(false);
                 }
                 catch (Exception error) when (!stoppingToken.IsCancellationRequested)
                 {

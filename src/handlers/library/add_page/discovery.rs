@@ -146,13 +146,14 @@ fn representative(group: &Group) -> &Entry {
 }
 
 fn display_title(group: &Group, main: &Entry) -> String {
-    if group.page_id.is_some()
+    if super::curated_guides::display_title(&group.entries).is_some()
+        || group.page_id.is_some()
         || group
             .entries
             .iter()
             .any(|release| release.franchise_name.is_some())
     {
-        group.title.clone()
+        group.display_title().to_owned()
     } else {
         main.title.clone()
     }
@@ -386,6 +387,7 @@ fn release_sections(
     overview: Option<&AnimeDetail>,
     storylines: Vec<groups::storylines::Storyline>,
 ) -> (Vec<ReleaseSection>, &'static str) {
+    let reviewed = super::curated_guides::for_entries(&group.entries);
     let rows = group.entries.iter().map(|entry| {
         let href = release_href(view, seed, entry);
         let rating = overview
@@ -415,7 +417,9 @@ fn release_sections(
                     id,
                 })
                 .collect(),
-            optional: false,
+            optional: reviewed
+                .and_then(|guide| guide.step(entry.provider_id))
+                .is_some_and(|step| step.optional),
         }
     });
     if let Some(guide) = &view.guide {
