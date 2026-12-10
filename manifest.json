@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.8.0.0",
+        "changelog": "Managed release posters show the format and reviewed optional labels. The standard season shelf follows reviewed watch order, including later imports. Companion preserves original artwork and playback records.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.8.0/Jellyfin.Plugin.RyokanCompanion-v0.8.0.zip",
+        "checksum": "b8e64da26cff13e31cea8c6f31f53d36",
+        "timestamp": "2026-12-10T08:27:14Z"
+      },
+      {
         "version": "0.7.0.0",
         "changelog": "Independent storylines can have their own native series. Fate/Grand Order is the first. New releases with verified relationships join it automatically. Existing watched status and resume positions carry over.",
         "targetAbi": "12.4.0.0",
