@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.8.2.0",
+        "changelog": "In Jellyfin Web’s TV layout, press Down after closing Watch order to reach the next visible control. Reopening the guide restores the selected tab.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.8.2/Jellyfin.Plugin.RyokanCompanion-v0.8.2.zip",
+        "checksum": "8da7b4e76d56f9657ba2fe1fa505b962",
+        "timestamp": "2026-12-10T12:30:14Z"
+      },
+      {
         "version": "0.8.1.0",
         "changelog": "The compact Watch order panel in Jellyfin Web opens to Order, Up next, and a Branches tab for franchises with extra releases. It supports keyboard navigation and narrow phone layouts.",
         "targetAbi": "12.4.0.0",
