@@ -42,6 +42,143 @@ mod reviewed_pack_import;
 mod selected_file_coverage;
 
 #[tokio::test]
+async fn standalone_movie_special_imports_only_the_verified_feature_as_episode_one() {
+    let _guard = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "Violet Sky - Legend of the Tide";
+    let listing = "[Group] Violet Sky - S00E05 - Movie: Legend of the Tide (BD 1080p x265 FLAC) (Japanese, English Dubs) [Dual-Audio, Multi-Sub] | Shion no Sora (REPACK)";
+    let feature = "[Group] Violet Sky - S00E05 - Movie Legend of the Tide (BD 1080p x265 FLAC) [A1B2C3D4].mkv";
+    let sibling = "[Group] Violet Sky - S00E05 - Movie Legend of the Wind.mkv";
+    let hash = "0000111122223333444455556666777788889999";
+    let foreign_edition =
+        "[Group] Violet Sky - S00E05 - Movie Legend of the Tide | Alternate Ending.mkv";
+    let wrong_number = "[Group] Violet Sky - S00E04 - Movie Legend of the Tide.mkv";
+    let ambiguous_listing = "Violet Sky - S00E05 - Movie Legend of the Tide | Another Movie";
+    for (listing, files, claim, accepted) in [
+        (listing, vec![feature], 1, true),
+        (listing, vec![sibling], 1, false),
+        (listing, vec![foreign_edition], 1, false),
+        (listing, vec![wrong_number], 1, false),
+        (listing, vec![feature, sibling], 1, false),
+        (ambiguous_listing, vec![feature], 5, false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let downloads = temp.path().join("downloads");
+        let media = temp.path().join("media");
+        std::fs::create_dir(&downloads).unwrap();
+        for file in &files {
+            std::fs::write(downloads.join(file), [0; 100]).unwrap();
+        }
+        let db = in_memory_pool().await;
+        seed_config(&db, &media).await;
+        let sid = seed_series(&db, 87001, title).await;
+        sqlx::query(
+            "UPDATE series SET format='MOVIE', episodes=1, cumulative_prior_episodes=20, title_romaji='Shion no Sora' WHERE id=?",
+        )
+        .bind(sid)
+        .execute(&db)
+        .await
+        .unwrap();
+        let grab = grabbed_torrents::source_replay::record(
+            &db,
+            hash,
+            listing,
+            sid,
+            &[5],
+            false,
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(grab.episodes, [claim]);
+        grabbed_torrents::stamp_verification(&db, grab.id, "verified", "{}")
+            .await
+            .unwrap();
+        let client = Arc::new(BatchClient::new(
+            complete_torrent(hash, &downloads),
+            files.iter().map(|f| complete_file(f)).collect(),
+        ));
+        let state = build_test_app_state(db.clone(), Some(client));
+        post_processing::run_once(&state).await;
+        assert_eq!(
+            grab_state(&db, grab.id).await,
+            if accepted { "imported" } else { "pending" },
+            "{files:?}"
+        );
+        assert_eq!(collect_files(&media, "mkv").len(), usize::from(accepted));
+        let tags = crate::models::episode_tags::get_for_series(&db, sid)
+            .await
+            .unwrap();
+        if accepted {
+            assert_eq!(tags.len(), 1);
+            assert_eq!(tags[&1].state, "completed");
+            let folder = media.join(title).join("Season 01");
+            let videos = collect_files(&folder, "mkv");
+            let nfo =
+                std::fs::read_to_string(folder.join(&videos[0]).with_extension("nfo")).unwrap();
+            assert!(nfo.contains("<episode>1</episode>"), "{nfo}");
+            let receipt = grabbed_torrents::get_release_mapping(&db, grab.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.episodes(), [1]);
+            assert_eq!(receipt.offset(), 4);
+        } else {
+            assert!(tags.is_empty());
+            assert!(files.iter().all(|f| downloads.join(f).is_file()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn standalone_movie_special_preserves_tv_ova_and_batch_scope() {
+    let db = in_memory_pool().await;
+    let sid = seed_series(&db, 87001, "Violet Sky - Legend of the Tide").await;
+    for (n, (format, count, batch, name)) in [
+        ("TV", 12, false, "Legend of the Tide"),
+        ("OVA", 1, false, "Legend of the Tide"),
+        ("MOVIE", 3, false, "Legend of the Tide"),
+        ("MOVIE", 1, true, "Legend of the Tide"),
+        ("MOVIE", 1, false, "A Different Film"),
+        ("MOVIE", 1, false, "Legend of the Tide (Alternate Ending)"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query("UPDATE series SET format=?, episodes=? WHERE id=?")
+            .bind(format)
+            .bind(count)
+            .bind(sid)
+            .execute(&db)
+            .await
+            .unwrap();
+        let listing = format!("[Group] Violet Sky - S00E05 - Movie: {name}");
+        let result = grabbed_torrents::source_replay::record(
+            &db,
+            &format!("source-{n}"),
+            &listing,
+            sid,
+            &[5],
+            batch,
+            None,
+            None,
+            Default::default(),
+        )
+        .await;
+        let grab = result.unwrap().unwrap();
+        assert_eq!(grab.episodes, [5]);
+        assert!(
+            grabbed_torrents::get_release_mapping(&db, grab.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn interactive_single_import_saves_seed_mapping_only_for_the_exact_title() {
     use crate::models::{config, download_clients, media_probe_cache};
     use crate::services::{media_info, seed_policy};

@@ -13,6 +13,9 @@ use crate::services::anilist::MAX_PLAUSIBLE_EPISODES;
 use crate::services::episode_mapping::{self, MappedFile, MappingRule};
 use crate::services::{auto_search, media};
 
+#[path = "release_numbering_movie.rs"]
+mod movie;
+
 #[path = "release_numbering_publication.rs"]
 mod publication;
 pub(crate) use publication::PremiereBound;
@@ -378,6 +381,8 @@ enum NumberingBasis {
     SeasonRelative,
     /// One explicitly numbered episode in a confirmed provider season.
     ProviderSeason,
+    /// A single feature is numbered among its parent show's specials.
+    MovieSpecial,
     /// One independently verified aired slot extends a primary MAL identity map.
     AiredEntryTail,
     /// A reviewed exact source selects a finite provider-root domain.
@@ -473,12 +478,17 @@ impl ReleaseMapping {
     pub(crate) fn requires_single_video(&self) -> bool {
         matches!(
             self.basis,
-            NumberingBasis::ProviderSeason | NumberingBasis::AiredEntryTail
+            NumberingBasis::ProviderSeason
+                | NumberingBasis::AiredEntryTail
+                | NumberingBasis::MovieSpecial
         )
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.basis == NumberingBasis::ProviderSeason {
+        if matches!(
+            self.basis,
+            NumberingBasis::ProviderSeason | NumberingBasis::MovieSpecial
+        ) {
             if self.anilist_id <= 0
                 || self.source_first != self.source_last
                 || self.provider_heading.as_ref().is_none_or(|name| {
@@ -547,7 +557,11 @@ impl ReleaseMapping {
             || self.grouped_upgrade
             || self.missing_backfill
             || self.anilist_id == 0
-            || self.source_season.is_none_or(|season| season <= 0)
+            || (if self.basis == NumberingBasis::MovieSpecial {
+                self.source_season != Some(0) || self.target_first != 1 || self.tv_series
+            } else {
+                self.source_season.is_none_or(|season| season <= 0)
+            })
         {
             return Err("Episode mapping: invalid saved release decision".into());
         }
@@ -650,6 +664,9 @@ impl ReleaseMapping {
         filename: &str,
         owner: &crate::models::series::Series,
     ) -> Result<MappedFile, String> {
+        if self.basis == NumberingBasis::MovieSpecial {
+            return self.resolve_movie_file(filename, owner);
+        }
         self.resolve_named_file(filename).or_else(|reason| {
             self.validate()?;
             let Some(provider_heading) = self.provider_heading() else {
@@ -1579,7 +1596,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                     match mapping.basis {
                         NumberingBasis::EntryRelative => None,
                         NumberingBasis::SeasonRelative => mapping.source_season,
-                        NumberingBasis::SourceBound | NumberingBasis::ProviderSeason | NumberingBasis::AiredEntryTail => return Err("Episode mapping: published-pack evidence cannot replace an exact source decision".into()),
+                        NumberingBasis::SourceBound | NumberingBasis::ProviderSeason | NumberingBasis::AiredEntryTail | NumberingBasis::MovieSpecial => return Err("Episode mapping: published-pack evidence cannot replace an exact source decision".into()),
                     },
                 )?;
                 if !candidate.is_batch || expected != *mapping {
