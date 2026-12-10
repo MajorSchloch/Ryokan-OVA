@@ -387,6 +387,7 @@ fn release_sections(
     overview: Option<&AnimeDetail>,
     storylines: Vec<groups::storylines::Storyline>,
 ) -> (Vec<ReleaseSection>, &'static str) {
+    let reviewed = super::curated_guides::for_entries(&group.entries);
     let rows = group.entries.iter().map(|entry| {
         let href = release_href(view, seed, entry);
         let rating = overview
@@ -416,7 +417,9 @@ fn release_sections(
                     id,
                 })
                 .collect(),
-            optional: false,
+            optional: reviewed
+                .and_then(|guide| guide.step(entry.provider_id))
+                .is_some_and(|step| step.optional),
         }
     });
     if let Some(guide) = &view.guide {

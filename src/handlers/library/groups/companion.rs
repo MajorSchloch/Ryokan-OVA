@@ -418,7 +418,9 @@ mod tests {
             .unwrap();
             let mut cache = super::super::Catalog::default();
             cache.remember_detail(&detail, "english");
-            group.entries.push(cache.entries.remove(&187924).unwrap());
+            group
+                .entries
+                .extend(cache.group(Some(detail.id)).pop().unwrap().entries);
             let projected = guide(group, &HashMap::new()).unwrap();
             assert!(projected.curated_release_order);
             assert_eq!(projected.release_order.last(), Some(&187924));
