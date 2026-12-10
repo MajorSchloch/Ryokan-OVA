@@ -7,6 +7,10 @@ const { chromium } = require(fixture.playwright);
 async function check(browser, width, height) {
     const page = await browser.newPage({ viewport: { width, height } });
     page.setDefaultTimeout(15000);
+    let playbackRequests = 0;
+    page.on('request', request => {
+        if (request.method() === 'POST' && request.url().endsWith('/Play')) playbackRequests++;
+    });
     await page.goto(fixture.base + '/web/');
     await page.locator('#txtManualName').fill(fixture.username);
     await page.locator('#txtManualPassword').fill(fixture.password);
@@ -27,19 +31,47 @@ async function check(browser, width, height) {
     }
     const guide = page.getByRole('region', { name: 'Watch order' });
     await guide.waitFor();
-    const order = guide.locator('.ryokan-guide-order');
-    assert.equal(await order.getAttribute('open'), null);
-    await order.locator(':scope > summary').click();
-    assert.equal(await guide.locator('ol > li').count(), 14);
-    assert.match(await guide.locator('ol > li').first().innerText(), /Watched/);
-    assert.match(await guide.locator('ol > li').nth(1).innerText(), /Movie\s+Prequel to Bakemonogatari/);
-    assert.match(await guide.locator('ol > li').nth(12).innerText(), /OVA/);
-
-    const optional = guide.getByText('Optional branches', { exact: true });
-    await optional.focus();
+    const summary = guide.locator('summary.focusable');
+    const order = guide.getByRole('tabpanel', { name: 'Order', exact: true });
+    const orderTab = guide.getByRole('tab', { name: 'Order', exact: true });
+    const nextTab = guide.getByRole('tab', { name: 'Up next', exact: true });
+    const branchesTab = guide.getByRole('tab', { name: 'Branches', exact: true });
+    assert.equal(await guide.getByRole('tablist').count(), 0, 'The initial row is collapsed');
+    if (fixture.output) {
+        await guide.screenshot({ path: path.join(fixture.output, 'watch-order-collapsed-' + width + '.png') });
+    }
+    await summary.focus();
     await page.keyboard.press('Enter');
+    await order.waitFor();
+    assert.equal(await orderTab.getAttribute('aria-selected'), 'true');
+    assert.equal(await guide.getByRole('tab').count(), 3);
+    assert.match(await order.innerText(), /Start with Bakemonogatari/);
+    assert.equal(await order.locator('ol > li').count(), 14);
+    assert.match(await order.locator('ol > li').first().innerText(), /Watched/);
+    assert.match(await order.locator('ol > li').nth(1).innerText(), /Movie\s+Prequel to Bakemonogatari/);
+    assert.match(await order.locator('ol > li').nth(12).innerText(), /OVA/);
+
+    if (fixture.output) {
+        await page.screenshot({ path: path.join(fixture.output, 'watch-order-expanded-' + width + '.png') });
+    }
+    await page.keyboard.press('Tab');
+    assert.equal(await orderTab.evaluate(el => el === document.activeElement), true);
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await nextTab.getAttribute('aria-selected'), 'true');
+    assert.equal(await nextTab.evaluate(el => el === document.activeElement), true);
+    await page.keyboard.press('End');
+    await guide.getByRole('tabpanel', { name: 'Branches', exact: true }).waitFor();
+    assert.equal(await branchesTab.getAttribute('aria-selected'), 'true');
+    await guide.getByRole('heading', { name: 'Optional branches', exact: true }).waitFor();
     await guide.getByText('Kizumonogatari: Koyomi Vamp', { exact: true }).waitFor();
-    assert.match(await guide.locator('.ryokan-guide-branches').innerText(), /Not in this library/);
+    assert.match(await guide.getByRole('tabpanel').innerText(), /Not in this library/);
+    assert.equal(await guide.getByRole('heading', { name: 'Other storylines', exact: true }).count(), 0);
+
+    await page.keyboard.press('Escape');
+    assert.equal(await guide.getByRole('tablist').count(), 0);
+    assert.equal(await summary.evaluate(el => el === document.activeElement), true);
+    await page.keyboard.press('Enter');
+    assert.equal(await branchesTab.getAttribute('aria-selected'), 'true');
     const overflow = await guide.evaluate(panel => {
         const right = panel.getBoundingClientRect().right;
         const withGuide = document.documentElement.scrollWidth;
@@ -65,7 +97,9 @@ async function check(browser, width, height) {
         await page.screenshot({ path: path.join(fixture.output, 'monogatari-' + width + '.png'), fullPage: true });
     }
 
+    assert.equal(playbackRequests, 0, 'Opening or browsing the watch guide must not start playback');
     if (width >= 1000) {
+        await nextTab.click();
         const sent = page.waitForResponse(response => response.url().endsWith('/Play') && response.request().method() === 'POST');
         await guide.getByRole('button', { name: /Resume Kizumonogatari Part 1/ }).click();
         assert.equal((await sent).status(), 204);
@@ -79,7 +113,8 @@ async function check(browser, width, height) {
         await page.locator('video').first().evaluate(video => { video.currentTime = video.duration - 1; });
         await page.waitForFunction(playing, fixture.nextFilmId, { polling: 500, timeout: 30000 });
     } else {
-        await guide.getByRole('link', { name: 'Kizumonogatari Part 1: Tekketsu', exact: true }).click();
+        await orderTab.click();
+        await order.getByRole('link', { name: 'Kizumonogatari Part 1: Tekketsu', exact: true }).click();
         await page.waitForURL('**/details?id=' + fixture.resumeReleaseId);
         await guide.waitFor({ state: 'detached' });
     }

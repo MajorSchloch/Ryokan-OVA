@@ -17,20 +17,25 @@ const { chromium } = require(fixture.playwright);
             await page.goto(fixture.base + '/web/#/details?id=' + fixture.seriesId);
             const panel = page.getByRole('region', { name: 'Watch order' });
             await panel.waitFor();
-            const toggle = panel.getByText('Watch sequence', { exact: true });
-            assert.equal(await panel.locator('.ryokan-guide-order').getAttribute('open'), null);
-            await toggle.focus();
-            await page.keyboard.press('Enter');
-            const section = panel.locator('.ryokan-guide-order');
-            const ova = section.getByRole('link', { name: 'Darker than Black: Origins', exact: true });
-            assert.match(await section.innerText(), /OVA\s+Prequel to Darker than Black: Gemini/);
-            assert.equal(await section.getByText('Darker than Black: Bonus').count(), 0);
-            await panel.getByText('Optional branches', { exact: true }).click();
-            await panel.getByRole('link', { name: 'Darker than Black: Bonus', exact: true }).waitFor();
+            const summary = panel.locator('summary.focusable');
+            assert.equal(await panel.getByRole('tablist').count(), 0);
+            await summary.click();
+            const order = panel.getByRole('tabpanel', { name: 'Order', exact: true });
+            const ova = order.getByRole('link', { name: 'Darker than Black: Origins', exact: true });
+            await ova.waitFor();
+            assert.match(await order.innerText(), /Watch sequence/);
+            assert.match(await order.innerText(), /OVA\s+Prequel to Darker than Black: Gemini/);
+            assert.equal(await order.getByText('Darker than Black: Bonus').count(), 0);
+            await panel.getByRole('tab', { name: 'Branches', exact: true }).click();
+            const branches = panel.getByRole('tabpanel', { name: 'Branches', exact: true });
+            await branches.getByRole('link', { name: 'Darker than Black: Bonus', exact: true }).waitFor();
+            assert.equal(await branches.getByRole('heading', { name: 'Other storylines', exact: true }).count(), 0,
+                'A release also listed in the route or optional branches does not create another storyline');
             assert.equal(await panel.evaluate(element => element.getBoundingClientRect().right <= innerWidth), true);
             if (fixture.output) {
                 await panel.screenshot({ path: path.join(fixture.output, 'jellyfin-storylines-' + width + '.png') });
             }
+            await panel.getByRole('tab', { name: 'Order', exact: true }).click();
             await ova.click();
             await page.waitForURL('**/details?id=' + fixture.ovaId);
             await panel.waitFor({ state: 'detached' });
