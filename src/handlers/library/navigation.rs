@@ -1,6 +1,6 @@
 //! Franchise navigation is a cached projection. Browsing never adds releases,
 //! follows, or paths; storage membership is the saved grouping boundary.
-use super::add_page::{branch_map, graph_view};
+use super::add_page::{branch_map, curated_guides, graph_view};
 use super::groups::storylines::StorylineKind;
 use super::{CardProgress, availability, groups, reconcile::populate_series_cover_urls};
 use crate::{
@@ -67,13 +67,29 @@ pub(crate) async fn parent_for_provider(
     db: &SqlitePool,
     provider_id: i64,
 ) -> Result<Option<(String, String)>, sqlx::Error> {
-    if let Some(parent) = crate::models::library_layout::page_for_provider(db, provider_id).await? {
-        return Ok(Some(parent));
+    if let Some((page, saved)) =
+        crate::models::library_layout::page_for_provider(db, provider_id).await?
+    {
+        // A release breadcrumb needs only this folder's IDs and titles.
+        let members: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT m.provider_id,coalesce(nullif(s.title_english,''),s.title,'') FROM library_franchise_members m LEFT JOIN series s ON s.anilist_id=m.provider_id WHERE m.folder=?",
+        ).bind(&saved).fetch_all(db).await?;
+        let entries = members
+            .into_iter()
+            .map(|(provider_id, title)| groups::Entry::titled(provider_id, title))
+            .collect::<Vec<_>>();
+        let title = groups::curated_title(&entries, Some(&saved))
+            .map(str::to_owned)
+            .unwrap_or(saved);
+        return Ok(Some((page, title)));
     }
     let groups = groups::load_groups(db, false, None).await?.groups;
     Ok(groups.into_iter().find_map(|group| {
         if group.entries.iter().any(|e| e.provider_id == provider_id) {
-            group.page_id.map(|id| (id, group.title))
+            group
+                .page_id
+                .as_ref()
+                .map(|id| (id.clone(), group.display_title().to_owned()))
         } else {
             None
         }
@@ -104,7 +120,7 @@ fn path(group: &groups::Group) -> String {
 }
 
 fn search_titles(group: &groups::Group, library: &HashMap<i64, &series::Series>) -> String {
-    let mut titles = vec![group.title.clone()];
+    let mut titles = vec![group.title.clone(), group.display_title().to_owned()];
     for entry in &group.entries {
         titles.push(entry.title.clone());
         if let Some(row) = entry.series_id.and_then(|id| library.get(&id)) {
@@ -276,7 +292,7 @@ pub(super) async fn cards(
             path: path(&group),
             has_detail_page: group.page_id.is_some(),
             statuses: poster_statuses(&p),
-            title: group.title.clone(),
+            title: group.display_title().to_owned(),
             alternate_titles: super::summary::franchise_display_aliases(&group, &owner_aliases),
             provider_rating: super::summary::franchise_title_provider(&group)
                 .and_then(|id| provider_ratings.get(&id).copied()),
@@ -329,6 +345,7 @@ struct Release {
     format: String,
     date: String,
     relationships: Vec<String>,
+    guide_optional: bool,
     followed: bool,
     upcoming: bool,
     in_library: bool,
@@ -478,10 +495,11 @@ fn release_sections(
     seed: i64,
 ) -> Vec<ReleaseSection> {
     let sections = match order {
-        "storylines" => storylines
+        "storylines" | "guide" => storylines
             .into_iter()
             .map(|section| {
-                let head = section.kind.can_select().then(|| section.head());
+                let head =
+                    (order == "storylines" && section.kind.can_select()).then(|| section.head());
                 (
                     section.title,
                     section.releases,
@@ -537,7 +555,7 @@ fn release_sections(
             let releases: Vec<_> = ids.into_iter().filter_map(|id| by_id.remove(&id)).collect();
             let title = releases
                 .first()
-                .filter(|_| kind.is_some_and(StorylineKind::can_select))
+                .filter(|_| order == "storylines" && kind.is_some_and(StorylineKind::can_select))
                 .map_or(title, |release| release.title.clone());
             let selection_path = head
                 .filter(|_| seed != 0 && releases.iter().any(|release| !release.in_library))
@@ -563,7 +581,7 @@ fn release_sections(
                 .iter()
                 .filter_map(|entry| by_id.remove(&entry.provider_id))
                 .collect(),
-            kind: (order == "storylines").then_some(StorylineKind::Related),
+            kind: matches!(order, "storylines" | "guide").then_some(StorylineKind::Related),
             links: Vec::new(),
             selection_path: None,
         });
@@ -584,7 +602,10 @@ struct FranchisePage {
     releases_path: String,
     watch_map: Option<branch_map::BranchMap>,
     watch_fallback: bool,
-    has_playback_storylines: bool,
+    has_grouped_order: bool,
+    showing_guide_order: bool,
+    partial_guide: bool,
+    source: Option<(&'static str, &'static str)>,
     filters: FranchiseFilters,
     total_releases: usize,
     visible_releases: usize,
@@ -724,6 +745,7 @@ pub async fn page(
         crate::services::language_preferences::franchise_config(&state.db, &cfg, &id).await;
     filters.normalize();
     let search = filters.f_q.to_lowercase();
+    let guide = curated_guides::for_entries(&group.entries);
     let mut releases = Vec::with_capacity(group.entries.len());
     for e in &group.entries {
         let tracked = e.series_id.and_then(|id| by_id.get(&id));
@@ -748,6 +770,9 @@ pub async fn page(
             String::new()
         };
         let mut release = Release {
+            guide_optional: guide
+                .and_then(|g| g.step(e.provider_id))
+                .is_some_and(|step| step.optional),
             provider_id: e.provider_id,
             series_id: e.series_id,
             monitor_mode: if summary.monitoring_label.contains(" of ") {
@@ -876,30 +901,26 @@ pub async fn page(
             )
         });
     let named = groups::playback_storylines::groups(&group.entries, seed);
-    let has_playback_storylines = !named.is_empty();
-    let release_sections = if has_playback_storylines && filters.f_order.is_empty() {
-        let member_ids: HashSet<_> = named
-            .iter()
-            .flat_map(|s| s.release_ids.iter().copied())
-            .collect();
-        let mut sections = vec![groups::storylines::Storyline {
-            title: "Other franchise releases".into(),
-            releases: group
-                .entries
-                .iter()
-                .map(|e| e.provider_id)
-                .filter(|id| !member_ids.contains(id))
-                .collect(),
-            kind: StorylineKind::Related,
-            links: Vec::new(),
-        }];
+    let has_grouped_order = guide.is_some() || !named.is_empty();
+    let showing_guide_order = has_grouped_order
+        && (filters.f_order.is_empty() || (guide.is_some() && filters.f_order == "watch"));
+    let release_sections = if showing_guide_order {
+        let mut sections = Vec::new();
+        if let Some(guide) = guide {
+            sections.push(groups::storylines::Storyline {
+                title: "Main story".into(),
+                releases: guide.first_watch.steps.iter().map(|s| s.id).collect(),
+                kind: StorylineKind::Sequence,
+                links: Vec::new(),
+            });
+        }
         sections.extend(named.into_iter().map(|s| groups::storylines::Storyline {
             title: s.title.into(),
             releases: s.release_ids,
-            kind: StorylineKind::Related,
+            kind: StorylineKind::SpinOff,
             links: Vec::new(),
         }));
-        release_sections(&group.entries, sections, releases, "storylines", seed)
+        release_sections(&group.entries, sections, releases, "guide", seed)
     } else {
         release_sections(&group.entries, storylines, releases, &filters.f_order, seed)
     };
@@ -915,7 +936,7 @@ pub async fn page(
         search_on_monitoring_change: cfg.search_on_monitoring_change,
         page: "library",
         title_language: loaded.title_language,
-        title: group.title,
+        title: group.display_title().to_owned(),
         cover_url,
         provider_rating,
         release_sections,
@@ -923,7 +944,11 @@ pub async fn page(
         releases_path,
         watch_map,
         watch_fallback,
-        has_playback_storylines,
+        has_grouped_order,
+        showing_guide_order,
+        partial_guide: guide
+            .is_some_and(|g| !curated_guides::verified_route(&group.entries, &g.first_watch)),
+        source: guide.map(|g| (g.source_name, g.source_url)),
         filters,
         total_releases: group.entries.len(),
         visible_releases,

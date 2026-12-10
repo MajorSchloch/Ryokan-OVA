@@ -29,3 +29,5 @@ jobs:
       - run: dotnet build -c Release --no-restore
       - run: python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
       - run: python3 tests/storylines.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+      - run: python3 tests/season_shelf.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+      - run: python3 tests/season_posters.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll

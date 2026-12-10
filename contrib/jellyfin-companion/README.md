@@ -27,7 +27,7 @@ Library-wide grouping requires a Ryokan build that exports the franchise catalog
 
 Jellyfin shows one series for each verified franchise with two or more available releases. Movies, OVAs, and specials have their format in the named season. Jellyfin Web also shows Ryokan's watch guide beside the season list.
 
-The initial season order uses the first-watch route or a verified watch sequence when available. Otherwise, it follows Ryokan's storyline sections and premiere order. Later additions keep the assigned season numbers and use available next numbers. The guide can still show a release in its correct storyline position.
+The initial season order uses the first-watch route or a verified watch sequence when available. Otherwise, it follows Ryokan's storyline sections and premiere order. A later import gets the next free season number. When Ryokan publishes a reviewed first-watch order, the standard Jellyfin season shelf displays each release at its guide position. For example, a late import of *Legend of Crimson* appears after KONOSUBA Season 2 and before Megumin’s prequel. Clients that sort seasons locally by number still show the assigned numbers.
 
 Activation verifies the original media paths, scans the new links, and transfers watched status, resume positions, play counts, last-played dates, and favourites. The original files and their external audio and subtitle tracks play through links. Jellyfin uses new item IDs for newly grouped items and keeps the IDs of active grouped items when episodes or releases are added.
 
@@ -57,7 +57,7 @@ In Companion 0.5, open a franchise in Jellyfin Web. **Watch next** plays the fir
 
 Open **First watch**, **Watch sequence**, or **Release order** to see the basis for the route. A required episode gap stops the queue and shows which episode is unavailable. If the catalog lacks an episode total, the queue stops at the end of that release's available files. Update Ryokan as well as Companion to receive episode totals and the latest routes.
 
-**Optional branches** contains bonus stories and alternate endings. An attached special can link to a catalog release through its own AniList ID or an exact parent, episode number and indexed title. Additional specials with unknown placement stay playable there. **Other storylines** lists the remaining releases. Jellyfin's standard **Next Up** and the season list use its native ordering. The Web guide sends its viewing route to Jellyfin's player when you press its playback button.
+**Optional branches** contains bonus stories and alternate endings. An attached special can link to a catalog release through its own AniList ID or an exact parent, episode number and indexed title. Additional specials with unknown placement stay playable there. **Other storylines** lists the remaining releases. Jellyfin’s standard **Next Up** uses the native episode order. The Web guide sends its viewing route to Jellyfin's player when you press its playback button.
 
 The Web entry loader uses the bounded response capture from WatchGuard. The guide reads data with the current Jellyfin user's library access. [WatchGuard](https://github.com/MajorSchloch/jellyfin-plugin-watchguard)
 
@@ -70,6 +70,12 @@ For Darker than Black, the route is the original series, the four Origins episod
 Companion checks the native season order and requires every episode on the main route. It can place an explicitly optional, single-episode OVA or special under **Special Features**. An incomplete season, a different season order, or an ambiguous branch produces a hold. The Web guide explains when to use **Watch next**. The administrator can find the reason in `native-franchise/automatic-review.json`.
 
 Companion checks the route again after library scans. A change to the Ryokan route can return a bonus to its regular season. Removing the franchise ID from the setting also restores the regular season. The transfer preserves each viewer's watched status, resume position, play count, favorite and last-played date. If two copies have independent viewer changes, Companion keeps them for review.
+
+## Release posters
+
+Companion 0.8 adds a format label such as **TV**, **Movie** or **OVA** to each managed release poster with usable artwork. A reviewed guide can also mark a release **Optional**. The label is part of the season image that Jellyfin serves to its clients. The plugin keeps the original artwork and generates a separate image for display.
+
+Ryokan links to the guide it uses in the franchise’s Releases view. For example, KonoSuba places *Legend of Crimson* after Season 2 and Megumin’s prequel before Season 3. Evangelion keeps the TV series, theatrical ending and Rebuild films together. [KonoSuba guide](https://animeinorder.com/konosuba-watch-order#recommended) · [Evangelion guide](https://animeinorder.com/evangelion-watch-order#recommended)
 
 ## Independent storylines
 
@@ -94,6 +100,8 @@ Run the tests with a disposable Jellyfin server and generated media.
 python3 tests/verify.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/library.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll --legacy /path/to/0.2.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/season_shelf.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/season_posters.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 ```
 
 The single-guide test accepts the 0.1.0 DLL with `--legacy` to rehearse removal of the old pilot collection. The library test uses 0.2.0 to verify the native pilot upgrade. It also replaces a scan during activation and cancels activation after Jellyfin removes the original items. Pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory for the desktop and mobile Web checks. The browser test opens the named season and starts playback from the saved resume position.

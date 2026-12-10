@@ -91,6 +91,45 @@ pub(super) struct Group {
     pub(super) entries: Vec<Entry>,
 }
 
+impl Group {
+    /// Folder and follow names still belong to the storage and acquisition layers.
+    pub(super) fn display_title(&self) -> &str {
+        let saved = self
+            .entries
+            .iter()
+            .any(|entry| entry.franchise_name.is_some());
+        curated_title(&self.entries, saved.then_some(self.title.as_str())).unwrap_or(&self.title)
+    }
+}
+
+pub(super) fn curated_title(entries: &[Entry], saved: Option<&str>) -> Option<&'static str> {
+    let title = super::add_page::curated_guides::display_title(entries)?;
+    if let Some(saved) = saved {
+        // Older automatic names can be a sanitized release title or its series prefix.
+        // A distinct local name takes precedence over an editorial one.
+        let matches = |name: &str| {
+            let clean = crate::services::media::sanitize_folder_name(name);
+            clean.eq_ignore_ascii_case(saved)
+                || clean
+                    .split_once(" - ")
+                    .is_some_and(|(series, _)| series.eq_ignore_ascii_case(saved))
+        };
+        if !saved.eq_ignore_ascii_case(title)
+            && !entries.iter().any(|entry| {
+                matches(&entry.title)
+                    || entry.related.as_ref().is_some_and(|r| {
+                        [&r.title_english, &r.title_romaji, &r.title_native]
+                            .into_iter()
+                            .any(|s| matches(s))
+                    })
+            })
+        {
+            return None;
+        }
+    }
+    Some(title)
+}
+
 #[derive(Default)]
 pub(super) struct Entry {
     pub(super) provider_id: i64,
@@ -157,6 +196,16 @@ pub(super) fn watch_sequence(entries: &[Entry]) -> Option<Vec<i64>> {
         .take(successors.len() + 1)
         .collect();
     (sequence.len() == successors.len() + 1).then_some(sequence)
+}
+
+impl Entry {
+    pub(super) fn titled(provider_id: i64, title: String) -> Self {
+        Self {
+            provider_id,
+            title,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Default)]

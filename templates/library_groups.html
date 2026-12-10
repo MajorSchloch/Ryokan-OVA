@@ -18,7 +18,7 @@
     </div>
     {% for group in groups %}
     <details class="library-group">
-        <summary><strong>{{ group.title }}</strong> <span>{{ group.tracked }} in library{% if group.outside > 0 %} · {{ group.outside }} outside library{% endif %}</span></summary>
+        <summary><strong>{{ group.display_title() }}</strong> <span>{{ group.tracked }} in library{% if group.outside > 0 %} · {{ group.outside }} outside library{% endif %}</span></summary>
         <ol>
         {% for entry in group.entries %}
             <li{% if entry.series_id.is_none() %} class="outside-entry"{% endif %}>

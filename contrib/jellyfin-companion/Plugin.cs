@@ -20,7 +20,13 @@ public sealed class CompanionConfiguration : BasePluginConfiguration
 
 public sealed class Plugin : BasePlugin<CompanionConfiguration>
 {
-    public Plugin(IApplicationPaths paths, IXmlSerializer serializer) : base(paths, serializer) => Instance = this;
+    public Plugin(IApplicationPaths paths, IXmlSerializer serializer) : base(paths, serializer)
+    {
+        PosterCache = Path.Combine(paths.CachePath, "ryokan-season-posters");
+        Instance = this;
+    }
+
+    internal string PosterCache { get; }
 
     internal static Plugin Instance { get; private set; } = null!;
     public override Guid Id => Guid.Parse("948884d3-3465-4b15-9b4a-3731b4d95cec");
@@ -33,7 +39,9 @@ public sealed class ServiceRegistrator : IPluginServiceRegistrator
     public void RegisterServices(IServiceCollection services, IServerApplicationHost applicationHost)
     {
         services.AddSingleton<FranchiseLibrary>();
+        services.AddSingleton<SeasonPosters>();
         services.AddSingleton<NativeLayoutState>();
+        services.Configure<Microsoft.AspNetCore.Mvc.MvcOptions>(options => options.Conventions.Add(new SeasonDisplayConvention()));
         services.AddSingleton<NativeFranchiseMigration>();
         services.AddHostedService<AutomaticFranchiseUpdates>();
         services.AddSingleton<IStartupFilter, WebLoader>();

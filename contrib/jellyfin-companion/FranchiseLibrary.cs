@@ -7,7 +7,7 @@ using MediaBrowser.Controller.Library;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-public sealed record ReleaseView(string Title, string Format, string? Relation, string? Note, Guid? ItemId, bool Watched, int? ReleaseId);
+public sealed record ReleaseView(string Title, string Format, string? Relation, string? Note, Guid? ItemId, bool Watched, int? ReleaseId, bool Optional = false);
 public sealed record BranchView(string Title, IReadOnlyList<ReleaseView> Releases);
 public sealed record GuideView(string? RouteLabel, string? RouteNote, IReadOnlyList<ReleaseView> Route,
     IReadOnlyList<BranchView> OptionalBranches, IReadOnlyList<BranchView> Storylines, WatchPlan Playback, string? NativeTvNote);
@@ -114,12 +114,12 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
         {
             if (featureItems.TryGetValue(release.AniListId, out var feature))
                 return new ReleaseView(release.Title, FormatLabel(release.Format), RelationLabel(release, titles),
-                    release.Note, feature.Id, feature.Played, release.AniListId);
+                    release.Note, feature.Id, feature.Played, release.AniListId, release.Optional);
             var item = assignments.TryGetValue(release.AniListId, out var number) ? byNumber.GetValueOrDefault(number) : null;
             var special = attached.GetValueOrDefault(release.AniListId);
             return new ReleaseView(release.Title, FormatLabel(release.Format), RelationLabel(release, titles),
                 release.Note, item?.Id ?? special?.Id,
-                item is null ? special?.Played == true : userData.GetValueOrDefault(item.Id)?.Played == true, release.AniListId);
+                item is null ? special?.Played == true : userData.GetValueOrDefault(item.Id)?.Played == true, release.AniListId, release.Optional);
         }
 
         BranchView Section(GuideBranch branch) => new(branch.Title, branch.Releases.Select(View).ToArray());

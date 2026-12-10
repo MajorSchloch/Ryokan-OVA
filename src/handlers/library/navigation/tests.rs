@@ -282,6 +282,33 @@ async fn named_storyline_groups_the_same_releases_in_the_page_and_catalog() {
     let html = render(FranchiseFilters::default()).await.unwrap().0;
     let doc = scraper::Html::parse_document(&html);
     let select = |s| scraper::Selector::parse(s).unwrap();
+    assert!(html.contains("Guide order (partial)"));
+    let headings: Vec<_> = doc
+        .select(&select(".storyline-outline__heading"))
+        .map(|node| node.text().collect::<String>())
+        .collect();
+    assert_eq!(headings, ["Main story", "Fate/Grand Order"]);
+    let main = doc
+        .select(&select("details[data-franchise-section][open]"))
+        .next()
+        .unwrap();
+    assert!(
+        main.select(&select("#franchise-release-19603"))
+            .next()
+            .is_some()
+    );
+    assert!(
+        main.select(&select("#franchise-release-21318"))
+            .next()
+            .unwrap()
+            .text()
+            .any(|text| text == "Optional")
+    );
+    assert!(
+        doc.select(&select("a[href*='animeinorder.com/fate-watch-order']"))
+            .next()
+            .is_some()
+    );
     let section = doc
         .select(&select("details[data-franchise-section]"))
         .find(|s| {
@@ -292,6 +319,14 @@ async fn named_storyline_groups_the_same_releases_in_the_page_and_catalog() {
                 .any(|t| t == "Fate/Grand Order")
         })
         .unwrap();
+    assert!(
+        section
+            .select(&select("summary"))
+            .next()
+            .unwrap()
+            .text()
+            .any(|text| text == "Side story")
+    );
     let labels: Vec<_> = section
         .select(&select(
             "[data-franchise-release] h5 a, [data-franchise-release] h4 a",
@@ -1180,4 +1215,42 @@ async fn navigation_browser_preview() {
     let listener = tokio::net::TcpListener::bind(&address).await.unwrap();
     println!("Franchise fixture ready at http://{address}");
     axum::serve(listener, router).await.unwrap();
+}
+
+#[tokio::test]
+async fn editorial_names_preserve_folder_identity_search_and_custom_names() {
+    let db = in_memory_pool().await;
+    let original = "KONOSUBA -God’s blessing on this wonderful world!";
+    let first = release(&db, 21202, original, original).await;
+    let saved = library_layout::page_for_provider(&db, 21202)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.1, original);
+    assert_eq!(
+        parent_for_provider(&db, 21202).await.unwrap().unwrap(),
+        (saved.0, "KonoSuba".into())
+    );
+    let library = vec![(first, CardProgress::default())];
+    for search in ["KonoSuba", "on this wonderful world"] {
+        let (_, cards) = cards(&db, &library, None, search, "title_asc", "")
+            .await
+            .unwrap();
+        assert_eq!(
+            cards.iter().find(|card| card.matches_search).unwrap().title,
+            "KonoSuba"
+        );
+    }
+    let entries = vec![groups::Entry::titled(
+        19603,
+        "Fate/stay night: Unlimited Blade Works".into(),
+    )];
+    assert_eq!(
+        groups::curated_title(&entries, Some("Fate+stay night")),
+        Some("Fate")
+    );
+    assert_eq!(
+        groups::curated_title(&entries, Some("Our movie nights")),
+        None
+    );
 }

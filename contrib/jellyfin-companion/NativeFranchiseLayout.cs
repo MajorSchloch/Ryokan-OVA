@@ -538,7 +538,7 @@ internal static class NativeViewBuilder
         }
 
         // Copy the image Jellyfin actually displays, including library metadata artwork.
-        var poster = source.GetImagePath(ImageType.Primary);
+        var poster = SeasonPosters.Original(source.GetImagePath(ImageType.Primary));
         if (!File.Exists(poster))
         {
             poster = new[] { "folder.jpg", "poster.jpg", "folder.png", "poster.png", "folder.webp", "poster.webp" }

@@ -28,6 +28,7 @@
 
             const meta = make('div', null, 'ryokan-guide-meta');
             meta.append(make('span', release.format, 'ryokan-guide-format'));
+            if (release.optional) meta.append(make('span', 'Optional'));
             if (release.relation) meta.append(make('span', release.relation));
             if (release.watched) meta.append(make('span', 'Watched'));
             if (!release.itemId) meta.append(make('span', 'Not in this library'));

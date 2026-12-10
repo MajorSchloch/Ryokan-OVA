@@ -146,13 +146,14 @@ fn representative(group: &Group) -> &Entry {
 }
 
 fn display_title(group: &Group, main: &Entry) -> String {
-    if group.page_id.is_some()
+    if super::curated_guides::display_title(&group.entries).is_some()
+        || group.page_id.is_some()
         || group
             .entries
             .iter()
             .any(|release| release.franchise_name.is_some())
     {
-        group.title.clone()
+        group.display_title().to_owned()
     } else {
         main.title.clone()
     }
