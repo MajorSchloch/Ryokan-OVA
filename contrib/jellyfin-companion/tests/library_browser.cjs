@@ -29,6 +29,9 @@ const { chromium } = require(fixture.playwright);
             await panel.getByRole('tab', { name: 'Branches', exact: true }).click();
             const branches = panel.getByRole('tabpanel', { name: 'Branches', exact: true });
             await branches.getByRole('link', { name: 'Darker than Black: Bonus', exact: true }).waitFor();
+            const tabRows = await panel.getByRole('tab').evaluateAll(tabs =>
+                new Set(tabs.map(tab => tab.getBoundingClientRect().top)).size);
+            assert.equal(tabRows, 1, 'All tabs fit in a single row beside the native poster');
             assert.equal(await branches.getByRole('heading', { name: 'Other storylines', exact: true }).count(), 0,
                 'A release also listed in the route or optional branches does not create another storyline');
             assert.equal(await panel.evaluate(element => element.getBoundingClientRect().right <= innerWidth), true);

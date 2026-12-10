@@ -169,6 +169,18 @@ a.ryokan-guide-title {
 }
 
 @media (max-width: 50em) {
+    .ryokan-guide-tabs {
+        display: grid;
+        grid-auto-flow: column;
+        grid-auto-columns: minmax(0, 1fr);
+        padding-inline: .25rem;
+    }
+
+    .ryokan-guide-tab {
+        padding-inline: .3rem;
+        overflow-wrap: anywhere;
+    }
+
     .ryokan-franchise-guide summary,
     .ryokan-guide-content {
         padding: .7rem .8rem;
