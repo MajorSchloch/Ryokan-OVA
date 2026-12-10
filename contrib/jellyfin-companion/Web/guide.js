@@ -6,6 +6,7 @@
     let guide = null;
     let requested = false;
     let scheduled = false;
+    let panelNumber = 0;
 
     function make(tag, text, className) {
         const element = document.createElement(tag);
@@ -39,7 +40,7 @@
         return list;
     }
 
-    function nextStep(panel) {
+    function nextStep(panel, guide, identity) {
         const next = guide.playback.next;
         if (!next) {
             panel.append(make('p', 'You have finished this watch route.'));
@@ -60,13 +61,13 @@
         const status = make('span');
         status.setAttribute('role', 'status');
         button.addEventListener('click', async () => {
-            if (button.disabled) return;
+            if (button.disabled || current !== identity) return;
             button.disabled = true;
             status.textContent = 'Starting playback…';
             try {
-                const url = new URL(current[0].getUrl('RyokanCompanion/Guide/' + current[3] + '/Play'), location.href);
+                const url = new URL(identity[0].getUrl('RyokanCompanion/Guide/' + identity[3] + '/Play'), location.href);
                 if (url.origin !== location.origin) throw new Error();
-                await current[0].ajax({ url: url.href, type: 'POST' });
+                await identity[0].ajax({ url: url.href, type: 'POST' });
                 status.textContent = '';
             } catch {
                 status.textContent = 'Open the episode link to play it in Jellyfin.';
@@ -77,37 +78,124 @@
         row.append(button, episode, status);
     }
 
-    function sections(panel, label, branches) {
+    function appendBranches(panel, label, branches) {
         if (!branches.length) return;
-        const group = make('details', null, 'ryokan-guide-branches');
-        group.append(make('summary', label));
+        panel.append(make('h3', label));
         for (const branch of branches) {
-            group.append(make('h3', branch.title), releaseList(branch.releases, false));
+            panel.append(make('h4', branch.title), releaseList(branch.releases, false));
         }
-        panel.append(group);
+    }
+
+    function renderTabs(details, prefix, guide, identity) {
+        const tablist = make('div', null, 'ryokan-guide-tabs');
+        tablist.setAttribute('role', 'tablist');
+        tablist.setAttribute('aria-label', 'Watch guide');
+        details.append(tablist);
+        const tabs = [];
+        const panels = [];
+        function select(index) {
+            tabs.forEach((tab, i) => {
+                const active = i === index;
+                tab.setAttribute('aria-selected', String(active));
+                tab.tabIndex = active ? 0 : -1;
+                panels[i].hidden = !active;
+            });
+        }
+        function addTab(key, label) {
+            const index = tabs.length;
+            const tab = make('button', label, 'ryokan-guide-tab');
+            tab.type = 'button';
+            tab.id = prefix + '-' + key;
+            tab.setAttribute('role', 'tab');
+            const panel = make('div', null, 'ryokan-guide-content');
+            panel.id = tab.id + '-panel';
+            panel.setAttribute('role', 'tabpanel');
+            panel.setAttribute('aria-labelledby', tab.id);
+            panel.tabIndex = 0;
+            tab.setAttribute('aria-controls', panel.id);
+            tab.addEventListener('click', () => select(index));
+            tabs.push(tab);
+            panels.push(panel);
+            tablist.append(tab);
+            details.append(panel);
+            return panel;
+        }
+
+        const order = addTab('order', 'Order');
+        order.append(make('h3', guide.routeLabel || 'Viewing sequence'));
+        if (guide.routeNote) order.append(make('p', guide.routeNote, 'ryokan-guide-note'));
+        order.append(releaseList(guide.route, true));
+        const upNext = addTab('next', 'Up next');
+        nextStep(upNext, guide, identity);
+        if (guide.nativeTvNote) upNext.append(make('p', guide.nativeTvNote, 'ryokan-guide-note'));
+
+        const shown = new Set([...guide.route, ...guide.optionalBranches.flatMap(branch => branch.releases)]
+            .map(release => release.releaseId));
+        const other = guide.storylines.map(branch => ({ title: branch.title,
+            releases: branch.releases.filter(release => !shown.has(release.releaseId)) }))
+            .filter(branch => branch.releases.length);
+        if (guide.optionalBranches.length || other.length) {
+            const branches = addTab('branches', 'Branches');
+            appendBranches(branches, 'Optional branches', guide.optionalBranches);
+            appendBranches(branches, 'Other storylines', other);
+        }
+        select(0);
+        tablist.addEventListener('keydown', event => {
+            let index = tabs.indexOf(event.target);
+            if (index < 0) return;
+            switch (event.key) {
+                case 'ArrowLeft':
+                case 'ArrowRight': {
+                    const rtl = getComputedStyle(tablist).direction === 'rtl';
+                    const delta = (event.key === 'ArrowRight') !== rtl ? 1 : -1;
+                    index = (index + delta + tabs.length) % tabs.length;
+                    break;
+                }
+                case 'Home': index = 0; break;
+                case 'End': index = tabs.length - 1; break;
+                default: return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            select(index);
+            tabs[index].focus();
+        });
     }
 
     function render(view, collectionItems) {
         if (!guide || view.querySelector('.' + panelClass)) return;
-
         const panel = make('section', null, panelClass);
-        const heading = make('h2', 'Watch order');
-        heading.id = 'ryokan-guide-heading';
-        panel.setAttribute('aria-labelledby', heading.id);
-        panel.append(heading);
-        nextStep(panel);
-        if (guide.nativeTvNote) panel.append(make('p', guide.nativeTvNote, 'ryokan-guide-note'));
-        const order = make('details', null, 'ryokan-guide-order');
-        order.append(make('summary', guide.routeLabel || 'Viewing sequence'));
-        if (guide.routeNote) order.append(make('p', guide.routeNote, 'ryokan-guide-note'));
-        order.append(releaseList(guide.route, true));
-        panel.append(order);
-        sections(panel, 'Optional branches', guide.optionalBranches);
-        const shown = new Set([...guide.route, ...guide.optionalBranches.flatMap(branch => branch.releases)]
-            .map(release => release.releaseId));
-        const other = guide.storylines.map(branch => ({ title: branch.title,
-            releases: branch.releases.filter(release => !shown.has(release.releaseId)) }));
-        sections(panel, 'Other storylines', other.filter(branch => branch.releases.length));
+        panel.setAttribute('aria-label', 'Watch order');
+        const details = make('details');
+        const summary = make('summary', null, 'focusable');
+        summary.tabIndex = 0;
+        const count = guide.route.length;
+        summary.append(make('span', 'Watch order', 'ryokan-guide-heading'),
+            make('span', count + (count === 1 ? ' release in order' : ' releases in order'), 'ryokan-guide-count'));
+        details.append(summary);
+        const prefix = 'ryokan-guide-' + ++panelNumber;
+        const identity = current;
+        const pageGuide = guide;
+        details.addEventListener('toggle', () => {
+            if (details.open && !details.querySelector('[role="tablist"]') && current === identity) {
+                renderTabs(details, prefix, pageGuide, identity);
+            }
+        });
+
+        function close(event) {
+            if (!details.open) return;
+            event.preventDefault();
+            event.stopPropagation();
+            details.open = false;
+            summary.focus();
+        }
+        details.addEventListener('keydown', event => {
+            if (['Escape', 'BrowserBack', 'GoBack'].includes(event.key) || event.keyCode === 461) close(event);
+        });
+        details.addEventListener('command', event => {
+            if (['back', 'cancel'].includes(event.detail?.command)) close(event);
+        });
+        panel.append(details);
         collectionItems.before(panel);
     }
 
