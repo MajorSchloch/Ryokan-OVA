@@ -4,6 +4,62 @@ const path = require('node:path');
 const fixture = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const { chromium } = require(fixture.playwright);
 
+async function checkTvRemote(browser, storageState) {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 960 }, storageState });
+    try {
+        await page.addInitScript(() => localStorage.setItem('layout', 'tv'));
+        await page.goto(fixture.base + '/web/#/details?id=' + fixture.seriesId);
+        const guide = page.locator('html.layout-tv').getByRole('region', { name: 'Watch order' });
+        const summary = guide.locator('summary');
+        const seasonCard = page.locator('#itemDetailPage:not(.hide) .card[data-id="' + fixture.resumeReleaseId + '"]');
+        await seasonCard.first().waitFor();
+        await summary.focus();
+        await page.keyboard.press('Enter');
+        await guide.getByRole('link', { name: 'Bakemonogatari', exact: true }).waitFor();
+        const nextTab = guide.getByRole('tab', { name: 'Up next' });
+        await nextTab.focus();
+        await page.keyboard.press('Enter');
+        await guide.getByRole('button', { name: /Resume Kizumonogatari/ }).waitFor();
+        await page.keyboard.press('Escape');
+        assert.ok(await summary.evaluate(el => document.activeElement === el && !el.parentElement.open));
+
+        // Jellyfin's remote navigation uses geometry, including controls omitted from the accessibility tree.
+        const hiddenTargets = await guide.locator('a, button, [role="tabpanel"]').evaluateAll(elements =>
+            elements.filter(el => {
+                const rect = el.getBoundingClientRect();
+                return rect.width && rect.height;
+            }).map(el => el.id || el.className));
+        await page.keyboard.press('ArrowDown');
+        const focusedControl = () => {
+            const el = document.activeElement;
+            const rect = el.getBoundingClientRect();
+            return {
+                visible: !!(rect.width && rect.height),
+                detail: !!el.closest('#itemDetailPage:not(.hide)'),
+                guide: !!el.closest('.ryokan-franchise-guide'),
+                control: el.className
+            };
+        };
+        try {
+            await page.locator('#itemDetailPage:not(.hide) :focus:visible:not(.ryokan-franchise-guide *)')
+                .waitFor({ timeout: 5000 });
+        } catch (error) {
+            if (error.name !== 'TimeoutError') throw error;
+            assert.fail('Down did not leave the closed guide: ' + JSON.stringify({
+                focus: await page.evaluate(focusedControl), hiddenTargets
+            }));
+        }
+        assert.deepEqual(hiddenTargets, [], 'Closed guide controls must have no focus geometry');
+        const onward = await page.evaluate(focusedControl);
+        await summary.focus();
+        await page.keyboard.press('Enter');
+        assert.equal(await nextTab.getAttribute('aria-selected'), 'true');
+        console.log('Jellyfin TV ArrowDown reached ' + onward.control + ' after closing the watch guide in Chromium ' + browser.version());
+    } finally {
+        await page.close();
+    }
+}
+
 async function check(browser, width, height) {
     const page = await browser.newPage({ viewport: { width, height } });
     page.setDefaultTimeout(15000);
@@ -17,7 +73,8 @@ async function check(browser, width, height) {
     await page.getByRole('button', { name: 'Sign In', exact: true }).click();
     await page.waitForFunction(() => window.WatchGuardPoc?.isInstalled());
     if (width >= 1000) {
-        await page.goto(fixture.base + '/web/#/home');
+        await page.waitForURL('**/home');
+        await checkTvRemote(browser, await page.context().storageState());
         await page.getByText('Anime', { exact: true }).filter({ visible: true }).first().click();
         const series = page.getByText('Monogatari', { exact: true }).and(page.locator('a')).filter({ visible: true }).first();
         await series.waitFor();

@@ -18,6 +18,11 @@
     background: #ffffff03;
 }
 
+/* Jellyfin uses element bounds for directional focus, including inside closed details. */
+.ryokan-franchise-guide > details:not([open]) > :not(summary) {
+    display: none;
+}
+
 .ryokan-franchise-guide summary {
     box-sizing: border-box;
     min-height: 2.75rem;
