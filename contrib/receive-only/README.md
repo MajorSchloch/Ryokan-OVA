@@ -1,0 +1,44 @@
+# Receive-only pack worker
+
+This optional companion retrieves selected files from a public BitTorrent v1 pack. It requires an authenticated metainfo file and exact native file indices from Ryokan. The pinned librqbit build disables peer payload uploads for the entire session, including while a download is in progress. The worker ignores tracker and web-seed URLs in the metainfo and discovers peers through DHT. It has no HTTP service or incoming BitTorrent listener.
+
+Build with `docker build -t ryokan-receive-only .`. Run the image in the **same VPN network namespace as the download client**, with no published ports. Mount only the private spool. Use the same numeric UID and GID as Ryokan, with a spool directory writable by that user.
+
+```yaml
+services:
+  receive-only:
+    image: ryokan-receive-only
+    network_mode: service:gluetun
+    user: "1000:1000"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - /srv/ryokan-receive:/spool
+```
+
+Mount the same private host directory in Ryokan. Substitute your own paths and user IDs. An existing VPN in a separate Compose project needs its actual container namespace. The worker needs no mounts from the media library or download client.
+
+## Job lifecycle
+
+Each job has a unique `jobs/<32 lowercase hexadecimal digits>` directory. Write `source.torrent` first. After ownership is committed, atomically publish `request.json` as the final step. Its `files` list contains zero-based native indices, full paths including the torrent root, and exact byte sizes.
+
+```json
+{"info_hash":"0123456789abcdef0123456789abcdef01234567","files":[{"index":1,"name":"Pack/E02.mkv","size":32768}]}
+```
+
+The worker binds the job to that selection on the first start. It rechecks existing private staging data on retry. Whole pieces at the edge of a selected file can contain bytes of an adjacent file. Only the selected files reach `output/`. After piece verification, the worker publishes `result.json` with the original file fields, each file’s SHA-256 in `sha256`, and `uploaded_bytes: 0`. Ryokan still needs to verify media requirements before import.
+
+The default image command checks for committed jobs every 30 seconds while idle. It processes one job at a time. A job gets 30 minutes per turn and keeps verified progress. A transient failure has a five-minute retry delay. An invalid request or manifest produces a permanent `error.json` with `info_hash`, `reason`, and `retryable: false`. A corrected request needs a new job ID. The scanner leaves completed and held jobs in place. Ryokan can publish a permanent empty `cancelled` file in a job directory to stop that transfer. The worker keeps its staging files, closes its peer sessions, and skips that job on future scans. A cancellation takes precedence over a completion receipt.
+
+The binary also accepts `--scan-once /spool` for one pass or `/spool/jobs/<id>` for one committed job. A missing job or a missing input is a no-op. Use a private spool with trusted writers. Only public, plain multi-file v1 torrents with an exact native manifest are supported. Private tracker packs and unresolved padding or symlink entries remain on hold.
+
+## Local wire test
+
+```sh
+cargo build --locked --features loopback-fixture
+python3 tests/transfer.py target/debug/ryokan-receive-only
+```
+
+The fixture adds loopback peers and disables DHT. The production build omits the fixture option. A synthetic seeder provides two selected files, and another peer requests a verified piece during transfer. The test checks the wire messages, skipped pieces, result hashes and restart behavior.

@@ -1,0 +1,572 @@
+//! Read-only view of one receive-only result for the normal import pipeline.
+//! File indices refer to the original complete torrent, including skipped files.
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use super::{
+    download_client::{
+        AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
+    },
+    language_preferences,
+    media_info::{self, FileIdentity},
+    media_requirements, post_processing,
+    receive_only::{self, Request},
+    release_numbering::ReleaseMapping,
+    source_numbering::BoundSourceProof,
+    torrent_file,
+};
+use crate::{
+    AppState,
+    models::{
+        config::Config,
+        grabbed_torrents::{self, GrabbedTorrent},
+    },
+};
+
+const RECEIPT_LIMIT: usize = 1 << 20;
+const READ_ONLY: &str = "Receive-only imports do not support native client controls";
+pub(super) const KIND: &str = "RyokanReceiveOnly";
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceivedFile {
+    index: usize,
+    name: String,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    info_hash: String,
+    files: Vec<ReceivedFile>,
+    uploaded_bytes: u64,
+}
+
+fn permanent_hold(bytes: &[u8], expected_hash: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Hold {
+        info_hash: Option<String>,
+        reason: String,
+        retryable: bool,
+    }
+    let Ok(hold) = serde_json::from_slice::<Hold>(bytes) else {
+        return Err("Receive-only worker returned an invalid hold record".into());
+    };
+    if hold.retryable
+        || hold.info_hash.as_deref() != Some(expected_hash)
+        || hold.reason.trim().is_empty()
+        || hold.reason.chars().any(char::is_control)
+    {
+        return Err("Receive-only worker returned an inconsistent hold record".into());
+    }
+    Ok(format!(
+        "Receive-only transfer rejected: {}",
+        hold.reason.chars().take(256).collect::<String>()
+    ))
+}
+
+impl Receipt {
+    fn validate(&self, request: &Request) -> Result<(), String> {
+        if self.uploaded_bytes != 0
+            || self.info_hash != request.info_hash
+            || self.files.is_empty()
+            || self.files.len() != request.files.len()
+            || self.files.iter().zip(&request.files).any(|(got, wanted)| {
+                got.index != wanted.index
+                    || got.name != wanted.name
+                    || got.size != wanted.size
+                    || got.sha256.len() != 64
+                    || !got
+                        .sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        {
+            return Err("Receive-only completion does not match the committed file selection or upload policy".into());
+        }
+        Ok(())
+    }
+}
+
+fn checked_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() || fs::canonicalize(path).map_err(|e| e.to_string())? != path {
+        return Err("Receive-only path contains a link or an unsafe component".into());
+    }
+    Ok(())
+}
+
+fn read_metadata_file(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
+    checked_path(path)?;
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() > cap as u64 {
+        return Err("Invalid receive-only metadata file".into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(cap as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 != metadata.len() {
+        return Err("Receive-only metadata changed".into());
+    }
+    Ok(bytes)
+}
+
+fn saved_request(
+    key: &str,
+    proof: &BoundSourceProof,
+    dir: &Path,
+) -> Result<(Vec<u8>, Request), String> {
+    if receive_only::receipt_key(proof)? != key {
+        return Err("Receive-only job belongs to another source selection".into());
+    }
+    let source = read_metadata_file(&dir.join("source.torrent"), torrent_file::TORRENT_BODY_CAP)?;
+    let request = receive_only::request_for(proof, &source)?;
+    let saved: Request = serde_json::from_slice(&read_metadata_file(
+        &dir.join("request.json"),
+        RECEIPT_LIMIT,
+    )?)
+    .map_err(|e| e.to_string())?;
+    if saved != request {
+        return Err("Receive-only request differs from the saved episode map".into());
+    }
+    Ok((source, request))
+}
+
+fn receipt_for(
+    key: &str,
+    proof: &BoundSourceProof,
+    dir: &Path,
+) -> Result<(Vec<DownloadFile>, Receipt), String> {
+    let (source, request) = saved_request(key, proof, dir)?;
+    let receipt: Receipt = serde_json::from_slice(&read_metadata_file(
+        &dir.join("result.json"),
+        RECEIPT_LIMIT,
+    )?)
+    .map_err(|e| e.to_string())?;
+    receipt.validate(&request)?;
+    let pack = torrent_file::v1_pack(&source, &request.info_hash)
+        .ok_or("Invalid receive-only torrent manifest")?;
+    let selected: HashSet<_> = request.files.iter().map(|f| f.index).collect();
+    let files = pack
+        .files
+        .into_iter()
+        .enumerate()
+        .map(|(index, f)| {
+            let wanted = selected.contains(&index);
+            Ok(DownloadFile {
+                name: f.path,
+                size: i64::try_from(f.length).map_err(|_| "Invalid native file length")?,
+                wanted,
+                progress: if wanted { 1.0 } else { 0.0 },
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok((files, receipt))
+}
+
+pub(super) struct ReceiveOnly {
+    pub(super) item: DownloadItem,
+    files: Vec<DownloadFile>,
+}
+
+pub(crate) fn proof_for<'a>(
+    key: &str,
+    mapping: &'a ReleaseMapping,
+) -> Result<&'a BoundSourceProof, String> {
+    let proof = mapping
+        .bound_source()
+        .filter(|_| mapping.missing_backfill() && mapping.usenet_mirror().is_none())
+        .ok_or("Receive-only import requires a missing episode source decision")?;
+    if receive_only::receipt_key(proof)? != key {
+        return Err("Receive-only source decision belongs to another job".into());
+    }
+    Ok(proof)
+}
+
+pub(super) async fn check_cancelled(state: &AppState, grab: &GrabbedTorrent) -> Result<(), String> {
+    let marker = receive_only::job_path(&grab.hash)?.join("cancelled");
+    match tokio::fs::symlink_metadata(marker).await {
+        Ok(_) => {
+            grabbed_torrents::cancel_pending_grab(&state.db, grab)
+                .await
+                .map_err(|e| e.to_string())?;
+            Err("Receive-only transfer was cancelled".into())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+impl ReceiveOnly {
+    pub(super) async fn open(
+        state: &AppState,
+        grab: &GrabbedTorrent,
+    ) -> Result<(i64, Self), String> {
+        let id = grab
+            .download_client_id
+            .filter(|_| grab.is_batch && grab.state == "pending")
+            .ok_or("Receive-only source has no pending batch owner")?;
+        check_cancelled(state, grab).await?;
+        let mapping = grabbed_torrents::get_release_mapping(&state.db, grab.id)
+            .await?
+            .ok_or("Receive-only numbering decision missing")?;
+        let proof = proof_for(&grab.hash, &mapping)?;
+        {
+            let mut connection = state.db.acquire().await.map_err(|e| e.to_string())?;
+            if receive_only::parent(&mut connection, proof, true).await? != Some(id) {
+                return Err("Receive-only source ownership changed".into());
+            }
+        }
+        let dir = receive_only::job_path(&grab.hash)?;
+        if !tokio::fs::try_exists(dir.join("request.json"))
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            receive_only::publish_recorded(&grab.hash, proof).await?;
+        }
+        if tokio::fs::try_exists(dir.join("error.json"))
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            let dir = dir.clone();
+            let key = grab.hash.clone();
+            let committed = proof.clone();
+            let reported = tokio::task::spawn_blocking(move || {
+                saved_request(&key, &committed, &dir)?;
+                read_metadata_file(&dir.join("error.json"), 4096)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            let reason = permanent_hold(&reported, &proof.info_hash)?;
+            grabbed_torrents::reject_receive_only(&state.db, grab, &reason)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Err(reason);
+        }
+        if !tokio::fs::try_exists(dir.join("result.json"))
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err("Waiting for receive-only transfer and torrent piece verification".into());
+        }
+        let key = grab.hash.clone();
+        let proof = proof.clone();
+        let (files, output) = tokio::task::spawn_blocking(move || {
+            let (files, _) = receipt_for(&key, &proof, &dir)?;
+            let output = dir.join("output");
+            checked_path(&output)?;
+            Ok::<_, String>((files, output))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let size = files
+            .iter()
+            .filter(|f| f.wanted)
+            .try_fold(0i64, |sum, f| sum.checked_add(f.size))
+            .ok_or("Receive-only selection is too large")?;
+        let output = output
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Invalid receive-only output directory")?;
+        Ok((
+            id,
+            Self {
+                item: DownloadItem {
+                    hash: grab.hash.clone(),
+                    name: grab.torrent_name.clone(),
+                    size,
+                    progress: 1.0,
+                    dlspeed: 0,
+                    state: "Verified receive-only transfer".into(),
+                    category: String::new(),
+                    eta: 0,
+                    save_path: output.clone(),
+                    content_path: output,
+                    state_kind: DownloadItemState::PausedComplete,
+                    seeding_done: false,
+                },
+                files,
+            },
+        ))
+    }
+}
+
+fn output_names(root: &Path) -> Result<HashSet<PathBuf>, String> {
+    checked_path(root)?;
+    let mut next = vec![root.to_owned()];
+    let mut found = HashSet::new();
+    while let Some(dir) = next.pop() {
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if kind.is_dir() {
+                next.push(path)
+            } else if kind.is_file() {
+                found.insert(path);
+            } else {
+                return Err("Unexpected link or special file in receive-only output".into());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn verify_payload(path: &Path, file: &ReceivedFile) -> Result<FileIdentity, String> {
+    checked_path(path)?;
+    let identity = || {
+        let stat = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if !stat.is_file() || stat.len() != file.size {
+            return Err("Receive-only file size changed".to_string());
+        }
+        FileIdentity::from_metadata(&stat).map_err(|e| e.to_string())
+    };
+    let before = identity()?;
+    let mut input = fs::File::open(path).map_err(|e| e.to_string())?;
+    if FileIdentity::from_metadata(&input.metadata().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?
+        != before
+    {
+        return Err("Receive-only file changed before verification".into());
+    }
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 128 * 1024];
+    loop {
+        let count = input.read(&mut buffer).map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    if hex::encode(digest.finalize()) != file.sha256 || identity()? != before {
+        return Err("Receive-only file no longer matches the piece-verified result".into());
+    }
+    Ok(before)
+}
+
+pub(super) async fn preflight(
+    state: &AppState,
+    cfg: &Config,
+    grab: &GrabbedTorrent,
+    proof: &BoundSourceProof,
+    root: &Path,
+) -> Result<HashMap<usize, FileIdentity>, String> {
+    let dir = receive_only::job_path(&grab.hash)?;
+    if dir.join("output") != root {
+        return Err("Receive-only output was redirected".into());
+    }
+    let key = grab.hash.clone();
+    let proof = proof.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        let (_, receipt) = receipt_for(&key, &proof, &dir)?;
+        let output = dir.join("output");
+        let expected: HashSet<_> = receipt.files.iter().map(|f| output.join(&f.name)).collect();
+        if expected != output_names(&output)? {
+            return Err("Receive-only output has missing or unexpected files".into());
+        }
+        receipt
+            .files
+            .iter()
+            .map(|file| {
+                if !post_processing::is_video_file(&file.name) {
+                    return Err("Receive-only selection contains a non-video file".into());
+                }
+                let path = output.join(&file.name);
+                let identity = verify_payload(&path, file)?;
+                Ok((file.index, path, identity))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let effective = language_preferences::effective_config(&state.db, cfg, grab.series_id).await?;
+    let policy = media_requirements::Policy::from_config(&effective);
+    if !policy.enabled {
+        return Err("Receive-only pack verification needs active media requirements".into());
+    }
+    let count = verified.len();
+    let mut identities = HashMap::new();
+    for (index, path, identity) in verified {
+        let info = media_info::inspect_with_sidecars(&state.db, &path, &[], None, count)
+            .await
+            .map_err(|e| format!("Receive-only media inspection failed: {e}"))?;
+        if info.identity != identity {
+            return Err("Receive-only file changed during media inspection".into());
+        }
+        policy.validate_minimum(&info)?;
+        identities.insert(index, identity);
+    }
+    Ok(identities)
+}
+
+#[async_trait]
+impl DownloadClient for ReceiveOnly {
+    async fn test(&self) -> Result<String, String> {
+        Ok(self.item.state.clone())
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        Ok(vec![self.item.clone()])
+    }
+    async fn get_files(&self, key: &str) -> Result<Vec<DownloadFile>, String> {
+        if key != self.item.hash {
+            return Err("Unknown receive-only job".into());
+        }
+        Ok(self.files.clone())
+    }
+    async fn add_torrent(&self, _: &str, _: &str) -> Result<AddOutcome, String> {
+        Err(READ_ONLY.into())
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        _: &str,
+        _: &str,
+        _: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        Err(READ_ONLY.into())
+    }
+    async fn pause(&self, _: &str) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    async fn resume(&self, _: &str) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    async fn delete(&self, _: &str, _: bool) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    async fn set_file_wanted(&self, _: &str, _: &[usize], _: bool) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        KIND
+    }
+    fn protocol(&self) -> &'static str {
+        "receive-only"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::receive_only::SelectedFile;
+    use serde_json::json;
+
+    fn temp() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().canonicalize().unwrap();
+        (d, path)
+    }
+
+    #[test]
+    fn receive_only_accepts_only_the_exact_zero_upload_receipt() {
+        let request = Request {
+            info_hash: "a".repeat(40),
+            files: vec![SelectedFile {
+                index: 4,
+                name: "Pack/Show E02.mkv".into(),
+                size: 5,
+            }],
+        };
+        let good = json!({"info_hash":request.info_hash,"uploaded_bytes":0,"files":[{"index":4,"name":"Pack/Show E02.mkv","size":5,"sha256":"3".repeat(64)}]});
+        let validate = |v: &serde_json::Value| {
+            serde_json::from_value::<Receipt>(v.clone())
+                .ok()
+                .is_some_and(|r| r.validate(&request).is_ok())
+        };
+        assert!(validate(&good));
+        for (key, value) in [
+            ("index", json!(3)),
+            ("name", json!("Show E02.mkv")),
+            ("size", json!(6)),
+            ("sha256", json!("x".repeat(64))),
+        ] {
+            let mut changed = good.clone();
+            changed["files"][0][key] = value;
+            assert!(!validate(&changed));
+        }
+        let mut wrong = good.clone();
+        wrong["uploaded_bytes"] = json!(1);
+        assert!(!validate(&wrong));
+        wrong = good.clone();
+        wrong["info_hash"] = json!("b".repeat(40));
+        assert!(!validate(&wrong));
+        wrong = good.clone();
+        wrong["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(good["files"][0].clone());
+        assert!(!validate(&wrong));
+    }
+
+    #[test]
+    fn receive_only_rechecks_the_entire_file_and_rejects_changed_bytes() {
+        let (_temp, root) = temp();
+        let path = root.join("Show - 02.mkv");
+        fs::write(&path, b"video").unwrap();
+        let result = ReceivedFile {
+            index: 1,
+            name: "Show - 02.mkv".into(),
+            size: 5,
+            sha256: hex::encode(Sha256::digest(b"video")),
+        };
+        assert!(verify_payload(&path, &result).is_ok());
+        fs::write(&path, b"videX").unwrap();
+        assert!(verify_payload(&path, &result).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receive_only_rejects_links_in_the_output_or_its_ancestors() {
+        use std::os::unix::fs::symlink;
+        let (_temp, root) = temp();
+        let output = root.join("output");
+        fs::create_dir(&output).unwrap();
+        let video = output.join("Show.mkv");
+        fs::write(&video, b"video").unwrap();
+        assert_eq!(
+            output_names(&output).unwrap(),
+            HashSet::from([video.clone()])
+        );
+        let linked = root.join("alias");
+        symlink(&output, &linked).unwrap();
+        assert!(checked_path(&linked.join("Show.mkv")).is_err());
+        symlink(&video, output.join("extra.mkv")).unwrap();
+        assert!(output_names(&output).is_err());
+    }
+
+    #[test]
+    fn receive_only_requires_a_matching_missing_backfill_decision() {
+        let proof = crate::services::source_numbering::tests::lagoon_proof();
+        let key = receive_only::receipt_key(&proof).unwrap();
+        let mapping = ReleaseMapping::from_bound_source(&proof).unwrap();
+        assert!(proof_for(&key, &mapping).is_err());
+        let missing = mapping.into_missing_backfill().unwrap();
+        assert_eq!(
+            proof_for(&key, &missing).unwrap().info_hash,
+            proof.info_hash
+        );
+        assert!(proof_for(&format!("receive-{}", "0".repeat(32)), &missing).is_err());
+    }
+
+    #[test]
+    fn receive_only_validates_permanent_hold_identity() {
+        let raw = br#"{"info_hash":"a","reason":"Unsupported source layout","retryable":false}"#;
+        assert!(
+            permanent_hold(raw, "a")
+                .unwrap()
+                .contains("Unsupported source layout")
+        );
+        assert!(permanent_hold(raw, "b").is_err());
+        assert!(permanent_hold(b"{}", "a").is_err());
+    }
+}

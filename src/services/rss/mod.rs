@@ -517,6 +517,7 @@ struct SeriesMeta {
 
 #[derive(Clone)]
 struct PendingCandidate {
+    protocol: crate::services::release_availability::Protocol,
     item: RssItem,
     item_key: String,
     exact_hash: String,
@@ -565,6 +566,9 @@ async fn precheck_episode_trial(
     use crate::services::recent_episodes::TrialSources;
     if candidate.is_upgrade {
         return Ok(());
+    }
+    if let Some(hold) = cooldowns.protocols.get(&candidate.found.series.id) {
+        hold.check(candidate.protocol)?;
     }
     for &episode in &candidate.found.resolved_eps {
         let sid = candidate.found.series.id;
@@ -1813,6 +1817,10 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             continue;
         }
         pending.push(PendingCandidate {
+            protocol: crate::services::release_availability::Policy::rss_protocol(
+                &item,
+                client_protocol,
+            ),
             item,
             item_key,
             exact_hash,
@@ -1919,11 +1927,12 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         }
         // Choose the winner from eligible sources. A blocked release must
         // never suppress another candidate for the same episode.
-        if crate::models::grabbed_torrents::is_blocklisted_release(
+        if crate::models::grabbed_torrents::is_blocklisted_source(
             &state.db,
             candidate.found.series.id,
             &candidate.exact_hash,
             &candidate.item.title,
+            candidate.protocol,
         )
         .await
         {
@@ -2156,14 +2165,20 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         if !cand.is_upgrade {
             let mut hold = None;
             for &ep in &cand.found.resolved_eps {
-                match crate::services::recent_episodes::retry_allowed(
+                match crate::services::recent_episodes::retry_policy(
                     &state.db,
                     &cfg,
                     cand.found.series.id,
                     ep,
                 )
                 .await
-                {
+                .and_then(|p| {
+                    p.check_protocol(
+                        crate::services::release_availability::Protocol::from_client(
+                            client.protocol(),
+                        ),
+                    )
+                }) {
                     Ok(false) => {}
                     Ok(true) if cand.can_trial(ep) => trial_episode = Some(ep),
                     Ok(true) => {
@@ -2196,11 +2211,12 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 continue;
             }
         }
-        if crate::models::grabbed_torrents::is_blocklisted_release(
+        if crate::models::grabbed_torrents::is_blocklisted_source(
             &state.db,
             cand.found.series.id,
             info_hash,
             &cand.item.title,
+            cand.protocol,
         )
         .await
         {

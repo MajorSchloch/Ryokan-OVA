@@ -17,6 +17,49 @@ pub enum Protocol {
 }
 
 impl Protocol {
+    /// Older receipts can carry a default client_type. Only trust the configured
+    /// client and a native job ID it could actually have issued.
+    pub(crate) fn recorded_job(
+        client_id: Option<i64>,
+        kind: Option<&str>,
+        indexer_kind: Option<&str>,
+        hash: &str,
+    ) -> Option<Self> {
+        let id = client_id?;
+        if id <= 0 {
+            return None;
+        }
+        let kind = kind?;
+        let protocol = crate::models::download_clients::protocol_for_kind(kind)?;
+        if indexer_kind.is_some_and(|indexer| {
+            Protocol::from_indexer_kind(indexer) != Protocol::from_client(protocol)
+        }) {
+            return None;
+        }
+        match protocol {
+            "usenet"
+                if kind == "nzbget"
+                    && crate::services::download_client::nzbget::owns_job_key(hash, id) =>
+            {
+                Some(Protocol::Usenet)
+            }
+            "usenet"
+                if kind == "sabnzbd"
+                    && hash.strip_prefix("SABnzbd_nzo_").is_some_and(|suffix| {
+                        !suffix.is_empty()
+                            && suffix
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    }) =>
+            {
+                Some(Protocol::Usenet)
+            }
+            "torrent" if super::download_client::normalize_info_hash(hash).is_some() => {
+                Some(Protocol::Torrent)
+            }
+            _ => None,
+        }
+    }
     pub fn from_indexer_kind(kind: &str) -> Self {
         match kind {
             "torznab" => Self::Torrent,
@@ -102,15 +145,19 @@ impl Policy {
         self.check(protocol, Some(release.seeders))
     }
 
+    pub(crate) fn rss_protocol(item: &RssItem, client_protocol: &str) -> Protocol {
+        match &item.source {
+            RssSource::Indexer { kind, .. } => Protocol::from_indexer_kind(kind),
+            RssSource::Nyaa => Protocol::Torrent,
+            RssSource::UserFeed { .. } => Protocol::from_client(client_protocol),
+        }
+    }
+
     /// A missing feed statistic is not zero. Nyaa-backed direct feeds may
     /// resolve it from one bounded, origin-checked listing request. A failed
     /// lookup stays unknown and can be reconsidered on the next RSS poll.
     pub async fn check_rss(&self, item: &mut RssItem, client_protocol: &str) -> Result<(), String> {
-        let protocol = match &item.source {
-            RssSource::Indexer { kind, .. } => Protocol::from_indexer_kind(kind),
-            RssSource::Nyaa => Protocol::Torrent,
-            RssSource::UserFeed { .. } => Protocol::from_client(client_protocol),
-        };
+        let protocol = Self::rss_protocol(item, client_protocol);
         if protocol == Protocol::Torrent && self.minimum > 0 && item.seeders.is_none() {
             let page = [&item.link, &item.torrent]
                 .into_iter()

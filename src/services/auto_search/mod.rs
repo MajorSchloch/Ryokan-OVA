@@ -1231,7 +1231,9 @@ async fn collect_scored_batches_for_target_filtered(
     let blocklist = crate::models::grabbed_torrents::blocklist_snapshot(db, detail.id).await;
     if !blocklist.is_empty() {
         let before = scored.len();
-        scored.retain(|c| !blocklist.rejects(&c.info_hash, &c.title));
+        scored.retain(|c| {
+            !blocklist.rejects_source(&c.info_hash, &c.title, availability.result_protocol(c))
+        });
         if scored.len() != before {
             tracing::debug!(
                 "blocklist: dropped {} candidate(s) for anilist_id={}",
@@ -1789,7 +1791,9 @@ async fn collect_scored_for_target_filtered(
     let blocklist = crate::models::grabbed_torrents::blocklist_snapshot(db, detail.id).await;
     if !blocklist.is_empty() {
         let before = scored.len();
-        scored.retain(|c| !blocklist.rejects(&c.info_hash, &c.title));
+        scored.retain(|c| {
+            !blocklist.rejects_source(&c.info_hash, &c.title, availability.result_protocol(c))
+        });
         if scored.len() != before {
             tracing::debug!(
                 "blocklist: dropped {} candidate(s) for anilist_id={}",
@@ -1853,13 +1857,27 @@ impl AutoQueryCtx<'_> {
     async fn apply_source(&self, result: &mut SearchResult) -> Result<bool, String> {
         let applied = self.resolve_source(result).await?;
         if self.require_verbatim && applied {
-            crate::models::grabbed_torrents::ensure_automatic_compatibility(
+            let compatible = crate::models::grabbed_torrents::ensure_automatic_compatibility(
                 self.db,
                 &result.info_hash,
                 self.anilist_id,
                 result.release_mapping.as_ref(),
             )
-            .await?;
+            .await;
+            if compatible.is_err()
+                && self
+                    .batch_lookups
+                    .is_some_and(|scope| scope.receive_only_backfill)
+                && crate::services::receive_only::eligible(
+                    self.db,
+                    result.release_mapping.as_ref(),
+                    false,
+                )
+                .await
+            {
+                return Ok(true);
+            }
+            compatible?;
         }
         Ok(applied)
     }

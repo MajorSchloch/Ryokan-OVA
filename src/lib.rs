@@ -422,6 +422,11 @@ impl AppState {
         download_client_id: Option<i64>,
         hash: &str,
     ) -> Option<(i64, Arc<dyn DownloadClient>)> {
+        // Receive-only transfers have their own private reader. The parent
+        // client ID is ownership information, never a native control handle.
+        if hash.starts_with("receive-") {
+            return None;
+        }
         let pool = self.download_clients.read().await.clone();
         // The key includes the originating client row, even for an unlinked
         // manual grab. Never send it to another daemon after a settings change.

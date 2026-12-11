@@ -453,6 +453,38 @@ async fn prepared_rejected_import() -> (
 }
 
 #[tokio::test]
+async fn completed_video_without_verifiable_resolution_records_why_it_failed() {
+    let (_temp, state, client, grab, source) = prepared_rejected_import().await;
+    let identity = ryokan::services::media_info::FileIdentity::from_metadata(
+        &std::fs::metadata(&source).unwrap(),
+    )
+    .unwrap();
+    ryokan::models::media_probe_cache::upsert_identified(
+        &state.db,
+        std::fs::canonicalize(&source).unwrap().to_str().unwrap(),
+        &identity.cache_key(),
+        identity.size as i64,
+        r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264"}]}"#,
+    )
+    .await;
+    ryokan::services::post_processing::run_once(&state).await;
+    let result: (String, String) =
+        sqlx::query_as("SELECT state, failure_reason FROM grabbed_torrents WHERE id=?")
+            .bind(grab.id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        result,
+        ("failed".into(), "source_video_unverified".into()),
+        "{}",
+        dump_logs(&state.db).await
+    );
+    assert!(source.is_file());
+    assert!(client.add_calls().is_empty());
+}
+
+#[tokio::test]
 async fn verified_subtitle_import_rejection_automatically_grabs_the_next_release() {
     let _gate = ENV_LOCK.lock().await;
     let server = MockServer::start().await;

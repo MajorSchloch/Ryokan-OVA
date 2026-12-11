@@ -126,7 +126,7 @@ pub(super) async fn remove_after_import(
     client_id: i64,
     client: &Arc<dyn DownloadClient>,
 ) {
-    if !client_allows_removal(&state.db, client_id).await {
+    if grab.hash.starts_with("receive-") || !client_allows_removal(&state.db, client_id).await {
         return;
     }
     if nzbget_cleanup::is_nzbget(client.as_ref()) {
@@ -209,6 +209,9 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
     let mut gone: Vec<i64> = Vec::new();
     let mut switches: HashMap<i64, bool> = HashMap::new();
     for grab in &rows {
+        if grab.hash.starts_with("receive-") {
+            continue;
+        }
         let Some((client_id, client)) = state
             .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
             .await

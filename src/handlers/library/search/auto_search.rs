@@ -797,29 +797,35 @@ async fn run_auto_search_targets_with_upgrades(
         }
         let label = auto_search::target_label(&target);
         let is_upgrade = upgrades.classifications.contains_key(&target_episode);
-        let trial_sources = if let Some(sid) = retry_series {
-            match crate::services::recent_episodes::retry_allowed(
+        use crate::services::recent_episodes::{RetryPolicy, TrialSources, retry_policy};
+        let retry = if let Some(sid) = retry_series {
+            match retry_policy(&state.db, &cfg, sid, target_episode).await {
+                Ok(policy) => policy,
+                Err(reason) => {
+                    skipped.push(format!("{label}: {reason}"));
+                    continue;
+                }
+            }
+        } else if let Some(sid) = series_id.filter(|_| series_pack.is_some() && !is_upgrade) {
+            // An explicit library search can select a verified multi-episode pack.
+            // Honor the same transport restriction for that selection.
+            let mut budgets = crate::services::recent_episodes::failure_cooldowns(
                 &state.db,
-                &cfg,
-                sid,
-                target_episode,
+                &[sid],
+                chrono::Utc::now().timestamp(),
             )
             .await
-            {
-                Ok(false) => None,
-                Ok(true) => match crate::services::recent_episodes::TrialSources::load(
-                    &state.db,
-                    sid,
-                    target_episode,
-                )
-                .await
-                {
-                    Ok(sources) => Some(sources),
-                    Err(reason) => {
-                        skipped.push(format!("{label}: {reason}"));
-                        continue;
-                    }
-                },
+            .map_err(|e| (axum::http::StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+            RetryPolicy {
+                protocol: budgets.protocols.remove(&sid),
+                ..Default::default()
+            }
+        } else {
+            RetryPolicy::default()
+        };
+        let trial_sources = if let Some(sid) = retry_series.filter(|_| retry.single_file_trial) {
+            match TrialSources::load(&state.db, sid, target_episode).await {
+                Ok(sources) => Some(sources),
                 Err(reason) => {
                     skipped.push(format!("{label}: {reason}"));
                     continue;
@@ -827,6 +833,13 @@ async fn run_auto_search_targets_with_upgrades(
             }
         } else {
             None
+        };
+        let availability =
+            crate::services::release_availability::Policy::load(&cfg, &state.indexers).await;
+        let transport_ok = |result: &crate::services::nyaa::SearchResult| {
+            retry
+                .check_protocol(availability.result_protocol(result))
+                .is_ok()
         };
         // A finished tracked series has explicit episode ownership. Only a verified
         // file selection may cover multiple slots, even when a second search starts.
@@ -851,6 +864,9 @@ async fn run_auto_search_targets_with_upgrades(
         let eligible =
             |result: &crate::services::nyaa::SearchResult,
              incoming: &crate::services::source::ClassificationResult| {
+                if !transport_ok(result) {
+                    return false;
+                }
                 if (retry_series.is_some() || upgrades.added_release.is_some())
                     && !can_retry_one_episode(result, target_episode)
                 {
@@ -950,7 +966,7 @@ async fn run_auto_search_targets_with_upgrades(
                 Vec::new()
             };
             if !choices.backfill_episodes.is_empty() {
-                let (packs, diagnostics) = auto_search::find_finished_backfill_packs(
+                let (mut packs, diagnostics) = auto_search::find_finished_backfill_packs(
                     &state.db,
                     &detail,
                     &cfg,
@@ -969,6 +985,8 @@ async fn run_auto_search_targets_with_upgrades(
                     )
                     .await;
                 }
+                choices.mirrors.retain(transport_ok);
+                packs.retain(transport_ok);
                 choices.packs = packs.into_iter();
             }
         }
@@ -983,8 +1001,6 @@ async fn run_auto_search_targets_with_upgrades(
                     .is_some_and(|mapping| mapping.requires_single_video())
                 && auto_search::has_selective_discriminator(&detail)
         };
-        let availability =
-            crate::services::release_availability::Policy::load(&cfg, &state.indexers).await;
         let mut verified_url = None;
         let mut source_hold = None;
         if best_pick.is_none() {
@@ -1259,7 +1275,20 @@ async fn run_auto_search_targets_with_upgrades(
                     .lock()
                     .await;
                 let _config = crate::handlers::settings::CONFIG_WRITE_LOCK.lock().await;
-                if mirror.is_none() && (exact_episode_source || used_batch_fallback) {
+                let receive_only = is_backfill
+                    && mirror.is_none()
+                    && demand.is_some()
+                    && cfg.media_requirements_enabled
+                    && crate::services::receive_only::eligible(
+                        &state.db,
+                        result.release_mapping.as_ref(),
+                        true,
+                    )
+                    .await;
+                if !receive_only
+                    && mirror.is_none()
+                    && (exact_episode_source || used_batch_fallback)
+                {
                     if exact_episode_source && series_id.is_none() {
                         skipped.push(format!(
                             "{label}: add this release before automatic episode mapping"
@@ -1435,11 +1464,12 @@ async fn run_auto_search_targets_with_upgrades(
                     continue;
                 }
                 if let Some(sid) = series_id
-                    && crate::models::grabbed_torrents::is_blocklisted_release(
+                    && crate::models::grabbed_torrents::is_blocklisted_source(
                         &state.db,
                         sid,
                         &result.info_hash,
                         &result.title,
+                        availability.result_protocol(&result),
                     )
                     .await
                 {
@@ -1466,8 +1496,9 @@ async fn run_auto_search_targets_with_upgrades(
                     skipped.push(format!("{label}: the original pack is blocked"));
                     continue;
                 }
-                if let Some(sid) = retry_series {
-                    use crate::services::recent_episodes::{TrialSources, retry_allowed};
+                if let Some(sid) =
+                    retry_series.or_else(|| series_id.filter(|_| is_backfill && demand.is_some()))
+                {
                     let config_now = if upgrades.automatic_retry {
                         match config::get_config(&state.db).await {
                             Ok(Some(current)) if current.auto_redownload_failed => Some(current),
@@ -1481,14 +1512,20 @@ async fn run_auto_search_targets_with_upgrades(
                     } else {
                         None
                     };
-                    match retry_allowed(
+                    match retry_policy(
                         &state.db,
                         config_now.as_ref().unwrap_or(&cfg),
                         sid,
                         target_episode,
                     )
                     .await
-                    {
+                    .and_then(|p| {
+                        p.check_protocol(
+                            crate::services::release_availability::Protocol::from_client(
+                                qbit.protocol(),
+                            ),
+                        )
+                    }) {
                         Ok(false) => {}
                         Ok(true) => {
                             // The failure budget may have changed while the search ran.
@@ -1528,10 +1565,25 @@ async fn run_auto_search_targets_with_upgrades(
                         }
                     }
                 }
+                let mut receiver = None;
                 let mut bound_prepared = None;
                 let mut occupied_source = false;
                 let selective_outcome: Result<(Option<Vec<usize>>, String), String> =
-                    if let Some((nzb, key)) = &mirror {
+                    if let Some(mapping) = result.release_mapping.as_ref().filter(|_| receive_only)
+                    {
+                        crate::services::receive_only::prepare(
+                            &state.db,
+                            &*qbit,
+                            dispatch_client_id,
+                            mapping,
+                        )
+                        .await
+                        .map(|prepared| {
+                            let outcome = (Some(prepared.indices.clone()), prepared.key.clone());
+                            receiver = Some(prepared);
+                            outcome
+                        })
+                    } else if let Some((nzb, key)) = &mirror {
                         // Some(empty) suppresses ordinary pack auto-expansion.
                         qbit.stage_selected_nzb(nzb, key)
                             .await
@@ -1709,6 +1761,20 @@ async fn run_auto_search_targets_with_upgrades(
                                     continue;
                                 }
                             };
+                            if let Some(receiver) = receiver {
+                                if saved.is_none() {
+                                    skipped.push(format!(
+                                        "{label}: receive-only selection already has an owner"
+                                    ));
+                                    continue;
+                                }
+                                if let Err(reason) = receiver.publish().await {
+                                    skipped.push(format!(
+                                        "{label}: receive-only request awaits publication: {reason}"
+                                    ));
+                                    continue;
+                                }
+                            }
                             if let Some(prepared) = &bound_prepared {
                                 if prepared.newly_added && saved.is_none() {
                                     skipped.push(format!("{label}: reviewed source stayed paused because its ownership could not be saved"));
@@ -1743,8 +1809,8 @@ async fn run_auto_search_targets_with_upgrades(
                             // existing path (no seed-rule call,
                             // respect_seed_rules stays 0).
                             if let Some(gid) = grab_id {
-                                let respected =
-                                    crate::services::download_client::apply_indexer_seed_rules(
+                                let respected = !receive_only
+                                    && crate::services::download_client::apply_indexer_seed_rules(
                                         &state.db,
                                         &*qbit,
                                         &effective_hash,

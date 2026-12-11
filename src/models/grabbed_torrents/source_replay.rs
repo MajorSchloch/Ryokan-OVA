@@ -173,6 +173,19 @@ pub async fn record(
         ));
     }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    if hash.starts_with("receive-") {
+        let decision = mapping.ok_or_else(|| fail("receive-only job has no source decision"))?;
+        let proof = crate::services::receive_only_client::proof_for(hash, decision)
+            .map_err(|e| fail(&e))?;
+        let parent = crate::services::receive_only::parent(&mut tx, proof, true)
+            .await
+            .map_err(|e| fail(&e))?;
+        if parent.is_none() || parent != source.client_id {
+            return Err(fail(
+                "receive-only job no longer has its original stopped parent",
+            ));
+        }
+    }
     let key = identity(&mut tx, source).await?;
     let prior = reviewed(&mut tx, source, key.as_deref()).await?;
     let finite_reviewed =
@@ -347,6 +360,133 @@ mod tests {
             required_replay: false,
         }
     }
+    #[tokio::test]
+    async fn receive_only_claim_requires_the_same_stopped_client_and_disjoint_missing_slots() {
+        use crate::services::{
+            receive_only::receipt_key,
+            release_numbering::ReleaseMapping,
+            source_numbering::tests::{lagoon_files, lagoon_proof},
+        };
+        let db = in_memory_pool().await;
+        let full = lagoon_proof();
+        let sid = seed_series(&db, full.target_anilist_id, "Series").await;
+        crate::models::source_numbering::save_reviewed(&db, &full)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO download_clients(id,name,kind,url) VALUES(1,'Original','qbittorrent','http://localhost')").execute(&db).await.unwrap();
+        let names = lagoon_files();
+        let old = full.narrow_to(&names[13..14]).unwrap();
+        let mapping = ReleaseMapping::from_bound_source(&old).unwrap();
+        let source = SourceRef {
+            client_id: Some(1),
+            ..Default::default()
+        };
+        let original = record(
+            &db,
+            &full.info_hash,
+            "Pack",
+            sid,
+            &old.episodes(),
+            true,
+            Some(&mapping),
+            None,
+            source,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        sqlx::query("UPDATE grabbed_torrents SET state='imported',verification='verified',imported_at=CURRENT_TIMESTAMP,imported_episode_coverage=? WHERE id=?")
+            .bind(serde_json::json!({sid.to_string():old.episodes()}).to_string()).bind(original.id).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control) VALUES(1,?,'Pack','unverified','Skipped files','Already paused; never resumed')").bind(&full.info_hash).execute(&db).await.unwrap();
+        let selected = full.narrow_to(&names[14..16]).unwrap();
+        let selected_mapping = ReleaseMapping::from_bound_source(&selected)
+            .unwrap()
+            .into_missing_backfill()
+            .unwrap();
+        let key = receipt_key(&selected).unwrap();
+        let wrong = SourceRef {
+            client_id: Some(2),
+            ..source
+        };
+        assert!(
+            record(
+                &db,
+                &key,
+                "Pack",
+                sid,
+                &selected.episodes(),
+                true,
+                Some(&selected_mapping),
+                None,
+                wrong
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            super::super::record_grab_with_policy(
+                &db,
+                &key,
+                "Pack",
+                sid,
+                &selected.episodes(),
+                true,
+                Some(&selected_mapping),
+                None
+            )
+            .await
+            .is_err()
+        );
+        let overlapping = full.narrow_to(&names[13..15]).unwrap();
+        let overlap = ReleaseMapping::from_bound_source(&overlapping)
+            .unwrap()
+            .into_missing_backfill()
+            .unwrap();
+        assert!(
+            record(
+                &db,
+                &receipt_key(&overlapping).unwrap(),
+                "Pack",
+                sid,
+                &overlapping.episodes(),
+                true,
+                Some(&overlap),
+                None,
+                source
+            )
+            .await
+            .is_err()
+        );
+        let accepted = record(
+            &db,
+            &key,
+            "Pack",
+            sid,
+            &selected.episodes(),
+            true,
+            Some(&selected_mapping),
+            None,
+            source,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_ne!(accepted.id, original.id);
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT hash,state,download_client_id FROM grabbed_torrents ORDER BY id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (full.info_hash, "imported".into(), 1),
+                (key, "pending".into(), 1)
+            ]
+        );
+    }
+
     async fn fixture(db: &SqlitePool) -> (i64, i64) {
         sqlx::query("INSERT INTO indexers (id,name,kind,url) VALUES (1,'Example','newznab','https://indexer.example/api')").execute(db).await.unwrap();
         sqlx::query("INSERT INTO download_clients (id,name,kind,url) VALUES (1,'SAB','sabnzbd','http://sab.example')").execute(db).await.unwrap();

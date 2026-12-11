@@ -132,7 +132,10 @@ async fn named_pack_verdict(
         return None;
     }
     let owner = series::get_by_id(db, grab.series_id).await.ok().flatten();
-    if !grab.hash.eq_ignore_ascii_case(&proof.info_hash)
+    let source_matches = grab.hash.eq_ignore_ascii_case(&proof.info_hash)
+        || (grab.hash.starts_with("receive-")
+            && crate::services::receive_only_client::proof_for(&grab.hash, &mapping).is_ok());
+    if !source_matches
         || owner.is_none_or(|row| row.anilist_id != proof.target_anilist_id)
         || proof.episodes() != grab.episode_numbers
         || proof.selected_indices(filenames).is_err()

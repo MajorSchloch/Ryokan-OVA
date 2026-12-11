@@ -63,6 +63,7 @@ fn candidate(title: &str, score: i32) -> PendingCandidate {
     let item = item(title);
     let found = best_series_match(&item, &meta).expect("the title names the series");
     PendingCandidate {
+        protocol: crate::services::release_availability::Protocol::Torrent,
         item_key: title.to_string(),
         item,
         exact_hash: String::new(),

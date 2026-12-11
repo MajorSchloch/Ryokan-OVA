@@ -36,6 +36,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::POST_PROC_TEST_SERIALIZER;
 
+#[path = "receive_only_import.rs"]
+mod receive_only_import;
 #[path = "reviewed_pack_import.rs"]
 mod reviewed_pack_import;
 #[path = "selected_file_coverage.rs"]
