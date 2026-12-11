@@ -18,6 +18,7 @@ async fn cached(state: &AppState, id: i64, title: &str) -> i64 {
 async fn setup(state: &AppState, temp: &tempfile::TempDir) {
     let mut cfg = default_config();
     cfg.media_root = temp.path().join("library").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&cfg.media_root).unwrap();
     cfg.post_processing_enabled = true;
     cfg.post_processing_mode = "copy".into();
     cfg.required_subtitle_languages.clear();

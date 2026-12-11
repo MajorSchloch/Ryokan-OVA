@@ -309,6 +309,7 @@ pub(crate) struct Demand {
 enum DemandOrigin {
     Scheduled,
     Add,
+    LibrarySearch,
 }
 
 impl DemandOrigin {
@@ -319,6 +320,9 @@ impl DemandOrigin {
             }
             Self::Add if !cfg.auto_grab_on_add || !cfg.post_processing_enabled => {
                 Err("Automatic search on add or import is disabled".into())
+            }
+            Self::LibrarySearch if !cfg.post_processing_enabled => {
+                Err("Automatic import is disabled".into())
             }
             _ => Ok(()),
         }
@@ -387,12 +391,13 @@ impl Demand {
     }
     /// Use the same monitored, aired and currently missing demand for a
     /// completed release added with Search now, independent of RSS.
-    pub(crate) async fn for_added_pack(
+    pub(crate) async fn for_series_pack(
         state: &AppState,
         cfg: &config::Config,
         detail: &crate::services::anilist::AnimeDetail,
         series_id: i64,
         wanted: &[i32],
+        on_add: bool,
     ) -> Result<Option<Self>, String> {
         if !detail.is_finished() || wanted.len() < 2 {
             return Ok(None);
@@ -409,10 +414,26 @@ impl Demand {
             .into_iter()
             .filter(|target| wanted.contains(&target.episode))
             .collect();
-        let [target, _, ..] = candidates.as_slice() else {
+        let Some(first) = candidates.first().filter(|_| candidates.len() >= 2) else {
             return Ok(None);
         };
-        let mut demand = Self::capture_for(state, target.clone(), DemandOrigin::Add).await?;
+        let origin = if on_add {
+            DemandOrigin::Add
+        } else {
+            DemandOrigin::LibrarySearch
+        };
+        let slots = DemandSlots::load(&state.db, cfg, first).await?;
+        let mut eligible = None;
+        for target in candidates {
+            if matches!(slots.check(&state.db, cfg, &target).await, Ok(false)) {
+                eligible = Some(target);
+                break;
+            }
+        }
+        let Some(target) = eligible else {
+            return Ok(None);
+        };
+        let mut demand = Self::capture_for(state, target, origin).await?;
         let episodes = demand
             .admit_backfill(state, cfg, detail, Some(wanted))
             .await?;
@@ -437,16 +458,6 @@ impl Demand {
         if self.settings != serde_json::to_value(cfg).map_err(|e| e.to_string())? {
             return Err("Settings changed before the pack search".into());
         }
-        let total = detail.episodes.unwrap_or_default();
-        let finished = |status: &str| matches!(status, "FINISHED" | "FINISHED_AIRING");
-        if total < 2
-            || self.target.provider_id != detail.id
-            || !finished(&detail.status)
-            || !self.identity["status"].as_str().is_some_and(finished)
-            || self.identity["episodes"].as_i64() != Some(i64::from(total))
-        {
-            return Ok(Vec::new());
-        }
         let recently_checked: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM library_activity WHERE series_id=? AND provider_id=?
              AND action=? AND occurred_at>=datetime('now','-1 hour'))",
@@ -457,7 +468,53 @@ impl Demand {
         .fetch_one(&state.db)
         .await
         .map_err(|e| e.to_string())?;
-        if recently_checked {
+        if recently_checked && !matches!(self.origin, DemandOrigin::LibrarySearch) {
+            return Ok(Vec::new());
+        }
+        let episodes = self
+            .select_backfill(state, cfg, detail, wanted, self.target.episode)
+            .await?;
+        if episodes.is_empty() {
+            return Ok(episodes);
+        }
+        let mut event = library_activity::Event::new(
+            format!("recent:pack:{}:{}", detail.id, rand::random::<u64>()),
+            PACK_CHECK,
+            Some(self.target.series_id),
+            &self.target.title,
+            "Looking for one verified pack for the missing episodes of a finished release",
+        );
+        event.provider_id = Some(detail.id);
+        event.detail = serde_json::json!({"episodes": episodes}).to_string();
+        if !library_activity::try_append(&state.db, event)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err("Could not record automatic season pack check".into());
+        }
+        Ok(episodes)
+    }
+
+    /// Selecting files from an already discovered pack does not issue an indexer search.
+    pub(crate) async fn select_backfill(
+        &mut self,
+        state: &AppState,
+        cfg: &config::Config,
+        detail: &crate::services::anilist::AnimeDetail,
+        wanted: Option<&[i32]>,
+        anchor: i32,
+    ) -> Result<Vec<i32>, String> {
+        self.backfill.clear();
+        let total = detail.episodes.unwrap_or_default();
+        if !detail.is_finished()
+            || self.target.provider_id != detail.id
+            || total < 2
+            || self.identity["episodes"].as_i64() != Some(i64::from(total))
+            || !matches!(
+                self.identity["status"].as_str(),
+                Some("FINISHED" | "FINISHED_AIRING")
+            )
+        {
             return Ok(Vec::new());
         }
         let slots = DemandSlots::load(&state.db, cfg, &self.target).await?;
@@ -478,27 +535,15 @@ impl Demand {
             }
         }
         backfill.sort_unstable_by_key(|t| t.episode);
-        if backfill.len() < 2 || !backfill.iter().any(|t| t.episode == self.target.episode) {
+        if backfill.len() < 2 {
             return Ok(Vec::new());
         }
-        let episodes: Vec<_> = backfill.iter().map(|t| t.episode).collect();
-        let mut event = library_activity::Event::new(
-            format!("recent:pack:{}:{}", detail.id, rand::random::<u64>()),
-            PACK_CHECK,
-            Some(self.target.series_id),
-            &self.target.title,
-            "Looking for one verified pack for the missing episodes of a finished release",
-        );
-        event.provider_id = Some(detail.id);
-        event.detail = serde_json::json!({"episodes": episodes}).to_string();
-        if !library_activity::try_append(&state.db, event)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            return Err("Could not record automatic season pack check".into());
-        }
+        let Some(target) = backfill.iter().find(|t| t.episode == anchor) else {
+            return Ok(Vec::new());
+        };
+        self.target = target.clone();
         self.backfill = backfill;
-        Ok(episodes)
+        Ok(self.backfill_episodes())
     }
 
     pub(crate) async fn recheck(

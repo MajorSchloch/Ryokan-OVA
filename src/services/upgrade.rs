@@ -654,6 +654,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     requirements
                         .enabled
                         .then_some(&additional as auto_search::AdditionalPackEpisodes<'_>),
+                    &[],
                 )
                 .await;
             }
