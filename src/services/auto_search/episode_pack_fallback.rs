@@ -102,6 +102,7 @@ pub(crate) async fn find_finished_backfill_packs(
         candidate.release_mapping = Some(mapping);
         packs.push(candidate);
     }
+    prefer_target_packs(&mut packs, config);
     (packs, super::dedupe_strings(diagnostics))
 }
 
@@ -149,6 +150,7 @@ pub(crate) async fn find_single_episode_batch_fallback(
     indexers_cache: &crate::IndexerCache,
     eligible: Option<CandidateFilter<'_>>,
     lookups: Option<&BatchLookups>,
+    missing: &[i32],
 ) -> (Option<SearchResult>, Vec<String>) {
     find_episode_batch_fallback(
         db,
@@ -160,6 +162,7 @@ pub(crate) async fn find_single_episode_batch_fallback(
         eligible,
         lookups,
         None,
+        missing,
     )
     .await
 }
@@ -177,6 +180,7 @@ pub(crate) async fn find_episode_batch_fallback(
     eligible: Option<CandidateFilter<'_>>,
     lookups: Option<&BatchLookups>,
     additional: Option<AdditionalPackEpisodes<'_>>,
+    missing: &[i32],
 ) -> (Option<SearchResult>, Vec<String>) {
     let SearchTarget::Episode(episode) = *target else {
         return (None, Vec::new());
@@ -194,7 +198,7 @@ pub(crate) async fn find_episode_batch_fallback(
         &SearchTarget::Single,
         cfs,
         indexers_cache,
-        if additional.is_some() {
+        if additional.is_some() || missing.len() >= 2 {
             BatchSearchMode::UpgradeFallback
         } else {
             BatchSearchMode::EpisodeFallback
@@ -205,13 +209,17 @@ pub(crate) async fn find_episode_batch_fallback(
     )
     .await;
 
+    let mut candidates = candidates;
+    prefer_target_packs(&mut candidates, config);
     let mut fetched = 0;
     for mut candidate in candidates {
         let existing = candidate
             .release_mapping
             .as_ref()
             .and_then(ReleaseMapping::bound_source);
-        let full_proof = additional.and(existing).cloned();
+        let full_proof = existing
+            .filter(|_| additional.is_some() || missing.len() >= 2)
+            .cloned();
         let proof = match existing {
             Some(proof) => narrow_for_target(proof, target),
             None => {
@@ -265,8 +273,8 @@ pub(crate) async fn find_episode_batch_fallback(
         if eligible.is_some_and(|allows| !allows(&candidate, &incoming)) {
             continue;
         }
-        if let (Some(full), Some(allows)) = (full_proof, additional) {
-            let selection = select_upgrade_files(&full, episode, |number| {
+        if let (Some(full), Some(allows)) = (&full_proof, additional) {
+            let selection = select_upgrade_files(full, episode, |number| {
                 allows(number, &candidate, &incoming)
             });
             match selection.and_then(|selection| {
@@ -280,6 +288,30 @@ pub(crate) async fn find_episode_batch_fallback(
                 Ok(mapping) => {
                     candidate.is_batch = mapping.episodes().len() > 1;
                     candidate.release_mapping = Some(mapping);
+                }
+                Err(reason) => {
+                    diagnostics.push(reason);
+                    continue;
+                }
+            }
+        }
+        if candidate.replay_episodes.is_none()
+            && missing.len() >= 2
+            && missing.contains(&episode)
+            && let Some(full) = &full_proof
+            && let Ok(selected) = finished_backfill_selection(
+                full,
+                detail.id,
+                detail.episodes.unwrap_or_default(),
+                missing,
+            )
+        {
+            let mapping = ReleaseMapping::from_bound_source(&selected)
+                .and_then(ReleaseMapping::into_missing_backfill);
+            match mapping {
+                Ok(mapping) => {
+                    candidate.release_mapping = Some(mapping);
+                    candidate.is_batch = true;
                 }
                 Err(reason) => {
                     diagnostics.push(reason);
@@ -335,6 +367,17 @@ fn exact_wanted_file(proof: &BoundSourceProof, owner: i64, episode: i32) -> bool
     proof.target_anilist_id == owner
         && proof.selected_files.len() == 1
         && proof.episodes() == [episode]
+}
+
+/// Keep the existing score order inside each resolution group. Import verifies the actual file.
+fn prefer_target_packs(candidates: &mut [SearchResult], cfg: &Config) {
+    use crate::services::source::Resolution;
+    if cfg.media_requirements_enabled {
+        let target = Resolution::from_str(&cfg.target_resolution);
+        candidates.sort_by_key(|candidate| {
+            Resolution::from_str(&candidate.resolution).rank() < target.rank()
+        });
+    }
 }
 
 #[cfg(test)]

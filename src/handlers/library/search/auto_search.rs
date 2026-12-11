@@ -669,10 +669,13 @@ async fn run_auto_search_targets_with_upgrades(
     } else {
         Default::default()
     };
-    let added_pack = if let Some((id, provider_id)) = upgrades.added_release
-        && tracked.as_ref().is_some_and(|row| {
-            row.id == id && row.anilist_id == provider_id && detail.id == provider_id
-        }) {
+    let mut series_pack = if let Some(row) = &tracked
+        && (upgrades.added_release == Some((row.id, detail.id))
+            || (allow_batch && !upgrades.automatic_retry && upgrades.recent_demand.is_none()))
+        && row.anilist_id == detail.id
+        && detail.is_finished()
+        && total_targets > 1
+    {
         let wanted: Vec<_> = targets
             .iter()
             .filter_map(|target| match target {
@@ -684,8 +687,13 @@ async fn run_auto_search_targets_with_upgrades(
                 _ => None,
             })
             .collect();
-        match crate::services::recent_episodes::Demand::for_added_pack(
-            state, &cfg, &detail, id, &wanted,
+        match crate::services::recent_episodes::Demand::for_series_pack(
+            state,
+            &cfg,
+            &detail,
+            row.id,
+            &wanted,
+            upgrades.added_release.is_some(),
         )
         .await
         {
@@ -694,7 +702,7 @@ async fn run_auto_search_targets_with_upgrades(
                 logger::info(
                     &state.db,
                     LogCategory::AutoSearch,
-                    "Season pack check on add held",
+                    "Season pack check held",
                     &reason,
                 )
                 .await;
@@ -710,6 +718,10 @@ async fn run_auto_search_targets_with_upgrades(
     let mut pack_covered = std::collections::HashSet::new();
     let mut choices = EpisodeChoices::default();
     let mut targets = targets.into_iter().enumerate();
+    let requested_missing = series_pack
+        .as_ref()
+        .map(|demand| demand.backfill_episodes());
+    let mut series_pack_pending = series_pack.is_some();
     let mut retry_target = None;
     while let Some((idx, target)) = retry_target.take().or_else(|| {
         choices = EpisodeChoices::default();
@@ -816,7 +828,10 @@ async fn run_auto_search_targets_with_upgrades(
         } else {
             None
         };
+        // A finished tracked series has explicit episode ownership. Only a verified
+        // file selection may cover multiple slots, even when a second search starts.
         let allow_whole_batch = allow_batch
+            && !(tracked.is_some() && detail.is_finished())
             && !is_upgrade
             && total_targets > 1
             && !upgrades.automatic_retry
@@ -896,7 +911,7 @@ async fn run_auto_search_targets_with_upgrades(
         let primary_eligible =
             |result: &crate::services::nyaa::SearchResult,
              incoming: &crate::services::source::ClassificationResult| {
-                if in_recovery
+                if (in_recovery || series_pack.is_some())
                     && result
                         .release_mapping
                         .as_ref()
@@ -924,9 +939,12 @@ async fn run_auto_search_targets_with_upgrades(
                         Vec::new()
                     }
                 }
-            } else if let Some(pack) = &added_pack
-                && idx == 0
+            } else if let Some(pack) = &series_pack
+                && series_pack_pending
+                && !is_upgrade
+                && pack.backfill_episodes().contains(&target_episode)
             {
+                series_pack_pending = false;
                 pack.backfill_episodes()
             } else {
                 Vec::new()
@@ -954,10 +972,10 @@ async fn run_auto_search_targets_with_upgrades(
                 choices.packs = packs.into_iter();
             }
         }
-        let backfill_episodes = &choices.backfill_episodes;
+        let mut backfill_episodes = choices.backfill_episodes.clone();
         let mut best_pick = choices.packs.next();
         let prefer_metainfo = |result: &crate::services::nyaa::SearchResult| {
-            upgrades.recent_demand.is_none()
+            !in_recovery
                 && !result.info_hash.is_empty()
                 && !result
                     .release_mapping
@@ -1007,7 +1025,7 @@ async fn run_auto_search_targets_with_upgrades(
                     state,
                     &detail,
                     sid,
-                    backfill_episodes,
+                    &backfill_episodes,
                     std::mem::take(&mut choices.mirrors),
                     cfg.nyaa_enabled,
                 ),
@@ -1036,7 +1054,21 @@ async fn run_auto_search_targets_with_upgrades(
         }
         let mut used_batch_fallback = false;
         let mut batch_diagnostics = Vec::new();
-        if best_pick.is_none() && series_id.is_some() {
+        // A recent episode check may run between season-wide scans. Keep its
+        // fallback until we know whether one target-quality pack can fill the gaps.
+        let meets_resolution_target = |pick: &crate::services::nyaa::SearchResult| {
+            crate::services::source::Resolution::from_str(&pick.resolution).rank()
+                >= requirements.target_resolution.rank()
+        };
+        let compare_pack = (in_recovery || series_pack.is_some())
+            && requirements.enabled
+            && detail.is_finished()
+            && backfill_episodes.is_empty()
+            && trial_sources.is_none()
+            && best_pick
+                .as_ref()
+                .is_some_and(|pick| !meets_resolution_target(pick));
+        if (best_pick.is_none() || compare_pack) && series_id.is_some() {
             let available_pack =
                 |result: &crate::services::nyaa::SearchResult,
                  incoming: &crate::services::source::ClassificationResult| {
@@ -1046,18 +1078,48 @@ async fn run_auto_search_targets_with_upgrades(
                         .any(|hash| hash.eq_ignore_ascii_case(&result.info_hash))
                         && eligible(result, incoming)
                 };
-            (best_pick, batch_diagnostics) = auto_search::find_single_episode_batch_fallback(
-                &state.db,
-                &detail,
-                &cfg,
-                &target,
-                &cfs,
-                &state.indexers,
-                Some(&available_pack),
-                Some(&choices.batch_lookups),
-            )
-            .await;
-            used_batch_fallback = best_pick.is_some();
+            if backfill_episodes.is_empty()
+                && trial_sources.is_none()
+                && let Some(demand) = series_pack.as_mut().or(upgrades.recent_demand.as_mut())
+            {
+                backfill_episodes = demand
+                    .select_backfill(
+                        state,
+                        &cfg,
+                        &detail,
+                        requested_missing.as_deref(),
+                        target_episode,
+                    )
+                    .await
+                    .map_err(|reason| (axum::http::StatusCode::SERVICE_UNAVAILABLE, reason))?;
+            }
+            if best_pick.is_none() || backfill_episodes.len() >= 2 {
+                let (pack, diagnostics) = auto_search::find_single_episode_batch_fallback(
+                    &state.db,
+                    &detail,
+                    &cfg,
+                    &target,
+                    &cfs,
+                    &state.indexers,
+                    Some(&available_pack),
+                    Some(&choices.batch_lookups),
+                    &backfill_episodes,
+                )
+                .await;
+                batch_diagnostics = diagnostics;
+                if let Some(pack) = pack
+                    && (best_pick.is_none()
+                        || (meets_resolution_target(&pack)
+                            && pack
+                                .release_mapping
+                                .as_ref()
+                                .is_some_and(|m| m.missing_backfill())))
+                {
+                    best_pick = Some(pack);
+                    verified_url = None;
+                    used_batch_fallback = true;
+                }
+            }
         }
         match best_pick {
             Some(result) => {
@@ -1066,7 +1128,7 @@ async fn run_auto_search_targets_with_upgrades(
                     .as_ref()
                     .is_some_and(|mapping| mapping.missing_backfill());
                 let demand = if is_backfill {
-                    added_pack.as_ref().or(upgrades.recent_demand.as_ref())
+                    series_pack.as_ref().or(upgrades.recent_demand.as_ref())
                 } else {
                     upgrades.recent_demand.as_ref()
                 };
@@ -1545,7 +1607,7 @@ async fn run_auto_search_targets_with_upgrades(
                             })
                     };
                 if occupied_source {
-                    if upgrades.recent_demand.is_some() || upgrades.added_release.is_some() {
+                    if demand.is_some() || upgrades.added_release.is_some() {
                         choices.occupied.push(result.info_hash.clone());
                         logger::info(
                             &state.db,
@@ -1821,13 +1883,20 @@ async fn run_auto_search_targets_with_upgrades(
                             LogCategory::Grab,
                             &format!("Grabbed: {}", result.title),
                             &format!(
-                                "target={}, group={}, score={}, tier={}, batch={}{}{}",
+                                "target={}, group={}, score={}, tier={}, batch={}{}{}{}",
                                 label,
                                 result.group,
                                 result.score,
                                 incoming_classification.label(),
                                 result.is_batch,
                                 selective_suffix,
+                                if availability.result_protocol(&result)
+                                    == crate::services::release_availability::Protocol::Torrent
+                                {
+                                    format!(", indexer_seeders={}", result.seeders)
+                                } else {
+                                    String::new()
+                                },
                                 crate::services::auto_search::MatchProvenance::log_suffix(
                                     result.match_provenance.as_ref()
                                 )

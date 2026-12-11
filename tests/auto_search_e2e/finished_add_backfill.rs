@@ -8,10 +8,14 @@ use serde_json::json;
 use tower::ServiceExt;
 
 #[rstest::rstest]
-#[case::provider_numbering(false)]
-#[case::part_relative_numbering(true)]
+#[case::provider_numbering(false, false)]
+#[case::part_relative_numbering(true, false)]
+#[case::search_existing_partial_season(false, true)]
 #[tokio::test]
-async fn add_completed_split_season_imports_the_next_verified_pack(#[case] part_relative: bool) {
+async fn add_completed_split_season_imports_the_next_verified_pack(
+    #[case] part_relative: bool,
+    #[case] existing_series: bool,
+) {
     let _gate = ENV_LOCK.lock().await;
     let title = "Example Walls Season 3 Part 2";
     let heading = if part_relative {
@@ -51,6 +55,15 @@ async fn add_completed_split_season_imports_the_next_verified_pack(#[case] part_
     occupied.hash = "8383838383838383838383838383838383838383".into();
     occupied.view = 990040;
     occupied.title = format!("[Fixture] {heading} [BD Remux 1080p] [Batch]");
+    let mut below_target = source.clone();
+    below_target.hash = "8585858585858585858585858585858585858585".into();
+    below_target.view = 990042;
+    below_target.title = format!("[Fixture] {heading} [BD Remux 720p] [Batch]");
+    below_target.files = source
+        .files
+        .iter()
+        .map(|name| name.replace("1080p", "720p"))
+        .collect();
     let server = MockServer::start().await;
     let rows = nyaa_row(
         &occupied.hash,
@@ -58,13 +71,25 @@ async fn add_completed_split_season_imports_the_next_verified_pack(#[case] part_
         &occupied.title,
         "40 GiB",
         500,
+    ) + &nyaa_row(
+        &below_target.hash,
+        below_target.view,
+        &below_target.title,
+        "10 GiB",
+        990,
+    ) + &nyaa_row(
+        "8686868686868686868686868686868686868686",
+        990043,
+        &source.title,
+        "15 GiB",
+        0,
     ) + &nyaa_row(&source.hash, source.view, &source.title, "14 GiB", 30);
     Mock::given(method("GET"))
         .and(path("/"))
         .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
         .mount(&server)
         .await;
-    for candidate in [&occupied, &source] {
+    for candidate in [&occupied, &source, &below_target] {
         Mock::given(method("GET"))
             .and(path(format!("/view/{}", candidate.view)))
             .respond_with(ResponseTemplate::new(200).set_body_string(published_page(
@@ -108,12 +133,13 @@ async fn add_completed_split_season_imports_the_next_verified_pack(#[case] part_
     std::fs::create_dir(&library).unwrap();
     let mut cfg = default_config();
     cfg.media_root = library.to_str().unwrap().into();
-    cfg.auto_grab_on_add = true;
+    cfg.auto_grab_on_add = !existing_series;
     cfg.default_allow_upgrades = false;
     cfg.post_processing_enabled = true;
     cfg.post_processing_mode = "copy".into();
     cfg.recent_episode_search_enabled = false;
     cfg.media_requirements_enabled = true;
+    cfg.minimum_torrent_seeders = 1;
     cfg.minimum_resolution = "720".into();
     cfg.target_resolution = "1080".into();
     cfg.required_audio_languages = "ja".into();
@@ -129,14 +155,15 @@ async fn add_completed_split_season_imports_the_next_verified_pack(#[case] part_
                 .unwrap();
         }
     }
-    let wanted: Vec<i32> = (1..=10).collect();
+    let first_wanted = if existing_series { 2 } else { 1 };
+    let wanted: Vec<i32> = (first_wanted..=10).collect();
     let client = install_client(
         &state,
         &temp,
         &source,
         provider_id,
         &wanted,
-        &(1..=10).collect::<Vec<_>>(),
+        &(first_wanted as usize..=10).collect::<Vec<_>>(),
     )
     .await;
     let mut existing = client.item.lock().unwrap().clone();
@@ -155,7 +182,8 @@ async fn add_completed_split_season_imports_the_next_verified_pack(#[case] part_
             Request::post("/library/add")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from(format!(
-                    "provider_id={provider_id}&q=&source=al&monitor_mode=all&search_now=true"
+                    "provider_id={provider_id}&q=&source=al&monitor_mode=all&search_now={}",
+                    !existing_series
                 )))
                 .unwrap(),
         )
@@ -166,6 +194,19 @@ async fn add_completed_split_season_imports_the_next_verified_pack(#[case] part_
         .await
         .unwrap()
         .expect("Add Anime created the split-season entry");
+    if existing_series {
+        let season = library.join(&owner.folder_name).join("Season 01");
+        std::fs::create_dir_all(&season).unwrap();
+        std::fs::write(season.join("Example Walls - E01.mkv"), b"existing copy").unwrap();
+        let report = auto_search_series(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(owner.id),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await
+        .unwrap();
+        assert!(!report.grabbed.is_empty(), "{:?}", report.skipped);
+    }
     let search_finished = tokio::time::timeout(std::time::Duration::from_secs(12), async {
         loop {
             let done: bool = sqlx::query_scalar(
@@ -216,8 +257,14 @@ async fn add_completed_split_season_imports_the_next_verified_pack(#[case] part_
     let proof = mapping.bound_source().unwrap();
     assert_eq!(proof.published_files.len(), 11);
     let source_first = if part_relative { 1 } else { 13 };
-    assert_eq!(proof.selected_files[0].source_first, source_first);
-    assert_eq!(proof.selected_files[9].source_first, source_first + 9);
+    assert_eq!(
+        proof.selected_files[0].source_first,
+        source_first + first_wanted - 1
+    );
+    assert_eq!(
+        proof.selected_files.last().unwrap().source_first,
+        source_first + 9
+    );
 
     finish_with_probe(&state, &client, Some(&json!({"format":{"duration":"1440"},"streams":[
         {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080},
@@ -239,7 +286,7 @@ async fn add_completed_split_season_imports_the_next_verified_pack(#[case] part_
     }
     assert_eq!(
         structural_season_numbering::library_videos(&library).len(),
-        wanted.len()
+        10
     );
 
     unset_nyaa_base();

@@ -618,8 +618,13 @@ async fn ordinary_episode_batch_fallback_checks_tracks_and_resolution_before_imp
     unset_nyaa_base();
 }
 
+#[rstest::rstest]
+#[case::first_season_check(false)]
+#[case::between_season_checks(true)]
 #[tokio::test]
-async fn scheduled_backfill_retries_only_the_episode_rejected_during_partial_import() {
+async fn scheduled_backfill_retries_only_the_episode_rejected_during_partial_import(
+    #[case] recent_pack_check: bool,
+) {
     let _gate = ENV_LOCK.lock().await;
     let id = 99_837;
     let title = "Harbor Lanterns";
@@ -693,6 +698,32 @@ async fn scheduled_backfill_retries_only_the_episode_rejected_during_partial_imp
     })
     .to_string();
     ryokan::models::library_activity::append(&state.db, hold).await;
+
+    if recent_pack_check {
+        let mut checked = ryokan::models::library_activity::Event::new(
+            "previous-season-check",
+            "Automatic season pack check started",
+            Some(sid),
+            title,
+            "Checked",
+        );
+        checked.provider_id = Some(id);
+        ryokan::models::library_activity::append(&state.db, checked).await;
+        let rows = nyaa_row(&source.hash, source.view, &source.title, "4 GiB", 30)
+            + &nyaa_row(
+                "7474747474747474747474747474747474747474",
+                99836,
+                &format!("[Other] {title} - 04 [720p].mkv"),
+                "90 MiB",
+                120,
+            );
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
 
     let mut turn = ryokan::services::recent_episodes::SearchTurn::default();
     let summary = ryokan::services::recent_episodes::run_once(&state, &mut turn)
