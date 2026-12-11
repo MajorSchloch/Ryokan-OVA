@@ -2509,6 +2509,8 @@ pub(crate) async fn is_blocklisted_source(
     title: &str,
     protocol: Protocol,
 ) -> bool {
+    let normalized = crate::services::download_client::normalize_info_hash(hash);
+    let hash = normalized.as_deref().unwrap_or(hash);
     if is_blocklisted_for(db, hash, Some(series_id))
         .await
         .unwrap_or(true)
@@ -2518,7 +2520,7 @@ pub(crate) async fn is_blocklisted_source(
     if title.is_empty() {
         return false;
     }
-    let torrent = independent_torrent(protocol, hash);
+    let torrent = protocol == Protocol::Torrent && normalized.is_some();
     failed_titles(db, Some(series_id), None, Some(title))
         .await
         .map(|rows| {
@@ -2546,7 +2548,7 @@ impl BlocklistSnapshot {
     pub(crate) fn rejects_source(&self, hash: &str, title: &str, protocol: Protocol) -> bool {
         let title = title.to_lowercase();
         self.unavailable
-            || (!hash.is_empty() && self.hashes.contains(&hash.to_ascii_lowercase()))
+            || (!hash.is_empty() && self.hashes.contains(&hash.trim().to_ascii_lowercase()))
             || self.titles.contains(&title)
             || (self.usenet_transfer_titles.contains(&title)
                 && !independent_torrent(protocol, hash))
