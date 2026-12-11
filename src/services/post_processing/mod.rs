@@ -3173,13 +3173,14 @@ async fn import_torrent(
             let mut retire_failed = false;
             if !required_transaction {
                 for (old_file, _) in &existing_for_ep {
-                    if let Err(e) = recycle::recycle(
+                    if let Err(e) = recycle::recycle_with_reason(
                         &state.db,
                         &cfg.recycle_bin_path,
                         RecycleKind::Episode,
                         Some(target_series_id),
                         &ctx.series.title,
                         old_file,
+                        "Retired for an upgrade during import.",
                     )
                     .await
                     {

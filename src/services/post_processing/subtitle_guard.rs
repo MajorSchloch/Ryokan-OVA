@@ -571,13 +571,14 @@ pub(super) async fn import_required_with_edition(
     }
     let outcome = async {
         for old in old_videos {
-            recycle::recycle(
+            recycle::recycle_with_reason(
                 db,
                 &cfg.recycle_bin_path,
                 recycle::RecycleKind::Episode,
                 Some(series_id),
                 series_title,
                 old,
+match &edition { EditionReview::Confirm(_) => "You selected another edition in Review.", EditionReview::PackMovie { .. } => "Retired for a movie replacement from a reviewed pack.", _ => "Retired for a replacement that passed the import checks." },
             )
             .await
             .map_err(|e| format!("Subtitle requirement: could not retire existing media: {e}"))?;

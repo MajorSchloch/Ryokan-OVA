@@ -668,13 +668,14 @@ pub async fn run_import(
                 if !required_transaction {
                     let mut retire_failed = None;
                     for (old_path, _) in &old {
-                        if let Err(e) = recycle::recycle(
+                        if let Err(e) = recycle::recycle_with_reason(
                             &state.db,
                             &cfg.recycle_bin_path,
                             RecycleKind::Episode,
                             Some(row.id),
                             &series_title,
                             old_path,
+                            "Replaced during manual library import.",
                         )
                         .await
                         {

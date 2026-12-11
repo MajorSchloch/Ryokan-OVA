@@ -350,11 +350,13 @@ fn recycle_blocking_force_copy_matches_rename_path() {
         Some(1),
         "Show",
         &video,
+        "Replaced during import.",
         true,
     );
     let Ok(Inner::Recycled { manifest, .. }) = out else {
         panic!("expected Recycled");
     };
+    assert_eq!(manifest.reason, "Replaced during import.");
     assert_eq!(manifest.files.len(), 4);
     assert!(!video.exists());
     assert!(!season.join("Show - S01E07.nfo").exists());
@@ -546,6 +548,7 @@ fn seed_entry(bin: &Path, date: &str, id: &str, bytes: u64) {
         kind: RecycleKind::Episode,
         series_id: None,
         series_title: "X".into(),
+        reason: String::new(),
         original_path: "/nowhere/x.mkv".into(),
         recycled_at: 0,
         size_bytes: bytes,

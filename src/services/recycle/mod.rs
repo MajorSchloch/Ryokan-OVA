@@ -179,6 +179,19 @@ pub async fn recycle(
     series_title: &str,
     path: &Path,
 ) -> Result<RecycleOutcome, String> {
+    recycle_with_reason(db, bin_path, kind, series_id, series_title, path, "").await
+}
+
+pub async fn recycle_with_reason(
+    db: &SqlitePool,
+    bin_path: &str,
+    kind: RecycleKind,
+    series_id: Option<i64>,
+    series_title: &str,
+    path: &Path,
+    reason: &str,
+) -> Result<RecycleOutcome, String> {
+    let reason = reason.to_owned();
     let bin = bin_path.trim().to_string();
     let path_owned = path.to_path_buf();
     let title = series_title.to_string();
@@ -192,6 +205,7 @@ pub async fn recycle(
             series_id,
             &title,
             &path_for_task,
+            &reason,
             false,
         )
     })
@@ -281,6 +295,7 @@ fn recycle_blocking(
     series_id: Option<i64>,
     series_title: &str,
     path: &Path,
+    reason: &str,
     force_copy: bool,
 ) -> Result<Inner, InnerErr> {
     let meta = match fs::symlink_metadata(path) {
@@ -409,6 +424,7 @@ fn recycle_blocking(
         series_id,
         series_title: series_title.to_string(),
         original_path: path.display().to_string(),
+        reason: reason.to_string(),
         recycled_at: Utc::now().timestamp(),
         size_bytes,
         files: moved

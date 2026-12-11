@@ -6,6 +6,9 @@
 //! work lives in `services::recycle`; this module only shapes it for the
 //! template and maps outcomes to HTTP.
 
+mod comparison;
+pub use comparison::compare;
+
 use askama::Template;
 use axum::{
     Json,
@@ -54,6 +57,8 @@ struct EntryView {
     /// `S01E07` for an episode, or "Entire series folder".
     label: String,
     kind_is_folder: bool,
+    reason: String,
+    note: String,
     original_path: String,
     /// Unix seconds; rendered relative by base.js's `data-ts` hook.
     recycled_at: i64,
@@ -130,6 +135,17 @@ pub async fn page(State(state): State<AppState>, Query(q): Query<RecycleQuery>) 
         (Vec::new(), String::new())
     };
 
+    // A restore or purge is a later action. Only an exact retirement event explains the move.
+    let entry_ids: Vec<_> = all_entries.iter().map(|entry| &entry.entry_id).collect();
+    let history: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT recycle_entry_id,reason,note FROM library_activity WHERE recycle_entry_id IN (SELECT value FROM json_each(?)) AND action IN ('Recycled','Deleted') ORDER BY id",
+    ).bind(serde_json::json!(entry_ids).to_string()).fetch_all(&state.db).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "Could not read recycle reasons"); Vec::new()
+    });
+    let history: std::collections::HashMap<_, _> = history
+        .into_iter()
+        .map(|(id, reason, note)| (id, (reason, note)))
+        .collect();
     let mut series_options: Vec<(i64, String)> = all_entries
         .iter()
         .filter_map(|e| {
@@ -163,7 +179,17 @@ pub async fn page(State(state): State<AppState>, Query(q): Query<RecycleQuery>) 
         }
         total_entries += 1;
         total_bytes += entry.manifest.size_bytes;
+        let recorded = history.get(&entry.entry_id);
+        let reason = recorded
+            .map(|(reason, _)| reason.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                (!entry.manifest.reason.is_empty()).then_some(entry.manifest.reason.as_str())
+            })
+            .unwrap_or("Reason not recorded");
         let view = EntryView {
+            reason: reason.into(),
+            note: recorded.map(|(_, note)| note.clone()).unwrap_or_default(),
             entry_id: entry.entry_id.clone(),
             series_title: if entry.manifest.series_title.is_empty() {
                 "(unknown series)".to_string()
@@ -695,6 +721,40 @@ mod tests {
         assert!(html.contains("recycle-empty-btn"));
         assert!(!html.contains("Recycle bin is off"));
 
+        assert!(html.contains("Reason not recorded"));
+        assert!(html.contains("Compare files"));
+        let mut event = crate::models::library_activity::Event::new(
+            "manual-retirement",
+            "Recycled",
+            None,
+            "Show",
+            "Removed by request",
+        );
+        event.recycle_entry_id = Some(entry_id.clone());
+        event.note = "Longer cut".into();
+        crate::models::library_activity::append(&db, event).await;
+        let mut later = crate::models::library_activity::Event::new(
+            "later-restore",
+            "Restored",
+            None,
+            "Show",
+            "Later restore attempt",
+        );
+        later.recycle_entry_id = Some(entry_id.clone());
+        crate::models::library_activity::append(&db, later).await;
+        let html = page(State(state.clone()), Query(RecycleQuery::default()))
+            .await
+            .0;
+        assert!(html.contains("Removed by request") && html.contains("Longer cut"));
+        assert!(!html.contains("Later restore attempt"));
+        let comparison =
+            body_string(compare(State(state.clone()), Path(entry_id.clone())).await).await;
+        assert!(
+            comparison.contains("Recycled copy") && comparison.contains("Current library copy")
+        );
+        assert!(comparison.contains("original release is no longer tracked"));
+        assert!(comparison.contains("Unverified"));
+
         // Series filter that matches nothing hides the row but keeps the page.
         let html = page(
             State(state.clone()),
@@ -706,6 +766,7 @@ mod tests {
         .await
         .0;
         assert!(html.contains("Nothing matches these filters"));
+        assert!(!html.contains("id=\"recycle-empty-btn\""));
         assert!(!html.contains(&format!("recycle-{entry_id}")));
 
         // Restore through the endpoint puts the file back.
@@ -757,6 +818,7 @@ mod tests {
                 series_id: Some(1),
                 series_title: "Show".into(),
                 original_path: path.into(),
+                reason: String::new(),
                 recycled_at: 0,
                 size_bytes: 0,
                 files: vec![],
