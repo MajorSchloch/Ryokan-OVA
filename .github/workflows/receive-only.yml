@@ -1,0 +1,31 @@
+name: Receive-only pack worker
+
+on:
+  push:
+    branches: [main]
+    paths: ['contrib/receive-only/**', '.github/workflows/receive-only.yml']
+  pull_request:
+    branches: [main]
+    paths: ['contrib/receive-only/**', '.github/workflows/receive-only.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  transfer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: contrib/receive-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y mold clang cmake
+      - run: rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt
+      - run: cargo +1.95.0 fmt --all -- --check
+      - run: cargo +1.95.0 clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo +1.95.0 build --locked --features loopback-fixture
+      - run: python3 tests/transfer.py target/debug/ryokan-receive-only
+      - run: docker build -t ryokan-receive-only:test .

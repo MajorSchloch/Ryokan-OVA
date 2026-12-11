@@ -13,6 +13,7 @@ struct CachedIndexerQuery {
 /// Candidate filtering, numbering proofs and selection run afresh for each episode.
 #[derive(Default)]
 pub(crate) struct BatchLookups {
+    pub(crate) receive_only_backfill: bool,
     nyaa: Mutex<HashMap<SearchOptions, Vec<SearchResult>>>,
     indexers: Mutex<HashMap<(i64, SearchQuery), CachedIndexerQuery>>,
     upgrade_entry_proofs: crate::services::source_numbering::loader::Resolver,
@@ -20,6 +21,13 @@ pub(crate) struct BatchLookups {
 }
 
 impl BatchLookups {
+    pub(crate) fn for_missing_pack() -> Self {
+        Self {
+            receive_only_backfill: crate::services::receive_only::configured(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn upgrade_proofs(
         &self,
         franchise: bool,

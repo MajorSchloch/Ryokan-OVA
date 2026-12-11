@@ -39,7 +39,7 @@ pub(crate) async fn find_finished_backfill_packs(
     {
         return (Vec::new(), Vec::new());
     }
-    let lookups = BatchLookups::default();
+    let lookups = BatchLookups::for_missing_pack();
     let (candidates, mut diagnostics) = collect_scored_batches_for_target_filtered(
         db,
         detail,
@@ -83,6 +83,7 @@ pub(crate) async fn find_finished_backfill_packs(
             Some(&mapping),
         )
         .await
+            && !crate::services::receive_only::eligible(db, Some(&mapping), true).await
         {
             diagnostics.push(reason);
             continue;

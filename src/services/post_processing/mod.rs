@@ -41,6 +41,9 @@ pub use state::{grab_is_stale, scan_library_for_unclassified, scan_series_for_un
 /// client error or a misgrab.
 pub const IMPORT_STALLED_REASON: &str = "import_stalled";
 
+/// Every selected video returned a probe with no usable resolution.
+pub(crate) const SOURCE_VIDEO_UNVERIFIED: &str = "source_video_unverified";
+
 /// A probed file did not meet the configured acceptance minimum. Unlike
 /// filesystem/probe failures this can be remedied by another release.
 pub const REQUIREMENTS_REJECTED_REASON: &str = "requirements_rejected";
@@ -1366,6 +1369,7 @@ enum ImportOutcome {
     },
     AllFailed {
         failed_episodes: Vec<i32>,
+        source_video_unverified: bool,
     },
     RequirementsRejected {
         failed_episodes: Vec<i32>,
@@ -1483,7 +1487,13 @@ async fn import_torrent(
             .iter()
             .map(|file| (file.name.as_str(), file.wanted))
             .collect();
-        mapping.validate_bound_files(torrent_hash, &actual)?;
+        let source_hash = if client.sonarr_impl_name() == crate::services::receive_only_client::KIND
+        {
+            &crate::services::receive_only_client::proof_for(torrent_hash, mapping)?.info_hash
+        } else {
+            torrent_hash
+        };
+        mapping.validate_bound_files(source_hash, &actual)?;
     }
     let grouped_upgrade = release_mapping
         .as_ref()
@@ -1836,6 +1846,30 @@ async fn import_torrent(
                 .await?;
         plan.bind(&client.get_files(torrent_hash).await?)?;
         identities
+    } else if grab.hash.starts_with("receive-") {
+        if client.sonarr_impl_name() != crate::services::receive_only_client::KIND
+            || migration_replay.is_some()
+            || replacement_episode.is_some()
+            || edition_review.is_some()
+            || !routes.is_empty()
+            || numbering_snapshot.is_some()
+        {
+            return Err("Receive-only job must use its private missing episode selection".into());
+        }
+        let proof = crate::services::receive_only_client::proof_for(
+            torrent_hash,
+            release_mapping
+                .as_ref()
+                .ok_or("Receive-only source decision missing")?,
+        )?;
+        crate::services::receive_only_client::preflight(
+            state,
+            cfg,
+            grab,
+            proof,
+            Path::new(&source_base),
+        )
+        .await?
     } else if let Some(mirror) = mirror {
         mirror
             .preflight(state, cfg, grab.series_id, Path::new(&source_base), &files)
@@ -2176,6 +2210,7 @@ async fn import_torrent(
     let mut failed_episodes: Vec<i32> = Vec::new();
     let mut subtitle_holds: Vec<(i64, Vec<i32>, String)> = Vec::new();
     let mut requirements_rejected_episode_count = 0_usize;
+    let mut unverified_resolution_count = 0_usize;
     let mut retry_immediately = false;
 
     // Old grab ids we've marked as replaced during this import pass,
@@ -2187,6 +2222,9 @@ async fn import_torrent(
         std::collections::HashSet::new();
 
     for (file_idx, file) in &video_files {
+        if grab.hash.starts_with("receive-") {
+            crate::services::receive_only_client::check_cancelled(state, grab).await?;
+        }
         debug_assert!(!unsafe_video_indices.contains(file_idx));
         // Route this file: prefer the routes table (Phase 2 batch
         // auto-expansion), fall back to `grab.series_id` for legacy
@@ -3056,6 +3094,9 @@ async fn import_torrent(
                             "Import protection: selected pack episode did not pass verification. {reason}"
                         ));
                     }
+                    if reason == crate::services::media_requirements::UNVERIFIED_RESOLUTION {
+                        unverified_resolution_count += refused.len();
+                    }
                     if content_rejection {
                         requirements_rejected_episode_count += refused.len();
                         // An unmet audio target is an upgrade miss. Leave the
@@ -3910,7 +3951,11 @@ async fn import_torrent(
                     retry_immediately,
                 });
             }
-            return Ok(ImportOutcome::AllFailed { failed_episodes });
+            return Ok(ImportOutcome::AllFailed {
+                source_video_unverified: specials_refused == 0
+                    && failed_episodes.len() == unverified_resolution_count,
+                failed_episodes,
+            });
         }
         if specials_imported > 0 {
             // A release that was all specials (an OVA grabbed from the
@@ -3939,6 +3984,7 @@ async fn import_torrent(
             // download in the client, where an imported one would have
             // it deleted with its data.
             return Ok(ImportOutcome::AllFailed {
+                source_video_unverified: false,
                 failed_episodes: Vec::new(),
             });
         }
@@ -4490,6 +4536,7 @@ pub async fn run_once(state: &AppState) {
         };
     for grab in &pending {
         if let Some(id) = grab.download_client_id
+            && !grab.hash.starts_with("receive-")
             && state.client_by_id(id).await.is_none()
             && !configured_ids.contains(&id)
         {
@@ -4645,7 +4692,22 @@ pub async fn run_once(state: &AppState) {
             std::sync::Arc<dyn DownloadClient>,
             crate::services::download_client::DownloadItem,
         )> = None;
+        if grab.hash.starts_with("receive-") {
+            match crate::services::receive_only_client::ReceiveOnly::open(state, grab).await {
+                Ok((id, reader)) => {
+                    let item = reader.item.clone();
+                    hit = Some((id, std::sync::Arc::new(reader), item));
+                }
+                Err(reason) => {
+                    grabbed_torrents::record_import_wait(&state.db, grab, &reason).await;
+                    continue;
+                }
+            }
+        }
         for cid in &candidate_ids {
+            if hit.is_some() {
+                break;
+            }
             let Some(client) = clients.get(cid).cloned() else {
                 continue;
             };
@@ -4683,7 +4745,11 @@ pub async fn run_once(state: &AppState) {
             .await;
             continue;
         };
-        let Some(client) = clients.get(&grab_client_id).cloned() else {
+        let Some(client) = hit
+            .as_ref()
+            .map(|(_, client, _)| client.clone())
+            .or_else(|| clients.get(&grab_client_id).cloned())
+        else {
             // Pool changed mid-loop (shouldn't happen — pool is read
             // once at the top of `run_once`), skip defensively.
             continue;
@@ -4867,7 +4933,9 @@ pub async fn run_once(state: &AppState) {
             .get(&grab_client_id)
             .map(|s| s.as_str())
             .unwrap_or("");
-        let local_download_path = if cached_path.is_empty() {
+        let local_download_path = if grab.hash.starts_with("receive-") {
+            ""
+        } else if cached_path.is_empty() {
             // Row was missing from the pre-loop fetch (rare race) or
             // legitimately had an empty download_path (same-host
             // client). Fall back to the legacy `active_client`
@@ -4903,9 +4971,18 @@ pub async fn run_once(state: &AppState) {
         };
         let _ = grabbed_torrents::stamp_client_content_path(&state.db, grab.id, &client_path).await;
 
+        // Preserve the complete private output for a later retry after a
+        // partially successful import, even on installations using move.
+        let retained_config =
+            (grab.hash.starts_with("receive-") && cfg.post_processing_mode == "move").then(|| {
+                let mut retained = cfg.clone();
+                retained.post_processing_mode = "hardlink".into();
+                retained
+            });
+        let import_config = retained_config.as_ref().unwrap_or(&cfg);
         match import_torrent(
             state,
-            &cfg,
+            import_config,
             grab,
             &torrent.hash,
             import_root,
@@ -4928,7 +5005,7 @@ pub async fn run_once(state: &AppState) {
                 let mode = if needs_review {
                     "protected"
                 } else {
-                    &cfg.post_processing_mode
+                    &import_config.post_processing_mode
                 };
                 let recorded = grabbed_torrents::stamp_import_mode(&state.db, grab.id, mode)
                     .await
@@ -4956,7 +5033,7 @@ pub async fn run_once(state: &AppState) {
                     Some(receipt) => match nzbget_cleanup::finish_import(
                         &state.db,
                         grab,
-                        &cfg.post_processing_mode,
+                        &import_config.post_processing_mode,
                         receipt,
                     )
                     .await
@@ -4974,7 +5051,7 @@ pub async fn run_once(state: &AppState) {
                     let _ = grabbed_torrents::stamp_import_mode(
                         &state.db,
                         grab.id,
-                        &cfg.post_processing_mode,
+                        &import_config.post_processing_mode,
                     )
                     .await;
                 }
@@ -5077,7 +5154,10 @@ pub async fn run_once(state: &AppState) {
                     requirements_researched.insert((grab.series_id, *ep));
                 }
             }
-            Ok(ImportOutcome::AllFailed { failed_episodes }) => {
+            Ok(ImportOutcome::AllFailed {
+                failed_episodes,
+                source_video_unverified,
+            }) => {
                 // Every video file we attempted failed. Mark the grab
                 // failed so the user can see and act — leaving it
                 // pending would re-run the same broken import every
@@ -5095,7 +5175,20 @@ pub async fn run_once(state: &AppState) {
                     ),
                 )
                 .await;
-                let _ = grabbed_torrents::mark_failed(&state.db, grab.id).await;
+                if source_video_unverified {
+                    if let Some(seen_at) = &completed_attempt {
+                        let _ = grabbed_torrents::fail_completed_media_attempt(
+                            &state.db,
+                            grab,
+                            seen_at,
+                            SOURCE_VIDEO_UNVERIFIED,
+                            crate::services::media_requirements::UNVERIFIED_RESOLUTION,
+                        )
+                        .await;
+                    }
+                } else {
+                    let _ = grabbed_torrents::mark_failed(&state.db, grab.id).await;
+                }
             }
             Ok(ImportOutcome::WaitingForFileList) => {
                 grabbed_torrents::record_import_wait(
@@ -5129,6 +5222,18 @@ pub async fn run_once(state: &AppState) {
                 .await;
             }
             Err(e) => {
+                if grab.hash.starts_with("receive-") {
+                    if e.starts_with("Media requirement:") {
+                        if let Err(error) =
+                            grabbed_torrents::reject_receive_only(&state.db, grab, &e).await
+                        {
+                            tracing::warn!(grab_id=grab.id,%error,"Could not release the rejected receive-only selection");
+                        }
+                    } else {
+                        grabbed_torrents::record_import_wait(&state.db, grab, &e).await;
+                    }
+                    continue;
+                }
                 // A numbering conflict is not evidence of a bad download.
                 // Keep its source and active grab for review/retry; marking
                 // it failed would blocklist it and invite another download
@@ -5440,6 +5545,9 @@ async fn advance_state_without_import(state: &AppState) -> Result<(), ()> {
         .collect();
 
     for grab in &pending {
+        if grab.hash.starts_with("receive-") {
+            continue;
+        }
         // Match the exact job key, even if an active retry has the same title.
         if skipped_fetches.contains(&(grab.download_client_id, grab.hash.clone())) {
             record_skipped_fetch(state, grab).await;

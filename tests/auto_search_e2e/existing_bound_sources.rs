@@ -65,7 +65,7 @@ async fn seed_existing_four(state: &AppState, sid: i64, source: &Source, status:
     id
 }
 
-async fn old_snapshot(state: &AppState, id: i64) -> String {
+pub(super) async fn old_snapshot(state: &AppState, id: i64) -> String {
     sqlx::query_scalar("SELECT json_object('id',id,'hash',hash,'series_id',series_id,'state',state,'episodes',episode_numbers,'mapping',release_mapping,'grabbed_at',grabbed_at,'imported_at',imported_at,'client',download_client_id,'source_url',source_url) FROM grabbed_torrents WHERE id=?")
         .bind(id).fetch_one(&state.db).await.unwrap()
 }

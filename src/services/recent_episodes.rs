@@ -125,14 +125,15 @@ pub(crate) async fn has_pending(db: &SqlitePool, sid: i64, ep: i32) -> Result<bo
     Ok(pending)
 }
 
-pub(crate) async fn retry_allowed(
+pub(crate) async fn retry_policy(
     db: &SqlitePool,
     cfg: &config::Config,
     sid: i64,
     ep: i32,
-) -> Result<bool, String> {
+) -> Result<RetryPolicy, String> {
     let last: Option<(i64, String, String, bool)> = sqlx::query_as(
-        "SELECT g.id,g.state,COALESCE(g.failure_reason,''),
+        "SELECT g.id,g.state, CASE WHEN g.failure_reason=?4 AND (g.replacement_episode IS NOT NULL OR g.reviewed_at IS NOT NULL
+           OR g.completed_seen_at IS NULL OR COALESCE(g.verification,'')='misgrab') THEN '' ELSE COALESCE(g.failure_reason,'') END,
          CASE WHEN g.failure_reason=?3 AND g.client_removed_at IS NOT NULL
            AND g.replacement_episode IS NULL AND COALESCE(g.verification,'')!='misgrab'
          THEN EXISTS(SELECT 1 FROM torrent_seed_reviews r
@@ -145,7 +146,7 @@ pub(crate) async fn retry_allowed(
           AND EXISTS(SELECT 1 FROM json_each(g.episode_numbers) WHERE value=?2)) OR
          EXISTS(SELECT 1 FROM grabbed_torrent_series r WHERE r.grab_id=g.id AND r.series_id=?1
           AND EXISTS(SELECT 1 FROM json_each(r.episode_numbers) WHERE value=?2))) ORDER BY g.grabbed_at DESC,g.id DESC LIMIT 1",
-    ).bind(sid).bind(ep).bind(crate::services::post_processing::IMPORT_STALLED_REASON)
+    ).bind(sid).bind(ep).bind(crate::services::post_processing::IMPORT_STALLED_REASON).bind(crate::services::post_processing::SOURCE_VIDEO_UNVERIFIED)
         .fetch_optional(db).await.map_err(|e| e.to_string())?;
     let mut retry_partial_import = false;
     if let Some((id, state, reason, retired_stall)) =
@@ -159,6 +160,8 @@ pub(crate) async fn retry_allowed(
             || matches!(
                 reason.as_str(),
                 crate::services::redownload::CLIENT_ERROR_REASON
+                    | crate::services::post_processing::SOURCE_VIDEO_UNVERIFIED
+                    | crate::models::grabbed_torrents::RECEIVE_REJECTED
                     | crate::services::post_processing::REQUIREMENTS_REJECTED_REASON
                     | crate::models::grabbed_torrents::stalled::REASON
             );
@@ -175,7 +178,11 @@ pub(crate) async fn retry_allowed(
             return Err(RETRY_DISABLED.into());
         }
         retry_partial_import = !partial_attempts.is_empty();
-        if *retired_stall || retry_partial_import {
+        if *retired_stall
+            || retry_partial_import
+            || reason == crate::services::post_processing::SOURCE_VIDEO_UNVERIFIED
+            || reason == crate::models::grabbed_torrents::RECEIVE_REJECTED
+        {
             if has_pending(db, sid, ep).await?
                 || pending_grabs::has_selection_for_series(db, sid)
                     .await
@@ -192,20 +199,52 @@ pub(crate) async fn retry_allowed(
             }
         }
     }
+
     let now = chrono::Utc::now().timestamp();
     let mut cooldowns = retry::failure_cooldowns(db, &[sid], now)
         .await
         .map_err(|error| error.to_string())?;
+    let protocol = cooldowns.protocols.remove(&sid);
     // The existing RSS queue-revision path still owns pending jobs. The
     // episode's hourly rate limit applies even to a revised source.
     if last.is_some_and(|(_, state, ..)| state == "pending") {
         cooldowns.releases.remove(&sid);
     }
     let needs_trial = cooldowns.needs_trial(sid, ep, now)? || retry_partial_import;
-    if needs_trial && !cfg.auto_redownload_failed {
+    if (needs_trial || protocol.is_some()) && !cfg.auto_redownload_failed {
         return Err(RETRY_DISABLED.into());
     }
-    Ok(needs_trial)
+    Ok(RetryPolicy {
+        single_file_trial: needs_trial,
+        protocol,
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct RetryPolicy {
+    pub single_file_trial: bool,
+    pub protocol: Option<retry::ProtocolCooldown>,
+}
+
+impl RetryPolicy {
+    pub fn check_protocol(
+        &self,
+        protocol: crate::services::release_availability::Protocol,
+    ) -> Result<bool, String> {
+        if let Some(hold) = &self.protocol {
+            hold.check(protocol)?;
+        }
+        Ok(self.single_file_trial)
+    }
+}
+
+pub(crate) async fn retry_allowed(
+    db: &SqlitePool,
+    cfg: &config::Config,
+    sid: i64,
+    ep: i32,
+) -> Result<bool, String> {
+    Ok(retry_policy(db, cfg, sid, ep).await?.single_file_trial)
 }
 
 /// One current view of the release. Pack selection uses one library scan

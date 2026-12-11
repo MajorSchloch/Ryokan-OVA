@@ -618,6 +618,9 @@ async fn ordinary_episode_batch_fallback_checks_tracks_and_resolution_before_imp
     unset_nyaa_base();
 }
 
+#[path = "transport_retry_pack.rs"]
+mod transport_retry_pack;
+
 #[rstest::rstest]
 #[case::first_season_check(false)]
 #[case::between_season_checks(true)]

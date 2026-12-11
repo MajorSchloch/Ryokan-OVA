@@ -874,6 +874,68 @@ async fn is_blocklisted_release_matches_hash_or_series_title() {
 }
 
 #[tokio::test]
+async fn independent_torrent_can_share_a_failed_usenet_transfer_title() {
+    let db = misgrab_pool().await;
+    let sid = misgrab_series(&db, 1, "Test").await;
+    let title = "Test S02 Complete";
+    let candidate = "a".repeat(40);
+    let nzb = format!("nzbget-3-{}", "1".repeat(96));
+    sqlx::query("INSERT INTO download_clients(id,kind,name,url) VALUES(3,'nzbget','News','test')")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO grabbed_torrents(hash,series_id,torrent_name,episode_numbers,state,download_client_id,failure_reason)
+        VALUES(?,?,?,'[1]','failed',3,'client_error')").bind(&nzb).bind(sid).bind(title).execute(&db).await.unwrap();
+
+    async fn check(
+        db: &SqlitePool,
+        sid: i64,
+        hash: &str,
+        title: &str,
+        protocol: Protocol,
+        blocked: bool,
+    ) {
+        let snap = blocklist_snapshot(db, 1).await;
+        assert_eq!(
+            snap.rejects_source(hash, title, protocol),
+            blocked,
+            "ranking {protocol:?} {hash}"
+        );
+        assert_eq!(
+            is_blocklisted_source(db, sid, hash, title, protocol).await,
+            blocked,
+            "dispatch {protocol:?} {hash}"
+        );
+    }
+    check(&db, sid, &candidate, title, Protocol::Torrent, false).await;
+    check(&db, sid, &candidate, title, Protocol::Usenet, true).await;
+    check(&db, sid, &candidate, title, Protocol::Unknown, true).await;
+    check(&db, sid, "", title, Protocol::Torrent, true).await;
+    check(&db, sid, &nzb, "Renamed", Protocol::Usenet, true).await;
+
+    // Blocking the exact torrent always wins, including during the final dispatch recheck.
+    let blocked_hash = "b".repeat(40);
+    sqlx::query("INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control,blocked_at) VALUES(1,?,'Test','rejected','manual','paused',CURRENT_TIMESTAMP)")
+        .bind(&blocked_hash).execute(&db).await.unwrap();
+    check(&db, sid, &blocked_hash, title, Protocol::Torrent, true).await;
+
+    // A second failure for this title can be independent of the transfer error.
+    let second = format!("nzbget-3-{}", "2".repeat(96));
+    let id=sqlx::query("INSERT INTO grabbed_torrents(hash,series_id,torrent_name,episode_numbers,state,download_client_id,failure_reason)
+        VALUES(?,?,?,'[1]','failed',3,'source_video_unverified')").bind(&second).bind(sid).bind(title).execute(&db).await.unwrap().last_insert_rowid();
+    check(&db, sid, &candidate, title, Protocol::Torrent, true).await;
+    sqlx::query("UPDATE grabbed_torrents SET failure_reason='client_error',reviewed_at=CURRENT_TIMESTAMP WHERE id=?")
+        .bind(id).execute(&db).await.unwrap();
+    check(&db, sid, &candidate, title, Protocol::Torrent, true).await;
+    sqlx::query("UPDATE grabbed_torrents SET reviewed_at=NULL,download_client_id=NULL WHERE id=?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    check(&db, sid, &candidate, title, Protocol::Torrent, true).await;
+}
+
+#[tokio::test]
 async fn whitelist_by_hash_marks_all_rows_for_hash() {
     let db = misgrab_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;

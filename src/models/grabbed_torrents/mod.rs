@@ -1,3 +1,4 @@
+use crate::services::release_availability::Protocol;
 use sqlx::{Row, SqlitePool};
 
 mod import_policy;
@@ -174,6 +175,11 @@ async fn record_grab_with_policy(
     mapping: Option<&crate::services::release_numbering::ReleaseMapping>,
     replacement_episode: Option<i32>,
 ) -> Result<Option<i64>, sqlx::Error> {
+    if hash.starts_with("receive-") {
+        return Err(sqlx::Error::Decode(
+            "Receive-only jobs require the transaction that records parent ownership".into(),
+        ));
+    }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let result = record_grab_in_connection(
         &mut tx,
@@ -209,7 +215,9 @@ async fn validate_release_mapping(
         ));
     }
     if let Some(proof) = mapping.bound_source() {
-        let matches_job = if mapping.usenet_mirror().is_some() {
+        let matches_job = if hash.starts_with("receive-") {
+            crate::services::receive_only_client::proof_for(hash, mapping).is_ok()
+        } else if mapping.usenet_mirror().is_some() {
             crate::services::usenet_mirror::client_id(hash).is_some()
         } else {
             proof.info_hash.eq_ignore_ascii_case(hash)
@@ -240,7 +248,7 @@ async fn validate_release_mapping(
             ));
         }
         if mapping.usenet_mirror().is_none() {
-            retired_pack::check_disjoint_selection(db, series_id, hash, proof).await?;
+            retired_pack::check_disjoint_selection(db, series_id, &proof.info_hash, proof).await?;
         }
     }
     Ok(())
@@ -257,6 +265,17 @@ async fn record_grab_in_connection(
     mapping: Option<&crate::services::release_numbering::ReleaseMapping>,
     replacement_episode: Option<i32>,
 ) -> Result<Option<i64>, sqlx::Error> {
+    if hash.starts_with("receive-")
+        && (!is_batch
+            || replacement_episode.is_some()
+            || mapping.is_none_or(|m| {
+                !m.missing_backfill() || m.bound_source().is_none() || m.usenet_mirror().is_some()
+            }))
+    {
+        return Err(sqlx::Error::Decode(
+            "Receive-only jobs require a verified missing episode selection".into(),
+        ));
+    }
     let has_pack_review: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM reviewed_pack_plans p JOIN grabbed_torrents g
          ON g.id=p.grab_id WHERE g.hash=? COLLATE NOCASE AND g.hash!='')",
@@ -1117,12 +1136,29 @@ pub(crate) async fn fail_pending_requirements_attempt(
     grab: &GrabbedTorrent,
     completed_seen_at: &str,
 ) -> Result<bool, sqlx::Error> {
+    fail_completed_media_attempt(
+        db,
+        grab,
+        completed_seen_at,
+        crate::services::post_processing::REQUIREMENTS_REJECTED_REASON,
+        "Verified file requirements were not met; existing media was kept.",
+    )
+    .await
+}
+
+pub(crate) async fn fail_completed_media_attempt(
+    db: &SqlitePool,
+    grab: &GrabbedTorrent,
+    completed_seen_at: &str,
+    reason: &str,
+    description: &str,
+) -> Result<bool, sqlx::Error> {
     let updated = sqlx::query(
         "UPDATE grabbed_torrents SET state='failed',failure_reason=? \
          WHERE id=? AND hash=? AND series_id=? AND torrent_name=? AND grabbed_at=? \
          AND state='pending' AND completed_seen_at=?",
     )
-    .bind(crate::services::post_processing::REQUIREMENTS_REJECTED_REASON)
+    .bind(reason)
     .bind(grab.id)
     .bind(&grab.hash)
     .bind(grab.series_id)
@@ -1132,12 +1168,7 @@ pub(crate) async fn fail_pending_requirements_attempt(
     .execute(db)
     .await?;
     if updated.rows_affected() == 1 {
-        record_failure(
-            db,
-            grab.id,
-            "Verified file requirements were not met; existing media was kept.",
-        )
-        .await;
+        record_failure(db, grab.id, description).await;
     }
     Ok(updated.rows_affected() == 1)
 }
@@ -1167,14 +1198,38 @@ pub(crate) async fn fail_pending_fetch(
     db: &SqlitePool,
     grab: &GrabbedTorrent,
 ) -> Result<bool, sqlx::Error> {
+    finish_failed_source(db, grab, crate::services::redownload::CLIENT_ERROR_REASON).await
+}
+
+pub(crate) const RECEIVE_REJECTED: &str = "receive_only_rejected";
+pub(crate) async fn reject_receive_only(
+    db: &SqlitePool,
+    grab: &GrabbedTorrent,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    if crate::services::receive_only::job_id(&grab.hash).is_none() {
+        return Err(sqlx::Error::Decode("Invalid receive-only job".into()));
+    }
+    if finish_failed_source(db, grab, RECEIVE_REJECTED).await? {
+        record_failure(db, grab.id, reason).await;
+    }
+    Ok(())
+}
+
+async fn finish_failed_source(
+    db: &SqlitePool,
+    grab: &GrabbedTorrent,
+    reason: &str,
+) -> Result<bool, sqlx::Error> {
     let mut tx = db.begin().await?;
     let failed = sqlx::query(
         "UPDATE grabbed_torrents SET state='failed', failure_reason=?
-         WHERE id=? AND hash=? AND state='pending'",
+         WHERE id=? AND hash=? AND grabbed_at=? AND state='pending'",
     )
-    .bind(crate::services::redownload::CLIENT_ERROR_REASON)
+    .bind(reason)
     .bind(grab.id)
     .bind(&grab.hash)
+    .bind(&grab.grabbed_at)
     .execute(&mut *tx)
     .await?;
     if failed.rows_affected() == 0 {
@@ -1474,6 +1529,7 @@ async fn finish_cancelled_grab(
     if cancelled.rows_affected() == 0 {
         return Ok(false);
     }
+    crate::services::receive_only::cancel(&grab.hash).await?;
     let routes = get_series_routes(&mut *tx, grab.id).await?;
     let slots = std::iter::once((grab.series_id, &grab.episode_numbers))
         .chain(routes.iter().map(|r| (r.series_id, &r.episode_numbers)));
@@ -1505,11 +1561,17 @@ async fn finish_cancelled_grab(
 }
 
 pub async fn mark_removed(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE grabbed_torrents SET state = 'removed' WHERE id = ?")
-        .bind(id)
-        .execute(db)
-        .await?;
-    Ok(())
+    let mut tx = db.begin().await?;
+    let hash: Option<String> = sqlx::query_scalar(
+        "UPDATE grabbed_torrents SET state = 'removed' WHERE id = ? RETURNING hash",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(hash) = hash {
+        crate::services::receive_only::cancel(&hash).await?;
+    }
+    tx.commit().await
 }
 
 /// Flip a previously-imported grab to the `replaced` state and stamp
@@ -2052,10 +2114,13 @@ pub async fn get_all_for_series(
 /// table doesn't accumulate stale rows pointing at hashes qBit no longer
 /// knows about.
 pub async fn delete_all_for_series(db: &SqlitePool, series_id: i64) -> Result<u64, sqlx::Error> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    crate::services::receive_only::cancel_for_series(&mut tx, series_id).await?;
     let result = sqlx::query("DELETE FROM grabbed_torrents WHERE series_id = ?")
         .bind(series_id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(result.rows_affected())
 }
 
@@ -2387,30 +2452,80 @@ pub async fn is_blocklisted_release(
     hash: &str,
     title: &str,
 ) -> bool {
-    // A read failure cannot authorize a previously excluded source.
-    if super::seed_policy::is_blocked(db, hash)
+    is_blocklisted_source(db, series_id, hash, title, Protocol::Unknown).await
+}
+
+#[derive(sqlx::FromRow)]
+struct FailedTitle {
+    torrent_name: String,
+    hash: String,
+    download_client_id: Option<i64>,
+    client_kind: Option<String>,
+    indexer_kind: Option<String>,
+    client_error_only: bool,
+}
+
+impl FailedTitle {
+    fn usenet_transfer_failed(&self) -> bool {
+        self.client_error_only
+            && Protocol::recorded_job(
+                self.download_client_id,
+                self.client_kind.as_deref(),
+                self.indexer_kind.as_deref(),
+                &self.hash,
+            ) == Some(Protocol::Usenet)
+    }
+}
+
+// The title list and the final dispatch recheck read the same failed receipts.
+// A confirmed Usenet transfer error says nothing about the contents of a torrent.
+async fn failed_titles(
+    db: &SqlitePool,
+    series_id: Option<i64>,
+    anilist_id: Option<i64>,
+    title: Option<&str>,
+) -> Result<Vec<FailedTitle>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT g.torrent_name,g.hash,g.download_client_id,c.kind AS client_kind,i.kind AS indexer_kind,
+         (COALESCE(g.failure_reason,'')=?4 AND g.reviewed_at IS NULL AND g.replacement_episode IS NULL
+          AND COALESCE(g.verification,'')!='misgrab') AS client_error_only
+         FROM grabbed_torrents g LEFT JOIN download_clients c ON c.id=g.download_client_id LEFT JOIN indexers i ON i.id=g.indexer_id
+         WHERE g.series_id=COALESCE(?1,(SELECT id FROM series WHERE anilist_id=?2)) AND g.state='failed'
+         AND g.torrent_name!='' AND (?3 IS NULL OR g.torrent_name = ?3 COLLATE NOCASE)
+         AND COALESCE(g.failure_reason,'') NOT IN (?5,?6)",
+    ).bind(series_id).bind(anilist_id).bind(title).bind(crate::services::redownload::CLIENT_ERROR_REASON)
+    .bind(stalled::REASON).bind(RECEIVE_REJECTED).fetch_all(db).await
+}
+
+fn independent_torrent(protocol: Protocol, hash: &str) -> bool {
+    protocol == Protocol::Torrent
+        && crate::services::download_client::normalize_info_hash(hash).is_some()
+}
+
+pub(crate) async fn is_blocklisted_source(
+    db: &SqlitePool,
+    series_id: i64,
+    hash: &str,
+    title: &str,
+    protocol: Protocol,
+) -> bool {
+    if is_blocklisted_for(db, hash, Some(series_id))
         .await
         .unwrap_or(true)
     {
         return true;
     }
-    sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM grabbed_torrents \
-         WHERE state = 'failed' \
-           AND ((? != '' AND hash = ? \
-                 AND (COALESCE(failure_reason, '') != 'misgrab' OR series_id = ?)) \
-                OR (series_id = ? AND torrent_name = ? AND COALESCE(failure_reason,'')!=?))",
-    )
-    .bind(hash)
-    .bind(hash)
-    .bind(series_id)
-    .bind(series_id)
-    .bind(title)
-    .bind(stalled::REASON)
-    .fetch_one(db)
-    .await
-    .map(|n| n > 0)
-    .unwrap_or(true)
+    if title.is_empty() {
+        return false;
+    }
+    let torrent = independent_torrent(protocol, hash);
+    failed_titles(db, Some(series_id), None, Some(title))
+        .await
+        .map(|rows| {
+            rows.iter()
+                .any(|row| !torrent || !row.usenet_transfer_failed())
+        })
+        .unwrap_or(true)
 }
 
 /// One read of the blocklist for a whole search: every failed hash, plus
@@ -2419,18 +2534,29 @@ pub async fn is_blocklisted_release(
 pub struct BlocklistSnapshot {
     pub hashes: std::collections::HashSet<String>,
     pub titles: std::collections::HashSet<String>,
+    usenet_transfer_titles: std::collections::HashSet<String>,
     unavailable: bool,
 }
 
 impl BlocklistSnapshot {
     pub fn rejects(&self, hash: &str, title: &str) -> bool {
+        self.rejects_source(hash, title, Protocol::Unknown)
+    }
+
+    pub(crate) fn rejects_source(&self, hash: &str, title: &str, protocol: Protocol) -> bool {
+        let title = title.to_lowercase();
         self.unavailable
             || (!hash.is_empty() && self.hashes.contains(&hash.to_ascii_lowercase()))
-            || self.titles.contains(&title.to_lowercase())
+            || self.titles.contains(&title)
+            || (self.usenet_transfer_titles.contains(&title)
+                && !independent_torrent(protocol, hash))
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.unavailable && self.hashes.is_empty() && self.titles.is_empty()
+        !self.unavailable
+            && self.hashes.is_empty()
+            && self.titles.is_empty()
+            && self.usenet_transfer_titles.is_empty()
     }
 }
 
@@ -2458,20 +2584,21 @@ pub async fn blocklist_snapshot(db: &SqlitePool, anilist_id: i64) -> BlocklistSn
         snapshot
             .hashes
             .extend(hashes.into_iter().map(|h| h.to_ascii_lowercase()));
+    } else {
+        snapshot.unavailable = true;
     }
-    if let Ok(titles) = sqlx::query_scalar::<_, String>(
-        "SELECT DISTINCT g.torrent_name FROM series s \
-         JOIN grabbed_torrents g ON g.series_id = s.id AND g.state = 'failed' \
-         WHERE s.anilist_id = ? AND g.torrent_name != '' AND COALESCE(g.failure_reason,'')!=?",
-    )
-    .bind(anilist_id)
-    .bind(stalled::REASON)
-    .fetch_all(db)
-    .await
-    {
-        snapshot
-            .titles
-            .extend(titles.into_iter().map(|t| t.to_lowercase()));
+    match failed_titles(db, None, Some(anilist_id), None).await {
+        Ok(rows) => {
+            for row in rows {
+                let titles = if row.usenet_transfer_failed() {
+                    &mut snapshot.usenet_transfer_titles
+                } else {
+                    &mut snapshot.titles
+                };
+                titles.insert(row.torrent_name.to_lowercase());
+            }
+        }
+        Err(_) => snapshot.unavailable = true,
     }
     snapshot
 }

@@ -52,6 +52,8 @@ pub mod monitoring;
 
 pub mod metadata_sync;
 pub mod misgrab;
+pub(crate) mod receive_only;
+pub(crate) mod receive_only_client;
 pub mod recent_episodes;
 pub mod redownload;
 

@@ -17,6 +17,8 @@ use super::{
 };
 use crate::models::config::Config;
 
+pub(crate) const UNVERIFIED_RESOLUTION: &str =
+    "Media requirement: video resolution could not be verified.";
 pub(crate) const TARGET_AUDIO_REJECTION: &str =
     "The file does not improve or preserve the selected good enough audio languages";
 pub(crate) const MINIMUM_SUBTITLE_REJECTION: &str =
@@ -259,7 +261,7 @@ impl Policy {
         }
         let observed = self.observe(info);
         if observed.resolution == Resolution::Unknown {
-            return Err("Media requirement: video resolution could not be verified.".into());
+            return Err(UNVERIFIED_RESOLUTION.into());
         }
         if observed.resolution.rank() < self.minimum_resolution.rank() {
             return Err(format!(

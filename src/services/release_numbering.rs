@@ -1416,7 +1416,18 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
             .bind(&candidate.info_hash)
             .fetch_one(db)
             .await;
-            if !matches!(claimed, Ok(false)) {
+            let retained = if matches!(claimed, Ok(true))
+                && upgrade_proofs
+                    .as_ref()
+                    .is_some_and(|(scope, _)| scope.receive_only_backfill)
+                && let Ok(Some(mapping)) =
+                    bound_mapping_for_source(db, &candidate.info_hash, detail.id).await
+            {
+                crate::services::receive_only::eligible(db, Some(&mapping), false).await
+            } else {
+                false
+            };
+            if !matches!(claimed, Ok(false)) && !retained {
                 if let Some((_, diagnostics)) = upgrade_proofs.as_mut() {
                     diagnostics
                         .push("Episode mapping: existing source assignment is protected".into());
@@ -1645,6 +1656,19 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
         .await
         {
             Ok(()) => compatible.push(candidate),
+            Err(_)
+                if upgrade_proofs
+                    .as_ref()
+                    .is_some_and(|(scope, _)| scope.receive_only_backfill)
+                    && crate::services::receive_only::eligible(
+                        db,
+                        candidate.release_mapping.as_ref(),
+                        false,
+                    )
+                    .await =>
+            {
+                compatible.push(candidate)
+            }
             Err(reason) => {
                 crate::services::logger::warn(
                     db,

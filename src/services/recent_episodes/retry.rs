@@ -10,7 +10,8 @@ use crate::models::{
     series::Series,
 };
 use crate::services::{
-    download_client::normalize_info_hash, post_processing::REQUIREMENTS_REJECTED_REASON, redownload,
+    download_client::normalize_info_hash, post_processing::REQUIREMENTS_REJECTED_REASON,
+    redownload, release_availability::Protocol,
 };
 
 const TRIAL_INTERVAL: i64 = 3600;
@@ -21,9 +22,30 @@ pub(crate) struct Cooldown {
     pub retry_at: i64,
 }
 
+/// All counted failures in this window have a native identity on the same transport.
+pub(crate) struct ProtocolCooldown {
+    allowed: Protocol,
+    hold: Cooldown,
+}
+
+impl ProtocolCooldown {
+    pub fn reason(&self) -> &str {
+        &self.hold.reason
+    }
+
+    pub fn check(&self, protocol: Protocol) -> Result<(), String> {
+        if protocol == self.allowed {
+            Ok(())
+        } else {
+            Err(self.hold.reason.clone())
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FailureCooldowns {
     pub releases: HashMap<i64, Cooldown>,
+    pub protocols: HashMap<i64, ProtocolCooldown>,
     pub episodes: HashMap<(i64, i32), Cooldown>,
 }
 
@@ -119,7 +141,98 @@ pub(crate) async fn failure_cooldowns(
             cooldowns.releases.insert(sid, hold);
         }
     }
+    scope_known_failures(db, now - window, &mut cooldowns).await?;
     Ok(cooldowns)
+}
+
+/// Older grabs can have a default client_type unrelated to the client that actually
+/// accepted the job. Use a stamped client and its native job ID. Any conflicting
+/// failure, human review or unowned attempt keeps the original release-wide hold.
+#[derive(sqlx::FromRow)]
+struct FailedJob {
+    series_id: i64,
+    hash: String,
+    client_id: Option<i64>,
+    kind: Option<String>,
+    indexer_kind: Option<String>,
+    can_retry_source: bool,
+}
+
+impl FailedJob {
+    fn protocol(&self) -> Option<Protocol> {
+        if !self.can_retry_source {
+            return None;
+        }
+        Protocol::recorded_job(
+            self.client_id,
+            self.kind.as_deref(),
+            self.indexer_kind.as_deref(),
+            &self.hash,
+        )
+    }
+}
+
+async fn scope_known_failures(
+    db: &SqlitePool,
+    since: i64,
+    holds: &mut FailureCooldowns,
+) -> Result<(), sqlx::Error> {
+    if holds.releases.is_empty() {
+        return Ok(());
+    }
+    let scope = serde_json::json!(holds.releases.keys().collect::<Vec<_>>()).to_string();
+    let failures: Vec<FailedJob> = sqlx::query_as(
+        "SELECT g.series_id,g.hash,g.download_client_id AS client_id,c.kind,i.kind AS indexer_kind,
+         (g.replacement_episode IS NULL AND g.reviewed_at IS NULL
+          AND COALESCE(g.verification,'')!='misgrab'
+          AND (g.failure_reason=?4 OR (g.failure_reason=?6 AND g.completed_seen_at IS NOT NULL))) AS can_retry_source
+         FROM grabbed_torrents g LEFT JOIN download_clients c ON c.id=g.download_client_id
+         LEFT JOIN indexers i ON i.id=g.indexer_id
+         WHERE g.series_id IN (SELECT value FROM json_each(?1))
+           AND g.state='failed' AND g.grabbed_at>=datetime(?2,'unixepoch')
+           AND COALESCE(g.failure_reason,'') NOT IN (?3,?5)",
+    ).bind(scope).bind(since).bind(REQUIREMENTS_REJECTED_REASON).bind(redownload::CLIENT_ERROR_REASON)
+        .bind(crate::models::grabbed_torrents::stalled::REASON).bind(crate::services::post_processing::SOURCE_VIDEO_UNVERIFIED).fetch_all(db).await?;
+    let mut by_series = HashMap::<i64, Vec<FailedJob>>::new();
+    for job in failures {
+        by_series.entry(job.series_id).or_default().push(job);
+    }
+    let enabled: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT kind FROM download_clients WHERE enabled=1")
+            .fetch_all(db)
+            .await?;
+    for (sid, jobs) in by_series {
+        let Some(failed) = jobs.first().and_then(FailedJob::protocol) else {
+            continue;
+        };
+        if jobs.len() < redownload::LOOP_BREAKER as usize
+            || jobs.iter().any(|job| job.protocol() != Some(failed))
+        {
+            continue;
+        }
+        let (allowed, name, alternate) = match failed {
+            Protocol::Torrent => (Protocol::Usenet, "Torrent", "Usenet"),
+            Protocol::Usenet => (Protocol::Torrent, "Usenet", "Torrent"),
+            Protocol::Unknown => continue,
+        };
+        if !enabled
+            .iter()
+            .filter_map(|kind| crate::models::download_clients::protocol_for_kind(kind))
+            .any(|p| Protocol::from_client(p) == allowed)
+        {
+            continue;
+        }
+        if let Some(mut hold) = holds.releases.remove(&sid) {
+            hold.reason = format!(
+                "{name} retry limit reached after {} failed downloads. {alternate} releases are still eligible.",
+                jobs.len()
+            );
+            holds
+                .protocols
+                .insert(sid, ProtocolCooldown { allowed, hold });
+        }
+    }
+    Ok(())
 }
 
 /// Requirements failures must not consume the general download failure budget.
@@ -399,6 +512,70 @@ mod tests {
             sources
                 .check("", "[Other] Test Series - 07 (1080p)", mirror)
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn known_usenet_failures_leave_only_the_torrent_route_open() {
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 81, "Source retry fixture").await;
+        sqlx::query("INSERT INTO download_clients(id,name,kind,url) VALUES(1,'Torrent','qbittorrent','test'),(3,'News','nzbget','test')")
+            .execute(&db).await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for n in 1..=3 {
+            sqlx::query("INSERT INTO grabbed_torrents(hash,series_id,episode_numbers,state,failure_reason,download_client_id,completed_seen_at)
+                         VALUES(?,?,'[1]','failed',?,3,CURRENT_TIMESTAMP)")
+                .bind(format!("nzbget-3-{n:096x}")).bind(sid)
+                .bind(crate::services::post_processing::SOURCE_VIDEO_UNVERIFIED)
+                .execute(&db).await.unwrap();
+        }
+        let budgets = failure_cooldowns(&db, &[sid], now).await.unwrap();
+        assert!(!budgets.releases.contains_key(&sid));
+        let route = &budgets.protocols[&sid];
+        assert!(route.check(Protocol::Torrent).is_ok());
+        assert!(route.check(Protocol::Usenet).is_err());
+        assert!(route.check(Protocol::Unknown).is_err());
+
+        // A disabled alternate, a conflicting native key, or a failure with no
+        // recorded cause must preserve the original title-wide cooldown.
+        sqlx::query("UPDATE download_clients SET enabled=0 WHERE id=1")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            failure_cooldowns(&db, &[sid], now)
+                .await
+                .unwrap()
+                .releases
+                .contains_key(&sid)
+        );
+        sqlx::query("UPDATE download_clients SET enabled=1 WHERE id=1")
+            .execute(&db)
+            .await
+            .unwrap();
+        let hash = format!("nzbget-3-{:096x}", 1);
+        for (changed_key, reason) in [
+            (
+                "nzbget-1-wrong-client",
+                crate::services::post_processing::SOURCE_VIDEO_UNVERIFIED,
+            ),
+            (&hash[..], ""),
+            (&hash[..], "disk_full"),
+        ] {
+            sqlx::query("UPDATE grabbed_torrents SET hash=?,failure_reason=? WHERE id=(SELECT MIN(id) FROM grabbed_torrents)")
+                .bind(changed_key).bind(reason).execute(&db).await.unwrap();
+            let holds = failure_cooldowns(&db, &[sid], now).await.unwrap();
+            assert!(holds.releases.contains_key(&sid));
+            assert!(holds.protocols.is_empty());
+        }
+        sqlx::query("UPDATE grabbed_torrents SET hash=?, failure_reason='client_error', download_client_id=1 WHERE hash=?")
+            .bind("a".repeat(40)).bind(hash).execute(&db).await.unwrap();
+        assert!(
+            failure_cooldowns(&db, &[sid], now)
+                .await
+                .unwrap()
+                .releases
+                .contains_key(&sid)
         );
     }
 

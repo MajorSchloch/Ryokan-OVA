@@ -12,6 +12,7 @@ Most users only need `PUID`, `PGID`, and `TZ`. The rest are for fine-tuning.
 | `PUID` / `PGID` | `1000` / `1000` | Runtime UID/GID. Match your host's media-owning user. See [Installation → PUID and PGID](install.md#puid-and-pgid). |
 | `TZ` | unset (UTC) | Container timezone. Determines what timestamps look like in the UI and logs. Standard tzdata names like `America/Chicago` or `Europe/London`. |
 | `RUST_LOG` | `ryokan=info` (image) | Console log filter. Set to `ryokan=debug` for verbose output while debugging. |
+| `RYOKAN_RECEIVE_ONLY_DIR` | unset (off) | Absolute path to the private spool shared with the optional receive-only worker. Both processes need the same file owner and path. |
 | `RYOKAN_TRUSTED_PROXY` | unset (off) | Trust `X-Forwarded-For` and `X-Real-IP` for client IP. Off by default. Flip on only behind a reverse proxy that overwrites these headers on ingress; otherwise an attacker can spoof a fresh IP per attempt and bypass the per-IP login throttle. |
 | `RYOKAN_COOKIE_SECURE` | unset (off) | Force the `Secure` flag onto the login cookie. Usually unnecessary: with `RYOKAN_TRUSTED_PROXY=1`, Ryokan sets the flag on its own whenever the proxy reports HTTPS. Set this only for an HTTPS proxy that doesn't send `X-Forwarded-Proto`. Leave it off for plain HTTP or you won't be able to stay logged in. |
 | `RYOKAN_FRAME_ANCESTORS` | unset (any site may embed Ryokan) | Limit which pages may show Ryokan inside a frame. `self` allows only Ryokan itself, `none` allows nothing, and an origin like `https://dash.example.com` allows that page; separate several with spaces or commas. If you embed Ryokan in a dashboard such as Organizr or Homarr, leave this unset or list the dashboard's origin. Entries Ryokan can't read are skipped with a warning in the log, and if none are left only Ryokan itself may frame it. |
@@ -137,3 +138,11 @@ The [Stack builder](stack-builder.md) generates Caddy / Traefik / nginx config w
 ---
 
 *Last updated: 2026-10-04.*
+
+## Reuse a paused season pack
+
+Ryokan can use a separate receive-only worker to fetch missing episodes from a pack it previously imported. The original qBittorrent job stays paused with its previous file selection. The worker has no web interface. It checks torrent pieces and never serves them to peers.
+
+Use the worker when you want to keep the original download and seed only verified media. Mount the same private spool in both containers under the same absolute path. Use the media owner's UID and GID in both. Run the worker on the same VPN network as your torrent client. Its spool needs room for the selected files and temporary piece data. See the [worker setup](https://github.com/MajorSchloch/Ryokan-OVA/tree/main/contrib/receive-only).
+
+Ryokan rechecks the saved numbering, the complete torrent file list and the monitored episodes still missing. After transfer it checks the selected files against the worker's checksums and applies the release's current video, audio and subtitle requirements before import. An interrupted or unverified transfer stays available for review.

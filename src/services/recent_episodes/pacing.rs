@@ -296,7 +296,10 @@ pub(crate) async fn retry_statuses(
                     },
                 );
             };
-            if !cfg.auto_redownload_failed && cooldowns.episodes.contains_key(&key) {
+            if !cfg.auto_redownload_failed
+                && (cooldowns.episodes.contains_key(&key)
+                    || cooldowns.protocols.contains_key(&series_id))
+            {
                 return (
                     key,
                     RetryStatus {
@@ -339,8 +342,11 @@ pub(crate) async fn retry_statuses(
                     }
                 } else {
                     RetryStatus {
-                        reason: check
-                            .map(|h| h.visible_reason(airing_at))
+                        reason: cooldowns
+                            .protocols
+                            .get(&series_id)
+                            .map(|hold| hold.reason().to_owned())
+                            .or_else(|| check.map(|h| h.visible_reason(airing_at)))
                             .unwrap_or_default(),
                         timing: retry_at.map_or(RetryTiming::NextPass, RetryTiming::After),
                     }
