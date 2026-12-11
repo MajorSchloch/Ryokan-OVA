@@ -543,9 +543,14 @@ async fn retired_ova_pack_can_start_a_separate_tv_upgrade_without_changing_ova_r
         .execute(&db)
         .await
         .unwrap();
-    assert!(retired_pack::candidates(&db, 202).await.unwrap().is_empty());
+    assert!(
+        retired_pack::candidates(&db, 202, retired_pack::Purpose::RelatedUpgrade)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     sqlx::query("INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control) VALUES(?,?,'Fixture','Unverified','Partial selection','Already paused; never resumed')").bind(client_id).bind(hash).execute(&db).await.unwrap();
-    let prior = retired_pack::candidates(&db, 202)
+    let prior = retired_pack::candidates(&db, 202, retired_pack::Purpose::RelatedUpgrade)
         .await
         .unwrap()
         .pop()
@@ -609,7 +614,12 @@ async fn retired_ova_pack_can_start_a_separate_tv_upgrade_without_changing_ova_r
             .await
             .unwrap()
     );
-    assert!(retired_pack::candidates(&db, 202).await.unwrap().is_empty());
+    assert!(
+        retired_pack::candidates(&db, 202, retired_pack::Purpose::RelatedUpgrade)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(client.resume(hash).await.is_err());
     let selected = vec![names[1].clone(), names[4].clone()];
     let mapping = ReleaseMapping::from_bound_source(&new.narrow_to(&selected).unwrap())
@@ -660,5 +670,171 @@ async fn retired_ova_pack_can_start_a_separate_tv_upgrade_without_changing_ova_r
             .unwrap()
             .proof,
         old
+    );
+}
+
+#[tokio::test]
+async fn missing_recovery_reuses_only_unowned_files_of_a_retired_season_pack() {
+    use crate::models::{
+        config,
+        grabbed_torrents::{retired_pack, source_replay},
+        monitoring, source_numbering,
+    };
+    use crate::services::{
+        auto_search::finished_backfill_selection,
+        download_client::source_guard::SourceGuard,
+        recent_episodes::{Demand, Target},
+        source_numbering::automatic::{DomainCandidate, resolve_unique},
+    };
+    use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+    use std::sync::Arc;
+
+    let db = in_memory_pool().await;
+    let reviewed = lagoon_proof();
+    let owner = reviewed.target_anilist_id;
+    let hash = &reviewed.info_hash;
+    let names = &reviewed.published_files;
+    let domain = &reviewed.domain;
+    let full = resolve_unique(
+        hash,
+        names,
+        &[domain.root_anilist_id],
+        &[DomainCandidate {
+            root_anilist_id: domain.root_anilist_id,
+            domain: Ok(domain.clone()),
+        }],
+    )
+    .unwrap()
+    .build_proof_for_owner(owner, "https://nyaa.si/view/1428087")
+    .unwrap()
+    .unwrap();
+    source_numbering::save_automatic(&db, &full).await.unwrap();
+    let sid = seed_series(&db, owner, "Second Barrage").await;
+    sqlx::query("UPDATE series SET format='TV',status='FINISHED',episodes=12,folder_name='Second Barrage',monitor_mode='all' WHERE id=?")
+        .bind(sid).execute(&db).await.unwrap();
+    let library = tempfile::tempdir().unwrap();
+    let series_dir = library.path().join("Second Barrage");
+    std::fs::create_dir_all(&series_dir).unwrap();
+    std::fs::write(
+        series_dir.join("Second Barrage - E06.mkv"),
+        b"imported episode",
+    )
+    .unwrap();
+    config::save_config(
+        &db,
+        &config::Config {
+            media_root: library.path().to_str().unwrap().into(),
+            rss_master_enabled: true,
+            recent_episode_search_enabled: true,
+            post_processing_enabled: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for ep in 1..=12 {
+        monitoring::set_episode_monitored(&db, sid, ep, true)
+            .await
+            .unwrap();
+    }
+    let client_id:i64=sqlx::query_scalar("INSERT INTO download_clients(name,kind,url) VALUES('Test','qbittorrent','http://fixture.invalid') RETURNING id").fetch_one(&db).await.unwrap();
+    assert_eq!(client_id, 1);
+    let old_proof = full.narrow_to(&[names[17].clone()]).unwrap();
+    let old = ReleaseMapping::from_bound_source(&old_proof).unwrap();
+    let old_json = serde_json::to_string(&old).unwrap();
+    let coverage = serde_json::json!({sid.to_string():[6]}).to_string();
+    let id:i64=sqlx::query_scalar("INSERT INTO grabbed_torrents(hash,series_id,torrent_name,state,imported_at,verification,release_mapping,episode_numbers,imported_episode_coverage,imported_source_paths,download_client_id) VALUES(?,?,'Test pack','imported',CURRENT_TIMESTAMP,'verified',?,'[6]',?,?,?) RETURNING id")
+        .bind(hash).bind(sid).bind(&old_json).bind(&coverage).bind(r#"["/source/episode6.mkv"]"#).bind(client_id).fetch_one(&db).await.unwrap();
+    let wanted: Vec<_> = (1..=12).filter(|ep| *ep != 6).collect();
+    let selection = finished_backfill_selection(&full, owner, 12, &wanted).unwrap();
+    let mapping = ReleaseMapping::from_bound_source(&selection)
+        .unwrap()
+        .into_missing_backfill()
+        .unwrap();
+    let target = Target {
+        series_id: sid,
+        provider_id: owner,
+        episode: 1,
+        airing_at: 0,
+        folder_name: "Second Barrage".into(),
+        title: "Second Barrage".into(),
+    };
+    let present = Arc::new(StrictClient {
+        preexisting_on_add: true,
+        ..StrictClient::fixture()
+    });
+    let state = build_test_app_state(db.clone(), Some(present.clone()));
+    Demand::capture(&state, target.clone()).await.unwrap();
+    assert!(!retired_pack::needs_isolated_add(&db, hash).await.unwrap());
+    assert!(present.events().is_empty());
+    let native = Arc::new(StrictClient::fixture());
+    let client = Arc::new(SourceGuard {
+        db: db.clone(),
+        inner: native.clone(),
+    });
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+    Demand::capture(&state, target).await.unwrap();
+    assert!(retired_pack::needs_isolated_add(&db, hash).await.unwrap());
+    assert!(native.events().is_empty());
+
+    let record = |mapping: ReleaseMapping| {
+        let db = db.clone();
+        async move {
+            source_replay::record(
+                &db,
+                hash,
+                "Test pack",
+                sid,
+                &mapping.episodes(),
+                true,
+                Some(&mapping),
+                None,
+                source_replay::SourceRef {
+                    client_id: Some(client_id),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+    };
+    assert!(
+        record(old)
+            .await
+            .is_err_and(|error| error.to_string().contains("previous import"))
+    );
+    let prepared = add_new_bound(
+        client.as_ref(),
+        &format!("magnet:?xt=urn:btih:{hash}"),
+        hash,
+        &mapping,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        prepared.kept,
+        Some((12..24).filter(|idx| *idx != 17).collect())
+    );
+    assert_eq!(native.events().first(), Some(&"isolated add"));
+    assert!(!native.events().contains(&"resume"));
+    let next = record(mapping).await.unwrap().unwrap();
+    assert_ne!(id, next.id);
+    prepared.resume_after_record(client.as_ref()).await.unwrap();
+    assert_eq!(native.events().last(), Some(&"resume"));
+    let receipt:(String,String,String,String,String,String)=sqlx::query_as("SELECT state,hash,retired_pack_hash,release_mapping,imported_episode_coverage,imported_source_paths FROM grabbed_torrents WHERE id=?").bind(id).fetch_one(&db).await.unwrap();
+    assert_eq!(
+        receipt,
+        (
+            "imported".into(),
+            String::new(),
+            hash.clone(),
+            old_json,
+            coverage,
+            r#"["/source/episode6.mkv"]"#.into()
+        )
+    );
+    assert_eq!(
+        std::fs::read(series_dir.join("Second Barrage - E06.mkv")).unwrap(),
+        b"imported episode"
     );
 }

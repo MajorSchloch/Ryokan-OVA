@@ -239,6 +239,9 @@ async fn validate_release_mapping(
                 "Episode mapping: the grab differs from the saved source decision".into(),
             ));
         }
+        if mapping.usenet_mirror().is_none() {
+            retired_pack::check_disjoint_selection(db, series_id, hash, proof).await?;
+        }
     }
     Ok(())
 }

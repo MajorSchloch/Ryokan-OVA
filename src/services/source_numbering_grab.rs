@@ -9,6 +9,57 @@ use crate::services::download_client::{
 use crate::services::release_numbering::ReleaseMapping;
 use crate::services::source_numbering::{BoundSourceProof, ProofOrigin};
 
+pub(crate) async fn reconcile_retired_packs(
+    state: &crate::AppState,
+    row: &crate::models::series::Series,
+    wanted: &std::collections::HashSet<i32>,
+    purpose: crate::models::grabbed_torrents::retired_pack::Purpose,
+) {
+    use crate::models::{grabbed_torrents::retired_pack, log::LogCategory};
+    use crate::services::logger;
+    let candidates = match retired_pack::candidates(&state.db, row.anilist_id, purpose).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            logger::warn(
+                &state.db,
+                LogCategory::AutoSearch,
+                "Could not check retired pack imports",
+                &error.to_string(),
+            )
+            .await;
+            return;
+        }
+    };
+    for prior in candidates {
+        let Some(client) = state.client_by_id(prior.client_id).await else {
+            continue;
+        };
+        match retired_pack::reconcile(&state.db, &prior, row.anilist_id, wanted, client.as_ref())
+            .await
+        {
+            Ok(true) => {
+                logger::info(
+                    &state.db,
+                    LogCategory::AutoSearch,
+                    "Retired pack available for a new verified selection",
+                    &row.title,
+                )
+                .await
+            }
+            Ok(false) => {}
+            Err(reason) => {
+                logger::warn(
+                    &state.db,
+                    LogCategory::AutoSearch,
+                    "Previous pack import kept its assignment",
+                    &reason,
+                )
+                .await
+            }
+        }
+    }
+}
+
 pub(crate) const HOLD_PREFIX: &str = "Reviewed source held: ";
 
 pub(crate) fn is_metadata_retryable(reason: &str) -> bool {

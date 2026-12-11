@@ -376,6 +376,15 @@ impl Demand {
             .await
             .map_err(|e| e.to_string())?
             .ok_or("Release removed")?;
+        if matches!(row.status.as_str(), "FINISHED" | "FINISHED_AIRING") {
+            crate::services::source_numbering_grab::reconcile_retired_packs(
+                state,
+                &row,
+                &HashSet::from([target.episode]),
+                crate::models::grabbed_torrents::retired_pack::Purpose::MissingEpisode,
+            )
+            .await;
+        }
         Ok(Self {
             settings: serde_json::to_value(cfg).map_err(|e| e.to_string())?,
             identity: serde_json::to_value(row).map_err(|e| e.to_string())?,
