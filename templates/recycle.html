@@ -34,7 +34,9 @@
         </span>
         <span class="recycle-summary-path" title="{{ bin_path }}"><code>{{ bin_path }}</code></span>
     </div>
+    {% if filter_series.is_empty() && filter_from.is_empty() && filter_to.is_empty() %}
     <button type="button" id="recycle-empty-btn" class="btn btn-danger" onclick="recycleEmpty(this)" {% if total_entries == 0 %}disabled{% endif %}>Empty recycle bin</button>
+    {% endif %}
 </div>
 
 <form method="get" action="/library/recycle" class="recycle-filters">
@@ -73,41 +75,30 @@
 </div>
 {% endif %}
 
-<div id="recycle-groups">
+<div id="recycle-groups" data-filtered="{{ !filter_series.is_empty() || !filter_from.is_empty() || !filter_to.is_empty() }}">
 {% for g in groups %}
 <section class="recycle-group" data-date="{{ g.date }}">
     <h3>{{ g.date }}</h3>
-    <div class="rss-table-wrap">
-        <table class="rss-table recycle-table">
-            <thead>
-                <tr>
-                    <th>Series</th>
-                    <th>Item</th>
-                    <th>Original location</th>
-                    <th>Deleted</th>
-                    <th>Purges</th>
-                    <th>Size</th>
-                    <th>Actions</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for e in g.entries %}
-                <tr id="recycle-{{ e.entry_id }}" data-bytes="{{ e.size_bytes }}" data-bytes-label="{{ e.size }}">
-                    <td class="recycle-series">{{ e.series_title }}</td>
-                    <td>{% if e.kind_is_folder %}<span class="badge">{{ e.label }}</span>{% else %}{{ e.label }}{% endif %}</td>
-                    <td><span class="recycle-path" title="{{ e.original_path }}">{{ e.original_path }}</span></td>
-                    <td class="recycle-nowrap"><span data-ts="{{ e.recycled_at }}"></span></td>
-                    <td class="recycle-nowrap">{{ e.purge_in }}</td>
-                    <td class="recycle-nowrap">{{ e.size }}</td>
-                    <td class="recycle-actions">
-                        <button type="button" class="btn btn-secondary btn-sm" onclick="recycleRestore('{{ e.entry_id }}', this)">Restore</button>
-                        <button type="button" class="btn btn-danger btn-sm" onclick="recycleDeleteNow('{{ e.entry_id }}', this)">Delete now</button>
-                    </td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-    </div>
+    {% for e in g.entries %}
+    <article id="recycle-{{ e.entry_id }}" class="recycle-entry" data-bytes="{{ e.size_bytes }}" data-bytes-label="{{ e.size }}">
+        <div class="recycle-entry-head">
+            <div><h4>{{ e.series_title }} · {{ e.label }}</h4>
+                <p>{{ e.reason }}</p>
+                {% if !e.note.is_empty() %}<p class="muted">Your note · {{ e.note }}</p>{% endif %}
+                <small>{{ e.size }} · <span data-ts="{{ e.recycled_at }}"></span> · Purge {{ e.purge_in }}</small>
+            </div>
+            <div class="recycle-actions">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="recycleRestore('{{ e.entry_id }}', this)">Restore</button>
+                <button type="button" class="btn btn-danger btn-sm" onclick="recycleDeleteNow('{{ e.entry_id }}', this)">Delete now</button>
+            </div>
+        </div>
+        <details class="recycle-details" {% if !e.kind_is_folder %}ontoggle="recycleCompare(this)" data-url="/library/recycle/{{ e.entry_id }}/comparison"{% endif %}>
+            <summary>{% if e.kind_is_folder %}Folder details{% else %}Compare files{% endif %}</summary>
+            {% if !e.kind_is_folder %}<div class="recycle-comparison" aria-live="polite"></div>{% endif %}
+            <p class="recycle-original">Original location · <code>{{ e.original_path }}</code></p>
+        </details>
+    </article>
+    {% endfor %}
 </section>
 {% endfor %}
 </div>

@@ -86,17 +86,7 @@ impl Candidate {
         source: bool,
     ) -> Self {
         let verdict = policy.status(info);
-        let names = |languages: Vec<&str>, empty: &str| {
-            let names = languages
-                .into_iter()
-                .map(language_name)
-                .collect::<std::collections::BTreeSet<_>>();
-            if names.is_empty() {
-                empty.to_string()
-            } else {
-                names.into_iter().collect::<Vec<_>>().join(", ")
-            }
-        };
+        let facts = FileFacts::from_info(info);
         Self {
             id: review.id,
             name: path
@@ -104,30 +94,10 @@ impl Candidate {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into(),
-            duration: info
-                .duration_seconds
-                .map(|seconds| {
-                    let seconds = seconds.round() as u64;
-                    format!("{}:{:02}", seconds / 60, seconds % 60)
-                })
-                .unwrap_or_else(|| "Unknown".into()),
+            duration: facts.duration,
             quality: verdict.resolution.into(),
-            audio: names(
-                info.audio
-                    .iter()
-                    .filter(|a| !a.commentary && !a.audio_description)
-                    .map(|a| a.language.as_deref().unwrap_or("Unknown language"))
-                    .collect(),
-                "No dialogue tracks found",
-            ),
-            subtitles: names(
-                info.subtitles
-                    .iter()
-                    .filter(|s| s.valid && !s.forced && !s.signs_only)
-                    .map(|s| s.language.as_deref().unwrap_or("Unknown language"))
-                    .collect(),
-                "No full selectable tracks found",
-            ),
+            audio: facts.audio,
+            subtitles: facts.subtitles,
             status: if !policy.enabled {
                 "Quality checks disabled"
             } else if verdict.target_met {
@@ -146,6 +116,61 @@ impl Candidate {
             comparison: String::new(),
             playable: info.duration_seconds.is_some_and(|seconds| seconds > 0.0),
             meets_minimum: policy.enabled && verdict.minimum_met,
+        }
+    }
+}
+
+pub(crate) struct FileFacts {
+    pub duration: String,
+    pub quality: String,
+    pub audio: String,
+    pub subtitles: String,
+}
+
+impl FileFacts {
+    pub(crate) fn from_info(info: &MediaInfo) -> Self {
+        let names = |languages: Vec<&str>, empty: &str| {
+            let names = languages
+                .into_iter()
+                .map(language_name)
+                .collect::<std::collections::BTreeSet<_>>();
+            if names.is_empty() {
+                empty.to_string()
+            } else {
+                names.into_iter().collect::<Vec<_>>().join(", ")
+            }
+        };
+        Self {
+            duration: info
+                .duration_seconds
+                .map(|seconds| {
+                    let seconds = seconds.round() as u64;
+                    format!("{}:{:02}", seconds / 60, seconds % 60)
+                })
+                .unwrap_or_else(|| "Unknown".into()),
+            quality: info
+                .video
+                .iter()
+                .filter_map(|stream| Some((stream.width?, stream.height?)))
+                .max()
+                .map(|(w, h)| format!("{w} × {h}"))
+                .unwrap_or_else(|| "Unknown".into()),
+            audio: names(
+                info.audio
+                    .iter()
+                    .filter(|a| !a.commentary && !a.audio_description)
+                    .map(|a| a.language.as_deref().unwrap_or("Unknown language"))
+                    .collect(),
+                "No dialogue tracks found",
+            ),
+            subtitles: names(
+                info.subtitles
+                    .iter()
+                    .filter(|s| s.valid && !s.forced && !s.signs_only)
+                    .map(|s| s.language.as_deref().unwrap_or("Unknown language"))
+                    .collect(),
+                "No full selectable tracks found",
+            ),
         }
     }
 }

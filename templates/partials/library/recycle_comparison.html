@@ -1,0 +1,16 @@
+<table>
+    <thead><tr><th scope="col">File details</th><th scope="col">Recycled copy</th><th scope="col">Current library copy</th></tr></thead>
+    <tbody>
+        <tr><th scope="row">File</th><td>{{ old.name }} {{ old.message }}</td><td>{{ current.name }} {{ current.message }}</td></tr>
+        <tr><th scope="row">Video file size</th><td>{{ old.size }}</td><td>{{ current.size }}</td></tr>
+        {% for row in rows %}
+        <tr{% if row.differs %} class="different"{% endif %}>
+            <th scope="row">{{ row.label }}{% if row.differs %}<small>Different</small>{% endif %}</th>
+            <td>{{ row.old }}</td><td>{{ row.current }}</td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+{% if !companions.is_empty() %}
+<details><summary>Other files in this entry ({{ companions.len() }})</summary><ul>{% for file in companions %}<li>{{ file }}</li>{% endfor %}</ul></details>
+{% endif %}

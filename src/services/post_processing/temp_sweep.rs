@@ -217,7 +217,17 @@ pub async fn sweep_orphaned_temp_files(
     }
     for (path, series_folder) in stagings {
         let bytes = reclaimable_bytes(&path);
-        match recycle::recycle(db, &bin, RecycleKind::Episode, None, &series_folder, &path).await {
+        match recycle::recycle_with_reason(
+            db,
+            &bin,
+            RecycleKind::Episode,
+            None,
+            &series_folder,
+            &path,
+            "Recovered a leftover import staging file.",
+        )
+        .await
+        {
             // The bytes moved with the file: nothing was freed.
             Ok(RecycleOutcome::Recycled { .. }) => {
                 report.recycled += 1;

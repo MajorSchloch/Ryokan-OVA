@@ -819,6 +819,10 @@ async fn main() {
         )
         .merge(handlers::release_follows::routes())
         .route("/library/recycle", get(handlers::library::recycle::page))
+        .route(
+            "/library/recycle/{entry_id}/comparison",
+            get(handlers::library::recycle::compare),
+        )
         // #122 manual import wizard. Form-POST + server render; the
         // per-group override controls swap a single card via HTMX.
         .route(

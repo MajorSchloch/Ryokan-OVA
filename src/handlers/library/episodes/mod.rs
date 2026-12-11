@@ -385,13 +385,14 @@ async fn delete_episode_file_owned(
             // bin configured `recycle` unlinks them permanently, which is
             // what this handler did before (minus the companion sweep,
             // which used to leak subtitles).
-            let recycle_entry_id: Option<String> = match recycle::recycle(
+            let recycle_entry_id: Option<String> = match recycle::recycle_with_reason(
                 &state.db,
                 &cfg.recycle_bin_path,
                 RecycleKind::Episode,
                 Some(tracked.id),
                 &tracked.title,
                 &full_path_canon,
+                "Manually removed episode media from the library.",
             )
             .await
             {

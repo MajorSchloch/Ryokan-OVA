@@ -54,13 +54,13 @@ function recycleRemoveRow(id) {
         var section = row.closest('.recycle-group');
         row.remove();
         // Drop the date group once its last entry is gone.
-        if (section && !section.querySelector('tbody tr')) section.remove();
+        if (section && !section.querySelector('.recycle-entry')) section.remove();
     }
     recycleRefreshSummary();
 }
 
 function recycleRefreshSummary() {
-    var rows = document.querySelectorAll('#recycle-groups tbody tr');
+    var rows = document.querySelectorAll('#recycle-groups .recycle-entry');
     var count = rows.length;
     var bytes = 0;
     rows.forEach(function (r) { bytes += Number(r.getAttribute('data-bytes')) || 0; });
@@ -76,7 +76,7 @@ function recycleRefreshSummary() {
             var empty = document.createElement('div');
             empty.className = 'empty-state';
             empty.id = 'recycle-empty-state';
-            empty.innerHTML = '<p>The recycle bin is empty.</p>';
+            empty.textContent = groups.dataset.filtered === 'true' ? 'Nothing matches these filters.' : 'The recycle bin is empty.';
             groups.parentNode.insertBefore(empty, groups);
         }
     }
@@ -169,4 +169,21 @@ function recycleEmpty(btn) {
                 if (btn) { btn.textContent = 'Empty recycle bin'; btn.disabled = false; recycleRefreshSummary(); }
             });
     });
+}
+
+// Opening an entry inspects only that pair. Closing and reopening refreshes the comparison.
+async function recycleCompare(details) {
+    if (!details.open || details.dataset.loading) return;
+    var target = details.querySelector('.recycle-comparison');
+    details.dataset.loading = 'true';
+    target.textContent = 'Inspecting files…';
+    try {
+        var response = await fetch(details.dataset.url, { redirect: 'error' });
+        if (!response.ok) throw new Error();
+        target.innerHTML = await response.text();
+    } catch (_) {
+        target.textContent = 'Could not load the comparison. Close and reopen to retry.';
+    } finally {
+        delete details.dataset.loading;
+    }
 }

@@ -274,13 +274,14 @@ async fn remove_series_folder(
             canonical.display()
         ));
     }
-    let outcome = recycle::recycle(
+    let outcome = recycle::recycle_with_reason(
         &state.db,
         recycle_bin_path,
         RecycleKind::SeriesFolder,
         Some(series_id),
         series_title,
         &canonical,
+        "Removed the release and its library folder.",
     )
     .await?;
     let path = canonical.display();

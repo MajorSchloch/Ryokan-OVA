@@ -42,6 +42,9 @@ pub struct RecycleManifest {
     /// Absolute path of the original file (`Episode`) or directory
     /// (`SeriesFolder`). Restore reconstructs from this.
     pub original_path: String,
+    /// Set by the operation before it moves the file. Older entries have no reason.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
     /// Unix seconds.
     pub recycled_at: i64,
     /// Total bytes across every file in the entry.
