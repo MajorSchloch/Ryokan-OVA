@@ -142,6 +142,52 @@ async fn retained_worker_leaves_uncertain_and_interrupted_sources_alone() {
     check_next(&app, &cfg, Mode::Apply, None).await.unwrap();
     assert_eq!(overview(&db).await.rows[0].reason, "Needs review");
     assert!(source.exists());
+    // Keep an interrupted operation visible even after newer checks fill
+    // the recent history window.
+    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<51)
+        INSERT INTO retained_download_files(grab_id,hash,grabbed_at,client_id,series_id,episodes_json,source_root,source,library,source_identity,library_identity,status,checked_at)
+        SELECT grab_id,hash,grabbed_at,client_id,series_id,episodes_json,source_root,source||i,library,source_identity,library_identity,'waiting',checked_at+i
+        FROM retained_download_files CROSS JOIN n WHERE status='interrupted'").execute(&db).await.unwrap();
+    let rows = overview(&db).await.rows;
+    assert_eq!(rows.len(), 51);
+    assert_eq!(rows[0].status, "interrupted");
+}
+
+#[tokio::test]
+async fn native_torrent_is_protected_before_directory_checks_but_receiver_still_needs_proof() {
+    let db = in_memory_pool().await;
+    let (series, grab) = retained_import(&db).await;
+    sqlx::query("UPDATE download_clients SET kind='qbittorrent' WHERE id=9")
+        .execute(&db)
+        .await
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("episode.mkv");
+    fs::write(&source, b"torrent").unwrap();
+    sqlx::query("INSERT INTO retained_download_files(grab_id,hash,grabbed_at,client_id,series_id,episodes_json,source_root,source,library,source_identity,library_identity)
+        VALUES(?,'fixture','attempt',9,?,'[1]',?,?,'/library/episode.mkv','source','installed')")
+        .bind(grab).bind(series).bind(tmp.path().to_str()).bind(source.to_str()).execute(&db).await.unwrap();
+    let app = build_test_app_state(db.clone(), None);
+    let cfg = config::Config::default();
+    for (hash, status) in [
+        ("a".repeat(40), "protected"),
+        (format!("receive-{}", "a".repeat(32)), "held"),
+    ] {
+        sqlx::query("UPDATE grabbed_torrents SET hash=? WHERE id=?")
+            .bind(&hash)
+            .bind(grab)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE retained_download_files SET hash=?, next_check=0")
+            .bind(hash)
+            .execute(&db)
+            .await
+            .unwrap();
+        check_next(&app, &cfg, Mode::Apply, None).await.unwrap();
+        assert_eq!(overview(&db).await.rows[0].status, status);
+        assert_eq!(fs::read(&source).unwrap(), b"torrent");
+    }
 }
 
 #[cfg(unix)]

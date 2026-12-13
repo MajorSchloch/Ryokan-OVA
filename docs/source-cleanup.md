@@ -24,6 +24,10 @@ Required languages, good-enough audio languages present in the original, and tra
 
 Eligible sources are successful NZBGet jobs with completed-download removal enabled, and private receive-only outputs with a verified selection. Native torrent data, outstanding reviews, active client references and interrupted removals stay available for review. Older NZBGet imports qualify when a saved receipt proves that the original and the library file shared the same inode. Enable preview or apply during new copy imports so Ryokan can compare separate files at import time. Other historical jobs appear as a count for separate review.
 
+**Protected** means the torrent client manages the file. No action is needed. **Waiting** means the library still has its original file. Ryokan checks again in an hour. **Held** means that a check failed. Ryokan keeps the original and retries the next day.
+
+Before removing an original, Ryokan records a private staging path and moves the file there. It rechecks the staged file and library copy before deletion. If the operation is interrupted, **Sources & cleanup** keeps the original name and staging path visible above the latest 50 checks. Check both locations before taking any action. Ryokan will not automatically retry an interrupted removal.
+
 ## Downloads after removing a release
 
 When you remove a release and ask Ryokan to delete its files, the library files follow your recycle-bin setting. Ryokan also records which download client and job supplied the release. You can still see downloads that need attention after the release leaves the library. Open **Downloads → Sources & cleanup → Downloads left after release removal** for the job, its recorded path when available, and the reason it was kept.

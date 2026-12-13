@@ -362,7 +362,7 @@ async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
     // AL reports 12 eps (the on-air ep 1 was a 48-min merged episode).
     let detail = empty_anime_detail(21320, "Owarimonogatari", Some(12));
 
-    let (episodes, on_disk_count, downloaded_count, _size, _monitored) = build_episodes(
+    let (episodes, on_disk_count, downloaded_count, ..) = build_episodes(
         &db,
         &detail,
         Some(series_id),
@@ -430,7 +430,7 @@ async fn build_episodes_does_not_duplicate_rows_when_disk_matches_count() {
 
     let detail = empty_anime_detail(999, "Test Series", Some(12));
 
-    let (episodes, _, _, _, _) = build_episodes(
+    let (episodes, ..) = build_episodes(
         &db,
         &detail,
         Some(series_id),
@@ -502,7 +502,7 @@ async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
 
     let detail = empty_anime_detail(21262, "Owarimonogatari", Some(12));
 
-    let (episodes, on_disk_count, downloaded_count, _size, _monitored) = build_episodes(
+    let (episodes, on_disk_count, downloaded_count, ..) = build_episodes(
         &db,
         &detail,
         Some(series_id),

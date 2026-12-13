@@ -654,37 +654,54 @@ fn scan_checked(root: &Path, folder: &LibraryFolder) -> std::io::Result<Vec<Epis
     Ok(files)
 }
 
+/// Keep the checked files for callers that also need sizes and stream facts.
+/// The acquisition paths key by folder name. The Library uses release IDs so
+/// even two rows sharing a folder keep their own movie identity checks.
+pub(crate) async fn library_files<K: Eq + std::hash::Hash + Send + 'static>(
+    root: String,
+    folders: Vec<(K, LibraryFolder)>,
+) -> std::collections::HashMap<K, Vec<EpisodeFile>> {
+    tokio::task::spawn_blocking(move || {
+        let mut result = std::collections::HashMap::new();
+        let root = Path::new(&root);
+        if std::fs::read_dir(root).is_err() {
+            return result;
+        }
+        for (key, folder) in folders {
+            if result.contains_key(&key) || !valid_library_location(root, &folder.name) {
+                continue;
+            }
+            let path = root.join(&folder.name);
+            if let Ok(files) = scan_if_present(root, &path, &folder) {
+                result.insert(key, files);
+            }
+        }
+        result
+    })
+    .await
+    .unwrap_or_default()
+}
+
+pub(crate) fn episode_slots(files: &[EpisodeFile]) -> HashSet<i32> {
+    files
+        .iter()
+        .flat_map(EpisodeFile::episodes)
+        .filter(|n| *n > 0)
+        .collect()
+}
+
 /// Read only the named library folders. A missing folder under a readable root
 /// is empty. An incomplete directory listing leaves its slot count unknown.
 pub(crate) async fn library_slots(
     root: String,
     folders: Vec<LibraryFolder>,
 ) -> std::collections::HashMap<String, HashSet<i32>> {
-    tokio::task::spawn_blocking(move || {
-        let mut slots = std::collections::HashMap::new();
-        let root = Path::new(&root);
-        if std::fs::read_dir(root).is_err() {
-            return slots;
-        }
-        for folder in folders {
-            if slots.contains_key(&folder.name) || !valid_library_location(root, &folder.name) {
-                continue;
-            }
-            let path = root.join(&folder.name);
-            let Ok(files) = scan_if_present(root, &path, &folder) else {
-                continue;
-            };
-            let episodes = files
-                .iter()
-                .flat_map(EpisodeFile::episodes)
-                .filter(|n| *n > 0)
-                .collect();
-            slots.insert(folder.name, episodes);
-        }
-        slots
-    })
-    .await
-    .unwrap_or_default()
+    let folders = folders.into_iter().map(|f| (f.name.clone(), f)).collect();
+    library_files(root, folders)
+        .await
+        .into_iter()
+        .map(|(name, files)| (name, episode_slots(&files)))
+        .collect()
 }
 
 /// Batch variant of `scan_series_folder` for the library index's

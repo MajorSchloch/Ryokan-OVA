@@ -25,13 +25,27 @@ struct Schedule {
     future_frontier: Option<i32>,
 }
 
+pub(super) type CheckedFiles = HashMap<i64, Vec<media::EpisodeFile>>;
+
+pub(super) async fn scan(root: &str, library: &[Series]) -> CheckedFiles {
+    let folders = library.iter().map(|s| (s.id, s.into())).collect();
+    media::library_files(root.to_owned(), folders).await
+}
+
 pub(super) async fn load(
     db: &SqlitePool,
     root: &str,
     library: &[Series],
 ) -> Result<HashMap<i64, Inventory>, sqlx::Error> {
+    Ok(load_with_files(db, root, library).await?.0)
+}
+
+pub(super) async fn load_with_files(
+    db: &SqlitePool,
+    root: &str,
+    library: &[Series],
+) -> Result<(HashMap<i64, Inventory>, CheckedFiles), sqlx::Error> {
     let now = chrono::Utc::now().timestamp();
-    let folders = library.iter().map(media::LibraryFolder::from).collect();
     // Prefer the calendar's exact timestamp over a date for the same slot.
     // A date without a time establishes that it aired once that UTC day ends.
     let dates = sqlx::query_as::<_, (i64, i32, i64, bool, bool)>(
@@ -56,7 +70,7 @@ pub(super) async fn load(
          ) SELECT * FROM facts WHERE stamp>0 AND episode>0",
     )
     .fetch_all(db);
-    let (disk, dates) = tokio::join!(media::library_slots(root.to_owned(), folders), dates);
+    let (disk, dates) = tokio::join!(scan(root, library), dates);
     let mut schedules = HashMap::<i64, Schedule>::new();
     for (id, ep, at, exact, frontier) in dates? {
         if plausible_episode_count(ep.into()).is_none() {
@@ -96,9 +110,9 @@ pub(super) async fn load(
         schedule
             .aired
             .retain(|ep| !schedule.upcoming.contains(ep) && total.is_none_or(|n| *ep <= n));
-        let slots = disk.get(&s.folder_name);
+        let slots = disk.get(&s.id).map(|files| media::episode_slots(files));
         let aired = schedule.aired.clone();
-        let missing = slots.and_then(|have| {
+        let missing = slots.as_ref().and_then(|have| {
             let enough = !schedule.aired.is_empty()
                 || matches!(s.status.as_str(), "NOT_YET_RELEASED" | "NOT_YET_AIRED")
                 || schedule.upcoming.contains(&1)
@@ -114,8 +128,8 @@ pub(super) async fn load(
         inventory.insert(
             s.id,
             Inventory {
-                on_disk: slots.map(|s| s.len()),
-                have: slots.cloned(),
+                on_disk: slots.as_ref().map(|s| s.len()),
+                have: slots,
                 aired,
                 upcoming: schedule.upcoming,
                 future_frontier: schedule.future_frontier,
@@ -124,5 +138,5 @@ pub(super) async fn load(
             },
         );
     }
-    Ok(inventory)
+    Ok((inventory, disk))
 }

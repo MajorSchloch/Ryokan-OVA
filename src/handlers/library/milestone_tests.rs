@@ -378,6 +378,54 @@ async fn file_summary_counts_range_once_and_invalidates_changed_video() {
 }
 
 #[tokio::test]
+async fn library_summary_only_reads_scanned_probes_and_keeps_incomplete_scans_unknown() {
+    let db = in_memory_pool().await;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("Test");
+    std::fs::create_dir(&dir).unwrap();
+    let id = seed_series(&db, 7001, "Test").await;
+    let cfg = config::Config {
+        media_root: temp.path().display().to_string(),
+        ..policy()
+    };
+    config::save_config(&db, &cfg).await.unwrap();
+    let rows = series::get_all(&db).await.unwrap();
+    let file = dir.join("Test - S01E01.mkv");
+    cached_file(&db, &file, "jpn", 1080).await;
+    // A TEXT column containing invalid UTF-8 would fail a full-cache fetch.
+    sqlx::query(
+        "INSERT INTO media_probe_cache(path,mtime,size,identity,probe_json)
+                 VALUES ('/downloads/unrelated.mkv',0,1,'other',CAST(x'80' AS TEXT))",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let scanned = super::inventory::scan(&cfg.media_root, &rows).await;
+    let fresh = summary::load_scanned(&db, &cfg.media_root, &rows, scanned.clone())
+        .await
+        .unwrap();
+    assert_eq!(fresh[&id].target, 1);
+
+    // A file vanishing between the checked scan and logical size calculation
+    // must not turn a partial scan into an empty, successfully checked folder.
+    std::fs::remove_file(file).unwrap();
+    let partial = summary::load_scanned(&db, &cfg.media_root, &rows, scanned)
+        .await
+        .unwrap();
+    assert!(!partial[&id].complete_scan);
+    assert_eq!(partial[&id].target, 0);
+    std::fs::remove_dir(dir).unwrap();
+    let empty = summary::load(&db, &cfg.media_root, &rows).await.unwrap();
+    assert!(empty[&id].complete_scan);
+    assert_eq!(empty[&id].files, 0);
+    let unavailable_root = temp.path().join("unmounted");
+    let unavailable = summary::load(&db, unavailable_root.to_str().unwrap(), &rows)
+        .await
+        .unwrap();
+    assert!(!unavailable[&id].complete_scan);
+}
+
+#[tokio::test]
 async fn advanced_quality_mode_still_displays_audio_failure() {
     let db = in_memory_pool().await;
     let temp = tempfile::tempdir().unwrap();

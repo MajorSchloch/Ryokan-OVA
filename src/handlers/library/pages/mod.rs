@@ -175,14 +175,20 @@ pub async fn index(
     let search_query = q.search.unwrap_or_default();
     // Keep all scoped releases in the DOM. Reloading a searched view and
     // clearing its live search must restore the rest without a round trip.
-    let search_titles = super::summary::titles(&state.db, &library)
-        .await
-        .unwrap_or_default();
+    // Grouped cards build their own search index, including outside releases.
+    let search_titles = if individual {
+        super::summary::titles(&state.db, &library)
+            .await
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
     let needle = search_query.trim().to_lowercase();
     let hidden_release_ids: std::collections::HashSet<i64> = library
         .iter()
         .filter(|s| {
-            !needle.is_empty()
+            individual
+                && !needle.is_empty()
                 && !search_titles
                     .get(&s.id)
                     .is_some_and(|titles| titles.to_lowercase().contains(&needle))
@@ -646,30 +652,11 @@ pub async fn series_detail(
     // resolve_series_context so it's already in scope here.
     let relation_groups_fut = build_relation_groups(&state.db, db_id, &detail);
 
-    let detail_for_episodes = detail.clone();
-    let db_for_episodes = state.db.clone();
-    let folder_for_episodes = folder_name.clone();
-    let episodes_fut = async move {
-        // Pull media_root from config inside the task so build_episodes
-        // can still run in parallel with the outer config fetch. The
-        // extra `get_config` hit here is harmless — the WAL page cache
-        // will serve it from memory after the first concurrent fetch.
-        let media_root = config::get_config(&db_for_episodes)
-            .await
-            .ok()
-            .flatten()
-            .map(|c| c.media_root)
-            .unwrap_or_default();
-        let out = build_episodes(
-            &db_for_episodes,
-            &detail_for_episodes,
-            db_id,
-            &folder_for_episodes,
-            &media_root,
-        )
-        .await;
-        (out, media_root)
-    };
+    let media_root = cfg
+        .as_ref()
+        .map(|c| c.media_root.clone())
+        .unwrap_or_default();
+    let episodes_fut = build_episodes(&state.db, &detail, db_id, &folder_name, &media_root);
 
     let cover_key = db_series.as_ref().map(|s| format!("series-{}-cover", s.id));
     let banner_key = db_series
@@ -748,7 +735,7 @@ pub async fn series_detail(
         refresh_fut,
     );
     let (metadata_refreshed_at, metadata_is_stale) = refresh_meta;
-    let ((episodes, on_disk_count, downloaded_count, size_display, monitored_count), media_root) =
+    let (episodes, on_disk_count, downloaded_count, size_display, monitored_count, files) =
         episodes_out;
     detail.cover_url = cover_url;
     detail.banner_url = banner_url;
@@ -818,15 +805,6 @@ pub async fn series_detail(
         .await
         .ok()
         .flatten();
-    let files = if let Some(row) = &db_series {
-        super::summary::load(&state.db, &media_root, std::slice::from_ref(row))
-            .await
-            .ok()
-            .and_then(|mut rows| rows.remove(&row.id))
-            .unwrap_or_default()
-    } else {
-        Default::default()
-    };
     let requirements = if let Some(id) = db_id {
         super::requirements::release_view(&state.db, &cfg.clone().unwrap_or_default(), id)
             .await
@@ -942,7 +920,14 @@ pub(super) async fn build_episodes(
     db_id: Option<i64>,
     folder_name: &str,
     media_root: &str,
-) -> (Vec<Episode>, i32, i32, String, i32) {
+) -> (
+    Vec<Episode>,
+    i32,
+    i32,
+    String,
+    i32,
+    super::summary::FileSummary,
+) {
     let ep_count = detail.effective_episode_count();
     // Fan out the six independent pre-fetches in parallel:
     //   1. disk file walk (blocking pool)
@@ -1503,12 +1488,15 @@ pub(super) async fn build_episodes(
         }
     }
 
+    // Use the same checked files for the release header and episode rows.
+    let mut summary = super::summary::FileSummary::default();
     if let Some(id) = db_id
         && let Ok(Some(row)) = series::get_by_id(db, id).await
         && let Ok(mut summaries) =
             super::summary::load(db, media_root, std::slice::from_ref(&row)).await
-        && let Some(summary) = summaries.remove(&id)
+        && let Some(files) = summaries.remove(&id)
     {
+        summary = files;
         for ep in &mut episodes {
             ep.file_gate = summary.gates.get(&ep.number).cloned();
         }
@@ -1522,6 +1510,7 @@ pub(super) async fn build_episodes(
         downloaded_count,
         size_display,
         monitored_count,
+        summary,
     )
 }
 

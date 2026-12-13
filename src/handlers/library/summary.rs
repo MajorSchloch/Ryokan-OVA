@@ -6,7 +6,7 @@ use crate::{
 use sqlx::SqlitePool;
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone, Debug, Default, serde::Serialize, utoipa::ToSchema)]
@@ -84,7 +84,47 @@ pub async fn load(
     root: &str,
     library: &[series::Series],
 ) -> Result<HashMap<i64, FileSummary>, sqlx::Error> {
+    let files = super::inventory::scan(root, library).await;
+    load_scanned(db, root, library, files).await
+}
+
+#[derive(Default)]
+struct ReleaseFiles {
+    summary: FileSummary,
+    episodes: Vec<(PathBuf, media::EpisodeFile)>,
+}
+
+pub(super) async fn load_scanned(
+    db: &SqlitePool,
+    root: &str,
+    library: &[series::Series],
+    mut files: super::inventory::CheckedFiles,
+) -> Result<HashMap<i64, FileSummary>, sqlx::Error> {
     let cfg = config::get_config(db).await?.unwrap_or_default();
+    let folders: Vec<_> = library
+        .iter()
+        .map(|s| (s.id, s.folder_name.clone()))
+        .collect();
+    let root = PathBuf::from(root);
+    let recovery = PathBuf::from(&cfg.recycle_bin_path);
+    // Keep filesystem work off the runtime. Only a fully checked release
+    // can contribute files. Missing and unreadable roots stay unknown.
+    let mut listings = tokio::task::spawn_blocking(move || {
+        let mut listings = HashMap::new();
+        if let Ok(real_root) = root.canonicalize() {
+            let bin = recovery.canonicalize().ok();
+            for (id, folder) in folders {
+                if let Some(episodes) = files.remove(&id)
+                    && let Ok(listing) = list_release(&real_root, &folder, bin.as_deref(), episodes)
+                {
+                    listings.insert(id, listing);
+                }
+            }
+        }
+        listings
+    })
+    .await
+    .map_err(|_| sqlx::Error::Protocol("Library file scan failed".into()))?;
     let policies = language_preferences::resolve_snapshot(
         db,
         &cfg,
@@ -92,73 +132,30 @@ pub async fn load(
     )
     .await
     .map_err(sqlx::Error::Protocol)?;
-    let probes: HashMap<String, (Option<String>, String)> =
-        sqlx::query_as::<_, (String, Option<String>, String)>(
-            "SELECT path,identity,probe_json FROM media_probe_cache",
-        )
-        .fetch_all(db)
-        .await?
-        .into_iter()
-        .map(|(p, i, j)| (p, (i, j)))
-        .collect();
+    // Raw probes can include large, unrelated download and retired-file
+    // records. Look up only the exact canonical paths we will display.
+    let paths = listings
+        .values()
+        .flat_map(|l| l.episodes.iter())
+        .filter_map(|(path, _)| path.to_str())
+        .collect::<Vec<_>>();
+    let probes = cached_probes(db, &paths).await?;
     let mut result = HashMap::new();
     for row in library {
-        let mut summary = FileSummary::default();
-        let files = match media::scan_series_folder_checked(root, row).await {
-            Ok(files) => files,
-            Err(_)
-                if !root.is_empty()
-                    && Path::new(root).is_dir()
-                    && media::valid_library_location(Path::new(root), &row.folder_name)
-                    && !Path::new(root).join(&row.folder_name).exists() =>
-            {
-                Vec::new()
-            }
-            Err(_) => {
-                result.insert(row.id, summary);
-                continue;
-            }
-        };
-        summary.complete_scan = true;
-        let media_paths = match logical_paths(root, &row.folder_name, &cfg.recycle_bin_path).await {
-            Ok(p) => p,
-            Err(_) => {
-                summary.complete_scan = false;
-                result.insert(row.id, summary);
-                continue;
-            }
-        };
-        summary.paths = media_paths;
-        summary.bytes = summary.paths.values().sum();
-        summary.files = summary.paths.len();
-        let base = Path::new(root).join(&row.folder_name);
-        let Ok(real_root) = Path::new(root).canonicalize() else {
-            summary.complete_scan = false;
-            result.insert(row.id, summary);
-            continue;
-        };
-        let mut seen = HashSet::new();
+        let ReleaseFiles {
+            mut summary,
+            episodes: files,
+        } = listings.remove(&row.id).unwrap_or_default();
+        let mut sidecars = media_info::LibrarySidecars::default();
         let mut episodes = HashSet::new();
         let resolved = policies.get(&row.id).and_then(|p| p.as_ref().ok());
         let policy_error = resolved.is_none();
         let policy =
             media_requirements::Policy::from_config(resolved.map(|p| &p.config).unwrap_or(&cfg));
-        for file in files {
-            let Ok(path) = base.join(&file.filename).canonicalize() else {
-                summary.complete_scan = false;
-                continue;
-            };
-            if !path.starts_with(&real_root)
-                || !summary.paths.contains_key(&path)
-                || !seen.insert(path.clone())
-            {
-                continue;
-            }
+        for (path, file) in files {
             episodes.extend(file.episodes());
             let info = match path.to_str().and_then(|p| probes.get(p)) {
-                Some((Some(identity), json)) => {
-                    media_info::inspect_cached_json(&path, identity, json).await
-                }
+                Some((identity, json)) => sidecars.inspect_cached_json(&path, identity, json).await,
                 _ => None,
             };
             let gate = if policy_error {
@@ -227,73 +224,97 @@ pub async fn load(
                 }).or_insert_with(||gate.clone());
             }
         }
-        summary.unverified += summary.paths.keys().filter(|p| !seen.contains(*p)).count();
         summary.episodes = episodes.len();
         result.insert(row.id, summary);
     }
     Ok(result)
 }
 
+async fn cached_probes(
+    db: &SqlitePool,
+    paths: &[&str],
+) -> Result<HashMap<String, (String, String)>, sqlx::Error> {
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT path, identity, probe_json FROM media_probe_cache
+         WHERE path IN (SELECT value FROM json_each(?)) AND identity IS NOT NULL",
+    )
+    .bind(serde_json::json!(paths).to_string())
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|(p, i, j)| (p, (i, j))).collect())
+}
+
 /// Count each canonical media path once, including specials and unparsed names.
 /// Do not follow directory links into compatibility views or recovery folders.
-async fn logical_paths(
-    root: &str,
+fn list_release(
+    real_root: &Path,
     folder: &str,
-    recovery: &str,
-) -> Result<HashMap<std::path::PathBuf, u64>, String> {
-    let root = std::path::PathBuf::from(root);
-    let folder = folder.to_owned();
-    let recovery = std::path::PathBuf::from(recovery);
-    tokio::task::spawn_blocking(move || {
-        let real_root = root.canonicalize().map_err(|e| e.to_string())?;
-        let base = root.join(folder);
-        if !base.exists() {
-            return Ok(HashMap::new());
+    bin: Option<&Path>,
+    files: Vec<media::EpisodeFile>,
+) -> Result<ReleaseFiles, String> {
+    let base = real_root.join(folder);
+    let mut listing = ReleaseFiles::default();
+    let summary = &mut listing.summary;
+    if !base.try_exists().map_err(|e| e.to_string())? {
+        summary.complete_scan = files.is_empty();
+        return Ok(listing);
+    }
+    let real_base = base.canonicalize().map_err(|e| e.to_string())?;
+    if !real_base.starts_with(real_root) || real_base == real_root {
+        return Err("Invalid release location".into());
+    }
+    let mut paths = HashMap::new();
+    for entry in walkdir::WalkDir::new(&real_base)
+        .follow_links(false)
+        .max_depth(33)
+        .into_iter()
+        .filter_entry(|e| bin.is_none_or(|bin| !e.path().starts_with(bin)))
+    {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.depth() > 32 {
+            return Err("Media scan depth exceeded".into());
         }
-        let real_base = base.canonicalize().map_err(|e| e.to_string())?;
-        if !real_base.starts_with(&real_root) || real_base == real_root {
-            return Err("Invalid release location".into());
+        if entry.file_type().is_dir() {
+            continue;
         }
-        let bin = recovery.canonicalize().ok();
-        let mut paths = HashMap::new();
-        for entry in walkdir::WalkDir::new(&real_base)
-            .follow_links(false)
-            .max_depth(33)
-            .into_iter()
-            .filter_entry(|e| bin.as_ref().is_none_or(|bin| !e.path().starts_with(bin)))
-        {
-            let entry = entry.map_err(|e| e.to_string())?;
-            if entry.depth() > 32 {
-                return Err("Media scan depth exceeded".into());
-            }
-            if entry.file_type().is_dir() {
-                continue;
-            }
-            let path = entry.path();
-            if !media::is_library_file(path) {
-                continue;
-            }
-            let real = path.canonicalize().map_err(|e| e.to_string())?;
-            if !real.starts_with(&real_base)
-                || bin.as_ref().is_some_and(|bin| real.starts_with(bin))
-            {
-                continue;
-            }
-            let metadata = real.metadata().map_err(|e| e.to_string())?;
-            if !metadata.is_file() {
-                continue;
-            }
-            let bytes = if media::is_stream_stub(path.to_str().unwrap_or_default()) {
-                0
-            } else {
-                metadata.len()
-            };
-            paths.insert(real, bytes);
+        let path = entry.path();
+        if !media::is_library_file(path) {
+            continue;
         }
-        Ok(paths)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        let real = path.canonicalize().map_err(|e| e.to_string())?;
+        if !real.starts_with(&real_base) || bin.is_some_and(|bin| real.starts_with(bin)) {
+            continue;
+        }
+        let metadata = real.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() {
+            continue;
+        }
+        let bytes = if media::is_stream_stub(path.to_str().unwrap_or_default()) {
+            0
+        } else {
+            metadata.len()
+        };
+        paths.insert(real, bytes);
+    }
+    summary.paths = paths;
+    summary.bytes = summary.paths.values().sum();
+    summary.files = summary.paths.len();
+    summary.complete_scan = true;
+    let mut seen = HashSet::new();
+    for file in files {
+        let Ok(path) = base.join(&file.filename).canonicalize() else {
+            summary.complete_scan = false;
+            continue;
+        };
+        if summary.paths.contains_key(&path) && seen.insert(path.clone()) {
+            listing.episodes.push((path, file));
+        }
+    }
+    summary.unverified = summary.files - listing.episodes.len();
+    Ok(listing)
 }
 
 /// Provider synonyms help recognition and browsing; acquisition aliases remain
