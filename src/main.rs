@@ -2549,7 +2549,9 @@ async fn main() {
         });
     }
 
-    if services::post_processing::retained_cleanup::enabled() {
+    if services::post_processing::retained_cleanup::enabled()
+        || services::post_processing::failed_source_cleanup::enabled()
+    {
         let cleanup_state = state.clone();
         tokio::spawn(async move {
             let registry = cleanup_state.tasks.clone();
@@ -2562,6 +2564,11 @@ async fn main() {
                             services::post_processing::retained_cleanup::tick(&state).await
                         {
                             tracing::warn!(%error, "Retained download cleanup check failed");
+                        }
+                        if let Err(error) =
+                            services::post_processing::failed_source_cleanup::tick(&state).await
+                        {
+                            tracing::warn!(%error, "Failed NZBGet source cleanup check failed");
                         }
                     }
                 }

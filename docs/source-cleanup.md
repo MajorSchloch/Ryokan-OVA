@@ -38,6 +38,10 @@ Open **Downloads → Sources & cleanup** and select **Check failed NZBGet grabs 
 
 This report is read-only. For example, an episode might have a later playable file while the failed download also contains a different cut or an unaired special. For new NZBGet files that fail a confirmed minimum requirement, Ryokan also records the file identity, episode numbers and reason in Activity. Older attempts can lack that evidence.
 
+Set `RYOKAN_FAILED_NZBGET_CLEANUP=preview` to check newly recorded rejections automatically. Set it to `apply` to remove eligible source videos. The default is off. Enable post-processing and completed-download removal. When NZBGet chooses the output folder by category, set `RYOKAN_FAILED_NZBGET_ROOT` to that category’s absolute completed-download directory as seen by Ryokan. Ryokan checks the native category and actual job directory before removal. You can keep failed-job removal off.
+
+Ryokan checks one rejection at a time. The job must contain one rejected episode in one Matroska file. The replacement needs a separate import receipt, the same current file identity, and a passing check against the effective release requirements. New torrent and Usenet import receipts record the installed file identity. Older imports need an existing retained-file receipt. Ryokan compares video packets and timing, chapters, attachments, and audio and subtitle packets. It also checks playback and looks for other owners, including other clients. Files with conflicting evidence, external tracks, or different encodes can stay on hold. The Downloads report shows the reason for each checked job in the latest 25 eligible entries. It lists all interrupted cleanups separately. Ryokan moves the verified video into a private staging directory before deleting it. If the operation stops, the Downloads report shows the staging path for review. Completed cleanup appears in Activity. The failed grab and NZBGet history remain available.
+
 ## Rejected torrent files
 
 Removing a rejected torrent job does not remove its downloaded files. The

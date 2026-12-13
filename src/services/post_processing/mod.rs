@@ -18,6 +18,7 @@ use crate::services::{logger, media, naming, nfo};
 mod artwork_copy;
 pub mod client_cleanup;
 pub mod extras;
+pub mod failed_source_cleanup;
 pub(crate) mod failed_source_review;
 mod failed_upgrades;
 mod nzbget_cleanup;
@@ -3460,6 +3461,12 @@ async fn import_torrent(
 
         match placed {
             Ok(link_error) => {
+                // Tie this placement to the installed file even when no download
+                // copy is retained. A later source cleanup rechecks its identity.
+                let installed_identity = retained_cleanup::identity(&dest_video)
+                    .await
+                    .filter(|value| value.inode.is_some() && value.device.is_some())
+                    .map(|value| value.cache_key());
                 if uses_movie_name {
                     if let Err(error) = nfo::write_movie_episode_nfo(
                         &dest_nfo,
@@ -3866,7 +3873,7 @@ async fn import_torrent(
                 );
                 event.provider_id = Some(ctx.series.anilist_id);
                 event.grab_id = Some(grab.id);
-                event.detail=serde_json::json!({"release":grab.torrent_name,"file":dest_basename,"episodes":resolved.episodes().collect::<Vec<_>>(),"previous_files":existing_for_ep.iter().map(|(p,_)|p.display().to_string()).collect::<Vec<_>>(),"rules_at_import":{"minimum":import_cfg.minimum_resolution,"target":import_cfg.target_resolution,"quality_gates_enabled":import_cfg.media_requirements_enabled,"required_audio":import_cfg.required_audio_languages,"target_audio":import_cfg.target_audio_languages,"required_subtitles":import_cfg.required_subtitle_languages,"minimum_selectable_subtitles":import_cfg.minimum_subtitle_check,"target_selectable_subtitles":import_cfg.target_subtitle_check}}).to_string();
+                event.detail=serde_json::json!({"release":grab.torrent_name,"file":dest_basename,"installed_path":dest_video,"installed_identity":installed_identity,"episodes":resolved.episodes().collect::<Vec<_>>(),"previous_files":existing_for_ep.iter().map(|(p,_)|p.display().to_string()).collect::<Vec<_>>(),"rules_at_import":{"minimum":import_cfg.minimum_resolution,"target":import_cfg.target_resolution,"quality_gates_enabled":import_cfg.media_requirements_enabled,"required_audio":import_cfg.required_audio_languages,"target_audio":import_cfg.target_audio_languages,"required_subtitles":import_cfg.required_subtitle_languages,"minimum_selectable_subtitles":import_cfg.minimum_subtitle_check,"target_selectable_subtitles":import_cfg.target_subtitle_check}}).to_string();
                 import_activity.push(event);
 
                 // Issue #118 — fire `Imported` once per file, like Sonarr,

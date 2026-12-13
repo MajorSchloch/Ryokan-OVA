@@ -106,6 +106,93 @@ impl VerifiedBatch {
         Ok(())
     }
 
+    /// Move the public download name into a private directory before deletion.
+    /// The caller records the staging path durably before invoking this.
+    pub(super) fn retire_isolated(self, stage: &Path) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            self.isolate_and_remove(stage, || {})
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = stage;
+            Err("Automatic source retirement requires exclusive filesystem staging".into())
+        }
+    }
+
+    #[cfg(unix)]
+    fn isolate_and_remove(self, stage: &Path, before_move: impl FnOnce()) -> Result<(), String> {
+        use crate::services::folder_cleanup::{move_directory, sync_dir};
+        use std::os::unix::fs::DirBuilderExt;
+        let [pair]: [VerifiedCopy; 1] = self
+            .copies
+            .try_into()
+            .map_err(|_| "Expected one download file")?;
+        let expected = pair
+            .source
+            .file
+            .as_ref()
+            .ok_or("Verified download disappeared")?;
+        let root = stage.parent().ok_or("Missing staging directory")?;
+        let parent = pair
+            .copy
+            .source
+            .parent()
+            .ok_or("Missing source directory")?;
+        if parent.parent() != root.parent() {
+            return Err("Staging is outside the download volume".into());
+        }
+        let source = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&pair.copy.source)
+            .map_err(|e| path_error(&pair.copy.source, e))?;
+        check_unchanged(&pair)?;
+        check_open_file(&source, &pair.copy.source, expected)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root)
+            .map_err(|e| path_error(root, e))?;
+        let stage_parent = check_directory(root)?.ok_or("Staging directory disappeared")?;
+        before_move();
+        move_directory(&pair.copy.source, stage).map_err(|e| path_error(stage, e))?;
+        sync_dir(parent)
+            .and_then(|_| sync_dir(root))
+            .and_then(|_| sync_dir(root.parent().unwrap()))
+            .map_err(|e| path_error(stage, e))?;
+        let held = source.metadata().map_err(|e| path_error(stage, e))?;
+        let staged = path_stamp(stage)?;
+        if staged.parent != Some(stage_parent)
+            || staged
+                .file
+                .as_ref()
+                .is_none_or(|f| f.identity != expected.identity)
+            || held.nlink() != 1
+            || FileIdentity::from_metadata(&held).ok().as_ref() != Some(&expected.identity)
+            || path_stamp(&pair.copy.library)? != pair.library
+        {
+            return Err(
+                "A file changed during staging. Check the original and the private staging path."
+                    .into(),
+            );
+        }
+        // The source name can now be reused freely. Only remove the file in
+        // our fresh, mode-0700 directory, retaining the pinned library check.
+        let staged_pair = VerifiedCopy {
+            copy: DownloadCopy {
+                source: stage.into(),
+                library: pair.copy.library.clone(),
+            },
+            source: staged,
+            library: pair.library,
+        };
+        unlink(&staged_pair)?;
+        sync_dir(root)
+            .and_then(|_| fs::remove_dir(root))
+            .and_then(|_| sync_dir(root.parent().unwrap()))
+            .map_err(|e| path_error(stage, e))
+    }
+
     /// Only metadata is re-read here. All content proof happened in prepare.
     pub(super) async fn remove(self) -> Result<usize, String> {
         tokio::task::spawn_blocking(move || remove_verified(&self.copies))
@@ -551,5 +638,49 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod staged_tests {
+    use super::*;
+    #[test]
+    fn swapping_the_public_filename_cannot_unlink_the_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let downloads = base.join("downloads");
+        let job = downloads.join("job");
+        let library = base.join("library");
+        fs::create_dir_all(&job).unwrap();
+        fs::create_dir(&library).unwrap();
+        let old = job.join("file.mkv");
+        let current = library.join("episode.mkv");
+        fs::write(&old, b"reviewed").unwrap();
+        fs::write(&current, b"installed").unwrap();
+        let key = FileIdentity::from_metadata(&fs::metadata(&old).unwrap())
+            .unwrap()
+            .cache_key();
+        let (proof, _) = snapshot_retained(
+            &job,
+            &library,
+            DownloadCopy {
+                source: old.clone(),
+                library: current.clone(),
+            },
+            &key,
+        )
+        .unwrap();
+        let kept = job.join("reviewed.mkv");
+        let stage = downloads.join(".new-private-directory/original.mkv");
+        let error = proof
+            .isolate_and_remove(&stage, || {
+                fs::rename(&old, &kept).unwrap();
+                fs::write(&old, b"unexpected new job").unwrap();
+            })
+            .unwrap_err();
+        assert!(error.contains("staging"), "{error}");
+        assert_eq!(fs::read(&kept).unwrap(), b"reviewed");
+        assert_eq!(fs::read(&stage).unwrap(), b"unexpected new job");
+        assert_eq!(fs::read(&current).unwrap(), b"installed");
     }
 }

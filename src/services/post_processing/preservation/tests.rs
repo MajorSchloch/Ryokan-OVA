@@ -352,3 +352,28 @@ async fn only_mapped_millisecond_aac_tolerates_one_tick_per_matching_packet() {
         assert!(!compare(original.clone(), changed, true, true).await);
     }
 }
+
+#[test]
+fn independent_video_requires_the_same_codec_and_initialization_bytes() {
+    let mut m = metadata();
+    m["streams"][0]["extradata_size"] = json!(32);
+    m["streams"][0]["extradata_hash"] = json!(format!("SHA256:{}", "a".repeat(64)));
+    let old = inventory(&m).unwrap();
+    old.compare_video_codec(&inventory(&m).unwrap()).unwrap();
+    for (field, new_value) in [
+        ("codec_name", json!("hevc")),
+        ("extradata_size", json!(33)),
+        (
+            "extradata_hash",
+            json!(format!("SHA256:{}", "b".repeat(64))),
+        ),
+        ("extradata_hash", Value::Null),
+    ] {
+        let mut changed = m.clone();
+        changed["streams"][0][field] = new_value;
+        assert!(
+            old.compare_video_codec(&inventory(&changed).unwrap())
+                .is_err()
+        );
+    }
+}
