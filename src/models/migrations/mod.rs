@@ -3319,6 +3319,7 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     crate::models::requirement_preferences::migrate(db).await?;
     crate::models::library_activity::migrate(db).await?;
     crate::services::post_processing::retained_cleanup::migrate(db).await?;
+    crate::services::post_processing::failed_source_cleanup::migrate(db).await?;
     crate::models::edition_review::migrate(db).await?;
     crate::models::reviewed_pack::migrate(db).await?;
 

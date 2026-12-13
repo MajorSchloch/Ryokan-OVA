@@ -6,6 +6,14 @@ use sqlx::SqlitePool;
 pub(crate) struct Overview {
     pub total: i64,
     pub rows: Vec<ReportRow>,
+    pub interrupted: Vec<Interrupted>,
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct Interrupted {
+    pub title: String,
+    pub reason: String,
+    pub stage: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -15,6 +23,7 @@ pub(crate) struct ReportRow {
     pub title: String,
     pub release_name: String,
     pub episodes: String,
+    pub check_reason: String,
     matches: i64,
 }
 
@@ -22,65 +31,26 @@ pub(crate) async fn overview(db: &SqlitePool) -> Result<Overview, sqlx::Error> {
     // Successful packs can include protected slots in imported_episode_coverage.
     // Only the activity written for a file actually placed records that import.
     let rows = sqlx::query_as::<_, ReportRow>(
-        r#"WITH installed AS MATERIALIZED (
-            SELECT a.series_id, e.value AS episode, r.hash, r.client_content_path AS root,
-                   r.source_identity, r.source_url, r.torrent_name,
-                   min(julianday(a.occurred_at, 'auto'), julianday(r.imported_at, 'auto')) AS placed
-            FROM library_activity a
-            JOIN grabbed_torrents r ON r.id=a.grab_id AND r.state='imported'
-            JOIN json_each(CASE WHEN json_valid(a.detail) THEN a.detail END, '$.episodes') e
-            JOIN episode_quality_tags t ON t.series_id=a.series_id AND t.episode_number=e.value
-                AND t.state='completed' AND t.needs_review=0 AND t.release_title=r.torrent_name
-            WHERE a.action IN ('Imported','Upgraded') AND e.type='integer'
-              AND r.imported_at IS NOT NULL AND r.hash!='' AND r.client_content_path LIKE '/%'
-              AND a.operation_key='import:'||r.id||':'||r.grabbed_at||':'||a.series_id||':'||
-                    json_extract(CASE WHEN json_valid(a.detail) THEN a.detail END, '$.file')
-              AND json_type(CASE WHEN json_valid(a.detail) THEN a.detail END, '$.episodes')='array'
-              AND json_extract(CASE WHEN json_valid(a.detail) THEN a.detail END,
-                               '$.rules_at_import.quality_gates_enabled')=1
-        ), failures AS (
-            SELECT f.id, f.series_id, f.torrent_name, f.hash, f.client_content_path AS root,
-                   f.source_identity, f.source_url,
-                   CASE WHEN json_valid(f.episode_numbers) THEN f.episode_numbers END AS slots,
-                   max(julianday(f.grabbed_at,'auto'),
-                       julianday(coalesce(f.completed_seen_at,f.grabbed_at),'auto'),
-                       coalesce((SELECT max(julianday(a.occurred_at,'auto')) FROM library_activity a
-                                 WHERE a.series_id=f.series_id AND a.grab_id=f.id AND a.action='Failed'),
-                                julianday(f.grabbed_at,'auto'))) AS attempt
-            FROM grabbed_torrents f JOIN download_clients d ON d.id=f.download_client_id
-            WHERE f.state='failed' AND d.kind='nzbget' AND f.hash!=''
-              AND f.client_content_path LIKE '/%' AND f.client_removed_at IS NULL
-              AND f.library_migration_bridge IS NULL AND f.misgrab_action IS NULL
-              AND NOT EXISTS (SELECT 1 FROM grabbed_torrent_series WHERE grab_id=f.id)
-              AND NOT EXISTS (SELECT 1 FROM grabbed_torrent_numbering WHERE grab_id=f.id)
-              AND NOT EXISTS (SELECT 1 FROM reviewed_pack_plans WHERE grab_id=f.id)
-              AND NOT EXISTS (SELECT 1 FROM source_numbering_decisions WHERE info_hash=f.hash COLLATE NOCASE)
-              AND NOT EXISTS (SELECT 1 FROM series_metadata_mapping_holds WHERE series_id=f.series_id)
-              AND NOT EXISTS (SELECT 1 FROM pending_grabs WHERE series_id=f.series_id OR info_hash=f.hash COLLATE NOCASE)
-        )
-        SELECT f.id AS grab_id, f.series_id, s.title, f.torrent_name AS release_name,
+        concat!(include_str!("failed_source_matches.sql"), "
+        SELECT f.id AS grab_id, f.series_id, f.title, f.torrent_name AS release_name,
                (SELECT group_concat(value, ', ' ORDER BY value) FROM json_each(f.slots)) AS episodes,
+               coalesce((SELECT c.reason FROM failed_source_checks c JOIN library_activity a ON a.id=c.rejection_id
+                   WHERE a.grab_id=f.id AND (CASE WHEN json_valid(a.detail) THEN a.detail END)->>'$.grabbed_at'=f.grabbed_at AND (CASE WHEN json_valid(a.detail) THEN a.detail END)->>'$.job_key'=f.hash
+                   ORDER BY c.rejection_id DESC LIMIT 1),'') AS check_reason,
                count(*) OVER () AS matches
-        FROM failures f JOIN series s ON s.id=f.series_id
-        WHERE json_type(f.slots)='array' AND json_array_length(f.slots)>0
-          AND json_array_length(f.slots)=(SELECT count(DISTINCT value) FROM json_each(f.slots)
-                                          WHERE type='integer' AND value BETWEEN 1 AND 2147483647)
-          AND NOT EXISTS (SELECT 1 FROM episode_edition_reviews v WHERE v.decision IS NULL
-                          AND (v.grab_id=f.id OR v.source_root=f.root OR (v.series_id=f.series_id
-                               AND v.episode IN (SELECT value FROM json_each(f.slots)))))
-          AND NOT EXISTS (SELECT 1 FROM json_each(f.slots) wanted WHERE NOT EXISTS (
-                SELECT 1 FROM installed i WHERE i.series_id=f.series_id AND i.episode=wanted.value
-                  AND i.placed>f.attempt AND i.hash!=f.hash COLLATE NOCASE
-                  AND i.torrent_name!=f.torrent_name COLLATE NOCASE
-                  AND (nullif(f.source_identity,'') IS NULL OR coalesce(i.source_identity,'')!=f.source_identity)
-                  AND (nullif(f.source_url,'') IS NULL OR coalesce(i.source_url,'')!=f.source_url)
-                  AND i.root!=f.root AND instr(i.root,rtrim(f.root,'/')||'/')!=1
-                  AND instr(f.root,rtrim(i.root,'/')||'/')!=1))
-        ORDER BY f.attempt DESC, f.id DESC LIMIT 25"#,
+        FROM eligible f ORDER BY f.attempt DESC, f.id DESC LIMIT 25"),
     )
+    .bind(Option::<i64>::None)
     .fetch_all(db)
     .await?;
+    // An interruption survives subsequent catalog changes. Keep its recovery
+    // path visible even if the original grab falls off the recent report.
+    let interrupted = sqlx::query_as::<_,Interrupted>(
+        "SELECT a.title,c.reason,c.stage FROM failed_source_checks c
+         JOIN library_activity a ON a.id=c.rejection_id WHERE c.status='interrupted' ORDER BY c.rejection_id"
+    ).fetch_all(db).await?;
     Ok(Overview {
+        interrupted,
         total: rows.first().map_or(0, |row| row.matches),
         rows,
     })

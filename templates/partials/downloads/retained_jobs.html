@@ -24,6 +24,12 @@
 {% when Some with (result) %}
 {% match result %}
 {% when Ok with (report) %}
+{% if !report.interrupted.is_empty() %}
+<details class="dl-section" open><summary>Interrupted download cleanups ({{ report.interrupted.len() }})</summary>
+<ul>{% for item in report.interrupted %}<li>{{ item.title }} · {{ item.reason }}
+{% if !item.stage.is_empty() %}<details><summary>Staging path</summary><code>{{ item.stage }}</code></details>{% endif %}</li>{% endfor %}</ul>
+</details>
+{% endif %}
 {% if report.total > 0 %}
 <details class="dl-section" open>
     <summary>Failed NZBGet grabs with later imports ({{ report.total }})</summary>
@@ -33,7 +39,7 @@
         <thead><tr><th>Release</th><th>Episodes</th><th>Failed download</th></tr></thead>
         <tbody>{% for row in report.rows %}<tr>
             <td><a href="/series/{{ row.series_id }}">{{ row.title }}</a></td><td>{{ row.episodes }}</td>
-            <td><div class="dl-torrent-name">{{ row.release_name }}</div><small>Grab #{{ row.grab_id }}</small></td>
+            <td><div class="dl-torrent-name">{{ row.release_name }}</div><small>Grab #{{ row.grab_id }}</small>{% if !row.check_reason.is_empty() %}<p>{{ row.check_reason }}</p>{% endif %}</td>
         </tr>{% endfor %}</tbody>
     </table></div>
 </details>

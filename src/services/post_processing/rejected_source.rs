@@ -98,6 +98,11 @@ pub(super) async fn record(
     .fetch_one(&mut *tx)
     .await?;
     let inserted = current && library_activity::insert_event(&mut *tx, event).await?;
+    if inserted {
+        sqlx::query("INSERT INTO failed_source_checks(rejection_id) VALUES(last_insert_rowid())")
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(inserted)
 }

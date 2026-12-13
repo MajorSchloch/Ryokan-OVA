@@ -27,10 +27,25 @@ pub(crate) async fn verify(
 ) -> Result<Vec<String>, String> {
     tokio::time::timeout(
         Duration::from_secs(900),
-        verify_pair(source, library, policy, selected),
+        verify_pair(source, library, policy, selected, false),
     )
     .await
     .map_err(|_| "Media preservation check timed out")?
+}
+
+/// A replacement from an independent release has no transcoding lineage.
+pub(super) async fn verify_independent(
+    source: &Path,
+    library: &Path,
+    policy: &Policy,
+) -> Result<(), String> {
+    tokio::time::timeout(
+        Duration::from_secs(900),
+        verify_pair(source, library, policy, None, true),
+    )
+    .await
+    .map_err(|_| "Media preservation check timed out")??;
+    Ok(())
 }
 
 async fn stamp(path: &Path) -> Result<FileIdentity, String> {
@@ -48,11 +63,15 @@ async fn verify_pair(
     library: &Path,
     policy: &Policy,
     selected: Option<&BTreeSet<u64>>,
+    require_same_video: bool,
 ) -> Result<Vec<String>, String> {
     let before = (stamp(source).await?, stamp(library).await?);
     let old = inspect(source).await?;
     let new = inspect(library).await?;
     old.compare_shape(&new)?;
+    if require_same_video {
+        old.compare_video_codec(&new)?;
+    }
     if selected.is_some_and(|indices| {
         !indices.contains(&old.video_index) || !indices.is_subset(&old.stream_indices)
     }) {
@@ -69,8 +88,21 @@ async fn verify_pair(
             .await
             .map_err(|_| "Library playback check timed out")??;
     }
-    let source_hashes = packet_hashes(source, &old.tracks).await?;
-    let library_hashes = packet_hashes(library, &new.tracks).await?;
+    let mut source_hashes = packet_hashes(
+        source,
+        &old.tracks,
+        require_same_video.then_some(old.video_index),
+    )
+    .await?;
+    let mut library_hashes = packet_hashes(
+        library,
+        &new.tracks,
+        require_same_video.then_some(new.video_index),
+    )
+    .await?;
+    if require_same_video && source_hashes.pop() != library_hashes.pop() {
+        return Err("The replacement has different video packets or timing".into());
+    }
     let omitted = match_tracks(
         &old.tracks,
         &new.tracks,
@@ -248,6 +280,7 @@ struct Track {
 struct Inventory {
     video: Value,
     video_index: u64,
+    video_codec: Value,
     stream_indices: BTreeSet<u64>,
     depth: u8,
     duration: f64,
@@ -293,8 +326,10 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
         let kind = text(s, "codec_type")?;
         match kind {
             "video" if video.is_none() && s["disposition"]["attached_pic"] == 0 => {
-                text(s, "codec_name")?;
-                video = Some((index, video_shape(s)?));
+                let codec = text(s, "codec_name")?;
+                let codec_data =
+                    serde_json::json!([codec, s["extradata_size"], s["extradata_hash"]]);
+                video = Some((index, video_shape(s)?, codec_data));
             }
             "audio" | "subtitle" => {
                 let codec = text(s, "codec_name")?;
@@ -368,10 +403,11 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
     if tracks.is_empty() || !streams.iter().any(|s| s["codec_type"] == "audio") {
         return Err("Missing audio stream".into());
     }
-    let (video_index, (video, depth)) = video.ok_or("Missing primary video")?;
+    let (video_index, (video, depth), video_codec) = video.ok_or("Missing primary video")?;
     Ok(Inventory {
         video,
         video_index,
+        video_codec,
         stream_indices: ids,
         depth,
         duration,
@@ -441,6 +477,22 @@ fn video_shape(s: &Value) -> Result<(Value, u8), String> {
 }
 
 impl Inventory {
+    fn compare_video_codec(&self, new: &Self) -> Result<(), String> {
+        // Intraframe codecs can omit CodecPrivate, but scope automatic removal
+        // to codecs with an explicit, verifiable decoder initialization payload.
+        if self.video_codec != new.video_codec
+            || !self.video_codec[1].as_u64().is_some_and(|size| size > 0)
+            || !self.video_codec[2]
+                .as_str()
+                .and_then(|v| v.strip_prefix("SHA256:"))
+                .is_some_and(sha256)
+        {
+            return Err(
+                "The replacement has different or unverified video codec initialization".into(),
+            );
+        }
+        Ok(())
+    }
     fn compare_shape(&self, new: &Self) -> Result<(), String> {
         if self.video != new.video || self.depth > new.depth {
             return Err("Video dimensions, frame rate, color, or bit depth changed".into());
@@ -642,11 +694,15 @@ fn match_tracks(
 /// Hash compressed packets with their PTS, DTS, duration and side data. FFmpeg
 /// numbers output streams in the explicit -map order. Keep a digest per stream
 /// so interleaving and harmless track reordering do not change the result.
-async fn packet_hashes(path: &Path, tracks: &[Track]) -> Result<Vec<PacketProof>, String> {
+async fn packet_hashes(
+    path: &Path,
+    tracks: &[Track],
+    video: Option<u64>,
+) -> Result<Vec<PacketProof>, String> {
     let mut cmd = tool("ffmpeg");
     cmd.args(["-nostdin", "-xerror", "-copyts", "-i"]).arg(path);
-    for t in tracks {
-        cmd.arg("-map").arg(format!("0:{}", t.index));
+    for index in tracks.iter().map(|t| t.index).chain(video) {
+        cmd.arg("-map").arg(format!("0:{index}"));
     }
     let mut child = cmd
         .args([
@@ -668,6 +724,7 @@ async fn packet_hashes(path: &Path, tracks: &[Track]) -> Result<Vec<PacketProof>
     let aac: Vec<_> = tracks
         .iter()
         .map(|t| t.kind == "audio" && t.codec == "aac")
+        .chain(video.map(|_| false))
         .collect();
     let (digests, ()) =
         tokio::try_join!(read_hashes(reader, &aac), no_errors(child.stderr.take()))?;
