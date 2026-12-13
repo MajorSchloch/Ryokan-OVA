@@ -86,8 +86,11 @@ fn selected(args: &[String], library: &str, output: &str) -> Option<BTreeSet<u64
     if options.pop()? != output {
         return None;
     }
-    let mut chunks = options.chunks_exact(2);
-    for pair in chunks.by_ref() {
+    let (pairs, remainder) = options.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    for pair in pairs {
         let (option, index) = pair[0].rsplit_once(':')?;
         if index.is_empty()
             || !index.bytes().all(|c| c.is_ascii_digit())
@@ -107,7 +110,7 @@ fn selected(args: &[String], library: &str, output: &str) -> Option<BTreeSet<u64
             return None;
         }
     }
-    chunks.remainder().is_empty().then_some(indices)
+    Some(indices)
 }
 
 // These are the two supported native routes after cleanup. Other recipes may
