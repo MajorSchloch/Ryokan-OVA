@@ -236,14 +236,61 @@ pub async fn inspect_cached_json(
     stored_identity: &str,
     json: &str,
 ) -> Option<MediaInfo> {
-    let before = tokio::fs::metadata(video).await.ok()?;
-    let identity = FileIdentity::from_metadata(&before).ok()?;
-    if identity.cache_key() != stored_identity {
-        return None;
+    LibrarySidecars::default()
+        .inspect_cached_json(video, stored_identity, json)
+        .await
+}
+
+/// A single release summary can inspect many videos in the same directory.
+/// Share only candidate names, including a failed listing. Recheck each
+/// video identity and read any matching subtitle contents for that video.
+#[derive(Default)]
+pub(crate) struct LibrarySidecars {
+    directories: std::collections::HashMap<PathBuf, Option<Vec<PathBuf>>>,
+}
+
+impl LibrarySidecars {
+    pub(crate) async fn inspect_cached_json(
+        &mut self,
+        video: &Path,
+        stored_identity: &str,
+        json: &str,
+    ) -> Option<MediaInfo> {
+        use std::collections::hash_map::Entry;
+        let before = tokio::fs::metadata(video).await.ok()?;
+        let identity = FileIdentity::from_metadata(&before).ok()?;
+        if identity.cache_key() != stored_identity {
+            return None;
+        }
+        let mut info = parse_probe_json(json, identity.clone(), true).ok()?;
+        let parent = video.parent()?;
+        let candidates = match self.directories.entry(parent.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(library_subtitle_paths(parent).await),
+        }
+        .as_deref()?;
+        if !candidates.is_empty() {
+            let span = video
+                .file_name()?
+                .to_str()
+                .and_then(|name| media::parse_episode_span(&name.to_ascii_lowercase()));
+            let mut matched = extras::find_subtitles(video, span, candidates, usize::MAX);
+            matched.dedup();
+            if matched.len() > SIDECAR_COUNT_CAP {
+                return None;
+            }
+            for path in matched {
+                info.subtitles.push(inspect_sidecar(video, &path).await);
+            }
+        }
+        let after = tokio::fs::metadata(video).await.ok()?;
+        (FileIdentity::from_metadata(&after).ok()? == identity).then_some(info)
     }
-    let mut info = parse_probe_json(json, identity.clone(), true).ok()?;
+}
+
+async fn library_subtitle_paths(parent: &Path) -> Option<Vec<PathBuf>> {
     let mut candidates = Vec::new();
-    let mut entries = tokio::fs::read_dir(video.parent()?).await.ok()?;
+    let mut entries = tokio::fs::read_dir(parent).await.ok()?;
     let mut count = 0;
     while let Some(entry) = entries.next_entry().await.ok()? {
         count += 1;
@@ -254,20 +301,7 @@ pub async fn inspect_cached_json(
             candidates.push(entry.path());
         }
     }
-    let span = video
-        .file_name()?
-        .to_str()
-        .and_then(|name| media::parse_episode_span(&name.to_ascii_lowercase()));
-    let mut matched = extras::find_subtitles(video, span, &candidates, usize::MAX);
-    matched.dedup();
-    if matched.len() > SIDECAR_COUNT_CAP {
-        return None;
-    }
-    for path in matched {
-        info.subtitles.push(inspect_sidecar(video, &path).await);
-    }
-    let after = tokio::fs::metadata(video).await.ok()?;
-    (FileIdentity::from_metadata(&after).ok()? == identity).then_some(info)
+    Some(candidates)
 }
 
 /// Pre-import inspection using the same sidecar matching as the importer.
@@ -1109,6 +1143,60 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn library_sidecars_share_names_only_within_one_summary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("Show - S01E01.mkv");
+        let second = tmp.path().join("Show - S01E02.mkv");
+        let subtitle = first.with_extension("en.srt");
+        let valid = "1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+        let video = r#"{"streams":[{"codec_type":"video","codec_name":"h264","height":1080}]}"#;
+        for path in [&first, &second] {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        let key = |p: &Path| {
+            FileIdentity::from_metadata(&p.metadata().unwrap())
+                .unwrap()
+                .cache_key()
+        };
+        let first_id = key(&first);
+        let second_id = key(&second);
+        std::fs::write(&subtitle, valid).unwrap();
+        let mut listing = LibrarySidecars::default();
+        let one = listing
+            .inspect_cached_json(&first, &first_id, video)
+            .await
+            .unwrap();
+        assert_eq!(one.subtitles.len(), 1);
+        assert!(one.subtitles[0].valid);
+        let two = listing
+            .inspect_cached_json(&second, &second_id, video)
+            .await
+            .unwrap();
+        assert!(two.subtitles.is_empty());
+        assert_eq!(listing.directories.len(), 1);
+
+        std::fs::write(&subtitle, "invalid").unwrap();
+        let changed = listing
+            .inspect_cached_json(&first, &first_id, video)
+            .await
+            .unwrap();
+        assert!(!changed.subtitles[0].valid);
+        std::fs::write(&first, b"replacement video").unwrap();
+        assert!(
+            listing
+                .inspect_cached_json(&first, &first_id, video)
+                .await
+                .is_none()
+        );
+        std::fs::write(second.with_extension("en.srt"), valid).unwrap();
+        let refreshed = inspect_cached_json(&second, &second_id, video)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.subtitles.len(), 1);
+        assert!(refreshed.subtitles[0].valid);
     }
 
     #[tokio::test]

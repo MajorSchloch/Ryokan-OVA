@@ -273,7 +273,7 @@ pub(super) async fn load(
     library: &[series::Series],
 ) -> Result<HashMap<i64, CardProgress>, sqlx::Error> {
     let (facts, monitor_rows, pending, details, followed) = tokio::join!(
-        inventory::load(db,root,library),
+        inventory::load_with_files(db,root,library),
         sqlx::query_as::<_,(i64,i32,bool)>("SELECT series_id,episode_number,monitored FROM episode_monitor_state").fetch_all(db),
         grabbed_torrents::pending_library_slots(db),
         sqlx::query_as::<_,(i64,Option<String>)>("SELECT s.id,coalesce(sc.detail_json,pc.detail_json) FROM series s LEFT JOIN series_metadata_cache sc ON sc.series_id=s.id LEFT JOIN provider_metadata_cache pc ON pc.provider_id=s.anilist_id").fetch_all(db),
@@ -285,7 +285,7 @@ pub(super) async fn load(
                 SELECT 1 FROM franchise_choices c WHERE c.anilist_id=r.anilist_id AND c.selected=0)
         ) f USING(anilist_id)",series::LOCAL_ANILIST_IDS))).fetch_all(db),
     );
-    let facts = facts?;
+    let (facts, files) = facts?;
     let followed: HashSet<_> = followed?.into_iter().collect();
     let details: HashMap<i64, AnimeDetail> = details?
         .into_iter()
@@ -418,7 +418,7 @@ pub(super) async fn load(
         p.upcoming |= p.future > 0;
         result.insert(row.id, finish(p));
     }
-    let summaries = super::summary::load(db, root, library).await?;
+    let summaries = super::summary::load_scanned(db, root, library, files).await?;
     for (id, files) in summaries {
         if let Some(progress) = result.get_mut(&id) {
             progress.files = files;

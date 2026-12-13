@@ -1487,8 +1487,7 @@ pub async fn series_episodes_json(
         .map(|c| c.media_root.clone())
         .unwrap_or_default();
 
-    let (episodes, _, _, _, _) =
-        build_episodes(&state.db, &detail, db_id, &folder_name, &media_root).await;
+    let (episodes, ..) = build_episodes(&state.db, &detail, db_id, &folder_name, &media_root).await;
 
     Ok(Json(episodes))
 }
