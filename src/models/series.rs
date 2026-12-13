@@ -903,6 +903,7 @@ pub async fn remove(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
 
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     crate::services::receive_only::cancel_for_series(&mut tx, id).await?;
+    super::removal_sources::capture_before_removal(&mut tx, id).await?;
     sqlx::query("DELETE FROM series WHERE id = ?")
         .bind(id)
         .execute(&mut *tx)

@@ -460,7 +460,7 @@ async fn remove_series_owned(
     // before — bulk silently bypassed the canonicalize+starts_with
     // traversal guard and the issue-#28 PT seed-rule check (PR #164
     // review). Single-helper keeps them in lockstep.
-    let cleanup_report: Option<super::cleanup::SeriesCleanupReport> =
+    let mut cleanup_report: Option<super::cleanup::SeriesCleanupReport> =
         if delete_files && let Some(ref tracked) = tracked {
             let (media_root, recycle_bin_path): (Option<String>, String) =
                 match config::get_config(&state.db).await.ok().flatten() {
@@ -489,6 +489,16 @@ async fn remove_series_owned(
             None
         };
 
+    // A failed folder removal returns above with the catalog intact.
+    if let Err(e) = series::remove(&state.db, series_id).await {
+        return Err(fail_with(&state.db, series_id, "delete_series", e.to_string()).await);
+    }
+    if let Some(report) = &mut cleanup_report
+        && let Err(error) = super::cleanup::finish_removal(&state, series_id, report).await
+    {
+        return Err(fail_with(&state.db, series_id, "check_retained_downloads", error).await);
+    }
+
     // Pull report fields back out for the response/log shape; using
     // defaults when delete_files=false or `tracked` was None.
     let torrents_removed = cleanup_report
@@ -512,10 +522,6 @@ async fn remove_series_owned(
         .map(|r| r.jellyfin_status)
         .unwrap_or("skipped");
 
-    // A failed folder removal returns above with the catalog intact.
-    if let Err(e) = series::remove(&state.db, series_id).await {
-        return Err(fail_with(&state.db, series_id, "delete_series", e.to_string()).await);
-    }
     drop(writer_guards);
     if let Some(snapshot) = exclusion {
         record_sync_exclusion(&state.db, snapshot).await;
@@ -525,7 +531,16 @@ async fn remove_series_owned(
         && !report.is_clean()
     {
         activity_event.action = "Removal needs attention".into();
-        activity_event.reason = report.partial_failure_reason();
+        activity_event.reason = format!(
+            "The release was removed. {}",
+            report.partial_failure_reason()
+        );
+    } else if let Some(summary) = cleanup_report
+        .as_ref()
+        .and_then(|report| report.retained_summary())
+    {
+        activity_event.reason.push(' ');
+        activity_event.reason.push_str(&summary);
     }
     if tracked.is_some() {
         crate::models::library_activity::append(&state.db, activity_event).await;
@@ -569,6 +584,7 @@ async fn remove_series_owned(
     Ok(Json(serde_json::json!({
         "ok": true,
         "torrents_removed": torrents_removed,
+        "downloads_held": cleanup_report.as_ref().map_or(0, |report| report.downloads_held),
         "torrent_errors": torrent_failures,
         "folder": folder_status,
         "folder_detail": folder_detail,

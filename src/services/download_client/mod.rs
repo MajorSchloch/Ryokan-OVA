@@ -284,6 +284,12 @@ pub trait DownloadClient: Send + Sync {
     async fn resume(&self, info_hash: &str) -> Result<(), String>;
     async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), String>;
 
+    /// Stop a pending NZB after release removal. Success requires a fresh
+    /// read of the same paused native job. Keep its partial files for review.
+    async fn cancel_owned_pending_nzb(&self, _key: &str) -> Result<(), String> {
+        Err("This download client cannot verify a paused NZB job.".into())
+    }
+
     /// Read all categories, including stopped jobs. A failed or unsupported
     /// inventory cannot release a source for cleanup.
     async fn check_retained_source(

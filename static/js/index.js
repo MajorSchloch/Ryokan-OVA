@@ -443,9 +443,12 @@ function renderBulkOutcome(outcome, verb, action) {
     }
     if (!window.ryokanToast) return;
 
+    var held = outcome.downloads_held || 0;
+    var retained = held ? '. ' + held + (held === 1 ? ' download' : ' downloads') + ' retained for review in Downloads.' : '';
+    if (held) action = { label: 'View retained downloads', onClick: function () { window.location.href = '/downloads'; } };
     if (bad === 0) {
         // All succeeded: toast + exit mode (which clears selection).
-        window.ryokanToast({ kind: 'success', title: verb, body: ok + ' succeeded', log: false, duration: action ? 6000 : 3000, action: action });
+        window.ryokanToast({ kind: 'success', title: verb, body: ok + ' succeeded' + retained, log: false, duration: action ? 6000 : 3000, action: action });
         exitBulkSelectMode();
     } else if (ok === 0) {
         // All failed: keep mode open + selection intact so the user
@@ -477,7 +480,7 @@ function renderBulkOutcome(outcome, verb, action) {
         window.ryokanToast({
             kind: 'warn',
             title: verb,
-            body: ok + ' succeeded, ' + bad + ' failed (selection still shows the failures)',
+            body: ok + ' succeeded, ' + bad + ' failed (selection still shows the failures)' + retained,
             log: true,
             duration: 6000
         });

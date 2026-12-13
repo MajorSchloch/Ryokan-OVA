@@ -37,6 +37,7 @@ pub use migrations::migrate;
 pub mod edition_review;
 pub mod library_activity;
 pub mod release_follows;
+pub mod removal_sources;
 pub mod requirement_preferences;
 pub mod reviewed_pack;
 

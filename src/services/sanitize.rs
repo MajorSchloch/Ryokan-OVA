@@ -224,6 +224,34 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
     .await
     .map_err(|e| format!("scrub activity: {e}"))?;
 
+    // Removal receipts can contain native errors, notes and provider URLs.
+    // The debug copy only needs the references that prevent a later cleanup
+    // from removing a file another release still owns.
+    for column in ["evidence", "final_evidence"] {
+        let sql = format!(
+            "UPDATE removed_release_downloads SET {column}=json_object(
+                'content_path', json_extract({column},'$.content_path'),
+                'source_paths', json_extract({column},'$.source_paths'),
+                'cleanup_receipt', CAST(json_object('source_root',
+                    json_extract(json_extract({column},'$.cleanup_receipt'),'$.source_root')) AS TEXT),
+                'source_files', (SELECT json_group_array(json_object(
+                    'source', value->>'$.source','source_identity', value->>'$.source_identity'))
+                    FROM json_each({column},'$.source_files')),
+                'review_files', (SELECT json_group_array(json_object(
+                    'source', value->>'$.source','source_identity', value->>'$.source_identity'))
+                    FROM json_each({column},'$.review_files')))
+             WHERE {column} IS NOT NULL"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .map_err(|e| format!("scrub removed download receipts: {e}"))?;
+    }
+    sqlx::query("UPDATE removed_release_downloads SET reason='Reason removed from sanitized copy'")
+        .execute(&pool)
+        .await
+        .map_err(|e| format!("scrub removed download reasons: {e}"))?;
+
     // `sessions.token` — cookie values double as DB session keys.
     // A sanitized DB handed to someone else shouldn't let them log
     // in as the user. `token` is the PRIMARY KEY, so using a
@@ -991,6 +1019,17 @@ mod tests {
                 .await
                 .unwrap();
             sqlx::query("INSERT INTO library_activity(operation_key,action,title,reason,detail,note) VALUES('activity-key-sekrit','Failed','Show','http://client/api?apikey=activity-reason-sekrit','token=activity-detail-sekrit','activity-note-sekrit')").execute(&pool).await.unwrap();
+            let evidence = serde_json::json!({
+                "failure": "removal-error-sekrit",
+                "numbering": "https://example.invalid/?apikey=removal-provider-sekrit",
+                "review_files": [{"source":"/download/still-owned.mkv","source_identity":"stable-id",
+                                  "reason":"removal-review-sekrit"}]
+            }).to_string();
+            sqlx::query("INSERT INTO removed_release_downloads
+                 (grab_id,grabbed_at,hash,series_id,provider_id,title,job,client_kind,prior_state,
+                  content_path,evidence,final_evidence,reason)
+                 VALUES(99,'old','job',345,90,'Title','Download','nzbget','failed','/download',?,?,'removal-note-sekrit')")
+                .bind(&evidence).bind(&evidence).execute(&pool).await.unwrap();
             pool.close().await;
         }
         let out = dir.join("sanitized.db");
@@ -1014,6 +1053,10 @@ mod tests {
             "activity-reason-sekrit",
             "activity-detail-sekrit",
             "activity-note-sekrit",
+            "removal-error-sekrit",
+            "removal-review-sekrit",
+            "removal-provider-sekrit",
+            "removal-note-sekrit",
             "topsecret-qbit",
             "cookie-token-xyz",
         ] {

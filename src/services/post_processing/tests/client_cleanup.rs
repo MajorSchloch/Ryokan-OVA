@@ -1240,3 +1240,102 @@ async fn sweep_leaves_rows_alone_when_the_client_cannot_be_listed() {
         "an unreachable client must not read as 'item gone'"
     );
 }
+
+#[tokio::test]
+async fn release_removal_retires_only_receipted_sources_after_a_verified_recycle() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = nzbget_cleanup_fixture().await;
+    let state = &f.state;
+    post_processing::run_once(state).await;
+    assert!(f.receipt().await.is_some());
+    f.verify_native_cleanup();
+    let grab = grabbed_torrents::get_by_id(&state.db, f.grab_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let client = state.download_clients.read().await.clients[&1].clone();
+    crate::models::removal_sources::capture(&state.db, f.series_id)
+        .await
+        .unwrap();
+    let release = f.library_file.parent().unwrap().parent().unwrap();
+    let bin = f._root.path().canonicalize().unwrap().join("recycle");
+    let bin = bin.to_str().unwrap();
+    sqlx::query("UPDATE config SET recycle_bin_path=? WHERE id=1")
+        .bind(bin)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
+    let RecycleOutcome::Recycled { entry_id } = recycle::recycle(
+        &state.db,
+        bin,
+        RecycleKind::SeriesFolder,
+        Some(f.series_id),
+        "Example Anime",
+        release,
+    )
+    .await
+    .unwrap() else {
+        panic!("release folder was not recycled");
+    };
+    let cleanup = || post_processing::remove_recycled_nzbget(state, &grab, 1, &client, &entry_id);
+    let extra = f.source.with_extension("en.srt");
+    std::fs::write(&extra, b"external subtitles").unwrap();
+    let error = cleanup().await.unwrap_err();
+    assert!(error.contains("Another file remains"), "{error}");
+    assert!(f.source.exists() && extra.exists() && f.client.deletes().is_empty());
+    std::fs::remove_file(extra).unwrap();
+    sqlx::query("INSERT INTO removed_release_downloads (grab_id,grabbed_at,hash,series_id,provider_id,title,job,client_kind,prior_state,content_path,evidence,status)
+        VALUES(999,'prior','other',999,999,'Removed show','Other job','nzbget','failed',?,'{}','held')")
+        .bind(f.source.parent().unwrap().to_str()).execute(&state.db).await.unwrap();
+    let error = cleanup().await.unwrap_err();
+    assert!(error.contains("Another removal"), "{error}");
+    assert!(f.source.exists() && f.client.deletes().is_empty());
+    sqlx::query("DELETE FROM removed_release_downloads WHERE grab_id=999")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let entry = recycle::find_entry(bin, &entry_id).await.unwrap().unwrap();
+    let video = entry
+        .dir
+        .join(release.file_name().unwrap())
+        .join(f.library_file.strip_prefix(release).unwrap());
+    let saved = video.with_extension("original");
+    std::fs::rename(&video, &saved).unwrap();
+    std::fs::write(&video, NZBGET_VIDEO).unwrap();
+    assert!(
+        cleanup().await.is_err(),
+        "a replacement inode cannot stand in for the recovered file"
+    );
+    assert!(f.source.exists() && f.client.deletes().is_empty());
+    std::fs::rename(&saved, &video).unwrap();
+    assert_eq!(cleanup().await.unwrap(), 1);
+    assert!(!f.source.exists());
+    assert_eq!(std::fs::read(video).unwrap(), NZBGET_VIDEO);
+    assert!(client_removed_at(&state.db, f.grab_id).await.is_some());
+    assert_eq!(f.client.deletes(), vec![(grab.hash, false)]);
+}
+
+#[tokio::test]
+async fn normal_nzbget_cleanup_preserves_a_file_claimed_by_a_removed_release() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = nzbget_cleanup_fixture().await;
+    post_processing::run_once(&f.state).await;
+    f.verify_native_cleanup();
+    let claim = serde_json::json!({"content_path": f.source.parent().unwrap()});
+    sqlx::query("INSERT INTO removed_release_downloads
+        (grab_id,grabbed_at,hash,series_id,provider_id,title,job,client_kind,prior_state,content_path,evidence,final_evidence,status)
+        VALUES(999,'older','another-job',1000,123,'Removed title','Earlier download','nzbget','pending','','{}',?,'held')")
+        .bind(claim.to_string()).execute(&f.state.db).await.unwrap();
+    f.assert_retained().await;
+    sqlx::query("UPDATE removed_release_downloads SET status='verified_cleanup' WHERE grab_id=999")
+        .execute(&f.state.db)
+        .await
+        .unwrap();
+    let report = post_processing::sweep_finished_seeds_now(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(report.removed, 1);
+    assert!(!f.source.exists());
+    assert_eq!(std::fs::read(&f.library_file).unwrap(), NZBGET_VIDEO);
+}

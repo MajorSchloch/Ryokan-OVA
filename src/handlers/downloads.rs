@@ -167,6 +167,10 @@ struct DownloadsTemplate {
     source_retirements: Vec<cleanup::RetirementView>,
     seed_check_running: bool,
     retention: crate::services::post_processing::retained_cleanup::Overview,
+    removed_sources: Result<Vec<crate::models::removal_sources::RemovalSource>, sqlx::Error>,
+    failed_sources: Option<
+        Result<crate::services::post_processing::failed_source_review::Overview, sqlx::Error>,
+    >,
     cleanup_summary: String,
     cleanup_error: String,
 }
@@ -193,6 +197,8 @@ impl DownloadsTemplate {
 
 #[derive(Deserialize)]
 pub struct DownloadsQuery {
+    #[serde(default)]
+    check_failed: bool,
     tab: Option<String>,
     fragment: Option<String>,
 }
@@ -626,7 +632,19 @@ pub async fn downloads_page(
             .map(|(client_id, hash, case_id)| ((client_id, hash), case_id))
             .collect()
     };
+    let removed_sources = if tab == "seeding" {
+        crate::models::removal_sources::unresolved(&state.db).await
+    } else {
+        Ok(Vec::new())
+    };
+    let failed_sources = if tab == "seeding" && params.check_failed {
+        Some(crate::services::post_processing::failed_source_review::overview(&state.db).await)
+    } else {
+        None
+    };
     let template = DownloadsTemplate {
+        removed_sources,
+        failed_sources,
         source_jobs,
         seed_accepted,
         seed_previous,

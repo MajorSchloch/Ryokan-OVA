@@ -18,6 +18,7 @@ use crate::services::{logger, media, naming, nfo};
 mod artwork_copy;
 pub mod client_cleanup;
 pub mod extras;
+pub(crate) mod failed_source_review;
 mod failed_upgrades;
 mod nzbget_cleanup;
 mod nzbget_cleanup_files;
@@ -30,6 +31,7 @@ mod special_source;
 mod stalled_downloads;
 mod tdarr_attestation;
 pub const POLL_SECONDS: u64 = 60;
+mod rejected_source;
 mod state;
 pub(crate) mod subtitle_guard;
 pub mod temp_sweep;
@@ -38,6 +40,7 @@ use artwork_copy::{copy_series_and_season_poster, copy_series_banner_and_backdro
 pub use client_cleanup::{
     remove_stamped_source_paths, sweep_finished_seeds, sweep_finished_seeds_now,
 };
+pub(crate) use nzbget_cleanup::remove_recycled_nzbget;
 pub(crate) use state::{claimed_ep_offset, fallback_ep_offset};
 pub use state::{grab_is_stale, scan_library_for_unclassified, scan_series_for_unclassified};
 
@@ -3004,6 +3007,7 @@ async fn import_torrent(
                 None if edition_scope => subtitle_guard::EditionReview::Capture(&mut edition_hold),
                 None => subtitle_guard::EditionReview::None,
             };
+            let mut rejected_identity = None;
             match subtitle_guard::import_required_with_edition(
                 &state.db,
                 &import_cfg,
@@ -3028,6 +3032,7 @@ async fn import_torrent(
                             .iter()
                             .all(|(_, span)| span.first == ep_num && span.last == ep_num)),
                 edition,
+                &mut rejected_identity,
             )
             .await
             {
@@ -3094,6 +3099,27 @@ async fn import_torrent(
                     )
                     .await;
                     let refused: Vec<i32> = resolved.episodes().collect();
+                    if content_rejection
+                        && nzbget_cleanup::is_nzbget(client.as_ref())
+                        && torrent_hash == grab.hash
+                        && migration_replay.is_none()
+                        && let (Some(identity), Some(completed_at)) =
+                            (rejected_identity.as_ref(), completed_attempt)
+                        && let Err(error) = rejected_source::record(
+                            &state.db,
+                            grab,
+                            completed_at,
+                            &source_base,
+                            &file.name,
+                            identity,
+                            &ctx.series,
+                            &refused,
+                            &reason,
+                        )
+                        .await
+                    {
+                        tracing::warn!(grab_id = grab.id, %error, "Could not record the rejected download file");
+                    }
                     if target_series_id == grab.series_id
                         && let Some(rejection) =
                             ImportRejection::from_probe_failure(&reason, content_rejection)

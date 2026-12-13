@@ -71,12 +71,18 @@ function performRemoveSeries(dbId) {
         return data;
     })
     .then(data => {
-        // A folder another series also uses is kept with its files;
-        // say so on the library page this navigates to.
-        if (data && data.folder === 'shared') {
+        const kept = [];
+        if (data.folder === 'shared') {
+            kept.push(`The files were left in place because ${data.folder_detail || 'another series'} uses the same folder.`);
+        }
+        if (data.downloads_held > 0) {
+            const count = data.downloads_held;
+            kept.push(`Check ${count} retained download${count === 1 ? '' : 's'} in Downloads → Sources & cleanup.`);
+        }
+        if (kept.length) {
             window.ryokanQueueToast({
-                title: 'Files kept',
-                body: `The files were left in place because ${data.folder_detail || 'another series'} uses the same folder.`,
+                title: 'Release removed',
+                body: kept.join(' '),
                 kind: 'warn',
                 category: 'library',
             });

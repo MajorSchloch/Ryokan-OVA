@@ -3359,6 +3359,7 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await?;
     }
+    super::removal_sources::migrate(db).await?;
     Ok(())
 }
 

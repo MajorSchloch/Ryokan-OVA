@@ -43,6 +43,7 @@
     {% for row in retention.rows %}<tr><td>{{ row.name }}</td><td>{{ row.status }}</td><td>{{ row.reason }}</td></tr>{% endfor %}
     </tbody></table></div>{% endif %}
     </details>
+    {% include "partials/downloads/retained_jobs.html" %}
     {% if !cleanup_error.is_empty() %}<div class="alert alert-warn">{{ cleanup_error }}</div>{% endif %}
     <div id="queue-error" class="alert alert-warn" role="status" hidden></div>
     <details class="dl-section"><summary>Client job controls</summary>

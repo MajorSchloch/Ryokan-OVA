@@ -365,6 +365,33 @@ impl NzbgetClient {
         self.edit_job(command, job.id).await
     }
 
+    async fn owned_pending_nzb(&self, key: &str) -> Result<(i64, bool), String> {
+        if !self.owns_key(key) {
+            return Err("This job does not belong to this Ryokan client.".into());
+        }
+        let jobs = self.native_jobs(true).await?;
+        let mut matching = jobs.iter().filter(|(job, _)| job.dupe_key == key);
+        let Some((job, false)) = matching.next() else {
+            return Err("The owned NZBGet job is no longer in the queue.".into());
+        };
+        if job.id <= 0
+            || job.category != self.category
+            || matching.next().is_some()
+            || jobs.iter().filter(|(other, _)| other.id == job.id).count() != 1
+            || !matches!(job.kind.as_str(), "NZB" | "URL")
+            || !matches!(
+                job.status.as_str(),
+                "DOWNLOADING" | "QUEUED" | "FETCHING" | "PAUSED"
+            )
+            || !matches!(job.delete_status.as_str(), "" | "NONE")
+        {
+            return Err(
+                "NZBGet could not verify one active job in the configured category.".into(),
+            );
+        }
+        Ok((job.id, job.status == "PAUSED"))
+    }
+
     async fn edit_job(&self, command: &str, nzbid: i64) -> Result<(), String> {
         if self
             .rpc::<bool>("editqueue", json!([command, "", [nzbid]]))
@@ -524,6 +551,18 @@ impl DownloadClient for NzbgetClient {
     }
     async fn delete(&self, key: &str, delete_files: bool) -> Result<(), String> {
         self.edit(key, "delete", delete_files).await
+    }
+
+    async fn cancel_owned_pending_nzb(&self, key: &str) -> Result<(), String> {
+        // Queue deletion can discard partial files. A pause preserves them.
+        let (nzbid, paused) = self.owned_pending_nzb(key).await?;
+        if !paused {
+            self.edit_job("GroupPause", nzbid).await?;
+        }
+        if self.owned_pending_nzb(key).await? != (nzbid, true) {
+            return Err("NZBGet did not confirm the same job as paused.".into());
+        }
+        Ok(())
     }
 
     async fn check_retained_source(

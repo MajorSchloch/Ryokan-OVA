@@ -119,6 +119,7 @@ pub(super) async fn preflight(
             &candidates,
             None,
             total_videos,
+            &mut None,
         )
         .await
         .map_err(|e| {

@@ -12,6 +12,7 @@ use crate::services::download_client::DownloadClient;
 use crate::services::media_info::FileIdentity;
 
 use super::nzbget_cleanup_files::{DownloadCopy, prepare_cleanup};
+mod recycled;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +141,27 @@ pub(super) async fn remove(
     client_id: i64,
     client: &Arc<dyn DownloadClient>,
 ) -> Result<usize, String> {
+    remove_verified(state, grab, client_id, client, None).await
+}
+
+/// Called after a successful folder recycle while the importer locks still protect the release.
+pub(crate) async fn remove_recycled_nzbget(
+    state: &AppState,
+    grab: &grabbed_torrents::GrabbedTorrent,
+    client_id: i64,
+    client: &Arc<dyn DownloadClient>,
+    entry_id: &str,
+) -> Result<usize, String> {
+    remove_verified(state, grab, client_id, client, Some(entry_id)).await
+}
+
+async fn remove_verified(
+    state: &AppState,
+    grab: &grabbed_torrents::GrabbedTorrent,
+    client_id: i64,
+    client: &Arc<dyn DownloadClient>,
+    entry_id: Option<&str>,
+) -> Result<usize, String> {
     let _config_guard = crate::handlers::settings::CONFIG_WRITE_LOCK.lock().await;
     let cfg = config::get_config(&state.db)
         .await
@@ -178,7 +200,7 @@ pub(super) async fn remove(
             return Err("The download folder overlaps the recovery bin".into());
         }
     }
-    let copies: Vec<_> = receipt
+    let mut copies: Vec<_> = receipt
         .files
         .iter()
         .map(|file| file.paths.clone())
@@ -193,8 +215,32 @@ pub(super) async fn remove(
             )
         })
         .collect();
-    let proof = prepare_cleanup(&receipt.source_root, Path::new(&cfg.media_root), &copies).await?;
+    let recycled = if let Some(id) = entry_id {
+        Some(recycled::resolve(state, &cfg, grab, id, &receipt, &mut copies).await?)
+    } else {
+        None
+    };
+    let retained_root = recycled
+        .as_ref()
+        .map_or(Path::new(&cfg.media_root), |r| r.folder.as_path());
+    let proof = prepare_cleanup(&receipt.source_root, retained_root, &copies).await?;
     let retirements = proof.required_retirements(&identities)?;
+
+    // Keep dispatch out of the removal inventory while completing this release.
+    let _source_guard = if recycled.is_some() {
+        Some(
+            crate::services::download_client::source_guard::SOURCE_ACTION_LOCK
+                .write()
+                .await,
+        )
+    } else {
+        None
+    };
+    if let Some(recycled) = &recycled {
+        for owner in &recycled.owners {
+            super::retained_source_guard::native(state, owner).await?;
+        }
+    }
 
     // A re-grab can reuse the same row. Keep the attempt check and removal
     // under a writer lease after the potentially slow byte comparison.
@@ -233,6 +279,23 @@ pub(super) async fn remove(
     {
         return Err("The verified NZBGet import attempt changed".into());
     }
+    if let Some(recycled) = &recycled {
+        for owner in &recycled.owners {
+            recycled::check_owner(&mut tx, owner).await?;
+        }
+    } else {
+        for copy in &receipt.files {
+            crate::models::removal_sources::guard_source(
+                &mut tx,
+                &grab.hash,
+                &receipt.source_root,
+                &copy.paths.source,
+                &copy.source_identity,
+                None,
+            )
+            .await?;
+        }
+    }
     let job_folder = receipt
         .source_root
         .to_str()
@@ -269,7 +332,15 @@ pub(super) async fn remove(
         .await
     {
         Ok(nzbid) => {
+            if recycled.is_some() {
+                recycled::check_job_files(&receipt.source_root, &copies).await?;
+            }
             let removed = proof.remove().await?;
+            if recycled.is_some() {
+                // A recorder outside Ryokan can create another file after the first inventory.
+                // Keep the native history if the folder contains any unverified bytes.
+                recycled::check_job_files(&receipt.source_root, &[]).await?;
+            }
             // The adapter checks the same native ID and success flags again.
             client
                 .finish_completed_cleanup(&grab.hash, job_folder, nzbid)
@@ -278,7 +349,7 @@ pub(super) async fn remove(
         }
         // An acknowledged native removal can outlive a failed DB stamp or
         // a lost RPC response. Reconcile only after the source files are gone.
-        Err(error) if proof.sources_absent() => {
+        Err(error) if recycled.is_none() && proof.sources_absent() => {
             if client
                 .list_scoped()
                 .await?
