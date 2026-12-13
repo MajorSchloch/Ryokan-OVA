@@ -1,6 +1,9 @@
 //! Read native Tdarr records. A successful transcode must bind the exact pre-imported
 //! library inode to the exact replacement inode in a single completed worker report.
 
+mod stream_map;
+
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -12,7 +15,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
 use crate::services::media_info::FileIdentity;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Stat {
     dev: u64,
     ino: u64,
@@ -152,7 +155,7 @@ fn check_report(
     footprint: &str,
     original: &str,
     current: &str,
-) -> Result<(), String> {
+) -> Result<Option<BTreeSet<u64>>, String> {
     const MAX_REPORT: u64 = 16 * 1024 * 1024;
     let meta =
         std::fs::symlink_metadata(&job.report).map_err(|_| "Cannot read Tdarr transcode report")?;
@@ -173,6 +176,7 @@ fn check_report(
     let mut input = None;
     let mut output = None;
     let mut original_worker = None;
+    let mut events = Vec::new();
     for line in log.lines() {
         let Some((_, entry)) = line.split_once(' ') else {
             continue;
@@ -199,6 +203,9 @@ fn check_report(
             }
             output = Some(value);
         }
+        if original_worker == Some((node, worker)) {
+            events.push(entry);
+        }
     }
     // Intermediate versions can be temporary flow files. Only the last published
     // version may attest the library replacement returned by the completed job.
@@ -212,7 +219,9 @@ fn check_report(
     if !matched(output, current) {
         return Err("Tdarr did not verify this library replacement".into());
     }
-    Ok(())
+    Ok(stream_map::executed(
+        &events, &job.id, path, footprint, original,
+    ))
 }
 
 pub(super) async fn verify(
@@ -220,7 +229,7 @@ pub(super) async fn verify(
     library: &Path,
     original_library_identity: &str,
     current_library_identity: &FileIdentity,
-) -> Result<(), String> {
+) -> Result<Option<BTreeSet<u64>>, String> {
     let current = current_library_identity.cache_key();
     if original_library_identity == current {
         return Err("The library file has no verified replacement".into());
@@ -298,7 +307,7 @@ pub(super) async fn verify(
 }
 
 #[cfg(test)]
-pub(crate) use tests::write_test_job;
+pub(crate) use tests::write_mapped_test_job;
 
 #[cfg(test)]
 mod tests {
@@ -384,6 +393,165 @@ mod tests {
         path
     }
 
+    pub(crate) async fn write_mapped_test_job(
+        base: &Path,
+        library: &Path,
+        old: &FileIdentity,
+        new: &FileIdentity,
+        kept: &[u64],
+    ) -> PathBuf {
+        let path = write_test_job(base, library, old, new).await;
+        std::fs::write(
+            base.join("JobReports").join(FP).join(REPORT),
+            mapped_report(library, old, new, kept),
+        )
+        .unwrap();
+        path
+    }
+
+    // Structure and option order taken from a completed native cleanup stage.
+    fn mapped_report(
+        library: &Path,
+        old: &FileIdentity,
+        new: &FileIdentity,
+        kept: &[u64],
+    ) -> String {
+        let prefix = "2026-01-01T10:00:00Z job7:Node[n]:Worker[w]:";
+        let lib = library.to_str().unwrap();
+        let temp = Path::new("/temp/tdarr-workDir2-job7/combined-cleanup-X")
+            .join(library.file_name().unwrap());
+        let target = temp.to_str().unwrap();
+        let mut args = vec![
+            "-hide_banner".to_owned(),
+            "-nostdin".into(),
+            "-n".into(),
+            "-i".into(),
+            lib.into(),
+        ];
+        for ix in kept {
+            args.extend(["-map".into(), format!("0:{ix}")]);
+        }
+        args.extend(
+            [
+                "-map_metadata",
+                "0",
+                "-map_chapters",
+                "0",
+                "-c",
+                "copy",
+                "-disposition:a:0",
+                "default",
+                target,
+            ]
+            .map(str::to_owned),
+        );
+        let mut state = json!({"source":lib, "baseline":lib, "expected":[["audio","aac","jpn",2]],"stat":snapshot(library,old)["statSync"],"cleanup":true});
+        let mut user = json!({"combinedState":state.to_string(),"combinedOutput":target,
+            "combinedArgs":args.iter().map(|a|serde_json::to_string(a).unwrap()).collect::<Vec<_>>().join(" ")});
+        let returned = |path: &str, branch: u8, user: &serde_json::Value| {
+            let variables = json!({"user":user});
+            format!(
+                "{prefix}{{\"_id\":{},\"outputNumber\":{branch},\"variables\":{variables}}}\n",
+                serde_json::to_string(path).unwrap()
+            )
+        };
+        let before = json!({"sourceFile":snapshot(library,old)});
+        let baseline = json!({"sourceFile":snapshot(&temp,new)});
+        let after = json!({"sourceFile":snapshot(library,new)});
+        let mut lines = format!(
+            "{prefix}fileVersionOriginalLogJSONString:{before}\n{prefix}Found next plugin: Example::plan Plan cleanup\n{prefix}Plugin run complete\n{}{prefix}Found next plugin: Example::cleanup Cleanup: copy video, keep languages, add missing stereo\n{prefix}fileVfileVersionLogJSONString:{before}\n{prefix}Running tdarr-ffmpeg {}\n{prefix}CLI tdarr-ffmpeg exited with code: 0\n{prefix}Plugin run complete\n{}",
+            returned(lib, 1, &user),
+            args.join(" "),
+            returned(target, 1, &user)
+        );
+        state["baseline"] = json!(target);
+        user["combinedState"] = json!(state.to_string());
+        for stage in [
+            "after-cleanup",
+            "decision",
+            "finalize-mkv",
+            "validate-final",
+            "health",
+            "commit",
+            "replace",
+        ] {
+            lines.push_str(&format!("{prefix}Found next plugin: Example::{stage} Run step\n{prefix}fileVfileVersionLogJSONString:{baseline}\n"));
+            if stage == "commit" {
+                lines.push_str(&format!("{prefix}Checks passed: replacing original once with cleaned / original-video MKV.\n"));
+            }
+            let published = if stage == "replace" {
+                lines.push_str(&format!(
+                    "{prefix}File has changed, replacing original file\n"
+                ));
+                lib
+            } else {
+                target
+            };
+            lines.push_str(&format!(
+                "{prefix}Plugin run complete\n{}",
+                returned(published, if stage == "decision" { 2 } else { 1 }, &user)
+            ));
+            if stage == "replace" {
+                lines.push_str(&format!("{prefix}fileVfileVersionLogJSONString:{after}\n"));
+            }
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn stream_selection_requires_the_same_input_command_and_successful_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (old, new) = (identity(50, 1024), identity(52, 600));
+        let library = Path::new(LIB);
+        let kept = [0, 1, 6, 2];
+        let path = write_mapped_test_job(&base, library, &old, &new, &kept).await;
+        let key = old.cache_key();
+        let verify_plan = || verify(&path, library, &key, &new);
+        assert_eq!(verify_plan().await, Ok(Some(kept.into_iter().collect())));
+        let original = mapped_report(library, &old, &new, &kept);
+        let file = base.join("JobReports").join(FP).join(REPORT);
+        let marker = "Example::validate-final Run step\n";
+        let (before, tail) = original.split_once(marker).unwrap();
+        let other = tail.replacen("/combined-cleanup-X/", "/unrelated-input/", 2);
+        std::fs::write(&file, format!("{before}{marker}{other}")).unwrap();
+        assert_eq!(
+            verify_plan().await,
+            Ok(None),
+            "a valid final snapshot cannot authorize a different intermediate input"
+        );
+        for (from, to) in [
+            ("Example::decision", "Example::switch-file"),
+            (
+                "Example::validate-final Run step\n",
+                "Example::validate-final Run step\n2026-01-01T10:00:00Z job7:Node[n]:Worker[w]:fileVfileVersionLogJSONString:{}\n",
+            ),
+            (
+                "File has changed, replacing original file",
+                "Skip replacement",
+            ),
+            (
+                "Running tdarr-ffmpeg -hide_banner",
+                "Running tdarr-ffmpeg -hide_banner -i another.mkv",
+            ),
+            (" -map 0:6 ", " -map -0:6 "),
+            (
+                "CLI tdarr-ffmpeg exited with code: 0",
+                "CLI tdarr-ffmpeg exited with code: 1",
+            ),
+            ("Example::after-cleanup", "Other::after-cleanup"),
+            (
+                "Worker[w]:Running tdarr-ffmpeg",
+                "Worker[unrelated]:Running tdarr-ffmpeg",
+            ),
+        ] {
+            let changed = original.replace(from, to);
+            assert_ne!(changed, original);
+            std::fs::write(&file, changed).unwrap();
+            assert_eq!(verify_plan().await, Ok(None), "unsupported evidence: {to}");
+        }
+    }
+
     #[tokio::test]
     async fn complete_native_job_binds_old_and_new_file_identity() {
         let temp = tempfile::tempdir().unwrap();
@@ -403,7 +571,7 @@ mod tests {
         let mut file: serde_json::Value = serde_json::from_str(&record).unwrap();
         let original = old.cache_key();
         let check = || verify(&path, Path::new(LIB), &original, &new);
-        assert_eq!(check().await, Ok(()));
+        assert_eq!(check().await, Ok(None));
 
         // Same path, times, dimensions and sizes cannot authorize a different input inode.
         assert!(

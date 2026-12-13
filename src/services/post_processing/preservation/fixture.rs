@@ -17,6 +17,8 @@ pub(in crate::services::post_processing) fn original(work: &Path, path: &Path) {
     let german = work.join("german.srt");
     fs::write(&english, "1\n00:00:00,000 --> 00:00:00,700\nHello there.\n").unwrap();
     fs::write(&german, "1\n00:00:00,000 --> 00:00:00,700\nGuten Tag.\n").unwrap();
+    let french = work.join("french.srt");
+    fs::write(&french, "1\n00:00:00,000 --> 00:00:00,700\nBonjour.\n").unwrap();
     let font = work.join("fixture.ttf");
     // Minimal sfnt header and name table for a self-contained attachment.
     fs::write(
@@ -43,6 +45,8 @@ pub(in crate::services::post_processing) fn original(work: &Path, path: &Path) {
             .arg(&english)
             .arg("-i")
             .arg(&german)
+            .arg("-i")
+            .arg(&french)
             .args([
                 "-map",
                 "0:v",
@@ -52,6 +56,8 @@ pub(in crate::services::post_processing) fn original(work: &Path, path: &Path) {
                 "2:s",
                 "-map",
                 "3:s",
+                "-map",
+                "4:s",
                 "-c:v",
                 "libx264",
                 "-bf",
@@ -66,6 +72,8 @@ pub(in crate::services::post_processing) fn original(work: &Path, path: &Path) {
                 "language=eng",
                 "-metadata:s:s:1",
                 "language=deu",
+                "-metadata:s:s:2",
+                "language=fra",
                 "-attach"
             ])
             .arg(&font)
@@ -80,12 +88,12 @@ pub(in crate::services::post_processing) fn original(work: &Path, path: &Path) {
 pub(in crate::services::post_processing) fn transcode(
     source: &Path,
     output: &Path,
-    keep_german: bool,
+    drop_subtitles: &[usize],
 ) {
     let mut ff = ffmpeg();
     ff.arg("-i").arg(source).args(["-map", "0"]);
-    if !keep_german {
-        ff.args(["-map", "-0:s:1"]);
+    for idx in drop_subtitles {
+        ff.arg("-map").arg(format!("-0:s:{idx}"));
     }
     assert!(
         ff.args([

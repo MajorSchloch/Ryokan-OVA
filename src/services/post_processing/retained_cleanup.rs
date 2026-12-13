@@ -345,16 +345,21 @@ async fn check(
     }
     guard::native(state, row).await?;
     ensure_self_contained(job_root).await?;
-    tdarr_attestation::verify(db_path, library, &row.library_identity, &installed).await?;
-    guard::requirements(state, cfg, row).await?;
-    preservation::verify(source, library).await?;
+    let selection =
+        tdarr_attestation::verify(db_path, library, &row.library_identity, &installed).await?;
+    let policy = guard::requirements(state, cfg, row).await?;
+    let omissions = preservation::verify(source, library, &policy, selection.as_ref()).await?;
+    let evidence = if omissions.is_empty() {
+        "Verified library replacement".to_owned()
+    } else {
+        format!(
+            "Verified library replacement. Tdarr deliberately omitted {}",
+            omissions.join(", ")
+        )
+    };
     proof.recheck()?;
     if mode != Mode::Apply {
-        return Ok(Outcome::new(
-            "eligible",
-            "Tdarr, file, track and ownership checks passed",
-            DAY,
-        ));
+        return Ok(Outcome::new("eligible", evidence, DAY));
     }
 
     // Only the final ownership check and unlink share the import and source
@@ -376,8 +381,14 @@ async fn check(
     }
     let checked_policy = guard::requirements(state, &current_cfg, row).await?;
     ensure_self_contained(job_root).await?;
-    tdarr_attestation::verify(db_path, library, &row.library_identity, &installed).await?;
     guard::native(state, row).await?;
+    let latest_selection =
+        tdarr_attestation::verify(db_path, library, &row.library_identity, &installed).await?;
+    if policy != checked_policy || selection != latest_selection {
+        return Err(
+            "The release requirements or Tdarr stream selection changed during verification".into(),
+        );
+    }
     proof.recheck()?;
     // Persist intent before unlink so an interrupted operation cannot later be
     // mistaken for a normal disappearance or automatically applied twice.
@@ -400,7 +411,7 @@ async fn check(
         return Err("Cleanup state changed".into());
     }
     tx.commit().await.map_err(|e| e.to_string())?;
-    finish_removal(state, row, proof, &checked_policy, &installed).await
+    finish_removal(state, row, proof, &checked_policy, &installed, &evidence).await
 }
 
 /// A separate subtitle or audio file may belong to more than one release.
@@ -471,6 +482,7 @@ async fn finish_removal(
     proof: super::nzbget_cleanup_files::VerifiedBatch,
     checked_policy: &crate::services::media_requirements::Policy,
     installed: &FileIdentity,
+    evidence: &str,
 ) -> Result<Outcome, String> {
     let mut tx = state
         .db
@@ -493,15 +505,19 @@ async fn finish_removal(
     if proof.remove().await? != 1 {
         return Err("Original absent at final check".into());
     }
-    sqlx::query("UPDATE retained_download_files SET status='removed',retired_library_identity=?,
-        reason='Original removed after verified Tdarr replacement',checked_at=unixepoch() WHERE id=?")
-        .bind(installed.cache_key()).bind(row.id).execute(&mut *tx).await.map_err(|e|e.to_string())?;
+    let reason = format!("{evidence}. Removed the original download.");
+    sqlx::query(
+        "UPDATE retained_download_files SET status='removed',retired_library_identity=?,
+        reason=?,checked_at=unixepoch() WHERE id=?",
+    )
+    .bind(installed.cache_key())
+    .bind(&reason)
+    .bind(row.id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(Outcome::new(
-        "removed",
-        "Original removed after verified Tdarr replacement",
-        0,
-    ))
+    Ok(Outcome::new("removed", reason, 0))
 }
 
 #[cfg(test)]

@@ -1,24 +1,36 @@
 //! Evidence for retiring an original after a verified transcode. The caller
 //! supplies the import/processing lineage and rechecks ownership at unlink.
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::BTreeSet, path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader},
+    io::{AsyncReadExt, BufReader},
     process::Command,
 };
 
-use crate::services::source_ffprobe::FileIdentity;
+use crate::services::{
+    media_info::normalize_language, media_requirements::Policy, source_ffprobe::FileIdentity,
+};
+
+mod packets;
+use packets::{PacketProof, read_hashes};
 
 #[cfg(test)]
 pub(super) mod fixture;
 #[cfg(test)]
 mod tests;
 
-pub(crate) async fn verify(source: &Path, library: &Path) -> Result<(), String> {
-    tokio::time::timeout(Duration::from_secs(900), verify_pair(source, library))
-        .await
-        .map_err(|_| "Media preservation check timed out")?
+pub(crate) async fn verify(
+    source: &Path,
+    library: &Path,
+    policy: &Policy,
+    selected: Option<&BTreeSet<u64>>,
+) -> Result<Vec<String>, String> {
+    tokio::time::timeout(
+        Duration::from_secs(900),
+        verify_pair(source, library, policy, selected),
+    )
+    .await
+    .map_err(|_| "Media preservation check timed out")?
 }
 
 async fn stamp(path: &Path) -> Result<FileIdentity, String> {
@@ -31,13 +43,23 @@ async fn stamp(path: &Path) -> Result<FileIdentity, String> {
     FileIdentity::from_metadata(&meta).map_err(|e| e.to_string())
 }
 
-async fn verify_pair(source: &Path, library: &Path) -> Result<(), String> {
+async fn verify_pair(
+    source: &Path,
+    library: &Path,
+    policy: &Policy,
+    selected: Option<&BTreeSet<u64>>,
+) -> Result<Vec<String>, String> {
     let before = (stamp(source).await?, stamp(library).await?);
     let old = inspect(source).await?;
     let new = inspect(library).await?;
     old.compare_shape(&new)?;
+    if selected.is_some_and(|indices| {
+        !indices.contains(&old.video_index) || !indices.is_subset(&old.stream_indices)
+    }) {
+        return Err("The Tdarr stream map does not match the original stream inventory".into());
+    }
     // Reject known mismatches before scanning either complete file.
-    match_tracks(&old.tracks, &new.tracks, None)?;
+    match_tracks(&old.tracks, &new.tracks, None, policy, selected)?;
     for seconds in [
         0.0,
         new.duration * 0.5,
@@ -49,15 +71,17 @@ async fn verify_pair(source: &Path, library: &Path) -> Result<(), String> {
     }
     let source_hashes = packet_hashes(source, &old.tracks).await?;
     let library_hashes = packet_hashes(library, &new.tracks).await?;
-    match_tracks(
+    let omitted = match_tracks(
         &old.tracks,
         &new.tracks,
         Some((&source_hashes, &library_hashes)),
+        policy,
+        selected,
     )?;
     if before != (stamp(source).await?, stamp(library).await?) {
         return Err("A media file changed during the preservation check".into());
     }
-    Ok(())
+    Ok(omitted)
 }
 
 fn tool(program: &str) -> Command {
@@ -213,12 +237,18 @@ fn extra(s: &Value) -> Result<Option<&str>, String> {
 #[derive(Debug)]
 struct Track {
     index: u64,
+    kind: String,
+    codec: String,
+    language: String,
+    default: Option<bool>,
     label: String,
     properties: Value,
 }
 
 struct Inventory {
     video: Value,
+    video_index: u64,
+    stream_indices: BTreeSet<u64>,
     depth: u8,
     duration: f64,
     chapters: Vec<(f64, f64, Value)>,
@@ -252,7 +282,7 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
         return Err("Too many streams to verify".into());
     }
     let mut video = None;
-    let mut ids = std::collections::BTreeSet::new();
+    let mut ids = BTreeSet::new();
     let mut attachments = Vec::new();
     let mut tracks = Vec::new();
     for s in streams {
@@ -264,28 +294,34 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
         match kind {
             "video" if video.is_none() && s["disposition"]["attached_pic"] == 0 => {
                 text(s, "codec_name")?;
-                video = Some(video_shape(s)?);
+                video = Some((index, video_shape(s)?));
             }
             "audio" | "subtitle" => {
                 let codec = text(s, "codec_name")?;
                 let disposition = s["disposition"]
                     .as_object()
                     .ok_or("Missing track dispositions")?;
+                let mut roles = disposition.clone();
+                let default = roles
+                    .remove("default")
+                    .map(|v| match v.as_u64() {
+                        Some(0) => Ok(false),
+                        Some(1) => Ok(true),
+                        _ => Err("Invalid default-track flag"),
+                    })
+                    .transpose()?;
                 let lang = s["tags"]["language"].as_str().unwrap_or("und");
                 let title = s["tags"]["title"].as_str().unwrap_or("");
                 if kind == "audio" && s["channels"].as_u64().unwrap_or(0) == 0 {
                     return Err("Missing audio channel count".into());
                 }
                 let properties = serde_json::json!([
-                    kind,
-                    codec,
-                    lang,
                     title
                         .split_whitespace()
                         .collect::<Vec<_>>()
                         .join(" ")
                         .to_lowercase(),
-                    disposition,
+                    roles,
                     extra(s)?,
                     s["channels"],
                     s["channel_layout"],
@@ -294,6 +330,10 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
                 ]);
                 tracks.push(Track {
                     index,
+                    kind: kind.to_owned(),
+                    codec: codec.to_owned(),
+                    language: lang.to_owned(),
+                    default,
                     label: format!("{lang} {kind} {title}").trim_end().to_owned(),
                     properties,
                 });
@@ -328,9 +368,11 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
     if tracks.is_empty() || !streams.iter().any(|s| s["codec_type"] == "audio") {
         return Err("Missing audio stream".into());
     }
-    let (video, depth) = video.ok_or("Missing primary video")?;
+    let (video_index, (video, depth)) = video.ok_or("Missing primary video")?;
     Ok(Inventory {
         video,
+        video_index,
+        stream_indices: ids,
         depth,
         duration,
         chapters,
@@ -432,40 +474,175 @@ impl Inventory {
     }
 }
 
+// Plain ISO language aliases may change in a remux. Regional, compound and
+// unknown labels need an exact match and cannot authorize a missing track.
+fn plain_language(raw: &str) -> Option<String> {
+    // A media tag "lat" can mean Latin. The shared release-title parser also
+    // recognizes it as shorthand for Latin American Spanish.
+    if raw.eq_ignore_ascii_case("lat")
+        || raw.eq_ignore_ascii_case("jp")
+        || !(2..=3).contains(&raw.len())
+        || !raw.bytes().all(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    normalize_language(raw)
+}
+
+impl Track {
+    fn can_omit(&self, policy: &Policy, selected: Option<&BTreeSet<u64>>) -> bool {
+        if selected.is_none_or(|kept| kept.contains(&self.index)) {
+            return false;
+        }
+        let Some(code) = plain_language(&self.language) else {
+            return false;
+        };
+        if !policy.enabled {
+            return false;
+        }
+        let optional = |languages: &[String]| {
+            languages
+                .iter()
+                .all(|v| normalize_language(v).is_some_and(|required| required != code))
+        };
+        match self.kind.as_str() {
+            "audio" => {
+                matches!(policy.audio_language_match.as_str(), "any" | "all")
+                    && optional(&policy.target_audio_languages)
+                    && optional(&policy.required_audio_languages)
+            }
+            "subtitle" if policy.minimum_subtitle_check || policy.target_subtitle_check => {
+                matches!(policy.language_match.as_str(), "any" | "all")
+                    && optional(&policy.required_languages)
+            }
+            "subtitle" => true,
+            _ => false,
+        }
+    }
+
+    fn same_language(&self, other: &Self, mapped: bool) -> bool {
+        self.language == other.language
+            || mapped
+                && plain_language(&self.language)
+                    .is_some_and(|code| plain_language(&other.language).as_ref() == Some(&code))
+    }
+
+    fn matches(&self, other: &Self, mapped: bool, allow_promotion: bool) -> bool {
+        self.kind == other.kind
+            && self.codec == other.codec
+            && self.properties == other.properties
+            && self.same_language(other, mapped)
+            && (self.default == other.default
+                || allow_promotion && self.default == Some(false) && other.default == Some(true))
+    }
+}
+
+// A muxer may promote a surviving track to default when it drops the old
+// default. Allow only this one flag change when the old default language is
+// entirely absent. Keep forced, commentary and accessibility roles exact.
+fn promoted_kinds<'a>(
+    old: &'a [Track],
+    new: &[Track],
+    policy: &Policy,
+    selected: Option<&BTreeSet<u64>>,
+) -> BTreeSet<&'a str> {
+    let mut kinds = BTreeSet::new();
+    if selected.is_none() {
+        return kinds;
+    }
+    for track in old
+        .iter()
+        .filter(|t| t.default == Some(true) && t.can_omit(policy, selected))
+    {
+        let kind = &track.kind;
+        if old
+            .iter()
+            .filter(|t| &t.kind == kind && t.default == Some(true))
+            .count()
+            == 1
+            && new
+                .iter()
+                .filter(|t| &t.kind == kind && t.default == Some(true))
+                .count()
+                == 1
+            && !new
+                .iter()
+                .any(|t| &t.kind == kind && track.same_language(t, true))
+        {
+            kinds.insert(kind.as_str());
+        }
+    }
+    kinds
+}
+
 fn match_tracks(
     old: &[Track],
     new: &[Track],
-    hashes: Option<(&[String], &[String])>,
-) -> Result<(), String> {
+    hashes: Option<(&[PacketProof], &[PacketProof])>,
+    policy: &Policy,
+    selected: Option<&BTreeSet<u64>>,
+) -> Result<Vec<String>, String> {
     let mut used = vec![false; new.len()];
-    for (i, track) in old.iter().enumerate() {
+    let mut omitted = Vec::new();
+    let mut omitted_kinds = BTreeSet::new();
+    let promoted = promoted_kinds(old, new, policy, selected);
+    let mut order: Vec<_> = old
+        .iter()
+        .enumerate()
+        .map(|(i, track)| (track.can_omit(policy, selected), i))
+        .collect();
+    // An optional duplicate must never consume the only copy of a selected track.
+    order.sort_unstable();
+    for (optional, i) in order {
+        let track = &old[i];
         let found = new.iter().enumerate().position(|(j, other)| {
             !used[j]
-                && track.properties == other.properties
-                && hashes.is_none_or(|(a, b)| a[i] == b[j])
+                && track.matches(
+                    other,
+                    selected.is_some(),
+                    selected.is_some_and(|keep| keep.contains(&track.index))
+                        && promoted.contains(track.kind.as_str()),
+                )
+                && hashes.is_none_or(|(a, b)| {
+                    a[i].matches(
+                        &b[j],
+                        selected.is_some_and(|ids| ids.contains(&track.index)),
+                    )
+                })
         });
-        match found {
-            Some(j) => used[j] = true,
-            None => {
-                return Err(format!(
-                    "Library copy lacks matching {} track{}",
-                    track.label,
-                    if hashes.is_some() {
-                        " payload or timing"
-                    } else {
-                        ""
-                    }
-                ));
-            }
+        if let Some(j) = found {
+            used[j] = true;
+        } else if optional {
+            omitted.push(format!("{} {}", track.language, track.kind));
+            omitted_kinds.insert(track.kind.as_str());
+        } else {
+            return Err(format!(
+                "Library copy lacks matching {} track{}",
+                track.label,
+                if hashes.is_some() {
+                    " payload or timing"
+                } else {
+                    ""
+                }
+            ));
         }
     }
-    Ok(())
+    // A changed, relabelled or newly added track could be the unmatched
+    // original of that kind. A new stereo mix cannot be an omitted subtitle.
+    if new
+        .iter()
+        .enumerate()
+        .any(|(i, track)| !used[i] && omitted_kinds.contains(track.kind.as_str()))
+    {
+        return Err("Output has an unmatched track; cannot verify the Tdarr omissions".into());
+    }
+    Ok(omitted)
 }
 
 /// Hash compressed packets with their PTS, DTS, duration and side data. FFmpeg
 /// numbers output streams in the explicit -map order. Keep a digest per stream
 /// so interleaving and harmless track reordering do not change the result.
-async fn packet_hashes(path: &Path, tracks: &[Track]) -> Result<Vec<String>, String> {
+async fn packet_hashes(path: &Path, tracks: &[Track]) -> Result<Vec<PacketProof>, String> {
     let mut cmd = tool("ffmpeg");
     cmd.args(["-nostdin", "-xerror", "-copyts", "-i"]).arg(path);
     for t in tracks {
@@ -488,93 +665,14 @@ async fn packet_hashes(path: &Path, tracks: &[Track]) -> Result<Vec<String>, Str
         .spawn()
         .map_err(|_| "Cannot start FFmpeg for track comparison")?;
     let reader = BufReader::new(child.stdout.take().ok_or("Missing FFmpeg output")?);
-    let (digests, ()) = tokio::try_join!(
-        read_hashes(reader, tracks.len()),
-        no_errors(child.stderr.take())
-    )?;
+    let aac: Vec<_> = tracks
+        .iter()
+        .map(|t| t.kind == "audio" && t.codec == "aac")
+        .collect();
+    let (digests, ()) =
+        tokio::try_join!(read_hashes(reader, &aac), no_errors(child.stderr.take()))?;
     if !child.wait().await.is_ok_and(|s| s.success()) {
         return Err("FFmpeg could not read every track".into());
     }
     Ok(digests)
-}
-
-async fn read_hashes(
-    mut reader: impl AsyncBufRead + Unpin,
-    count: usize,
-) -> Result<Vec<String>, String> {
-    let mut streams: Vec<_> = (0..count).map(|_| (Sha256::new(), false, false)).collect();
-    let mut line = Vec::new();
-    let mut total_bytes = 0_u64;
-    loop {
-        line.clear();
-        let size = (&mut reader)
-            .take(4097)
-            .read_until(b'\n', &mut line)
-            .await
-            .map_err(|_| "Cannot read packet digest")?;
-        if size == 0 {
-            break;
-        }
-        total_bytes += size as u64;
-        if total_bytes > 512 << 20 {
-            return Err("Packet evidence exceeds the verification limit".into());
-        }
-        if size > 4096 || line.last() != Some(&b'\n') {
-            return Err("Invalid packet digest line".into());
-        }
-        let entry = std::str::from_utf8(&line)
-            .map_err(|_| "Invalid packet digest")?
-            .trim();
-        if let Some(tb) = entry.strip_prefix("#tb ") {
-            let (idx, rate) = tb.split_once(':').ok_or("Missing packet time base")?;
-            if !positive_ratio(rate.trim()) {
-                return Err("Invalid packet time base".into());
-            }
-            let (digest, seen_tb, _) = idx
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| streams.get_mut(i))
-                .ok_or("Unknown track number")?;
-            if *seen_tb {
-                return Err("Duplicate packet time base".into());
-            }
-            digest.update(rate.trim().as_bytes());
-            digest.update(b"\n");
-            *seen_tb = true;
-        } else if !entry.starts_with('#') {
-            let (idx, fields) = entry.split_once(',').ok_or("Invalid packet fields")?;
-            let (digest, seen_tb, seen_packet) = idx
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| streams.get_mut(i))
-                .ok_or("Unknown packet stream")?;
-            let mut values = fields.split(',').map(str::trim);
-            let times_ok = (0..2).all(|_| {
-                values
-                    .next()
-                    .is_some_and(|n| n.parse::<i64>().is_ok_and(|v| v != i64::MIN))
-            }) && values.next().is_some_and(|n| n.parse::<u64>().is_ok());
-            let bytes = values
-                .next()
-                .and_then(|n| n.parse::<u64>().ok())
-                .ok_or("Missing packet size")?;
-            if !*seen_tb || !times_ok || !values.next().is_some_and(sha256) {
-                return Err("Incomplete packet evidence".into());
-            }
-            digest.update(fields.as_bytes());
-            digest.update(b"\n");
-            *seen_packet |= bytes > 0;
-        }
-    }
-    streams
-        .into_iter()
-        .map(|(h, t, p)| {
-            if t && p {
-                Ok(hex::encode(h.finalize()))
-            } else {
-                Err("Cannot verify an empty or unreadable track".into())
-            }
-        })
-        .collect()
 }

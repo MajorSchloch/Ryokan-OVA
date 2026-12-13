@@ -5,12 +5,12 @@ use crate::models::config;
 use crate::services::post_processing::{
     self,
     preservation::fixture as media,
-    tdarr_attestation::write_test_job,
+    tdarr_attestation::write_mapped_test_job,
     tests::{POST_PROC_TEST_SERIALIZER, client_cleanup::nzbget_cleanup_fixture},
 };
 
-// Two independent runs exercise the same importer and the scheduled worker.
-// Only the optional German track differs between the two transcodes.
+// Native Tdarr evidence selects every stream except the French subtitle.
+// The two outputs differ only in whether they also lost selected German.
 async fn after_transcode(kept_german: bool) {
     if !media::tools_available() {
         return;
@@ -29,12 +29,23 @@ async fn after_transcode(kept_german: bool) {
     let before = identity(&f.library_file).await.unwrap();
     let original = fs::read(&f.source).unwrap();
     let replacement = work.path().join("replacement.mkv");
-    media::transcode(&f.source, &replacement, kept_german);
+    media::transcode(
+        &f.source,
+        &replacement,
+        if kept_german { &[2] } else { &[1, 2] },
+    );
     fs::rename(&replacement, &f.library_file).unwrap();
     let new = identity(&f.library_file).await.unwrap();
     assert_ne!(before, new);
     let encoded = fs::read(&f.library_file).unwrap();
-    let db_path = write_test_job(work.path(), &f.library_file, &before, &new).await;
+    let db_path = write_mapped_test_job(
+        work.path(),
+        &f.library_file,
+        &before,
+        &new,
+        &[0, 1, 2, 3, 5],
+    )
+    .await;
     f.verify_native_cleanup();
     let cfg = config::get_config(&f.state.db).await.unwrap().unwrap();
     let state = || {
@@ -50,6 +61,7 @@ async fn after_transcode(kept_german: bool) {
     let (status, reason) = state().await.unwrap();
     if kept_german {
         assert_eq!(status, "eligible", "{reason}");
+        assert!(reason.contains("fra subtitle"), "{reason}");
     } else {
         assert_eq!(status, "held", "{reason}");
         assert!(reason.contains("deu subtitle"), "{reason}");
@@ -70,6 +82,7 @@ async fn after_transcode(kept_german: bool) {
     let (status, reason) = state().await.unwrap();
     if kept_german {
         assert_eq!(status, "removed", "{reason}");
+        assert!(reason.contains("fra subtitle"), "{reason}");
         assert!(!f.source.exists());
     } else {
         assert_eq!(status, "held", "{reason}");
@@ -97,11 +110,11 @@ async fn after_transcode(kept_german: bool) {
 }
 
 #[tokio::test]
-async fn verified_transcode_preview_then_apply_releases_only_the_original() {
+async fn tdarr_omits_french_subtitle_preserves_german_and_retires_original() {
     after_transcode(true).await;
 }
 
 #[tokio::test]
-async fn transcode_missing_an_optional_subtitle_retains_original_in_both_modes() {
+async fn transcode_losing_selected_german_keeps_original_in_both_modes() {
     after_transcode(false).await;
 }

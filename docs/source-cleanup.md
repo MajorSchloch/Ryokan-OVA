@@ -16,7 +16,11 @@ volumes:
 
 Replace the host path with your installation's DB2 directory. Ryokan needs the SQLite database, its journal files and the sibling `JobReports` directory. Preview reports eligible files. Set `RYOKAN_TDARR_CLEANUP` to `apply` to permanently remove eligible download originals. Remove the setting to turn the worker off.
 
-Ryokan checks one due file at a time while post-processing is enabled. It links the exact import to a successful Tdarr job and a healthy library file. It checks episode coverage, current minimum requirements, and preservation of video characteristics, audio, selectable subtitles, chapters and attachments. A change to an optional track can also hold the original. Ryokan also decodes sample video frames. Only supported Matroska files with complete evidence qualify. A job that has separate audio or subtitle files stays available for review.
+Ryokan checks one due file at a time while post-processing is enabled. It links the exact import to a successful Tdarr job and a healthy library file. It checks episode coverage, release requirements, video characteristics, chapters, attachments and sample playback.
+
+A completed Tdarr job can deliberately remove audio or subtitle languages. Ryokan accepts those omissions when the job report identifies the input tracks and shows that Tdarr installed the checked output. **Downloads → Sources & cleanup** lists the omitted tracks. For example, a release that requires Japanese audio and selectable English subtitles can qualify after Tdarr removes a French subtitle. If Tdarr also selected a German subtitle, Ryokan checks that it survived.
+
+Required languages, good-enough audio languages present in the original, and tracks with an unknown language stay protected. Ryokan checks the contents and timing of the retained tracks. When a flow or report cannot establish the selection, every original track must pass. Only supported Matroska files with complete evidence qualify. Jobs with separate audio or subtitle files stay available for review.
 
 Eligible sources are successful NZBGet jobs with completed-download removal enabled, and private receive-only outputs with a verified selection. Native torrent data, outstanding reviews, active client references and interrupted removals stay available for review. Older NZBGet imports qualify when a saved receipt proves that the original and the library file shared the same inode. Enable preview or apply during new copy imports so Ryokan can compare separate files at import time. Other historical jobs appear as a count for separate review.
 
