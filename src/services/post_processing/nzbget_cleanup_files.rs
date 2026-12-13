@@ -64,18 +64,46 @@ impl VerifiedBatch {
     /// Bind the proof to the import receipt, in the same order as the input
     /// pairs. An absent source is valid when retrying after an earlier unlink.
     pub(super) fn matches_import(&self, identities: &[(&str, &str)]) -> bool {
-        self.copies.len() == identities.len()
-            && self.copies.iter().zip(identities).all(|(pair, expected)| {
-                pair.source
-                    .file
-                    .as_ref()
-                    .is_none_or(|source| source.identity.cache_key() == expected.0)
-                    && pair
-                        .library
-                        .file
-                        .as_ref()
-                        .is_some_and(|library| library.identity.cache_key() == expected.1)
-            })
+        self.required_retirements(identities)
+            .is_ok_and(|retirements| retirements.is_empty())
+    }
+
+    /// The caller must check a completed retirement receipt for every changed
+    /// library file in the result. A present original always needs its original
+    /// source and library identity as well as the byte check in prepare_cleanup.
+    pub(super) fn required_retirements(
+        &self,
+        identities: &[(&str, &str)],
+    ) -> Result<Vec<(usize, String)>, String> {
+        if self.copies.len() != identities.len() {
+            return Err("The number of import files changed".into());
+        }
+        let mut retired = Vec::new();
+        for (index, (pair, &(original, installed))) in
+            self.copies.iter().zip(identities).enumerate()
+        {
+            let library = pair
+                .library
+                .file
+                .as_ref()
+                .ok_or("The imported library copy is absent")?;
+            let current = library.identity.cache_key();
+            if let Some(source) = &pair.source.file {
+                if source.identity.cache_key() != original || current != installed {
+                    return Err("An imported source or its library copy changed".into());
+                }
+            } else if current != installed {
+                retired.push((index, current));
+            }
+        }
+        Ok(retired)
+    }
+
+    pub(super) fn recheck(&self) -> Result<(), String> {
+        for pair in &self.copies {
+            check_unchanged(pair)?;
+        }
+        Ok(())
     }
 
     /// Only metadata is re-read here. All content proof happened in prepare.
@@ -94,15 +122,18 @@ pub(super) async fn prepare_cleanup(
     let source_root = source_root.to_path_buf();
     let media_root = media_root.to_path_buf();
     let copies = copies.to_vec();
-    tokio::task::spawn_blocking(move || verify_copies(&source_root, &media_root, &copies))
-        .await
-        .map_err(|error| format!("Download copy check failed: {error}"))?
+    tokio::task::spawn_blocking(move || {
+        verify_copies(&source_root, &media_root, &copies, verify_exact_copy)
+    })
+    .await
+    .map_err(|error| format!("Download copy check failed: {error}"))?
 }
 
 fn verify_copies(
     source_root: &Path,
     media_root: &Path,
     copies: &[DownloadCopy],
+    verify: impl Fn(&DownloadCopy, &FileStamp, &FileStamp) -> Result<(), String>,
 ) -> Result<VerifiedBatch, String> {
     let source_directory = check_directory(source_root)?;
     let media_directory = check_directory(media_root)?;
@@ -140,18 +171,7 @@ fn verify_copies(
             .as_ref()
             .ok_or_else(|| format!("Library copy is missing: {}", copy.library.display()))?;
         if let Some(original) = &source.file {
-            let same_inode = original.identity.device.is_some()
-                && original.identity.inode.is_some()
-                && original.identity == retained.identity;
-            if !same_inode
-                && (original.identity.size != retained.identity.size
-                    || hash_file(&copy.source, original)? != hash_file(&copy.library, retained)?)
-            {
-                return Err(format!(
-                    "Download and library copies differ: {}",
-                    copy.source.display()
-                ));
-            }
+            verify(copy, original, retained)?;
         }
         verified.push(VerifiedCopy {
             copy: copy.clone(),
@@ -163,6 +183,65 @@ fn verify_copies(
         return Err("A download and library path name the same physical directory entry".into());
     }
     Ok(VerifiedBatch { copies: verified })
+}
+
+fn verify_exact_copy(
+    copy: &DownloadCopy,
+    original: &FileStamp,
+    retained: &FileStamp,
+) -> Result<(), String> {
+    let same_inode = original.identity.device.is_some()
+        && original.identity.inode.is_some()
+        && original.identity == retained.identity;
+    if !same_inode
+        && (original.identity.size != retained.identity.size
+            || hash_file(&copy.source, original)? != hash_file(&copy.library, retained)?)
+    {
+        return Err(format!(
+            "Download and library copies differ: {}",
+            copy.source.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Hold the same pathname, parent and inode stamps across the Tdarr and track
+/// checks as the byte-identical cleanup uses across its comparison.
+pub(super) fn snapshot_retained(
+    source_root: &Path,
+    media_root: &Path,
+    copy: DownloadCopy,
+    source_key: &str,
+) -> Result<(VerifiedBatch, FileIdentity), String> {
+    let batch = verify_copies(source_root, media_root, &[copy], |copy, source, _| {
+        if source.identity.inode.is_none() || source.identity.device.is_none() {
+            return Err("Cannot verify the original file's filesystem identity".into());
+        }
+        #[cfg(unix)]
+        if fs::symlink_metadata(&copy.source)
+            .map_err(|error| path_error(&copy.source, error))?
+            .nlink()
+            != 1
+        {
+            return Err("The original still has another hard link".into());
+        }
+        if source.identity.cache_key() != source_key {
+            return Err("The original download file changed since import".into());
+        }
+        Ok(())
+    })?;
+    let pair = &batch.copies[0];
+    if pair.source.file.is_none() {
+        return Err("The original download file is absent".into());
+    }
+    let identity = pair
+        .library
+        .file
+        .as_ref()
+        .expect("verified library file")
+        .identity
+        .clone();
+    Ok((batch, identity))
 }
 
 fn check_directory(path: &Path) -> Result<Option<(u64, u64)>, String> {

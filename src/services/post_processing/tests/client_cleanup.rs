@@ -137,6 +137,22 @@ impl DownloadClient for CleanupClient {
             Err("native cleanup verification refused".into())
         }
     }
+    async fn check_retained_source(
+        &self,
+        source: &str,
+        _local_path: &str,
+        verified_job: Option<&str>,
+    ) -> Result<(), String> {
+        if let [owner] = self.items.as_slice()
+            && verified_job == Some(&owner.hash)
+            && self.source_before_delete.as_deref() == Some(Path::new(source))
+        {
+            self.verify_completed_cleanup(&owner.hash, &owner.content_path)
+                .await?;
+            return Ok(());
+        }
+        Err("No verified native owner for this source".into())
+    }
     async fn finish_completed_cleanup(
         &self,
         hash: &str,
@@ -824,14 +840,14 @@ async fn sweep_removes_legacy_usenet_jobs_and_their_sources() {
 const NZBGET_RELEASE: &str = "[Group] Example Anime - 01 (1080p)";
 const NZBGET_VIDEO: &[u8] = b"verified NZBGet video bytes";
 
-struct NzbgetCleanupFixture {
+pub(in crate::services::post_processing) struct NzbgetCleanupFixture {
     _root: tempfile::TempDir,
-    state: crate::AppState,
+    pub(in crate::services::post_processing) state: crate::AppState,
     client: Arc<CleanupClient>,
-    grab_id: i64,
+    pub(in crate::services::post_processing) grab_id: i64,
     series_id: i64,
-    source: PathBuf,
-    library_file: PathBuf,
+    pub(in crate::services::post_processing) source: PathBuf,
+    pub(in crate::services::post_processing) library_file: PathBuf,
 }
 
 async fn pin_nzbget_client(state: &crate::AppState, client: Arc<CleanupClient>) {
@@ -842,7 +858,7 @@ async fn pin_nzbget_client(state: &crate::AppState, client: Arc<CleanupClient>) 
     });
 }
 
-async fn nzbget_cleanup_fixture() -> NzbgetCleanupFixture {
+pub(in crate::services::post_processing) async fn nzbget_cleanup_fixture() -> NzbgetCleanupFixture {
     let root = tempfile::tempdir().unwrap();
     let base = root.path().canonicalize().unwrap();
     let job = base.join("downloads").join(NZBGET_RELEASE);
@@ -949,7 +965,7 @@ impl NzbgetCleanupFixture {
         assert_eq!(std::fs::read(&self.source).unwrap(), NZBGET_VIDEO);
     }
 
-    fn verify_native_cleanup(&self) {
+    pub(in crate::services::post_processing) fn verify_native_cleanup(&self) {
         self.client
             .native_cleanup_verified
             .store(true, Ordering::Relaxed);
@@ -1016,6 +1032,63 @@ async fn nzbget_sweep_unlinks_verified_import_source_then_removes_only_history()
             .unwrap(),
         SweepReport::default()
     );
+}
+
+#[tokio::test]
+async fn nzbget_history_requires_the_exact_retirement_and_an_absent_original() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = nzbget_cleanup_fixture().await;
+    post_processing::run_once(&f.state).await;
+    assert!(f.receipt().await.is_some());
+    let replacement = f.library_file.with_extension("replacement");
+    std::fs::write(&replacement, b"transcoded video").unwrap();
+    std::fs::rename(replacement, &f.library_file).unwrap();
+    let identity = crate::services::media_info::FileIdentity::from_metadata(
+        &std::fs::metadata(&f.library_file).unwrap(),
+    )
+    .unwrap()
+    .cache_key();
+    std::fs::remove_file(&f.source).unwrap();
+    f.verify_native_cleanup();
+    let sweep = || post_processing::sweep_finished_seeds_now(&f.state);
+
+    assert_eq!(
+        sweep().await.unwrap().removed,
+        0,
+        "missing source with no retirement receipt"
+    );
+    let retired = sqlx::query("UPDATE retained_download_files SET status='removed', retired_library_identity=? WHERE grab_id=?")
+        .bind(&identity).bind(f.grab_id).execute(&f.state.db).await.unwrap();
+    assert_eq!(retired.rows_affected(), 1);
+    // Reappearance is never covered by the retirement, even if the new
+    // source's bytes match the transcode and pass the ordinary byte check.
+    std::fs::write(&f.source, b"transcoded video").unwrap();
+    assert_eq!(sweep().await.unwrap().removed, 0);
+    assert_eq!(std::fs::read(&f.source).unwrap(), b"transcoded video");
+    std::fs::remove_file(&f.source).unwrap();
+    let saved = f.library_file.with_extension("saved");
+    std::fs::rename(&f.library_file, &saved).unwrap();
+    std::fs::write(&f.library_file, b"transcoded video").unwrap();
+    assert_eq!(
+        sweep().await.unwrap().removed,
+        0,
+        "same bytes at a new library inode"
+    );
+    assert!(f.client.deletes().is_empty());
+    assert!(client_removed_at(&f.state.db, f.grab_id).await.is_none());
+    std::fs::rename(saved, &f.library_file).unwrap();
+
+    assert_eq!(
+        sweep().await.unwrap().removed,
+        1,
+        "verified native history completes"
+    );
+    assert_eq!(
+        f.client.deletes(),
+        vec![(f.client.items[0].hash.clone(), false)]
+    );
+    assert!(client_removed_at(&f.state.db, f.grab_id).await.is_some());
+    assert_eq!(std::fs::read(&f.library_file).unwrap(), b"transcoded video");
 }
 
 #[tokio::test]

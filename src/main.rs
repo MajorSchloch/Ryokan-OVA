@@ -2549,6 +2549,27 @@ async fn main() {
         });
     }
 
+    if services::post_processing::retained_cleanup::enabled() {
+        let cleanup_state = state.clone();
+        tokio::spawn(async move {
+            let registry = cleanup_state.tasks.clone();
+            supervise(&registry, "retained_download_cleanup", move || {
+                let state = cleanup_state.clone();
+                async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        if let Err(error) =
+                            services::post_processing::retained_cleanup::tick(&state).await
+                        {
+                            tracing::warn!(%error, "Retained download cleanup check failed");
+                        }
+                    }
+                }
+            })
+            .await;
+        });
+    }
+
     // Background task: library classify sweep every 6 hours. Re-runs the
     // classifier against any on-disk files that are still tagged empty or
     // "unknown" so the library self-heals when earlier low-confidence

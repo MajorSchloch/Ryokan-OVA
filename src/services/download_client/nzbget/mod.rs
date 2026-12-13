@@ -113,6 +113,21 @@ impl Job {
         }
     }
 
+    fn pathless_metadata(&self, history: bool) -> bool {
+        history
+            && self.reported_dirs().next().is_none()
+            && (self.kind == "DUP"
+                || (self.kind == "URL"
+                    && self.status == "FAILURE/FETCH"
+                    && self.delete_status == "NONE"
+                    && self.par_status == "NONE"
+                    && self.unpack_status == "NONE"
+                    && self.file_size_hi == 0
+                    && self.file_size_lo == 0
+                    && self.remaining_size_hi == 0
+                    && self.remaining_size_lo == 0))
+    }
+
     fn reported_dirs(&self) -> impl Iterator<Item = &str> {
         [self.dest_dir.as_str(), self.final_dir.as_str()]
             .into_iter()
@@ -509,6 +524,54 @@ impl DownloadClient for NzbgetClient {
     }
     async fn delete(&self, key: &str, delete_files: bool) -> Result<(), String> {
         self.edit(key, "delete", delete_files).await
+    }
+
+    async fn check_retained_source(
+        &self,
+        source: &str,
+        local_path: &str,
+        verified_job: Option<&str>,
+    ) -> Result<(), String> {
+        let mut roots = std::collections::BTreeSet::new();
+        let mut excluded = 0;
+        let mut visible_dirs = std::collections::BTreeSet::new();
+        for (job, history) in self
+            .native_jobs(true)
+            .await
+            .map_err(|_| "NZBGet queue and history are unavailable")?
+        {
+            if verified_job == Some(job.dupe_key.as_str()) {
+                if !history || !job.can_keep_files(history) || job.category != self.category {
+                    return Err("The verified NZBGet history item changed".into());
+                }
+                excluded += 1;
+                continue;
+            }
+            if job.reported_dirs().next().is_none() {
+                // DUP tombstones and a failed fetch of the NZB URL itself
+                // never claim a payload. A failed unpack remains an owner.
+                if job.pathless_metadata(history) {
+                    continue;
+                }
+                return Err("Another NZBGet job has no reported output directory".into());
+            }
+            for raw in job.reported_dirs() {
+                let parent = Path::new(raw)
+                    .parent()
+                    .and_then(Path::to_str)
+                    .ok_or("Invalid NZBGet job directory")?;
+                roots.insert(raw.to_owned());
+                roots.insert(translate_client_path(raw, parent, local_path));
+                visible_dirs.insert(parent.to_owned());
+                if !local_path.is_empty() {
+                    visible_dirs.insert(local_path.to_owned());
+                }
+            }
+        }
+        if excluded != usize::from(verified_job.is_some()) {
+            return Err("The verified NZBGet history item is no longer unique".into());
+        }
+        super::cleanup_inventory::ensure_disjoint(source, roots, visible_dirs).await
     }
 
     async fn verify_completed_cleanup(&self, key: &str, content_path: &str) -> Result<i64, String> {

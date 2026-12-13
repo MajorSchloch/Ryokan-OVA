@@ -194,6 +194,53 @@ pub(crate) fn proof_for<'a>(
     Ok(proof)
 }
 
+/// Only the worker's selected output file can be retired. Keep the torrent,
+/// request, result, and every other selected episode for independent checks.
+pub(crate) async fn cleanup_selection(
+    key: &str,
+    mapping: &ReleaseMapping,
+    source_root: &Path,
+    source: &Path,
+    episodes: &[i32],
+) -> Result<(), String> {
+    let proof = proof_for(key, mapping)?.clone();
+    let dir = receive_only::job_path(key)?;
+    if dir.join("output") != source_root {
+        return Err("Receive-only cleanup directory differs from its private spool".into());
+    }
+    let name = source
+        .strip_prefix(source_root)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or("The source is outside the receive-only output")?;
+    if proof
+        .selected_files
+        .iter()
+        .filter(|f| f.name == name && (f.target_first..=f.target_last).eq(episodes.iter().copied()))
+        .count()
+        != 1
+    {
+        return Err("The receive-only selection does not own this episode file".into());
+    }
+    let key = key.to_owned();
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || {
+        for marker in ["cancelled", "error.json"] {
+            match fs::symlink_metadata(dir.join(marker)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err("Receive-only transfer is held or unavailable".into()),
+            }
+        }
+        let (_, receipt) = receipt_for(&key, &proof, &dir)?;
+        if !receipt.files.iter().any(|f| f.name == name) {
+            return Err("Receive-only completion does not cover this source".into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 pub(super) async fn check_cancelled(state: &AppState, grab: &GrabbedTorrent) -> Result<(), String> {
     let marker = receive_only::job_path(&grab.hash)?.join("cancelled");
     match tokio::fs::symlink_metadata(marker).await {

@@ -296,7 +296,7 @@ serde = { version = "1", features = ["derive"] }
 # `Authorization: Bearer ...` doesn't get shuffled past convention-
 # prefix headers on every save. Indexmap is already a transitive
 # dep, so this is a flag flip rather than a new crate.
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 
 # Auth
 bcrypt = "0.19"

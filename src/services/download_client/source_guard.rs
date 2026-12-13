@@ -267,6 +267,17 @@ impl DownloadClient for SourceGuard {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         self.inner.list_scoped().await
     }
+    async fn check_retained_source(
+        &self,
+        source: &str,
+        local_path: &str,
+        verified_job: Option<&str>,
+    ) -> Result<(), String> {
+        self.inner
+            .check_retained_source(source, local_path, verified_job)
+            .await
+    }
+
     async fn list_scoped_fresh(&self) -> Result<Vec<DownloadItem>, String> {
         self.inner.list_scoped_fresh().await
     }

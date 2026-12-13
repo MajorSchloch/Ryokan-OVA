@@ -197,3 +197,29 @@ async fn completed_cleanup_only_deletes_the_original_verified_native_id() {
         }
     }
 }
+
+#[test]
+fn retained_source_only_exempts_pathless_tombstones_and_unfetched_nzb_urls() {
+    let mut job = Job {
+        kind: "URL".into(),
+        status: "FAILURE/FETCH".into(),
+        par_status: "NONE".into(),
+        unpack_status: "NONE".into(),
+        delete_status: "NONE".into(),
+        ..Default::default()
+    };
+    assert!(job.pathless_metadata(true));
+    assert!(!job.pathless_metadata(false));
+    job.file_size_lo = 1;
+    assert!(!job.pathless_metadata(true));
+    job.file_size_lo = 0;
+    job.unpack_status = "FAILURE".into();
+    assert!(!job.pathless_metadata(true));
+    job.unpack_status = "NONE".into();
+    job.kind = "NZB".into();
+    assert!(!job.pathless_metadata(true));
+    job.kind = "DUP".into();
+    assert!(job.pathless_metadata(true));
+    job.dest_dir = "/downloads/job".into();
+    assert!(!job.pathless_metadata(true));
+}

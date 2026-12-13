@@ -21,9 +21,14 @@ pub mod extras;
 mod failed_upgrades;
 mod nzbget_cleanup;
 mod nzbget_cleanup_files;
+mod preservation;
+pub mod retained_cleanup;
+mod retained_policy;
+mod retained_source_guard;
 mod single_source;
 mod special_source;
 mod stalled_downloads;
+mod tdarr_attestation;
 pub const POLL_SECONDS: u64 = 60;
 mod state;
 pub(crate) mod subtitle_guard;
@@ -2198,6 +2203,15 @@ async fn import_torrent(
         && edition_review.is_none()
         && matches!(cfg.post_processing_mode.as_str(), "copy" | "hardlink");
     let mut nzbget_copies = Vec::new();
+    let mut retained_copies = Vec::new();
+    let capture_retained = grab.download_client_id.is_some()
+        && migration_replay.is_none()
+        && reviewed_pack.is_none()
+        && edition_review.is_none()
+        && matches!(cfg.post_processing_mode.as_str(), "copy" | "hardlink")
+        && (nzbget_cleanup::is_nzbget(client.as_ref())
+            || client.sonarr_impl_name() == "QBittorrent"
+            || client.protocol() == "receive-only");
     // Episode numbers (post-offset, the same value the rest of the
     // codebase uses) that reached `do_file_op` but failed. Drives the
     // PartiallyImported / AllFailed branches below so partial failures
@@ -2931,6 +2945,11 @@ async fn import_torrent(
             target_series_id,
         )
         .await?;
+        let retained_input = if capture_retained && import_cfg.media_requirements_enabled {
+            retained_cleanup::identity(&src).await
+        } else {
+            None
+        };
         let required_transaction = subtitle_guard::required(&import_cfg);
         if (edition_review.is_some() || grouped_upgrade || reviewed_pack.is_some())
             && (!required_transaction || !import_cfg.media_requirements_enabled)
@@ -3552,6 +3571,21 @@ async fn import_torrent(
                 // file reaching this point is a legitimate import,
                 // and its source path is safe to stamp.
                 imported_source_paths.push(src.display().to_string());
+                if let Some(before) = retained_input.as_ref()
+                    && let Some(pair) = retained_cleanup::Observation::capture(
+                        &src,
+                        &dest_video,
+                        target_series_id,
+                        ep_num..=ep_last,
+                        before,
+                        retained_cleanup::enabled()
+                            && (nzbget_cleanup::is_nzbget(client.as_ref())
+                                || client.protocol() == "receive-only"),
+                    )
+                    .await
+                {
+                    retained_copies.push(pair);
+                }
                 if nzbget_verified_import && import_cfg.media_requirements_enabled {
                     let verified_mapping = if let Some(mapping) = release_mapping.as_ref() {
                         (mapping.provider_heading().is_some()
@@ -4192,6 +4226,15 @@ async fn import_torrent(
             && let Some(ctx) = series_ctx_cache.get(&grab.series_id)
         {
             single_source::record(&state.db, grab, &ctx.series, &video_files[0].1.name).await;
+        }
+        // A crash before the complete import commits leaves a pending grab.
+        // The retention worker only considers successfully imported attempts.
+        if !retained_copies.is_empty()
+            && retained_copies.len() == imported_source_paths.len()
+            && let Err(error) =
+                retained_cleanup::record(&state.db, grab, &source_base, &retained_copies).await
+        {
+            tracing::warn!(grab_id = grab.id, %error, "Could not record retained download evidence");
         }
         Ok(ImportOutcome::Imported(cleanup_receipt))
     } else {
