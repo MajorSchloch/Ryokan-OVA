@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.10.0.0",
+        "changelog": "See shorter season names and optional labels. Open Watch order → Up next in Jellyfin Web to find unwatched extras between releases. Watch next and autoplay stay on the main route.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.10.0/Jellyfin.Plugin.RyokanCompanion-v0.10.0.zip",
+        "checksum": "e726a49acc057b78c4e26a5d3dee69c2",
+        "timestamp": "2026-12-13T18:43:38Z"
+      },
+      {
         "version": "0.9.0.0",
         "changelog": "Follow reviewed watch orders in Next Up and supported native TV queues. Play late films in sequence and open optional stories separately. Keep season numbers, item IDs and resume points.",
         "targetAbi": "12.4.0.0",
