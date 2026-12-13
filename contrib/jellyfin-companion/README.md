@@ -57,11 +57,19 @@ In Companion 0.5, open a franchise in Jellyfin Web. **Watch next** plays the fir
 
 In Companion 0.8.1, expand **Watch order** above the season list. **Order** shows the sequence and its source when available. **Up next** shows where to continue, including any gap that prevents playback. A required episode gap stops the queue and shows which episode is unavailable. If the catalog lacks an episode total, the queue stops at the end of that release's available files. Update Ryokan as well as Companion to receive episode totals and the latest routes.
 
-The **Branches** tab appears when the guide has additional releases. Its **Optional branches** section contains bonus stories and alternate endings. An attached special can link to a catalog release through its own AniList ID or an exact parent, episode number and indexed title. Additional specials with unknown placement stay playable there. **Other storylines** lists the remaining releases. Jellyfin’s standard **Next Up** uses the native episode order. The Web guide sends its viewing route to Jellyfin's player when you press its playback button.
+The **Branches** tab appears when the guide has additional releases. Its **Optional branches** section contains bonus stories and alternate endings. An attached special can link to a catalog release through its own AniList ID or an exact parent, episode number and indexed title. Additional specials with unknown placement stay playable there. **Other storylines** lists the remaining releases.
 
 The Web entry loader uses the bounded response capture from WatchGuard. The guide reads data with the current Jellyfin user's library access. [WatchGuard](https://github.com/MajorSchloch/jellyfin-plugin-watchguard)
 
 ### Use the same route on native TV clients
+
+Companion 0.9 uses Ryokan's reviewed first-watch route when the series has a different physical season order or contains optional releases. **Next Up** on Home and the series page prefers your latest unfinished main episode, then the first unwatched one. For example, after KONOSUBA Season 2, the next item is *Legend of Crimson*, even if the film arrived after Season 3.
+
+The same order applies when a client asks Jellyfin for a series queue starting at an episode, its adjacent episodes, or the standard Android TV **Play All** list. A missing required step stops the queue. Open a later episode to start there, or select a bonus directly to watch its own release. Skipped bonuses stay unwatched. These requests leave files, season numbers, item IDs and saved progress untouched.
+
+Jellyfin keeps its usual behavior for unreviewed routes, ambiguous matches, series already in order, individual season listings and shuffle. Companion only skips releases explicitly marked optional in the guide. Apps that build their own queues from season numbers can still choose a different order. Use **Watch order** in Jellyfin Web to check the route.
+
+### Move a single bonus to Special Features
 
 Companion 0.6 can apply Ryokan's published watch route to an enrolled franchise. In the plugin configuration, add its catalog ID to `NativeWatchOrderFranchiseIds`. Keep automatic updates enabled. The default list is empty.
 

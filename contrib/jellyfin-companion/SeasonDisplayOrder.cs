@@ -9,15 +9,19 @@ using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-// Register on the one stock endpoint at MVC startup. Other item listings and
-// playback requests do not run the filter or resolve its dependencies.
+// Only the stock season shelf and episode list need MVC filters.
 internal sealed class SeasonDisplayConvention : IApplicationModelConvention
 {
     public void Apply(ApplicationModel application)
     {
         foreach (var action in application.Controllers.Where(controller => controller.ControllerName == "TvShows")
-            .SelectMany(controller => controller.Actions).Where(action => action.ActionName == "GetSeasons"))
-            action.Filters.Add(new TypeFilterAttribute(typeof(SeasonDisplayOrder)));
+            .SelectMany(controller => controller.Actions))
+        {
+            if (action.ActionName == "GetSeasons")
+                action.Filters.Add(new TypeFilterAttribute(typeof(SeasonDisplayOrder)));
+            if (action.ActionName == "GetEpisodes")
+                action.Filters.Add(new TypeFilterAttribute(typeof(NativeEpisodeQueue)));
+        }
     }
 }
 

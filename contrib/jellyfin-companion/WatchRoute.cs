@@ -8,11 +8,15 @@ internal sealed record WatchFile(int Number, int End, Guid Id, string Name, bool
 
 internal static class WatchRoute
 {
-    private sealed record Slot(WatchStep Step, bool Played = false, DateTime? LastPlayed = null);
+    internal sealed record Slot(WatchStep Step, bool Played = false, DateTime? LastPlayed = null);
 
     internal static WatchPlan For(IReadOnlyList<GuideRelease> route, Func<GuideRelease, IReadOnlyList<WatchFile>> files)
     {
-        var slots = route.SelectMany(release => Slots(release, files(release))).ToArray();
+        return For(route.SelectMany(release => Slots(release, files(release))).ToArray());
+    }
+
+    internal static WatchPlan For(Slot[] slots)
+    {
         var resume = slots.Where(slot => !slot.Played && slot.Step.PositionTicks > 0)
             .OrderByDescending(slot => slot.LastPlayed).FirstOrDefault();
         var start = resume is null ? Array.FindIndex(slots, slot => !slot.Played) : Array.IndexOf(slots, resume);
@@ -23,7 +27,7 @@ internal static class WatchRoute
         return new WatchPlan(slots[start].Step, queue);
     }
 
-    private static IEnumerable<Slot> Slots(GuideRelease release, IReadOnlyList<WatchFile> files)
+    internal static IEnumerable<Slot> Slots(GuideRelease release, IReadOnlyList<WatchFile> files)
     {
         if (files.Count == 0)
         {
