@@ -194,9 +194,7 @@ pub(super) async fn remove(
         })
         .collect();
     let proof = prepare_cleanup(&receipt.source_root, Path::new(&cfg.media_root), &copies).await?;
-    if !proof.matches_import(&identities) {
-        return Err("An imported source or its library copy changed".into());
-    }
+    let retirements = proof.required_retirements(&identities)?;
 
     // A re-grab can reuse the same row. Keep the attempt check and removal
     // under a writer lease after the potentially slow byte comparison.
@@ -239,6 +237,33 @@ pub(super) async fn remove(
         .source_root
         .to_str()
         .ok_or("Invalid NZBGet job path")?;
+    for (index, current_identity) in retirements {
+        let copy = &receipt.files[index];
+        // An external transcode changes the library identity. Only the worker
+        // that actually retired this missing original may attest the new one.
+        let retired: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM retained_download_files
+             WHERE grab_id=? AND hash=? AND grabbed_at=? AND client_id=? AND source_root=?
+               AND source=? AND library=? AND source_identity=? AND library_identity=?
+               AND status='removed' AND retired_library_identity=?)",
+        )
+        .bind(grab.id)
+        .bind(&grab.hash)
+        .bind(&grab.grabbed_at)
+        .bind(client_id)
+        .bind(job_folder)
+        .bind(copy.paths.source.to_str())
+        .bind(copy.paths.library.to_str())
+        .bind(&copy.source_identity)
+        .bind(&copy.library_identity)
+        .bind(current_identity)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+        if !retired {
+            return Err("No verified retirement matches the current library copy".into());
+        }
+    }
     let removed = match client
         .verify_completed_cleanup(&grab.hash, job_folder)
         .await

@@ -1,0 +1,580 @@
+//! Evidence for retiring an original after a verified transcode. The caller
+//! supplies the import/processing lineage and rechecks ownership at unlink.
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{path::Path, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader},
+    process::Command,
+};
+
+use crate::services::source_ffprobe::FileIdentity;
+
+#[cfg(test)]
+pub(super) mod fixture;
+#[cfg(test)]
+mod tests;
+
+pub(crate) async fn verify(source: &Path, library: &Path) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(900), verify_pair(source, library))
+        .await
+        .map_err(|_| "Media preservation check timed out")?
+}
+
+async fn stamp(path: &Path) -> Result<FileIdentity, String> {
+    let meta = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !path.is_absolute() || !meta.is_file() || meta.len() == 0 {
+        return Err("A nonempty local media file is required".into());
+    }
+    FileIdentity::from_metadata(&meta).map_err(|e| e.to_string())
+}
+
+async fn verify_pair(source: &Path, library: &Path) -> Result<(), String> {
+    let before = (stamp(source).await?, stamp(library).await?);
+    let old = inspect(source).await?;
+    let new = inspect(library).await?;
+    old.compare_shape(&new)?;
+    // Reject known mismatches before scanning either complete file.
+    match_tracks(&old.tracks, &new.tracks, None)?;
+    for seconds in [
+        0.0,
+        new.duration * 0.5,
+        new.duration - (new.duration * 0.3).min(2.0),
+    ] {
+        tokio::time::timeout(Duration::from_secs(30), decode_frame(library, seconds))
+            .await
+            .map_err(|_| "Library playback check timed out")??;
+    }
+    let source_hashes = packet_hashes(source, &old.tracks).await?;
+    let library_hashes = packet_hashes(library, &new.tracks).await?;
+    match_tracks(
+        &old.tracks,
+        &new.tracks,
+        Some((&source_hashes, &library_hashes)),
+    )?;
+    if before != (stamp(source).await?, stamp(library).await?) {
+        return Err("A media file changed during the preservation check".into());
+    }
+    Ok(())
+}
+
+fn tool(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "-v",
+        "error",
+        "-max_alloc",
+        "67108864",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        "matroska,webm",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    cmd
+}
+
+// Input seeking starts decoding at the preceding keyframe. One grayscale
+// thumbnail proves the decoder delivered a frame at each requested position.
+async fn decode_frame(path: &Path, seconds: f64) -> Result<(), String> {
+    let mut child = tool("ffmpeg")
+        .args(["-nostdin", "-xerror", "-threads", "1", "-ss"])
+        .arg(format!("{seconds:.6}"))
+        .arg("-i")
+        .arg(path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-filter_threads",
+            "1",
+            "-vf",
+            "scale=16:16",
+            "-pix_fmt",
+            "gray",
+            "-threads",
+            "1",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .spawn()
+        .map_err(|_| "Cannot start FFmpeg for the playback check")?;
+    let mut frame = Vec::with_capacity(257);
+    let mut output = child
+        .stdout
+        .take()
+        .ok_or("Missing video decoder output")?
+        .take(257);
+    let read = async {
+        output
+            .read_to_end(&mut frame)
+            .await
+            .map_err(|_| "Cannot read decoded frame".to_owned())
+    };
+    let (size, ()) = tokio::try_join!(read, no_errors(child.stderr.take()))?;
+    if size != 256 || !child.wait().await.is_ok_and(|s| s.success()) {
+        return Err(format!("Library video could not play at {seconds:.1}s"));
+    }
+    Ok(())
+}
+
+async fn inspect(path: &Path) -> Result<Inventory, String> {
+    let mut child = tool("ffprobe")
+        .args([
+            "-show_streams",
+            "-show_format",
+            "-show_chapters",
+            "-show_data_hash",
+            "sha256",
+            "-of",
+            "json",
+            "-i",
+        ])
+        .arg(path)
+        .spawn()
+        .map_err(|_| "Cannot start ffprobe for media preservation")?;
+    const LIMIT: u64 = 4 << 20;
+    let mut output = child
+        .stdout
+        .take()
+        .ok_or("Missing ffprobe output")?
+        .take(LIMIT + 1);
+    let read = async {
+        let mut bytes = Vec::new();
+        output
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| "Cannot read media metadata".to_owned())?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("Media metadata exceeds the verification limit".into());
+        }
+        Ok(bytes)
+    };
+    let (bytes, ()) = tokio::try_join!(read, no_errors(child.stderr.take()))?;
+    if !child.wait().await.is_ok_and(|s| s.success()) {
+        return Err("Cannot verify complete Matroska metadata".into());
+    }
+    inventory(&serde_json::from_slice(&bytes).map_err(|_| "Invalid media metadata")?)
+}
+
+// Both tools run at log level error. Even a successful exit can accompany
+// a corrupt packet report. Do not retain arbitrary subprocess diagnostics.
+async fn no_errors(pipe: Option<tokio::process::ChildStderr>) -> Result<(), String> {
+    let n = pipe
+        .ok_or("Missing media tool diagnostics")?
+        .read(&mut [0; 1])
+        .await
+        .map_err(|_| "Cannot inspect media tool diagnostics")?;
+    if n != 0 {
+        return Err("Media tool reported a read or decoding error".into());
+    }
+    Ok(())
+}
+
+fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Missing media field {key}"))
+}
+
+fn number(v: &Value, key: &str) -> Result<f64, String> {
+    text(v, key)?
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| format!("Invalid media time {key}"))
+}
+
+fn sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn extra(s: &Value) -> Result<Option<&str>, String> {
+    match (s.get("extradata_size"), s.get("extradata_hash")) {
+        (None, None) => Ok(None),
+        (Some(size), Some(hash)) if size.as_u64().is_some_and(|n| n > 0) => hash
+            .as_str()
+            .and_then(|v| v.strip_prefix("SHA256:"))
+            .filter(|v| sha256(v))
+            .map(Some)
+            .ok_or("Invalid codec or attachment digest".into()),
+        _ => Err("Codec data or attachment bytes could not be verified".into()),
+    }
+}
+
+#[derive(Debug)]
+struct Track {
+    index: u64,
+    label: String,
+    properties: Value,
+}
+
+struct Inventory {
+    video: Value,
+    depth: u8,
+    duration: f64,
+    chapters: Vec<(f64, f64, Value)>,
+    attachments: Vec<Value>,
+    tracks: Vec<Track>,
+}
+
+fn inventory(doc: &Value) -> Result<Inventory, String> {
+    if text(&doc["format"], "format_name")? != "matroska,webm" {
+        return Err("Only Matroska media can be compared after transcoding".into());
+    }
+    let duration = number(&doc["format"], "duration")?;
+    if duration <= 0.0 {
+        return Err("Missing runtime".into());
+    }
+    let mut chapters = Vec::new();
+    for c in doc["chapters"]
+        .as_array()
+        .ok_or("Missing chapter inventory")?
+    {
+        chapters.push((
+            number(c, "start_time")?,
+            number(c, "end_time")?,
+            c["tags"].clone(),
+        ));
+    }
+    let streams = doc["streams"]
+        .as_array()
+        .ok_or("Missing stream inventory")?;
+    if streams.len() > 128 {
+        return Err("Too many streams to verify".into());
+    }
+    let mut video = None;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut attachments = Vec::new();
+    let mut tracks = Vec::new();
+    for s in streams {
+        let index = s["index"].as_u64().ok_or("Missing stream index")?;
+        if !ids.insert(index) {
+            return Err("Duplicate stream index".into());
+        }
+        let kind = text(s, "codec_type")?;
+        match kind {
+            "video" if video.is_none() && s["disposition"]["attached_pic"] == 0 => {
+                text(s, "codec_name")?;
+                video = Some(video_shape(s)?);
+            }
+            "audio" | "subtitle" => {
+                let codec = text(s, "codec_name")?;
+                let disposition = s["disposition"]
+                    .as_object()
+                    .ok_or("Missing track dispositions")?;
+                let lang = s["tags"]["language"].as_str().unwrap_or("und");
+                let title = s["tags"]["title"].as_str().unwrap_or("");
+                if kind == "audio" && s["channels"].as_u64().unwrap_or(0) == 0 {
+                    return Err("Missing audio channel count".into());
+                }
+                let properties = serde_json::json!([
+                    kind,
+                    codec,
+                    lang,
+                    title
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase(),
+                    disposition,
+                    extra(s)?,
+                    s["channels"],
+                    s["channel_layout"],
+                    s["sample_rate"],
+                    s["bits_per_raw_sample"]
+                ]);
+                tracks.push(Track {
+                    index,
+                    label: format!("{lang} {kind} {title}").trim_end().to_owned(),
+                    properties,
+                });
+            }
+            "attachment" => {
+                let name = text(&s["tags"], "filename")?;
+                let mime = text(&s["tags"], "mimetype")?;
+                // Older FFprobe leaves codec_name absent for font/ttf and font/otf.
+                // The exact filename, byte count and SHA-256 must still match.
+                let (codec, mime) = match (s["codec_name"].as_str(), mime) {
+                    (None | Some("ttf"), "application/x-truetype-font" | "font/ttf") => {
+                        ("ttf", "font/ttf")
+                    }
+                    (None | Some("otf"), "application/vnd.ms-opentype" | "font/otf") => {
+                        ("otf", "font/otf")
+                    }
+                    (Some(codec), mime) => (codec, mime),
+                    (None, _) => return Err(format!("Unknown attachment format for {name}")),
+                };
+                let bytes = extra(s)?.ok_or("Missing attachment payload digest")?;
+                attachments.push(serde_json::json!([
+                    name,
+                    mime,
+                    codec,
+                    s["extradata_size"],
+                    bytes
+                ]));
+            }
+            _ => return Err(format!("Unsupported stream for automatic cleanup: {kind}")),
+        }
+    }
+    if tracks.is_empty() || !streams.iter().any(|s| s["codec_type"] == "audio") {
+        return Err("Missing audio stream".into());
+    }
+    let (video, depth) = video.ok_or("Missing primary video")?;
+    Ok(Inventory {
+        video,
+        depth,
+        duration,
+        chapters,
+        attachments,
+        tracks,
+    })
+}
+
+fn positive_ratio(value: &str) -> bool {
+    value.split_once('/').is_some_and(|(a, b)| {
+        a.parse::<u32>().is_ok_and(|n| n > 0) && b.parse::<u32>().is_ok_and(|n| n > 0)
+    })
+}
+
+fn video_shape(s: &Value) -> Result<(Value, u8), String> {
+    let pixel = text(s, "pix_fmt")?;
+    let p = [
+        "yuv420p", "yuv422p", "yuv444p", "yuvj420p", "yuvj422p", "yuvj444p",
+    ]
+    .into_iter()
+    .find(|p| pixel.starts_with(p))
+    .ok_or("Unsupported video pixel format")?;
+    let depth = match &pixel[p.len()..] {
+        "" => 8,
+        "10le" | "10be" => 10,
+        "12le" | "12be" => 12,
+        "16le" | "16be" => 16,
+        _ => return Err("Unsupported video bit depth".into()),
+    };
+    if ["width", "height"]
+        .iter()
+        .any(|k| s[k].as_u64().unwrap_or(0) == 0)
+    {
+        return Err("Missing video dimensions".into());
+    }
+    // A stream header alone cannot prove preservation of dynamic HDR metadata.
+    if matches!(
+        s["color_transfer"].as_str(),
+        Some("smpte2084" | "arib-std-b67")
+    ) || s["side_data_list"]
+        .as_array()
+        .is_some_and(|data| !data.is_empty())
+    {
+        return Err("HDR or video side data requires review".into());
+    }
+    let rate = text(s, "avg_frame_rate")?;
+    if !positive_ratio(rate) {
+        return Err("Missing average video frame rate".into());
+    }
+    Ok((
+        serde_json::json!([
+            p,
+            s["width"],
+            s["height"],
+            rate,
+            s["start_time"],
+            s["sample_aspect_ratio"],
+            s["color_range"],
+            s["color_space"],
+            s["color_transfer"],
+            s["color_primaries"],
+            s["field_order"]
+        ]),
+        depth,
+    ))
+}
+
+impl Inventory {
+    fn compare_shape(&self, new: &Self) -> Result<(), String> {
+        if self.video != new.video || self.depth > new.depth {
+            return Err("Video dimensions, frame rate, color, or bit depth changed".into());
+        }
+        if (self.duration - new.duration).abs() > 0.1 {
+            return Err("Runtime changed".into());
+        }
+        if self.chapters.len() != new.chapters.len()
+            || !self
+                .chapters
+                .iter()
+                .zip(&new.chapters)
+                .all(|(a, b)| (a.0 - b.0).abs() <= 0.01 && (a.1 - b.1).abs() <= 0.01 && a.2 == b.2)
+        {
+            return Err("Chapter timing or titles changed".into());
+        }
+        let mut remaining = new.attachments.clone();
+        for attachment in &self.attachments {
+            let at = remaining
+                .iter()
+                .position(|v| v == attachment)
+                .ok_or_else(|| {
+                    format!(
+                        "Library copy lacks matching attachment {}",
+                        attachment[0].as_str().unwrap_or("")
+                    )
+                })?;
+            remaining.swap_remove(at);
+        }
+        Ok(())
+    }
+}
+
+fn match_tracks(
+    old: &[Track],
+    new: &[Track],
+    hashes: Option<(&[String], &[String])>,
+) -> Result<(), String> {
+    let mut used = vec![false; new.len()];
+    for (i, track) in old.iter().enumerate() {
+        let found = new.iter().enumerate().position(|(j, other)| {
+            !used[j]
+                && track.properties == other.properties
+                && hashes.is_none_or(|(a, b)| a[i] == b[j])
+        });
+        match found {
+            Some(j) => used[j] = true,
+            None => {
+                return Err(format!(
+                    "Library copy lacks matching {} track{}",
+                    track.label,
+                    if hashes.is_some() {
+                        " payload or timing"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Hash compressed packets with their PTS, DTS, duration and side data. FFmpeg
+/// numbers output streams in the explicit -map order. Keep a digest per stream
+/// so interleaving and harmless track reordering do not change the result.
+async fn packet_hashes(path: &Path, tracks: &[Track]) -> Result<Vec<String>, String> {
+    let mut cmd = tool("ffmpeg");
+    cmd.args(["-nostdin", "-xerror", "-copyts", "-i"]).arg(path);
+    for t in tracks {
+        cmd.arg("-map").arg(format!("0:{}", t.index));
+    }
+    let mut child = cmd
+        .args([
+            "-c",
+            "copy",
+            "-copytb",
+            "1",
+            "-avoid_negative_ts",
+            "disabled",
+            "-f",
+            "framehash",
+            "-hash",
+            "sha256",
+            "pipe:1",
+        ])
+        .spawn()
+        .map_err(|_| "Cannot start FFmpeg for track comparison")?;
+    let reader = BufReader::new(child.stdout.take().ok_or("Missing FFmpeg output")?);
+    let (digests, ()) = tokio::try_join!(
+        read_hashes(reader, tracks.len()),
+        no_errors(child.stderr.take())
+    )?;
+    if !child.wait().await.is_ok_and(|s| s.success()) {
+        return Err("FFmpeg could not read every track".into());
+    }
+    Ok(digests)
+}
+
+async fn read_hashes(
+    mut reader: impl AsyncBufRead + Unpin,
+    count: usize,
+) -> Result<Vec<String>, String> {
+    let mut streams: Vec<_> = (0..count).map(|_| (Sha256::new(), false, false)).collect();
+    let mut line = Vec::new();
+    let mut total_bytes = 0_u64;
+    loop {
+        line.clear();
+        let size = (&mut reader)
+            .take(4097)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| "Cannot read packet digest")?;
+        if size == 0 {
+            break;
+        }
+        total_bytes += size as u64;
+        if total_bytes > 512 << 20 {
+            return Err("Packet evidence exceeds the verification limit".into());
+        }
+        if size > 4096 || line.last() != Some(&b'\n') {
+            return Err("Invalid packet digest line".into());
+        }
+        let entry = std::str::from_utf8(&line)
+            .map_err(|_| "Invalid packet digest")?
+            .trim();
+        if let Some(tb) = entry.strip_prefix("#tb ") {
+            let (idx, rate) = tb.split_once(':').ok_or("Missing packet time base")?;
+            if !positive_ratio(rate.trim()) {
+                return Err("Invalid packet time base".into());
+            }
+            let (digest, seen_tb, _) = idx
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| streams.get_mut(i))
+                .ok_or("Unknown track number")?;
+            if *seen_tb {
+                return Err("Duplicate packet time base".into());
+            }
+            digest.update(rate.trim().as_bytes());
+            digest.update(b"\n");
+            *seen_tb = true;
+        } else if !entry.starts_with('#') {
+            let (idx, fields) = entry.split_once(',').ok_or("Invalid packet fields")?;
+            let (digest, seen_tb, seen_packet) = idx
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| streams.get_mut(i))
+                .ok_or("Unknown packet stream")?;
+            let mut values = fields.split(',').map(str::trim);
+            let times_ok = (0..2).all(|_| {
+                values
+                    .next()
+                    .is_some_and(|n| n.parse::<i64>().is_ok_and(|v| v != i64::MIN))
+            }) && values.next().is_some_and(|n| n.parse::<u64>().is_ok());
+            let bytes = values
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .ok_or("Missing packet size")?;
+            if !*seen_tb || !times_ok || !values.next().is_some_and(sha256) {
+                return Err("Incomplete packet evidence".into());
+            }
+            digest.update(fields.as_bytes());
+            digest.update(b"\n");
+            *seen_packet |= bytes > 0;
+        }
+    }
+    streams
+        .into_iter()
+        .map(|(h, t, p)| {
+            if t && p {
+                Ok(hex::encode(h.finalize()))
+            } else {
+                Err("Cannot verify an empty or unreadable track".into())
+            }
+        })
+        .collect()
+}

@@ -86,6 +86,14 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --features test-support -- -D warnings
       - name: Build
         run: cargo build --workspace --locked --verbose
+      - name: Install media tools for import and cleanup tests
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
       - name: Test
         # Same reason as clippy: flip on `test-support` so integration
         # tests under `tests/` actually execute. Release builds and

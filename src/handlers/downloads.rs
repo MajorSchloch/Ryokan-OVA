@@ -166,6 +166,7 @@ struct DownloadsTemplate {
     retire_unaccepted_sources: bool,
     source_retirements: Vec<cleanup::RetirementView>,
     seed_check_running: bool,
+    retention: crate::services::post_processing::retained_cleanup::Overview,
     cleanup_summary: String,
     cleanup_error: String,
 }
@@ -630,6 +631,11 @@ pub async fn downloads_page(
         seed_accepted,
         seed_previous,
         source_edition_cases,
+        retention: if tab == "seeding" {
+            crate::services::post_processing::retained_cleanup::overview(&state.db).await
+        } else {
+            Default::default()
+        },
         cleanup_summary: cleanup.summary(),
         cleanup_error: cleanup.error,
         retire_unaccepted_sources,

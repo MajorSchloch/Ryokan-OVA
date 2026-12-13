@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 pub(crate) mod test_helpers;
 
+mod cleanup_inventory;
 pub mod qbittorrent;
 
 /// Stub Deluge implementation. Exists during Phase 1 to compile-check
@@ -282,6 +283,17 @@ pub trait DownloadClient: Send + Sync {
     async fn pause(&self, info_hash: &str) -> Result<(), String>;
     async fn resume(&self, info_hash: &str) -> Result<(), String>;
     async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), String>;
+
+    /// Read all categories, including stopped jobs. A failed or unsupported
+    /// inventory cannot release a source for cleanup.
+    async fn check_retained_source(
+        &self,
+        _source: &str,
+        _local_path: &str,
+        _verified_job: Option<&str>,
+    ) -> Result<(), String> {
+        Err("This download client cannot check all native file owners".into())
+    }
 
     /// Verify a unique completed job and its output directory against the
     /// client's native queue and history. Return its exact native job ID.

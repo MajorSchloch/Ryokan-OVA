@@ -286,3 +286,84 @@ async fn receive_only_import_restarts_and_requires_verified_files_before_filling
         assert_eq!(native.deleted.load(Ordering::SeqCst), 0);
     }
 }
+
+#[tokio::test]
+async fn retained_receive_only_source_needs_the_exact_successful_file_and_slot() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _restore = RestoreSpool(std::env::var_os("RYOKAN_RECEIVE_ONLY_DIR"));
+    let temporary = tempfile::tempdir().unwrap();
+    let spool = temporary.path().canonicalize().unwrap();
+    unsafe { std::env::set_var("RYOKAN_RECEIVE_ONLY_DIR", &spool) };
+    let (bytes, full) = source();
+    let proof = full.narrow_to(&full.published_files[1..]).unwrap();
+    let mapping = ReleaseMapping::from_bound_source(&proof)
+        .unwrap()
+        .into_missing_backfill()
+        .unwrap();
+    let key = receive_only::receipt_key(&proof).unwrap();
+    let dir = receive_only::job_path(&key).unwrap();
+    let output = dir.join("output");
+    std::fs::create_dir_all(&output).unwrap();
+    let request = receive_only::request_for(&proof, &bytes).unwrap();
+    std::fs::write(dir.join("source.torrent"), bytes).unwrap();
+    std::fs::write(
+        dir.join("request.json"),
+        serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap();
+    let files: Vec<_> = request
+        .files
+        .iter()
+        .map(|f| json!({"index":f.index,"name":f.name,"size":f.size,"sha256":"a".repeat(64)}))
+        .collect();
+    let write_receipt = |uploaded| {
+        std::fs::write(
+            dir.join("result.json"),
+            serde_json::to_vec(
+                &json!({"info_hash":proof.info_hash,"files":files,"uploaded_bytes":uploaded}),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    write_receipt(0);
+    let path = output.join(&request.files[0].name);
+    use crate::services::receive_only_client::cleanup_selection;
+    cleanup_selection(&key, &mapping, &output, &path, &[2])
+        .await
+        .unwrap();
+    assert!(
+        cleanup_selection(&key, &mapping, &output, &path, &[3])
+            .await
+            .is_err()
+    );
+    assert!(
+        cleanup_selection(&key, &mapping, &dir, &path, &[2])
+            .await
+            .is_err()
+    );
+    assert!(
+        cleanup_selection(
+            &key,
+            &mapping,
+            &output,
+            &output.join(&full.published_files[0]),
+            &[1]
+        )
+        .await
+        .is_err()
+    );
+    write_receipt(1);
+    assert!(
+        cleanup_selection(&key, &mapping, &output, &path, &[2])
+            .await
+            .is_err()
+    );
+    write_receipt(0);
+    std::fs::write(dir.join("cancelled"), "").unwrap();
+    assert!(
+        cleanup_selection(&key, &mapping, &output, &path, &[2])
+            .await
+            .is_err()
+    );
+}

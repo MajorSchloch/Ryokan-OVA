@@ -713,6 +713,86 @@ impl DownloadClient for QbitClient {
         // _flight_guard drops here: clears flag + notifies waiters.
     }
 
+    async fn check_retained_source(
+        &self,
+        source: &str,
+        local_path: &str,
+        verified_job: Option<&str>,
+    ) -> Result<(), String> {
+        if verified_job.is_some() {
+            return Err("A native torrent cannot release its files for this cleanup".into());
+        }
+        #[derive(Deserialize)]
+        struct NativePaths {
+            save_path: String,
+            download_path: String,
+            #[serde(default)]
+            content_path: String,
+        }
+        // Unfiltered and uncached. A paused or foreign-category torrent can
+        // still read any file below its incomplete or finished directory.
+        let jobs = self
+            .do_get("/api/v2/torrents/info")
+            .await
+            .map_err(|_| "qBittorrent inventory is unavailable")?
+            .error_for_status()
+            .map_err(|_| "qBittorrent rejected the inventory request")?
+            .json::<Vec<NativePaths>>()
+            .await
+            .map_err(|_| "qBittorrent did not return a usable native inventory")?;
+        let mut roots = std::collections::BTreeSet::new();
+        let mut visible_dirs = std::collections::BTreeSet::new();
+        if jobs.iter().any(|job| job.download_path.is_empty()) {
+            #[derive(Deserialize)]
+            struct IncompleteDirectory {
+                temp_path_enabled: bool,
+                #[serde(default)]
+                temp_path: String,
+            }
+            let preferences = self
+                .do_get("/api/v2/app/preferences")
+                .await
+                .map_err(|_| "qBittorrent incomplete-directory settings are unavailable")?
+                .error_for_status()
+                .map_err(|_| "qBittorrent did not return a usable native inventory")?
+                .json::<IncompleteDirectory>()
+                .await
+                .map_err(|_| "qBittorrent did not return a usable native inventory")?;
+            if preferences.temp_path_enabled {
+                roots.insert(preferences.temp_path.clone());
+                visible_dirs.insert(preferences.temp_path);
+            }
+        }
+        for job in jobs {
+            visible_dirs.insert(job.save_path.clone());
+            if !job.download_path.is_empty() {
+                roots.insert(job.download_path.clone());
+                visible_dirs.insert(job.download_path.clone());
+            }
+            if !job.content_path.is_empty() {
+                let content = std::path::Path::new(&job.content_path);
+                if !content.starts_with(&job.save_path)
+                    && (job.download_path.is_empty() || !content.starts_with(&job.download_path))
+                {
+                    visible_dirs.insert(
+                        content
+                            .parent()
+                            .and_then(std::path::Path::to_str)
+                            .ok_or("Invalid native torrent content path")?
+                            .to_owned(),
+                    );
+                }
+                roots.insert(job.content_path);
+            }
+            roots.insert(job.save_path);
+            if !local_path.is_empty() {
+                roots.insert(local_path.to_owned());
+                visible_dirs.insert(local_path.to_owned());
+            }
+        }
+        super::cleanup_inventory::ensure_disjoint(source, roots, visible_dirs).await
+    }
+
     async fn list_scoped_fresh(&self) -> Result<Vec<DownloadItem>, String> {
         self.list_scoped_uncached().await
     }

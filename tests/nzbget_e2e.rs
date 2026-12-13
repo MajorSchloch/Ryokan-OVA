@@ -371,6 +371,29 @@ async fn exercise(failed: bool, remove: bool, verified: bool) {
             .fetch_one(&app.db)
             .await
             .unwrap();
+    let retained: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT source, library, episodes_json FROM retained_download_files WHERE hash=?",
+    )
+    .bind(&hash)
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    if verified && !failed {
+        assert_eq!(
+            retained,
+            vec![(
+                source.to_str().unwrap().to_owned(),
+                media
+                    .join("Space Brothers/Season 01/Space Brothers - S01E07.mkv")
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                "[7]".to_owned()
+            )]
+        );
+    } else {
+        assert!(retained.is_empty());
+    }
     let imported: Vec<_> = walkdir::WalkDir::new(&media)
         .into_iter()
         .flatten()

@@ -35,6 +35,14 @@
     </div>
     {% if !queue_error.is_empty() %}<div class="alert alert-warn" role="status">{{ queue_error }} Counts include only currently reported sources.</div>{% endif %}
     <p>{{ cleanup_summary }}</p>
+    <details class="dl-section"><summary>Original downloads after Tdarr · {{ retention.mode }}</summary>
+    {% if !retention.error.is_empty() %}<p role="status">{{ retention.error }}</p>{% endif %}
+    {% if retention.legacy > 0 %}<p>{{ retention.legacy }} imported jobs lack a saved source-to-library file pair. Any remaining originals need a separate check.</p>{% endif %}
+    {% if retention.rows.is_empty() %}<p>No retained downloads have a recorded check yet.</p>{% else %}
+    <div class="rss-table-wrap"><table class="rss-table"><thead><tr><th>Download file</th><th>Result</th><th>Reason</th></tr></thead><tbody>
+    {% for row in retention.rows %}<tr><td>{{ row.name }}</td><td>{{ row.status }}</td><td>{{ row.reason }}</td></tr>{% endfor %}
+    </tbody></table></div>{% endif %}
+    </details>
     {% if !cleanup_error.is_empty() %}<div class="alert alert-warn">{{ cleanup_error }}</div>{% endif %}
     <div id="queue-error" class="alert alert-warn" role="status" hidden></div>
     <details class="dl-section"><summary>Client job controls</summary>

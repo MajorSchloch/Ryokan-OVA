@@ -149,3 +149,62 @@ async fn seeding_done_reads_the_effective_share_limits() {
     assert!(!done("seeding"));
     assert!(!done("paused"));
 }
+
+#[tokio::test]
+async fn retained_source_check_includes_stopped_foreign_jobs_and_the_incomplete_directory() {
+    let (server, client) = new_with_category("ryokan").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let source = root.join("episode.mkv");
+    std::fs::write(&source, b"retained").unwrap();
+    Mock::given(method("GET")).and(path("/api/v2/torrents/info"))
+        .and(|req:&wiremock::Request| req.url.query().is_none())
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+            "save_path":"/other","content_path":"/other/foreign","download_path":root,"state":"stoppedDL","category":"another-app"
+        }]))).expect(1).mount(&server).await;
+    let err = client
+        .check_retained_source(source.to_str().unwrap(), "", None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("may still use"), "{err}");
+}
+
+#[tokio::test]
+async fn retained_source_requires_visible_native_roots_and_global_incomplete_settings() {
+    let (server, client) = new_with_category("ryokan").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let finished = root.join("finished");
+    std::fs::create_dir(&finished).unwrap();
+    let source = root.join("retained.mkv");
+    std::fs::write(&source, b"retained").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "save_path":finished,"content_path":"","download_path":"","category":"another-app"
+            }])),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/app/preferences"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "temp_path_enabled":true,"temp_path":root.join("unmapped")
+        })))
+        .mount(&server)
+        .await;
+    assert!(
+        client
+            .check_retained_source(source.to_str().unwrap(), "", None)
+            .await
+            .unwrap_err()
+            .contains("unavailable in Ryokan")
+    );
+    std::fs::create_dir(root.join("unmapped")).unwrap();
+    client
+        .check_retained_source(source.to_str().unwrap(), "", None)
+        .await
+        .unwrap();
+}
