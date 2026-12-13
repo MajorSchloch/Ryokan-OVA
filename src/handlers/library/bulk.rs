@@ -52,6 +52,7 @@ use crate::services::logger;
 /// instead and surface this same shape on the progress-completion event.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct BulkOutcome {
+    pub downloads_held: u64,
     pub succeeded: Vec<i64>,
     pub failed: Vec<BulkFailure>,
 }
@@ -95,6 +96,7 @@ pub async fn bulk_monitor(
 ) -> Json<BulkOutcome> {
     if req.series_ids.is_empty() {
         return Json(BulkOutcome {
+            downloads_held: 0,
             succeeded: vec![],
             failed: vec![],
         });
@@ -140,7 +142,11 @@ pub async fn bulk_monitor(
     )
     .await;
 
-    Json(BulkOutcome { succeeded, failed })
+    Json(BulkOutcome {
+        succeeded,
+        failed,
+        downloads_held: 0,
+    })
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -188,6 +194,7 @@ pub async fn bulk_delete(
     match tokio::spawn(bulk_delete_owned(state, req)).await {
         Ok(outcome) => outcome,
         Err(_) => Json(BulkOutcome {
+            downloads_held: 0,
             succeeded: Vec::new(),
             failed: ids
                 .into_iter()
@@ -203,6 +210,7 @@ pub async fn bulk_delete(
 async fn bulk_delete_owned(state: AppState, req: BulkDeleteRequest) -> Json<BulkOutcome> {
     if req.note.as_ref().is_some_and(|n| n.chars().count() > 1000) {
         return Json(BulkOutcome {
+            downloads_held: 0,
             succeeded: Vec::new(),
             failed: req
                 .series_ids
@@ -216,6 +224,7 @@ async fn bulk_delete_owned(state: AppState, req: BulkDeleteRequest) -> Json<Bulk
     }
     if req.series_ids.is_empty() {
         return Json(BulkOutcome {
+            downloads_held: 0,
             succeeded: vec![],
             failed: vec![],
         });
@@ -236,6 +245,7 @@ async fn bulk_delete_owned(state: AppState, req: BulkDeleteRequest) -> Json<Bulk
 
     let mut succeeded = Vec::with_capacity(req.series_ids.len());
     let mut failed = Vec::new();
+    let mut downloads_held = 0;
     for series_id in &req.series_ids {
         // Read before the row goes, written only after it is gone.
         let exclusion = if req.add_exclusion {
@@ -269,12 +279,31 @@ async fn bulk_delete_owned(state: AppState, req: BulkDeleteRequest) -> Json<Bulk
         )
         .await
         {
-            Ok(()) => {
+            Ok(report) => {
+                if let Some(report) = &report {
+                    downloads_held += report.downloads_held;
+                    if let Some(summary) = report.retained_summary() {
+                        event.reason.push(' ');
+                        event.reason.push_str(&summary);
+                    }
+                }
                 if let Some(snapshot) = exclusion {
                     super::crud::record_sync_exclusion(&state.db, snapshot).await;
                 }
+                if let Some(report) = report
+                    && !report.is_clean()
+                {
+                    let reason = report.partial_failure_reason();
+                    event.action = "Removal needs attention".into();
+                    event.reason = format!("The release was removed. {reason}");
+                    failed.push(BulkFailure {
+                        series_id: *series_id,
+                        reason: event.reason.clone(),
+                    });
+                } else {
+                    succeeded.push(*series_id);
+                }
                 crate::models::library_activity::append(&state.db, event).await;
-                succeeded.push(*series_id)
             }
             Err(reason) => {
                 event.action = "Removal needs attention".into();
@@ -304,7 +333,11 @@ async fn bulk_delete_owned(state: AppState, req: BulkDeleteRequest) -> Json<Bulk
     )
     .await;
 
-    Json(BulkOutcome { succeeded, failed })
+    Json(BulkOutcome {
+        succeeded,
+        failed,
+        downloads_held,
+    })
 }
 
 /// Per-series delete worker for [`bulk_delete`]. Returns `Result<(),
@@ -326,7 +359,7 @@ async fn delete_one_series(
     delete_files: bool,
     media_root: Option<&str>,
     recycle_bin_path: &str,
-) -> Result<(), String> {
+) -> Result<Option<super::cleanup::SeriesCleanupReport>, String> {
     let _writer_guards = if delete_files {
         Some(super::cleanup::lock_media_removal().await)
     } else {
@@ -346,7 +379,7 @@ async fn delete_one_series(
             .unwrap_or("");
         let series_title = tracked.as_ref().map(|t| t.title.as_str()).unwrap_or("");
 
-        let report = super::cleanup::cleanup_series_files(
+        let mut report = super::cleanup::cleanup_series_files(
             state,
             series_id,
             folder_name,
@@ -356,20 +389,18 @@ async fn delete_one_series(
         )
         .await
         .map_err(|error| error.message)?;
-        if !report.is_clean() {
-            // Report what happened and whether the catalog removal also failed.
-            let reason = report.partial_failure_reason();
-            if let Err(e) = series::remove(&state.db, series_id).await {
-                return Err(format!("{reason}; db remove after partial cleanup: {e}"));
-            }
-            return Err(reason);
-        }
+        series::remove(&state.db, series_id)
+            .await
+            .map_err(|e| format!("db remove: {e}"))?;
+        super::cleanup::finish_removal(state, series_id, &mut report).await?;
+        return Ok(Some(report));
     }
 
     // DB cascade. `series::remove` is the canonical path; it does
     // the rss_seen NULL-out + every other FK-cascading delete.
     series::remove(&state.db, series_id)
         .await
+        .map(|()| None)
         .map_err(|e| format!("db remove: {e}"))
 }
 
@@ -671,7 +702,7 @@ mod tests {
                 Ok(SelectiveOutcome::FullDownload)
             }
             async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-                Ok(vec![])
+                Ok(vec![serde_json::from_value(serde_json::json!({"hash":"removed-hash-bbb","name":"owned","category":"ryokan","size":1,"progress":0.0,"dlspeed":0,"state":"queuedDL","eta":0,"content_path":"/downloads/removed"})).unwrap()])
             }
             async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
                 Ok(vec![])
@@ -731,6 +762,9 @@ mod tests {
             .await
             .unwrap();
 
+        sqlx::query("INSERT INTO download_clients(id,kind,name,url,label) VALUES (1,'qbittorrent','Qbit','http://test','ryokan')").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE grabbed_torrents SET download_client_id=1,client_content_path='/downloads/removed' WHERE hash=?")
+            .bind(removed_hash).execute(&pool).await.unwrap();
         let recorder = Arc::new(RecordingClient::default());
         let client: Arc<dyn DownloadClient> = recorder.clone();
         let state = crate::test_support::build_test_app_state(pool.clone(), Some(client));
@@ -741,8 +775,14 @@ mod tests {
             delete_files: true,
             add_exclusion: false,
         };
-        let Json(_outcome) = bulk_delete(axum::extract::State(state), Json(req)).await;
+        let Json(outcome) = bulk_delete(axum::extract::State(state), Json(req)).await;
 
+        assert_eq!(outcome.downloads_held, 2);
+        assert!(outcome.succeeded.contains(&series_id));
+        let activity = crate::models::library_activity::recent_all(&pool)
+            .await
+            .unwrap();
+        assert!(activity[0].reason.contains("2 downloads"));
         let observed = recorder.deletes.lock().unwrap();
         assert_eq!(
             observed.len(),

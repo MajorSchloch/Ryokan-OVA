@@ -24,6 +24,20 @@ Required languages, good-enough audio languages present in the original, and tra
 
 Eligible sources are successful NZBGet jobs with completed-download removal enabled, and private receive-only outputs with a verified selection. Native torrent data, outstanding reviews, active client references and interrupted removals stay available for review. Older NZBGet imports qualify when a saved receipt proves that the original and the library file shared the same inode. Enable preview or apply during new copy imports so Ryokan can compare separate files at import time. Other historical jobs appear as a count for separate review.
 
+## Downloads after removing a release
+
+When you remove a release and ask Ryokan to delete its files, the library files follow your recycle-bin setting. Ryokan also records which download client and job supplied the release. You can still see downloads that need attention after the release leaves the library. Open **Downloads → Sources & cleanup → Downloads left after release removal** for the job, its recorded path when available, and the reason it was kept.
+
+For a successful NZBGet import, Ryokan can compare the original files with the recycled library copies. It removes the verified originals when the import receipts, client ownership and complete set of files agree. For a uniquely owned NZBGet job still downloading, Ryokan pauses the job and confirms that the client stopped it. The partial files remain available for review.
+
+A client can remove a job from its history while leaving the files on disk. A successful response from the client alone cannot establish that space was freed. Shared packs, protected seeds, and sources with uncertain ownership require separate handling. A tracking-only removal keeps the media.
+
+## Failed downloads with a later import
+
+Open **Downloads → Sources & cleanup** and select **Check failed NZBGet grabs for later imports**. Ryokan lists a failed grab when it has a later import from another source for each requested episode and the catalog still identifies those imports as current. A pack that filled only part of the gap stays out of the list.
+
+This report is read-only. For example, an episode might have a later playable file while the failed download also contains a different cut or an unaired special. For new NZBGet files that fail a confirmed minimum requirement, Ryokan also records the file identity, episode numbers and reason in Activity. Older attempts can lack that evidence.
+
 ## Rejected torrent files
 
 Removing a rejected torrent job does not remove its downloaded files. The

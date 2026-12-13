@@ -1278,6 +1278,9 @@ mod remove_series_safety {
     #[derive(Default)]
     struct RecordingClient {
         deletes: Mutex<Vec<String>>,
+        jobs: Vec<String>,
+        nzbget: bool,
+        paused: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -1297,7 +1300,16 @@ mod remove_series_safety {
             Ok(SelectiveOutcome::FullDownload)
         }
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
+            Ok(self
+                .jobs
+                .iter()
+                .map(|hash| {
+                    serde_json::from_value(serde_json::json!({
+                "hash":hash,"name":"owned","category":"ryokan","size":1,"progress":0.0,"dlspeed":0,
+                "state":"queuedDL","eta":0,"content_path":format!("/downloads/{hash}")
+            })).unwrap()
+                })
+                .collect())
         }
         async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
             Ok(vec![])
@@ -1308,7 +1320,8 @@ mod remove_series_safety {
         async fn resume(&self, _hash: &str) -> Result<(), String> {
             Ok(())
         }
-        async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
+        async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
+            assert!(!delete_files, "Unverified payloads stay on disk");
             self.deletes.lock().unwrap().push(hash.to_string());
             Ok(())
         }
@@ -1320,11 +1333,16 @@ mod remove_series_safety {
         ) -> Result<(), String> {
             Ok(())
         }
+        async fn cancel_owned_pending_nzb(&self, hash: &str) -> Result<(), String> {
+            assert!(self.nzbget);
+            self.paused.lock().unwrap().push(hash.to_owned());
+            Ok(())
+        }
         fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
+            if self.nzbget { "Nzbget" } else { "QBittorrent" }
         }
         fn protocol(&self) -> &'static str {
-            "torrent"
+            if self.nzbget { "usenet" } else { "torrent" }
         }
     }
 
@@ -1445,6 +1463,17 @@ mod remove_series_safety {
         assert_eq!(activities[0].reason, message);
     }
 
+    async fn record_owned_jobs(db: &sqlx::SqlitePool, jobs: &[&str]) -> Arc<RecordingClient> {
+        sqlx::query("INSERT INTO download_clients(id,kind,name,url,label) VALUES (1,'qbittorrent','Qbit','http://test','ryokan')")
+           .execute(db).await.unwrap();
+        sqlx::query("UPDATE grabbed_torrents SET download_client_id=1,client_content_path='/downloads/'||hash")
+           .execute(db).await.unwrap();
+        Arc::new(RecordingClient {
+            jobs: jobs.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        })
+    }
+
     #[tokio::test]
     async fn torrents_removed_counter_matches_actual_delete_calls() {
         // Pins the `+= 1` increments at lines 332 and 340. A mutation
@@ -1469,7 +1498,7 @@ mod remove_series_safety {
         // Hold the concrete type so we can inspect `deletes` after the
         // call; clone-coerce to `Arc<dyn DownloadClient>` for the pool
         // entry. Same shape as grab_sweep's recording-client pattern.
-        let recorder = Arc::new(RecordingClient::default());
+        let recorder = record_owned_jobs(&db, &["hash-aaa", "hash-bbb", "hash-ccc"]).await;
         let client: Arc<dyn DownloadClient> = recorder.clone();
         let state = build_test_app_state(db.clone(), Some(client));
 
@@ -1509,7 +1538,7 @@ mod remove_series_safety {
         crate::test_support::seed_grabbed_torrent(&db, a, "hash-own", "a-only", &[2]).await;
         crate::test_support::seed_grabbed_torrent(&db, b, "HASH-SHARED", "batch", &[1]).await;
 
-        let recorder = Arc::new(RecordingClient::default());
+        let recorder = record_owned_jobs(&db, &["hash-shared", "hash-own"]).await;
         let client: Arc<dyn DownloadClient> = recorder.clone();
         let state = build_test_app_state(db.clone(), Some(client));
         let form = super::super::RemoveSeriesForm {
@@ -1526,6 +1555,87 @@ mod remove_series_safety {
             *recorder.deletes.lock().unwrap(),
             vec!["hash-own".to_string()],
             "only the hash no other series uses is deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn removed_release_never_uses_another_client_as_fallback() {
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 2167, "Show").await;
+        for (hash, id) in [("legacy", None), ("other-route", Some(47i64))] {
+            let gid = crate::test_support::seed_grabbed_torrent(&db, sid, hash, "Job", &[1]).await;
+            sqlx::query("UPDATE grabbed_torrents SET download_client_id=? WHERE id=?")
+                .bind(id)
+                .bind(gid)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let client = Arc::new(RecordingClient {
+            jobs: vec!["legacy".to_owned(), "other-route".to_owned()],
+            ..Default::default()
+        });
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        let resp = remove_series(
+            State(state),
+            AxumJson(RemoveSeriesForm {
+                id: sid,
+                delete_files: Some(true),
+                note: None,
+                add_exclusion: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["downloads_held"], 2);
+        assert!(client.deletes.lock().unwrap().is_empty());
+        assert_eq!(
+            crate::models::removal_sources::unresolved(&db)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_nzbget_origin_survives_the_final_catalog_transaction() {
+        use crate::handlers::library::cleanup::{cleanup_series_files, finish_removal};
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 2168, "Show").await;
+        sqlx::query("INSERT INTO download_clients(id,kind,name,url,label) VALUES (1,'nzbget','News','http://test','ryokan')").execute(&db).await.unwrap();
+        let recorder = Arc::new(RecordingClient {
+            nzbget: true,
+            ..Default::default()
+        });
+        let state = build_test_app_state(db.clone(), Some(recorder.clone()));
+        let mut report = cleanup_series_files(&state, sid, "Show", "Show", None, "")
+            .await
+            .unwrap();
+        let gid = crate::test_support::seed_grabbed_torrent(
+            &db,
+            sid,
+            "nzbget-1-late",
+            "New download",
+            &[2],
+        )
+        .await;
+        sqlx::query("UPDATE grabbed_torrents SET download_client_id=1 WHERE id=?")
+            .bind(gid)
+            .execute(&db)
+            .await
+            .unwrap();
+        crate::models::series::remove(&db, sid).await.unwrap();
+        finish_removal(&state, sid, &mut report).await.unwrap();
+        assert_eq!(*recorder.paused.lock().unwrap(), vec!["nzbget-1-late"]);
+        assert!(recorder.deletes.lock().unwrap().is_empty());
+        assert_eq!(report.downloads_held, 1);
+        assert!(
+            crate::models::removal_sources::unresolved(&db)
+                .await
+                .unwrap()[0]
+                .reason
+                .contains("confirmed the pause")
         );
     }
 
@@ -1616,20 +1726,49 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
     // `remove_series`'s internal scoped-list lookup and delete
     // path hit the same torrents.
     let pool = test_support::in_memory_pool().await;
-    let qbit: Arc<dyn DownloadClient> =
-        Arc::new(QbitClient::new(base_url, "admin", &pass, category));
-    let state = test_support::build_test_app_state(pool.clone(), Some(qbit.clone()));
-
-    // Seed: one series, two grabbed rows. `folder_name` stays
-    // empty so the handler's "delete media folder" step no-ops
-    // (we're testing torrent cleanup, not filesystem removal).
+    let state = test_support::build_test_app_state(pool.clone(), None);
     let series_id = test_support::seed_series(&pool, 12345, "D1 Test Series").await;
-    let _gid_a =
-        test_support::seed_grabbed_torrent(&pool, series_id, &hash_a, "d1-test-a.torrent", &[1])
-            .await;
-    let _gid_b =
-        test_support::seed_grabbed_torrent(&pool, series_id, &hash_b, "d1-test-b.torrent", &[2])
-            .await;
+    let mut clients = std::collections::HashMap::new();
+    for (client_id, label, hash, episode) in [(1, &cat_a, &hash_a, 1), (2, &cat_b, &hash_b, 2)] {
+        let client: Arc<dyn DownloadClient> =
+            Arc::new(QbitClient::new(base_url, "admin", &pass, label));
+        let item = client
+            .list_scoped_fresh()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|item| item.hash.eq_ignore_ascii_case(hash))
+            .expect("uploaded test torrent with its original category");
+        assert!(!item.content_path.is_empty());
+        sqlx::query(
+            "INSERT INTO download_clients(id,kind,name,url,label) VALUES (?,'qbittorrent',?,?,?)",
+        )
+        .bind(client_id)
+        .bind(label)
+        .bind(base_url)
+        .bind(label)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let grab_id =
+            test_support::seed_grabbed_torrent(&pool, series_id, hash, &item.name, &[episode])
+                .await;
+        sqlx::query(
+            "UPDATE grabbed_torrents SET download_client_id=?,client_content_path=? WHERE id=?",
+        )
+        .bind(client_id)
+        .bind(item.content_path)
+        .bind(grab_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        clients.insert(client_id, client);
+    }
+    *state.download_clients.write().await = Arc::new(crate::DownloadClientPool {
+        clients,
+        default_torrent_id: Some(1),
+        default_usenet_id: None,
+    });
     assert_eq!(
         test_support::count_grabs_for_series(&pool, series_id).await,
         2,

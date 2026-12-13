@@ -25,6 +25,23 @@ fn episodes(candidate: &Candidate) -> Result<Vec<i32>, String> {
 }
 
 pub(super) async fn database(db: &mut sqlx::SqliteConnection, c: &Candidate) -> Result<(), String> {
+    database_for_removal(db, c, None).await
+}
+
+pub(super) async fn database_for_removal(
+    db: &mut sqlx::SqliteConnection,
+    c: &Candidate,
+    snapshot: Option<i64>,
+) -> Result<(), String> {
+    crate::models::removal_sources::guard_source(
+        db,
+        &c.hash,
+        Path::new(&c.source_root),
+        Path::new(&c.source),
+        &c.source_identity,
+        snapshot,
+    )
+    .await?;
     let wanted = episodes(c)?;
     let coverage: Option<String> = sqlx::query_scalar(
         "SELECT g.imported_episode_coverage FROM grabbed_torrents g

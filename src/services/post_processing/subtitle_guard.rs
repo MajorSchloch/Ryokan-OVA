@@ -82,6 +82,7 @@ pub(crate) fn required(cfg: &Config) -> bool {
 
 /// Preflight the actual video and the exact sidecars the importer will
 /// name. Required sidecars travel even when optional extra import is off.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare(
     db: &SqlitePool,
     cfg: &Config,
@@ -90,7 +91,9 @@ pub(crate) async fn prepare(
     candidates: &[PathBuf],
     span: Option<EpisodeSpan>,
     videos_in_download: usize,
+    rejected_identity: &mut Option<FileIdentity>,
 ) -> Result<Option<RequiredSubtitleImport>, String> {
+    *rejected_identity = None;
     if !self::required(cfg) {
         return Ok(None);
     }
@@ -104,7 +107,20 @@ pub(crate) async fn prepare(
     let info = media_info::inspect_with_sidecars(db, source, candidates, span, videos_in_download)
         .await
         .map_err(|e| format!("Subtitle requirement: {e}"))?;
-    let reject_minimum = |reason: &str| {
+    let mut reject_minimum = |reason: &str| {
+        // An undeclared audio language permits a retry even if another check
+        // also fails. Only record a definite failure for later source review.
+        let uncertain_audio = !policy.required_audio_languages.is_empty()
+            && info.audio.iter().any(|stream| stream.language.is_none())
+            && !media_info::evaluate_audio_requirements(
+                &info,
+                &policy.required_audio_languages,
+                &policy.audio_language_match,
+            )
+            .satisfied;
+        if !uncertain_audio && policy.minimum_failure_is_content_rejection(&info) {
+            *rejected_identity = Some(info.identity.clone());
+        }
         if policy.minimum_failure_allows_retry(&info) {
             format!("{CONTENT_REJECTION_PREFIX}{reason}")
         } else {
@@ -445,6 +461,7 @@ pub(crate) async fn import_required(
         videos_in_download,
         automatic,
         EditionReview::None,
+        &mut None,
     )
     .await
 }
@@ -464,10 +481,20 @@ pub(super) async fn import_required_with_edition(
     videos_in_download: usize,
     automatic: bool,
     mut edition: EditionReview<'_>,
+    rejected_identity: &mut Option<FileIdentity>,
 ) -> Result<(), String> {
-    let mut transaction = prepare(db, cfg, source, dest, candidates, span, videos_in_download)
-        .await?
-        .ok_or_else(|| "Subtitle requirement: policy is disabled".to_string())?;
+    let mut transaction = prepare(
+        db,
+        cfg,
+        source,
+        dest,
+        candidates,
+        span,
+        videos_in_download,
+        rejected_identity,
+    )
+    .await?
+    .ok_or_else(|| "Subtitle requirement: policy is disabled".to_string())?;
     if automatic && cfg.media_requirements_enabled {
         let policy = crate::services::media_requirements::Policy::from_config(cfg);
         for old in old_videos {
@@ -697,7 +724,8 @@ mod tests {
                 required_subtitle_languages: String::new(),
                 ..Default::default()
             };
-            let result = import_required(
+            let mut failed_identity = None;
+            let result = import_required_with_edition(
                 &db,
                 &cfg,
                 "copy",
@@ -710,8 +738,11 @@ mod tests {
                 None,
                 1,
                 true,
+                EditionReview::None,
+                &mut failed_identity,
             )
             .await;
+            assert_eq!(failed_identity.is_some(), matches!(language, "eng" | "jpn"));
             if language == "deu" {
                 result.unwrap();
                 assert_eq!(
@@ -1119,6 +1150,7 @@ mod tests {
                 std::slice::from_ref(&subtitle),
                 Some(EpisodeSpan::single(None, 6)),
                 1,
+                &mut None,
             )
             .await
             .unwrap()
@@ -1164,6 +1196,7 @@ mod tests {
             &[subtitle],
             Some(EpisodeSpan::single(None, 6)),
             1,
+            &mut None,
         )
         .await
         .unwrap()

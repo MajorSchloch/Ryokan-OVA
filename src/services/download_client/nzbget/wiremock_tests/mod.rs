@@ -1,4 +1,5 @@
 mod add;
+mod pending_removal;
 
 use super::{Job, NzbgetClient};
 use crate::services::download_client::{DownloadClient, DownloadItemState};

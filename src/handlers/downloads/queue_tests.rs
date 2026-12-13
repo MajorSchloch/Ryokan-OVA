@@ -74,6 +74,7 @@ async fn page(state: AppState, fragment: Option<&str>) -> (StatusCode, String) {
     let response = downloads_page(
         State(state),
         Query(DownloadsQuery {
+            check_failed: false,
             tab: Some("queue".into()),
             fragment: fragment.map(str::to_owned),
         }),
@@ -317,6 +318,7 @@ async fn held_sources_link_only_the_current_clients_exact_open_edition_case() {
     let response = downloads_page(
         State(state),
         Query(DownloadsQuery {
+            check_failed: false,
             tab: Some("seeding".into()),
             fragment: None,
         }),
@@ -346,4 +348,47 @@ async fn held_sources_link_only_the_current_clients_exact_open_edition_case() {
     );
     assert_eq!(html.matches("data-dl-source-job=").count(), 1);
     assert!(html.contains("Previous or unavailable observations (1)"));
+}
+
+#[tokio::test]
+async fn cleanup_page_keeps_removed_jobs_visible_and_checks_failed_grabs_only_on_request() {
+    use crate::models::{removal_sources, series};
+    use crate::test_support::{
+        build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
+    };
+
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9103, "Removed release").await;
+    seed_grabbed_torrent(&db, series_id, "old-source", "Retained & shared", &[1]).await;
+    removal_sources::capture(&db, series_id).await.unwrap();
+    series::remove(&db, series_id).await.unwrap();
+
+    let state = build_test_app_state(db, None);
+    for check_failed in [false, true] {
+        let response = downloads_page(
+            State(state.clone()),
+            Query(DownloadsQuery {
+                tab: Some("seeding".into()),
+                fragment: None,
+                check_failed,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let html = std::str::from_utf8(&bytes).unwrap();
+        assert!(html.contains("Downloads left after release removal"));
+        assert!(html.contains("Removed release"));
+        assert!(html.contains("Retained &#38; shared") || html.contains("Retained &amp; shared"));
+        assert_eq!(
+            html.contains("No failed NZBGet grabs have a confirmed later import"),
+            check_failed
+        );
+        assert_eq!(
+            html.contains("Check failed NZBGet grabs for later imports</a>"),
+            !check_failed
+        );
+    }
 }

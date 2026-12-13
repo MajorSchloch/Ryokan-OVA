@@ -1,0 +1,47 @@
+{% match removed_sources %}
+{% when Ok with (sources) %}
+{% if !sources.is_empty() %}
+<details class="dl-section">
+    <summary>Downloads left after release removal</summary>
+    <div class="rss-table-wrap"><table class="rss-table">
+        <thead><tr><th>Removed release</th><th>Download</th><th>Reason</th></tr></thead>
+        <tbody>{% for source in sources %}<tr>
+            <td>{{ source.title }}</td>
+            <td><div class="dl-torrent-name">{{ source.job }}</div><small>{{ source.client_kind }} · Grab #{{ source.grab_id }}</small>
+                {% if !source.content_path.is_empty() %}<details><summary>Recorded path</summary><code>{{ source.content_path }}</code></details>{% endif %}</td>
+            <td>{{ source.reason }}</td>
+        </tr>{% endfor %}</tbody>
+    </table></div>
+</details>
+{% endif %}
+{% when Err with (_) %}
+<p class="alert alert-warn" role="status">Could not load download records for removed releases. Reload to try again.</p>
+{% endmatch %}
+<div id="failed-grab-report">
+{% match failed_sources %}
+{% when None %}
+<p><a href="/downloads?tab=seeding&amp;check_failed=true#failed-grab-report">Check failed NZBGet grabs for later imports</a></p>
+{% when Some with (result) %}
+{% match result %}
+{% when Ok with (report) %}
+{% if report.total > 0 %}
+<details class="dl-section" open>
+    <summary>Failed NZBGet grabs with later imports ({{ report.total }})</summary>
+    <p>Ryokan recorded a later import for each listed episode. Check the current library files before removing a download.</p>
+    {% if report.total > 25 %}<p>Showing the latest {{ report.rows.len() }} grabs.</p>{% endif %}
+    <div class="rss-table-wrap"><table class="rss-table">
+        <thead><tr><th>Release</th><th>Episodes</th><th>Failed download</th></tr></thead>
+        <tbody>{% for row in report.rows %}<tr>
+            <td><a href="/series/{{ row.series_id }}">{{ row.title }}</a></td><td>{{ row.episodes }}</td>
+            <td><div class="dl-torrent-name">{{ row.release_name }}</div><small>Grab #{{ row.grab_id }}</small></td>
+        </tr>{% endfor %}</tbody>
+    </table></div>
+</details>
+{% else %}
+<p>No failed NZBGet grabs have a confirmed later import for every requested episode.</p>
+{% endif %}
+{% when Err with (_) %}
+<p class="alert alert-warn" role="status">Could not check failed downloads for later imports. Reload to try again.</p>
+{% endmatch %}
+{% endmatch %}
+</div>
