@@ -83,6 +83,8 @@ def run(args, root, container, base):
     wait_for(lambda: "incomplete" in (native / "automatic-review.json").read_text(), 100)
     assert len(episodes()) == 42 and not extras() and current_guide()["nativeTvNote"]
     origins["episodes"] = 4
+    guide["curatedReleaseOrder"] = True
+    bonus["optional"] = True
     publish()
     app.run_task("RefreshLibrary")
     def settled(count):
@@ -127,6 +129,7 @@ def run(args, root, container, base):
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
     assert settled(41) and extras()[0]["Id"] == extra and data(second, extra) == saved[second]
     # Editing the source route promotes the bonus back to its original episode.
+    bonus.pop("optional")
     guide["route"] = parts
     guide["optionalBranches"] = []
     updated = data(second, extra, {"PlaybackPositionTicks": 580000000, "IsFavorite": True})

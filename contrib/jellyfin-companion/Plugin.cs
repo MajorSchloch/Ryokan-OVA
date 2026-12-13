@@ -41,6 +41,7 @@ public sealed class ServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<FranchiseLibrary>();
         services.AddSingleton<SeasonPosters>();
         services.AddSingleton<NativeLayoutState>();
+        NativeNextUp.Register(services);
         services.Configure<Microsoft.AspNetCore.Mvc.MvcOptions>(options => options.Conventions.Add(new SeasonDisplayConvention()));
         services.AddSingleton<NativeFranchiseMigration>();
         services.AddHostedService<AutomaticFranchiseUpdates>();

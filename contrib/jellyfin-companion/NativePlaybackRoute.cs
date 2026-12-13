@@ -1,0 +1,91 @@
+using MediaBrowser.Controller.Entities.TV;
+
+namespace Jellyfin.Plugin.RyokanCompanion;
+
+// Keep storage slots and Jellyfin IDs stable. Resolve only the episodes that
+// Jellyfin returned for this viewer, against the same manifest as the Web guide.
+internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slot[][] optional)
+{
+    internal static bool Eligible(NativeRegistration group)
+    {
+        if (group.Guide is not { CuratedReleaseOrder: true, Route.Count: > 0, ReleaseOrder: not null } guide
+            || guide.FranchiseId != group.Layout.FranchiseId || guide.Route.Any(release => release.Optional))
+            return false;
+
+        // Avoid changing Jellyfin's progress rules for already aligned series
+        // (including intentionally sparse episode numbering and migrated extras).
+        var physical = group.Layout.Seasons.Where(season => !(group.Features ?? [])
+            .Any(feature => feature.ReleaseId == season.AniListId)).OrderBy(season => season.Number);
+        return !physical.Select(season => season.AniListId).SequenceEqual(guide.Route.Select(release => release.AniListId));
+    }
+
+    internal static NativePlaybackRoute? Resolve(NativeRegistration group, IReadOnlyList<Episode> episodes,
+        Func<Episode, (bool Played, long Position, DateTime? LastPlayed)> playback)
+    {
+        var guide = group.Guide!;
+        guide.Validate();
+        var releases = guide.Releases.ToDictionary(release => release.AniListId);
+        var required = guide.Route.Select(release => release.AniListId).ToHashSet();
+        var byPath = episodes.ToDictionary(item => item.Path, StringComparer.Ordinal);
+        var files = new Dictionary<int, List<WatchFile>>();
+        var matched = new HashSet<Guid>();
+        foreach (var season in group.Layout.Seasons)
+        {
+            foreach (var video in season.Videos.OrderBy(video => video.Number))
+            {
+                if (!byPath.TryGetValue(video.TargetPath, out var item)) continue;
+                var end = video.End ?? video.Number;
+                if (item.ParentIndexNumber != season.Number || item.IndexNumber != video.Number
+                    || (item.IndexNumberEnd ?? video.Number) != end || end < video.Number
+                    || item.PrimaryVersionId.HasValue || !matched.Add(item.Id)) return null;
+
+                var data = playback(item);
+                var file = new WatchFile(video.Number, end, item.Id, item.Name,
+                    data.Played, data.Position, data.LastPlayed, video.SpecialAniListId);
+                var id = season.AniListId;
+                if (season.IsSpecials)
+                {
+                    var candidates = releases.Values.Where(release =>
+                        FranchiseLibrary.MatchesSpecial(release, id, file)).ToArray();
+                    if (candidates.Length != 1 || group.Layout.Seasons.Any(other =>
+                        !other.IsSpecials && other.AniListId == candidates[0].AniListId)) return null;
+                    id = candidates[0].AniListId;
+                    file = file with { Number = 1, End = 1 };
+                }
+
+                // A branch or a format alone never establishes optionality.
+                if (!releases.TryGetValue(id, out var release) || (!required.Contains(id) && !release.Optional)
+                    || file.End > release.Episodes) return null;
+                if (!files.TryGetValue(id, out var list)) files.Add(id, list = []);
+                if (list.Count > 0 && list[^1].End >= file.Number) return null;
+                list.Add(file);
+            }
+        }
+        if (matched.Count != episodes.Count || !files.Keys.Any(required.Contains)) return null;
+
+        var main = guide.Route.SelectMany(release =>
+            WatchRoute.Slots(release, files.GetValueOrDefault(release.AniListId) ?? [])).ToArray();
+        var extras = files.Where(pair => !required.Contains(pair.Key))
+            .Select(pair => WatchRoute.Slots(releases[pair.Key], pair.Value).ToArray()).ToArray();
+        return new NativePlaybackRoute(main, extras);
+    }
+
+    internal Guid? Next => WatchRoute.For(main).Next?.ItemId;
+
+    // Explicit starts (including replays) may enter a later segment. Never cross
+    // a required gap, or carry an explicit bonus selection into a different arc.
+    internal Guid[] Segment(Guid? anchor)
+    {
+        var slots = main;
+        var index = 0;
+        if (anchor.HasValue)
+        {
+            slots = optional.FirstOrDefault(branch => branch.Any(s => s.Step.ItemId == anchor)) ?? main;
+            index = Array.FindIndex(slots, slot => slot.Step.ItemId == anchor);
+            if (index < 0) return [];
+            while (index > 0 && slots[index - 1].Step.ItemId.HasValue) --index;
+        }
+        return slots.Skip(index).TakeWhile(slot => slot.Step.ItemId.HasValue)
+            .Select(slot => slot.Step.ItemId!.Value).ToArray();
+    }
+}

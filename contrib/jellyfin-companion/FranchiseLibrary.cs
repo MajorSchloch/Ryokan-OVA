@@ -149,7 +149,7 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
             WatchRoute.For(route, release => files.GetValueOrDefault(release.AniListId) ?? []), nativeTvNote);
     }
 
-    private static bool MatchesSpecial(GuideRelease release, int parent, WatchFile file)
+    internal static bool MatchesSpecial(GuideRelease release, int parent, WatchFile file)
     {
         if (file.Number != file.End || release.AniListId == parent) return false;
         if (file.SpecialAniListId is int id)
