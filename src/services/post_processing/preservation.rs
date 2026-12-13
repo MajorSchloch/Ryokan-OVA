@@ -481,7 +481,7 @@ impl Inventory {
         // Intraframe codecs can omit CodecPrivate, but scope automatic removal
         // to codecs with an explicit, verifiable decoder initialization payload.
         if self.video_codec != new.video_codec
-            || !self.video_codec[1].as_u64().is_some_and(|size| size > 0)
+            || self.video_codec[1].as_u64().unwrap_or(0) == 0
             || !self.video_codec[2]
                 .as_str()
                 .and_then(|v| v.strip_prefix("SHA256:"))
