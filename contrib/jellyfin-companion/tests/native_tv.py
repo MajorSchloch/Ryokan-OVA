@@ -82,6 +82,7 @@ def run(args, root, container, base):
     app.run_task("RefreshLibrary")
     wait_for(lambda: "incomplete" in (native / "automatic-review.json").read_text(), 100)
     assert len(episodes()) == 42 and not extras() and current_guide()["nativeTvNote"]
+    assert current_guide()["optionalBeforeNext"] == []
     origins["episodes"] = 4
     guide["curatedReleaseOrder"] = True
     bonus["optional"] = True
@@ -103,6 +104,9 @@ def run(args, root, container, base):
     assert [item["releaseId"] for item in result["route"]] == [part["aniListId"] for part in guide["route"]]
     assert result["optionalBranches"][0]["releases"][0]["itemId"].replace("-", "") == extra and not result["nativeTvNote"]
     assert result["playback"]["next"]["itemId"].replace("-", "") == prior[3,1]
+    choice, = result["optionalBeforeNext"]
+    assert choice["itemId"].replace("-", "") == extra and choice["title"] == bonus["title"]
+    assert choice["runtimeTicks"] > 0 and result["nextRelease"]["title"] == origins["title"]
     def next_up(home=False):
         options = {"userId": second, "limit": 100}
         if not home: options["seriesId"] = sid
@@ -120,6 +124,7 @@ def run(args, root, container, base):
     for n in range(2, 13):
         viewer.call(f"/UserPlayedItems/{prior[4,n]}?userId={second}", "POST")
     assert next_up() == next_up(home=True) == []
+    assert current_guide()["optionalBeforeNext"] == []
     app.run_task("RefreshLibrary")
     assert settled(41) and extras()[0]["Id"] == extra and data(second, extra) == saved[second]
     assert "Parody" in app.items("Video", Ids=extra, Fields="Tags")[0]["Tags"]

@@ -9,14 +9,20 @@ using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-// Only the stock season shelf and episode list need MVC filters.
+// The editor saves item.Name from GetItem. Only project season names on
+// the series shelf and the derived SeasonName of authorized episodes.
 internal sealed class SeasonDisplayConvention : IApplicationModelConvention
 {
     public void Apply(ApplicationModel application)
     {
-        foreach (var action in application.Controllers.Where(controller => controller.ControllerName == "TvShows")
-            .SelectMany(controller => controller.Actions))
+        foreach (var controller in application.Controllers)
+        foreach (var action in controller.Actions)
         {
+            if (controller.ControllerName == "UserLibrary" && action.ActionName is "GetItem" or "GetItemLegacy")
+                action.Filters.Add(new TypeFilterAttribute(typeof(SeasonLabels)));
+            if (controller.ControllerName != "TvShows") continue;
+            if (action.ActionName is "GetEpisodes" or "GetNextUp" or "GetSeasons")
+                action.Filters.Add(new TypeFilterAttribute(typeof(SeasonLabels)));
             if (action.ActionName == "GetSeasons")
                 action.Filters.Add(new TypeFilterAttribute(typeof(SeasonDisplayOrder)));
             if (action.ActionName == "GetEpisodes")

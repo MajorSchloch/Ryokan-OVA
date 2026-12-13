@@ -59,6 +59,10 @@ In Companion 0.8.1, expand **Watch order** above the season list. **Order** show
 
 The **Branches** tab appears when the guide has additional releases. Its **Optional branches** section contains bonus stories and alternate endings. An attached special can link to a catalog release through its own AniList ID or an exact parent, episode number and indexed title. Additional specials with unknown placement stay playable there. **Other storylines** lists the remaining releases.
 
+Starting in Companion 0.10, **Up next** can show **Optional before continuing** between two releases. It appears when you finish the previous release and have yet to start the next one. Only available, unwatched extras that Ryokan explicitly places there in a reviewed order appear. Select one to open its details. **Watch next**, Next Up and autoplay stay on the main route. You can always find optional releases under **Branches**.
+
+The season shelf and episode season labels use shorter names such as *Season 3*, *Legend of Crimson · Movie* and *Sunny Day · Optional special*. Season numbers come from the release titles. Jellyfin keeps the original metadata, item IDs, season slots and progress. The metadata editor and clients that read the stored titles directly still show the full names.
+
 The Web entry loader uses the bounded response capture from WatchGuard. The guide reads data with the current Jellyfin user's library access. [WatchGuard](https://github.com/MajorSchloch/jellyfin-plugin-watchguard)
 
 ### Use the same route on native TV clients
