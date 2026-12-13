@@ -82,6 +82,18 @@ async fn after_transcode(kept_german: bool) {
          ON t.series_id=g.series_id AND t.episode_number=1 WHERE g.id=?"
     ).bind(f.grab_id).fetch_one(&f.state.db).await.unwrap();
     assert_eq!(bookkeeping, ("imported".into(), None, "completed".into()));
+    let sweep = post_processing::sweep_finished_seeds_now(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(sweep.removed, usize::from(kept_german));
+    let native_history_closed: bool =
+        sqlx::query_scalar("SELECT client_removed_at IS NOT NULL FROM grabbed_torrents WHERE id=?")
+            .bind(f.grab_id)
+            .fetch_one(&f.state.db)
+            .await
+            .unwrap();
+    assert_eq!(native_history_closed, kept_german);
+    assert_eq!(fs::read(&f.library_file).unwrap(), encoded);
 }
 
 #[tokio::test]
