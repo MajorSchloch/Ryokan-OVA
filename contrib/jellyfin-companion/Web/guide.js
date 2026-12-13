@@ -19,12 +19,13 @@
         const list = make(ordered ? 'ol' : 'ul', null, 'ryokan-guide-releases');
         for (const release of releases) {
             const row = make('li');
+            const title = release.displayTitle || release.title;
             if (release.itemId) {
-                const link = make('a', release.title, 'ryokan-guide-title');
+                const link = make('a', title, 'ryokan-guide-title');
                 link.href = '#/details?id=' + release.itemId.replaceAll('-', '');
                 row.append(link);
             } else {
-                row.append(make('span', release.title, 'ryokan-guide-title'));
+                row.append(make('span', title, 'ryokan-guide-title'));
             }
 
             const meta = make('div', null, 'ryokan-guide-meta');
@@ -40,13 +41,36 @@
         return list;
     }
 
+    function description(release, episode) {
+        const parts = [release?.format];
+        if (episode && !(release?.format === 'Movie' && episode === 1)) parts.push('Episode ' + episode);
+        const minutes = Math.round(release?.runtimeTicks / 600000000);
+        if (minutes > 0) parts.push(minutes + ' min');
+        return parts.filter(Boolean).join(' · ');
+    }
+
+    function choiceLink(id, title, meta, optional) {
+        const link = make('a', null, 'ryokan-guide-choice');
+        link.href = '#/details?id=' + id.replaceAll('-', '');
+        link.append(make('span', title, 'ryokan-guide-title'));
+        if (meta) link.append(make('span', meta, 'ryokan-guide-choice-info'));
+        if (optional) {
+            const arrow = make('span', '›', 'ryokan-guide-open');
+            arrow.setAttribute('aria-hidden', 'true');
+            link.append(arrow);
+        }
+        return link;
+    }
+
     function nextStep(panel, guide, identity) {
         const next = guide.playback.next;
         if (!next) {
             panel.append(make('p', 'You have finished this watch route.'));
             return;
         }
-        const label = next.title + (next.episode ? ' · Episode ' + next.episode : '');
+        const title = guide.nextRelease?.title || next.title;
+        const info = description(guide.nextRelease, next.episode);
+        const label = [title, info].filter(Boolean).join(' · ');
         const row = make('div', null, 'ryokan-guide-next');
         panel.append(row);
         if (!next.itemId) {
@@ -56,8 +80,7 @@
         const button = make('button', next.positionTicks > 0 ? 'Resume' : 'Watch next', 'raised button-submit emby-button');
         button.type = 'button';
         button.setAttribute('aria-label', button.textContent + ' ' + label);
-        const episode = make('a', label, 'ryokan-guide-title');
-        episode.href = '#/details?id=' + next.itemId.replaceAll('-', '');
+        const episode = choiceLink(next.itemId, title, info, false);
         const status = make('span');
         status.setAttribute('role', 'status');
         button.addEventListener('click', async () => {
@@ -75,7 +98,15 @@
                 button.disabled = false;
             }
         });
-        row.append(button, episode, status);
+        row.append(episode, button, status);
+        if (guide.optionalBeforeNext?.length) {
+            const extras = make('div', null, 'ryokan-guide-extras');
+            extras.append(make('h3', 'Optional before continuing'));
+            for (const bonus of guide.optionalBeforeNext) {
+                extras.append(choiceLink(bonus.itemId, bonus.title, description(bonus), true));
+            }
+            panel.append(extras);
+        }
     }
 
     function appendBranches(panel, label, branches) {

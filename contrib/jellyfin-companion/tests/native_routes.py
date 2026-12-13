@@ -1,6 +1,8 @@
 """Verify curated playback with stable physical slots, optional seasons and a late movie."""
 import json
 import os
+from pathlib import Path
+import subprocess
 import uuid
 from urllib.parse import urlencode
 
@@ -12,22 +14,22 @@ def run(args, root, container, base):
     app = Jellyfin(base)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
     admin = app.setup("FixtureAdmin", uuid.uuid4().hex)
-    password = uuid.uuid4().hex
-    user = app.call("/Users/New", "POST", {"Name": "Viewer", "Password": password})["Id"]
+    viewer_password = uuid.uuid4().hex
+    user = app.call("/Users/New", "POST", {"Name": "Viewer", "Password": viewer_password})["Id"]
     viewer = Jellyfin(base)
-    viewer.token = viewer.call("/Users/AuthenticateByName", "POST", {"Username": "Viewer", "Pw": password})["AccessToken"]
+    viewer.token = viewer.call("/Users/AuthenticateByName", "POST", {"Username": "Viewer", "Pw": viewer_password})["AccessToken"]
 
     # One synthetic guide combines three common layouts: an attached alternate
     # ending, a movie imported after its sequel, and a standalone optional recap.
     first = release(510001, "First arc")
-    ending = release(510002, "Alternate ending", "special", "alternate", 510001)
+    ending = release(510002, "First arc 2nd Season - Alternate ending", "special", "alternate", 510001)
     movie = release(510003, "Bridge film", "movie", "sequel", 510001)
     second = release(510004, "Second arc", "tv", "sequel", 510003)
     recap = release(510005, "Recap", "movie", "recap", 510004)
     parts = [first, ending, movie, second, recap]
     for part in parts:
         part["episodes"] = 2 if part in (first, second) else 1
-    ending["specialSource"] = {"parentId": 510001, "episode": 1, "title": ending["title"]}
+    ending["specialSource"] = {"parentId": 510001, "episode": 1, "title": "Alternate ending"}
     ending["optional"] = recap["optional"] = True
     guide = group(510001, "Route fixture", [{"title": "All releases", "releases": parts}], [first, movie, second])
     guide["curatedReleaseOrder"] = True
@@ -79,8 +81,18 @@ def run(args, root, container, base):
         items = viewer.call("/Shows/NextUp?" + urlencode(options))["Items"]
         return [item["Id"] for item in items if item.get("SeriesId") == sid]
 
-    def check_next(expected, missing=None):
-        step = viewer.call(f"/RyokanCompanion/Guide/{sid}")["playback"]["next"]
+    def check_next(expected, missing=None, optional=None):
+        response = viewer.call(f"/RyokanCompanion/Guide/{sid}")
+        step = response["playback"]["next"]
+        suggestions = response["optionalBeforeNext"]
+        if optional is None:
+            assert suggestions == [], suggestions
+        else:
+            suggestion, = suggestions
+            assert suggestion["itemId"].replace("-", "") == optional
+            assert suggestion["title"] == ending["specialSource"]["title"] and suggestion["format"] == "Special"
+            runtime = viewer.call(f"/Items/{optional}?userId={user}")["RunTimeTicks"]
+            assert suggestion["runtimeTicks"] == runtime > 0
         if missing:
             assert step and step["title"] == missing and step["hold"] and not step["itemId"], step
         else:
@@ -119,7 +131,19 @@ def run(args, root, container, base):
     wait_for(lambda: len(episodes()) == 7 and len(app.items("Series")) == 1, 120)
     files, shelf = episodes(), seasons()
     assert before.items() <= files.items() and initial_seasons.items() <= shelf.items()
-    assert [s["IndexNumber"] for s in viewer.call(f"/Shows/{sid}/Seasons?userId={user}")["Items"]] == [1, 2, 4, 3, 5]
+    displayed = viewer.call(f"/Shows/{sid}/Seasons?userId={user}")["Items"]
+    assert [s["IndexNumber"] for s in displayed] == [1, 2, 4, 3, 5]
+    labels = {1: "First arc", 2: "Alternate ending · Optional special", 3: "Second arc",
+              4: "Bridge film · Movie", 5: "Recap · Optional movie"}
+    canonical = {1: "First arc", 2: "First arc (Specials)", 3: "Second arc",
+                 4: "Bridge film (Movie)", 5: "Recap (Movie)"}
+    for season in displayed:
+        slot = season["IndexNumber"]
+        assert season["Name"] == labels[slot], (season["Name"], labels[slot])
+        # The metadata editor reads item details and must still see the stored name.
+        assert viewer.call(f"/Items/{season['Id']}?userId={user}")["Name"] == canonical[slot]
+    for episode in viewer.call(f"/Shows/{sid}/Episodes?userId={user}")["Items"]:
+        assert episode["SeasonName"] == labels[episode["ParentIndexNumber"]]
     sequence = [files[1, 1], files[1, 2], files[4, 1], files[3, 1], files[3, 2]]
     options = [files[2, 1], files[5, 1]]
     branches = viewer.call(f"/RyokanCompanion/Guide/{sid}")["optionalBranches"]
@@ -149,7 +173,13 @@ def run(args, root, container, base):
     app.call(f"/Shows/{sid}/Episodes?startItemId={sequence[1]}&limit=2", expected=404, token=token)
     assert not app.call(f"/Shows/NextUp?seriesId={sid}", token=token)["Items"]
 
-    check_next(files[4, 1])
+    check_next(files[4, 1], optional=options[0])
+    assert app.call(f"/RyokanCompanion/Guide/{sid}")["optionalBeforeNext"] == []
+    if args.playwright:
+        subprocess.run(["node", str(Path(__file__).with_name("optional_browser.cjs"))], check=True, text=True,
+                       input=json.dumps(dict(base=base, series=sid, password=viewer_password, bonus=options[0],
+                                             film=sequence[2], playwright=str(args.playwright.resolve()),
+                                             output=str(args.output.resolve()) if args.output else None)))
     assert next_up(home=True, nextUpDateCutoff="2099-01-01T00:00:00Z") == []
     assert next_up(startIndex=1) == []
     # A resume on the main route takes priority only for the viewer who set it.
@@ -159,7 +189,7 @@ def run(args, root, container, base):
     admin_next = app.call(f"/Shows/NextUp?seriesId={sid}&userId={admin}")["Items"]
     assert [item["Id"] for item in admin_next] == [sequence[1]]
     viewer.call(f"/UserItems/{sequence[3]}/UserData?userId={user}", "POST", {"PlaybackPositionTicks": 0})
-    check_next(files[4, 1])
+    check_next(files[4, 1], optional=options[0])
     check_queue(sequence)
     check_queue(sequence[1:])
     for i, current in enumerate(sequence[2:], start=2):
@@ -175,6 +205,15 @@ def run(args, root, container, base):
     assert saved == {item: progress(admin, item) for item in before.values()}
     assert watched == {item: progress(user, item) for item in files.values()}
     check_next(None)
+    # Watching the ending dismisses it without advancing the main route.
+    app.call(f"/UserPlayedItems/{sequence[1]}?userId={admin}", "POST")
+    before_ending = app.call(f"/RyokanCompanion/Guide/{sid}")
+    assert [item["itemId"].replace("-", "") for item in before_ending["optionalBeforeNext"]] == [options[0]]
+    app.call(f"/UserPlayedItems/{options[0]}?userId={admin}", "POST")
+    after_ending = app.call(f"/RyokanCompanion/Guide/{sid}")
+    assert after_ending["optionalBeforeNext"] == []
+    assert after_ending["playback"]["next"]["itemId"].replace("-", "") == sequence[2]
+    assert not progress(user, options[0])["Played"]
     # An unconfirmed branch must leave Jellyfin's ordinary episode list intact.
     ending.pop("optional")
     (media / ".ryokan-franchises.json").write_text(json.dumps({"schemaVersion": 1, "franchises": [guide]}))

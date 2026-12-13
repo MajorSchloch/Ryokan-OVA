@@ -7,10 +7,13 @@ using MediaBrowser.Controller.Library;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-public sealed record ReleaseView(string Title, string Format, string? Relation, string? Note, Guid? ItemId, bool Watched, int? ReleaseId, bool Optional = false);
+public sealed record ReleaseView(string Title, string Format, string? Relation, string? Note, Guid? ItemId, bool Watched,
+    int? ReleaseId, bool Optional = false, string? DisplayTitle = null);
 public sealed record BranchView(string Title, IReadOnlyList<ReleaseView> Releases);
+public sealed record PlaybackChoice(string Title, string Format, Guid ItemId, long? RuntimeTicks);
 public sealed record GuideView(string? RouteLabel, string? RouteNote, IReadOnlyList<ReleaseView> Route,
-    IReadOnlyList<BranchView> OptionalBranches, IReadOnlyList<BranchView> Storylines, WatchPlan Playback, string? NativeTvNote);
+    IReadOnlyList<BranchView> OptionalBranches, IReadOnlyList<BranchView> Storylines, WatchPlan Playback, string? NativeTvNote,
+    PlaybackChoice? NextRelease, IReadOnlyList<PlaybackChoice> OptionalBeforeNext);
 
 public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, NativeLayoutState state)
 {
@@ -51,6 +54,7 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
         var assignments = layout.Seasons.Where(season => !season.IsSpecials)
             .ToDictionary(season => season.AniListId, season => season.Number);
         var releases = guide.Releases.ToDictionary(release => release.AniListId);
+        var names = new ReleaseNames(guide);
         var titles = releases.ToDictionary(entry => entry.Key, entry => entry.Value.Title);
         var userData = dto.GetBaseItemDtos(visible, new DtoOptions(false)
         {
@@ -59,6 +63,7 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
         }, user).ToDictionary(item => item.Id, item => item.UserData);
         var episodes = visible.OfType<Episode>().Where(item => !string.IsNullOrEmpty(item.Path))
             .ToDictionary(item => item.Path, StringComparer.Ordinal);
+        var runtimes = episodes.Values.ToDictionary(item => item.Id, item => item.RunTimeTicks);
         var files = new Dictionary<int, IReadOnlyList<WatchFile>>();
         var features = entry?.Features ?? [];
         var featureItems = new Dictionary<int, (Guid Id, bool Played)>();
@@ -70,6 +75,7 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
                 if (!extras.TryGetValue(feature.ExtraPath, out var extra)) continue;
                 var info = dto.GetBaseItemDtos([extra], new DtoOptions(false) { EnableImages = false, EnableUserData = true }, user).Single();
                 featureItems.Add(feature.ReleaseId, (info.Id, info.UserData?.Played == true));
+                runtimes[info.Id] = extra.RunTimeTicks;
             }
         }
         var specials = new List<(int Parent, WatchFile File)>();
@@ -114,12 +120,13 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
         {
             if (featureItems.TryGetValue(release.AniListId, out var feature))
                 return new ReleaseView(release.Title, FormatLabel(release.Format), RelationLabel(release, titles),
-                    release.Note, feature.Id, feature.Played, release.AniListId, release.Optional);
+                    release.Note, feature.Id, feature.Played, release.AniListId, release.Optional, names.Title(release));
             var item = assignments.TryGetValue(release.AniListId, out var number) ? byNumber.GetValueOrDefault(number) : null;
             var special = attached.GetValueOrDefault(release.AniListId);
             return new ReleaseView(release.Title, FormatLabel(release.Format), RelationLabel(release, titles),
                 release.Note, item?.Id ?? special?.Id,
-                item is null ? special?.Played == true : userData.GetValueOrDefault(item.Id)?.Played == true, release.AniListId, release.Optional);
+                item is null ? special?.Played == true : userData.GetValueOrDefault(item.Id)?.Played == true,
+                release.AniListId, release.Optional, names.Title(release));
         }
 
         BranchView Section(GuideBranch branch) => new(branch.Title, branch.Releases.Select(View).ToArray());
@@ -144,9 +151,49 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
                 nativeTvNote = error.Message + " Use Watch next for the Ryokan route.";
             }
         }
+        IReadOnlyList<WatchFile> Files(GuideRelease release) => files.GetValueOrDefault(release.AniListId) ?? [];
+        PlaybackChoice Choice(GuideRelease release, Guid id) =>
+            new(names.Title(release), FormatLabel(release.Format), id, runtimes.GetValueOrDefault(id));
+
+        IEnumerable<PlaybackChoice> OptionalChoices(int nextIndex, WatchStep? step)
+        {
+            if (nextIndex <= 0 || step is not { Episode: 1, PositionTicks: 0 }) yield break;
+            var previous = route[nextIndex - 1];
+            var next = route[nextIndex];
+            if (Files(next).Any(file => file.Played || file.Position > 0)
+                || WatchRoute.Slots(previous, Files(previous)).Any(slot => !slot.Played)) yield break;
+            foreach (var release in Between(guide, previous, next))
+            {
+                if (featureItems.TryGetValue(release.AniListId, out var feature))
+                {
+                    if (!feature.Played) yield return Choice(release, feature.Id);
+                    continue;
+                }
+                var bonus = WatchRoute.For([release], Files);
+                if (bonus.Next?.ItemId is Guid bonusId) yield return Choice(release, bonusId);
+            }
+        }
+
+        var playback = WatchRoute.For(route, Files);
+        var index = playback.Next?.ItemId is Guid id
+            ? Array.FindIndex(route.ToArray(), release => Files(release).Any(file => file.Id == id))
+            : -1;
+        var nextRelease = index >= 0 && playback.Next?.ItemId is Guid nextId ? Choice(route[index], nextId) : null;
         return new GuideView(guide.Route.Count > 0 ? guide.RouteLabel : "Release order", guide.RouteNote,
             route.Select(View).ToArray(), branches, (guide.Storylines ?? []).Select(Section).ToArray(),
-            WatchRoute.For(route, release => files.GetValueOrDefault(release.AniListId) ?? []), nativeTvNote);
+            playback, nativeTvNote, nextRelease, OptionalChoices(index, playback.Next).ToArray());
+    }
+
+    // Branch membership and premiere dates alone never establish placement.
+    private static IEnumerable<GuideRelease> Between(FranchiseGuide guide, GuideRelease previous, GuideRelease next)
+    {
+        if (!guide.CuratedReleaseOrder || guide.ReleaseOrder is null) return [];
+        var order = guide.Releases.ToArray();
+        var first = Array.FindIndex(order, r => r.AniListId == previous.AniListId);
+        var last = Array.FindIndex(order, r => r.AniListId == next.AniListId);
+        if (first < 0 || last <= first + 1) return [];
+        var between = order[(first + 1)..last];
+        return between.All(release => release.Optional && !guide.Route.Contains(release)) ? between : [];
     }
 
     internal static bool MatchesSpecial(GuideRelease release, int parent, WatchFile file)

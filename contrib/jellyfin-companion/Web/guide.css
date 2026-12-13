@@ -109,6 +109,68 @@
     min-height: 2.75em;
 }
 
+.ryokan-guide-next [role="status"]:empty {
+    display: none;
+}
+
+.ryokan-guide-next [role="status"] {
+    flex-basis: 100%;
+}
+
+.ryokan-guide-choice {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-content: center;
+    gap: .22em .75em;
+    min-height: 2.75rem;
+    padding: .3em 0;
+    color: inherit;
+    text-decoration: none;
+    line-height: 1.4;
+}
+
+.ryokan-guide-next .ryokan-guide-choice {
+    flex: 1 1 14em;
+    min-width: 0;
+    font-size: 1.08em;
+}
+
+.ryokan-guide-choice-info {
+    grid-column: 1;
+    color: var(--jf-palette-text-secondary, inherit);
+    font-size: .88em;
+}
+
+.ryokan-guide-choice:is(:hover, :focus) .ryokan-guide-title {
+    text-decoration: underline;
+    text-underline-offset: .18em;
+}
+
+.ryokan-guide-extras {
+    margin-top: .85rem;
+    padding-top: .9rem;
+    border-block-start: 1px solid var(--ryokan-guide-line);
+}
+
+.ryokan-guide-extras h3 {
+    color: var(--jf-palette-text-secondary, inherit);
+    font-size: .94em;
+    font-weight: 500;
+    margin-bottom: .15em;
+}
+
+.ryokan-guide-open {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    align-self: center;
+    margin-inline-end: .25em;
+    font-size: 1.6em;
+}
+
+.ryokan-guide-open:dir(rtl) {
+    transform: scaleX(-1);
+}
+
 .ryokan-guide-releases {
     margin-block: .65em 1.25em;
     padding-inline-start: 1.6em;

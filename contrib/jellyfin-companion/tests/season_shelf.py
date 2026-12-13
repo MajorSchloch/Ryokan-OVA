@@ -10,9 +10,11 @@ def run(args, root, container, base):
     app = Jellyfin(base)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
     user = app.setup("Viewer", uuid.uuid4().hex)
+    main_title = "KONOSUBA -God's blessing on this wonderful world!"
     parts = [release(id, title, fmt) for id, title, fmt in [
-        (21202, "Season One", "tv"), (21699, "Season Two", "tv"), (102976, "Legend of Crimson", "movie"),
-        (150075, "Megumin Prequel", "tv"), (136804, "Season Three", "tv")]]
+        (21202, main_title, "tv"), (21699, main_title + " 2", "tv"),
+        (102976, main_title + "- Legend of Crimson", "movie"),
+        (150075, "KONOSUBA -An Explosion on This Wonderful World!", "tv"), (136804, main_title + " 3", "tv")]]
     ids = [r["aniListId"] for r in parts]
     write_media(root, container, parts)
     movie = root / "media" / parts[2]["alias"]
@@ -72,6 +74,9 @@ def run(args, root, container, base):
     app.run_task("RefreshLibrary")
     wait_for(lambda: [row[0] for row in seasons()] == ids, 120)
     assert [row[2] for row in seasons()] == [1, 2, 5, 3, 4]
+    assert [row["Name"] for row in app.call(shelf)["Items"]] == [
+        "Season 1", "Season 2", "Legend of Crimson · Movie", "An Explosion on This Wonderful World!", "Season 3"]
+    assert app.call(f"/Items/{previous[4]}?userId={user}")["SeasonName"] == "Season 3"
     assert [row for row in seasons() if row[0] != ids[2]] == before
     assert seasons("&sortBy=IndexNumber") == sorted(seasons(), key=lambda row: row[2])
     assert all(episodes()[slot] == item for slot, item in previous.items())
