@@ -7,8 +7,8 @@ use sqlx::SqlitePool;
 use super::nzbget_cleanup_files::{DownloadCopy, snapshot_retained};
 use super::{preservation, retained_source_guard as guard, tdarr_attestation};
 use crate::AppState;
-use crate::models::{config, grabbed_torrents::GrabbedTorrent};
-use crate::services::{media_info::FileIdentity, paths};
+use crate::models::{config, download_clients, grabbed_torrents::GrabbedTorrent};
+use crate::services::{media_info::FileIdentity, paths, receive_only};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -211,7 +211,10 @@ pub(crate) async fn overview(db: &SqlitePool) -> Overview {
             AND NOT EXISTS(SELECT 1 FROM retained_download_files r WHERE r.grab_id=g.id AND r.grabbed_at=g.grabbed_at AND r.hash=g.hash)")
             .fetch_one(db).await?;
         let mut rows: Vec<ReportRow> = sqlx::query_as("SELECT source AS name,status,reason FROM retained_download_files
-            WHERE checked_at IS NOT NULL AND status!='absent' ORDER BY checked_at DESC,id DESC LIMIT 50")
+            WHERE status='interrupted' OR id IN (
+                SELECT id FROM retained_download_files WHERE checked_at IS NOT NULL
+                AND status NOT IN ('absent','interrupted') ORDER BY checked_at DESC,id DESC LIMIT 50)
+            ORDER BY status='interrupted' DESC,checked_at DESC,id DESC")
             .fetch_all(db).await?;
         for row in &mut rows {
             row.name = Path::new(&row.name).file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -302,6 +305,28 @@ async fn check(
         }
         Err(e) => return Err(format!("Cannot inspect the original: {e}")),
         Ok(_) => {}
+    }
+    // Native single-file torrents report the *file* as content path. They
+    // cannot satisfy the directory-based ownership check and are never ours
+    // to retire here. Keep the receipt for release removal and seed reviews.
+    if receive_only::job_id(&row.hash).is_none() {
+        let kind: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM download_clients WHERE id=?")
+                .bind(row.client_id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| e.to_string())?;
+        if kind
+            .as_deref()
+            .and_then(download_clients::protocol_for_kind)
+            == Some("torrent")
+        {
+            return Ok(Outcome::new(
+                "protected",
+                "Managed by the torrent client. Tdarr cleanup keeps native torrent files.",
+                7 * DAY,
+            ));
+        }
     }
     let db_path = db_path.ok_or("Set RYOKAN_TDARR_DB to the read-only Tdarr database")?;
     let media_root = Path::new(&cfg.media_root);
@@ -398,11 +423,25 @@ async fn check(
         .await
         .map_err(|e| e.to_string())?;
     guard::database(&mut tx, row).await?;
+    let stage = source
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("Missing parent for private staging")?
+        .join(format!(
+            ".ryokan-tdarr-{}-{:032x}",
+            row.id,
+            rand::random::<u128>()
+        ))
+        .join("original.mkv");
     let claimed = sqlx::query(
         "UPDATE retained_download_files SET status='interrupted',
-        reason='Cleanup began; completion has not been recorded',checked_at=unixepoch()
+        reason=?,checked_at=unixepoch()
         WHERE id=? AND status NOT IN ('removed','interrupted')",
     )
+    .bind(format!(
+        "Cleanup was interrupted. Check the original and the private staging path {}",
+        stage.display()
+    ))
     .bind(row.id)
     .execute(&mut *tx)
     .await
@@ -411,7 +450,16 @@ async fn check(
         return Err("Cleanup state changed".into());
     }
     tx.commit().await.map_err(|e| e.to_string())?;
-    finish_removal(state, row, proof, &checked_policy, &installed, &evidence).await
+    finish_removal(
+        state,
+        row,
+        proof,
+        &checked_policy,
+        &installed,
+        &evidence,
+        &stage,
+    )
+    .await
 }
 
 /// A separate subtitle or audio file may belong to more than one release.
@@ -483,6 +531,7 @@ async fn finish_removal(
     checked_policy: &crate::services::media_requirements::Policy,
     installed: &FileIdentity,
     evidence: &str,
+    stage: &Path,
 ) -> Result<Outcome, String> {
     let mut tx = state
         .db
@@ -502,9 +551,12 @@ async fn finish_removal(
         tx.commit().await.map_err(|e| e.to_string())?;
         return Err(reason);
     }
-    if proof.remove().await? != 1 {
-        return Err("Original absent at final check".into());
-    }
+    // Never unlink the public name. A concurrent download can reuse that
+    // name after the last check. On failure the durable staging record stays.
+    let stage = stage.to_owned();
+    tokio::task::spawn_blocking(move || proof.retire_isolated(&stage))
+        .await
+        .map_err(|e| format!("Source retirement interrupted: {e}"))??;
     let reason = format!("{evidence}. Removed the original download.");
     sqlx::query(
         "UPDATE retained_download_files SET status='removed',retired_library_identity=?,

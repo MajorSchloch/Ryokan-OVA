@@ -315,17 +315,9 @@ pub(super) fn executed(
             .filter_map(|s| s.strip_prefix("fileVfileVersionLogJSONString:")),
     )?;
     let input: WorkerVersion = serde_json::from_str(input).ok()?;
-    let scan = &input.source_file.stat;
-    // Tdarr's scanner and the flow's Node fs.stat call can round the same
-    // timestamp to adjacent doubles. Require an exact scan match first.
-    if !input.source_file.matches(library, footprint, original)
-        || (scan.dev, scan.ino, scan.size) != (state.stat.dev, state.stat.ino, state.stat.size)
-        || scan
-            .mtime_ms
-            .to_bits()
-            .abs_diff(state.stat.mtime_ms.to_bits())
-            > 1
-    {
+    // Check both against the receipt. Comparing the timestamps only to
+    // each other could let an unsupported rounding authorize an omission.
+    if !input.source_file.matches(library, footprint, original) || !state.stat.matches(original) {
         return None;
     }
 

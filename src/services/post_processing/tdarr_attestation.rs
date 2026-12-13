@@ -40,15 +40,16 @@ impl Stat {
         let Ok(ns) = nanos.parse::<u64>() else {
             return false;
         };
-        // Node's Stats.mtimeMs is a double built from seconds and nanoseconds.
-        // Compare at that precision, without a millisecond-level tolerance.
+        // Node's fs.stat converts the fractional second separately. A Tdarr
+        // scanner can instead store the result of converting epoch nanoseconds
+        // to a double first. Match only these two exact representations.
         let millis = (ns / 1_000_000_000) as f64 * 1000.0 + (ns % 1_000_000_000) as f64 / 1e6;
         self.size > 0
             && size.parse::<u64>() == Ok(self.size)
             && self.ino > 0
             && **device == format!("Some({})", self.dev)
             && **inode == format!("Some({})", self.ino)
-            && self.mtime_ms == millis
+            && (self.mtime_ms == millis || self.mtime_ms == ns as f64 / 1e6)
     }
 }
 
@@ -155,6 +156,7 @@ fn check_report(
     footprint: &str,
     original: &str,
     current: &str,
+    published: &Stat,
 ) -> Result<Option<BTreeSet<u64>>, String> {
     const MAX_REPORT: u64 = 16 * 1024 * 1024;
     let meta =
@@ -209,14 +211,17 @@ fn check_report(
     }
     // Intermediate versions can be temporary flow files. Only the last published
     // version may attest the library replacement returned by the completed job.
-    let matched = |line: Option<&str>, identity: &str| {
+    let version = |line: Option<&str>| {
         line.and_then(|s| serde_json::from_str::<WorkerVersion>(s).ok())
-            .is_some_and(|v| v.source_file.matches(path, footprint, identity))
+            .map(|v| v.source_file)
     };
-    if !matched(input, original) {
+    if !version(input).is_some_and(|v| v.matches(path, footprint, original)) {
         return Err("Tdarr did not verify the original imported library file".into());
     }
-    if !matched(output, current) {
+    // Both independent records must agree on the published timestamp itself,
+    // even if either representation could match the filesystem in isolation.
+    if !version(output).is_some_and(|v| v.stat == *published && v.matches(path, footprint, current))
+    {
         return Err("Tdarr did not verify this library replacement".into());
     }
     Ok(stream_map::executed(
@@ -300,7 +305,14 @@ pub(super) async fn verify(
     let library = library.to_owned();
     let original = original_library_identity.to_owned();
     tokio::task::spawn_blocking(move || {
-        check_report(&job, &library, &footprint, &original, &current)
+        check_report(
+            &job,
+            &library,
+            &footprint,
+            &original,
+            &current,
+            &snapshot.stat,
+        )
     })
     .await
     .map_err(|_| "Cannot read the Tdarr worker report")?
@@ -643,6 +655,81 @@ mod tests {
                 .unwrap();
         assert!(stat.matches("v2:3:1797038319758005791:Some(1):Some(2)"));
         assert!(!stat.matches("v2:3:1797038319758006200:Some(1):Some(2)"));
+    }
+
+    #[tokio::test]
+    async fn flow_and_scanner_must_each_match_the_original_for_track_omissions() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let library = Path::new(LIB);
+        let (mut old, new) = (identity(11, 1000), identity(12, 900));
+        old.mtime_ns = "1797175180796809103".into();
+        let key = old.cache_key();
+        let kept = [0, 1, 2];
+        let path = write_mapped_test_job(&base, library, &old, &new, &kept).await;
+        let file = base.join("JobReports").join(FP).join(REPORT);
+        let log = std::fs::read_to_string(&file).unwrap();
+        let scanner_log = log.replace(
+            r#""mtimeMs":1797175180796.809"#,
+            r#""mtimeMs":1797175180796.8093"#,
+        );
+        assert_ne!(scanner_log, log);
+        std::fs::write(&file, &scanner_log).unwrap();
+        assert_eq!(
+            verify(&path, library, &key, &new).await,
+            Ok(Some(kept.into_iter().collect()))
+        );
+        let other = scanner_log.replace(
+            r#"\"mtimeMs\":1797175180796.809"#,
+            r#"\"mtimeMs\":1797175180796.8096"#,
+        );
+        assert_ne!(other, scanner_log);
+        std::fs::write(&file, other).unwrap();
+        assert_eq!(verify(&path, library, &key, &new).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn scanner_rounding_requires_matching_published_records_and_exact_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let library = Path::new(LIB);
+        let (mut old, mut new) = (identity(11, 1000), identity(12, 900));
+        old.mtime_ns = "1797175180796809103".into();
+        new.mtime_ns = "1797177563674237842".into();
+        let key = old.cache_key();
+        let path = write_test_job(&base, library, &old, &new).await;
+        let report_file = base.join("JobReports").join(FP).join(REPORT);
+        let log = std::fs::read_to_string(&report_file).unwrap();
+        let scanner_log = log
+            .replace("1797175180796.809", "1797175180796.8093")
+            .replace("1797177563674.2378", "1797177563674.238");
+        assert_ne!(scanner_log, log);
+        std::fs::write(&report_file, &scanner_log).unwrap();
+        assert!(
+            verify(&path, library, &key, &new).await.is_err(),
+            "different final snapshots"
+        );
+        let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE filejsondb SET json_data=replace(json_data, '1797177563674.2378','1797177563674.238')")
+            .execute(&mut db).await.unwrap();
+        assert_eq!(verify(&path, library, &key, &new).await, Ok(None));
+        let mut changed = new.clone();
+        changed.inode = Some(13);
+        assert!(verify(&path, library, &key, &changed).await.is_err());
+        changed = new.clone();
+        changed.mtime_ns = "1797177563674238842".into();
+        assert!(verify(&path, library, &key, &changed).await.is_err());
+        std::fs::write(
+            &report_file,
+            scanner_log.replace("1797175180796.8093", "1797175180796.8088"),
+        )
+        .unwrap();
+        assert!(
+            verify(&path, library, &key, &new).await.is_err(),
+            "arbitrary neighbouring timestamps may not pass"
+        );
     }
 
     #[tokio::test]
