@@ -6,6 +6,8 @@
 <nav class="detail-breadcrumb" aria-label="Breadcrumb">
     {% if return_to == "/downloads?tab=seeding" %}
     <a href="{{ return_to }}">Back to sources</a> ·
+    {% else if return_to == "/downloads?tab=storage" %}
+    <a href="{{ return_to }}">Back to storage</a> ·
     {% else if !return_to.is_empty() && return_to != "/review" %}
     <a href="{{ return_to }}">Back to franchise</a> ·
     {% endif %}

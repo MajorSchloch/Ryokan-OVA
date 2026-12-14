@@ -125,3 +125,98 @@ function filterHistory() {
 // `data-ryokan-confirm-*` attrs route through the htmx:confirm bridge
 // in base.js so cancelling leaves the row alone (same pattern as
 // Phase 1 settings deletes).
+
+// Storage is an explicit snapshot. Never re-stat files on the queue poller.
+(function () {
+    const panel = document.getElementById('download-storage');
+    if (!panel || panel.dataset.bound) return;
+    panel.dataset.bound = 'true';
+    const result = panel.querySelector('#storage-result');
+    const status = panel.querySelector('#storage-state');
+    const refresh = panel.querySelector('#storage-refresh');
+    const search = () => panel.querySelector('#storage-search');
+    const filter = () => panel.querySelector('#storage-filter');
+
+    function filterRows() {
+        if (!search()) return;
+        const text = search().value.trim().toLowerCase();
+        const kind = filter().value;
+        let count = 0, bytes = 0, measured = 0;
+        for (const row of result.querySelectorAll('.storage-row')) {
+            const match = kind === 'all' || row.dataset.status === kind ||
+                (kind === 'shared' && row.dataset.shared === 'true');
+            row.hidden = !match || (text && !row.textContent.toLowerCase().includes(text));
+            if (row.hidden) continue;
+            count++;
+            if (row.dataset.bytes) {
+                bytes += Number(row.dataset.bytes);
+                measured++;
+            }
+        }
+        let label = count + (count === 1 ? ' record' : ' records');
+        if (measured) {
+            const unit = Math.min(4, Math.floor(Math.log2(Math.max(1, bytes)) / 10));
+            label += ' · ' + (bytes / (1024 ** unit)).toFixed(unit ? 1 : 0) +
+                ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][unit] + ' measured';
+        }
+        result.querySelector('#storage-count').textContent = label;
+        result.querySelector('#storage-no-matches').hidden = count > 0;
+    }
+
+    async function load() {
+        if (refresh.disabled) return;
+        refresh.disabled = true;
+        result.setAttribute('aria-busy', 'true');
+        status.hidden = false;
+        status.textContent = 'Checking recorded download files…';
+        try {
+            const response = await fetch('/downloads?tab=storage&fragment=storage');
+            if (response.status === 409) {
+                status.textContent = 'A check is already running. Refresh in a moment.';
+                return;
+            }
+            if (!response.ok || response.redirected) throw new Error();
+            const fragment = new DOMParser().parseFromString(await response.text(), 'text/html');
+            const report = fragment.querySelector('[data-storage-report]');
+            if (!report) throw new Error();
+            if (!panel.isConnected) return;
+            const query = search()?.value || '';
+            const kind = filter()?.value || 'all';
+            result.replaceChildren(report);
+            if (search()) {
+                const counts = {all: 0, shared: 0};
+                for (const row of report.querySelectorAll('.storage-row')) {
+                    counts.all++;
+                    if (row.dataset.shared === 'true') counts.shared++;
+                    const key = row.dataset.status;
+                    counts[key] = (counts[key] || 0) + 1;
+                }
+                for (const option of filter().options) {
+                    option.textContent += ' (' + (counts[option.value] || 0) + ')';
+                }
+                search().value = query;
+                filter().value = kind;
+                filterRows();
+            }
+            status.hidden = true;
+        } catch {
+            status.textContent = 'Storage check unavailable. ' +
+                (result.firstElementChild ? 'Previous results are still shown. ' : '') +
+                'Check the connection and refresh.';
+        } finally {
+            refresh.disabled = false;
+            result.removeAttribute('aria-busy');
+        }
+    }
+
+    result.addEventListener('input', filterRows);
+    result.addEventListener('click', event => {
+        if (event.target.id !== 'storage-reset') return;
+        search().value = '';
+        filter().value = 'all';
+        filterRows();
+        search().focus();
+    });
+    refresh.addEventListener('click', load);
+    load();
+})();

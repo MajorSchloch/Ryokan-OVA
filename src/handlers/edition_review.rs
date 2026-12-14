@@ -202,7 +202,10 @@ pub struct Navigation {
 
 fn review_return(value: Option<String>) -> Option<String> {
     let value = value?;
-    if matches!(value.as_str(), "/review" | "/downloads?tab=seeding") {
+    if matches!(
+        value.as_str(),
+        "/review" | "/downloads?tab=seeding" | "/downloads?tab=storage"
+    ) {
         return Some(value);
     }
     if !value.starts_with("/franchises/") {
@@ -227,16 +230,15 @@ fn review_queue_return_is_exact_and_internal() {
     for denied in [
         "/review?next=https://example.com",
         "/downloads?tab=seeding&next=https://example.com",
+        "/downloads?tab=storage&next=https://example.com",
         "//example.com/review",
         "/system",
     ] {
         assert!(review_return(Some(denied.into())).is_none());
     }
-    let sources = "/downloads?tab=seeding";
-    assert_eq!(
-        review_return(Some(sources.into())).as_deref(),
-        Some(sources)
-    );
+    for tab in ["/downloads?tab=seeding", "/downloads?tab=storage"] {
+        assert_eq!(review_return(Some(tab.into())).as_deref(), Some(tab));
+    }
 }
 
 pub async fn page(

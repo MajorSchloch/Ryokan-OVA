@@ -39,6 +39,10 @@ pub fn enabled() -> bool {
     Mode::current() != Mode::Off
 }
 
+pub(crate) fn applies() -> bool {
+    Mode::current() == Mode::Apply
+}
+
 pub(crate) async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS retained_download_files (
