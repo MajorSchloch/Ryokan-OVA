@@ -21,14 +21,15 @@ const { chromium } = require(fixture.playwright);
             assert.equal(await panel.getByRole('tablist').count(), 0);
             await summary.click();
             const order = panel.getByRole('tabpanel', { name: 'Order', exact: true });
-            const ova = order.getByRole('link', { name: 'Darker than Black: Origins', exact: true });
+            const ova = order.getByRole('link', { name: 'Origins', exact: true });
             await ova.waitFor();
+            assert.equal(await ova.getAttribute('href'), '#/details?id=' + fixture.ovaId);
             assert.match(await order.innerText(), /Watch sequence/);
             assert.match(await order.innerText(), /OVA\s+Prequel to Darker than Black: Gemini/);
-            assert.equal(await order.getByText('Darker than Black: Bonus').count(), 0);
+            assert.equal(await order.getByText('Bonus', { exact: true }).count(), 0);
             await panel.getByRole('tab', { name: 'Branches', exact: true }).click();
             const branches = panel.getByRole('tabpanel', { name: 'Branches', exact: true });
-            await branches.getByRole('link', { name: 'Darker than Black: Bonus', exact: true }).waitFor();
+            await branches.getByRole('link', { name: 'Bonus', exact: true }).waitFor();
             const tabRows = await panel.getByRole('tab').evaluateAll(tabs =>
                 new Set(tabs.map(tab => tab.getBoundingClientRect().top)).size);
             assert.equal(tabRows, 1, 'All tabs fit in a single row beside the native poster');
