@@ -27,7 +27,7 @@ pub(crate) async fn verify(
 ) -> Result<Vec<String>, String> {
     tokio::time::timeout(
         Duration::from_secs(900),
-        verify_pair(source, library, policy, selected, false),
+        verify_pair(source, library, policy, selected, Comparison::Transcode),
     )
     .await
     .map_err(|_| "Media preservation check timed out")?
@@ -41,7 +41,7 @@ pub(super) async fn verify_independent(
 ) -> Result<(), String> {
     tokio::time::timeout(
         Duration::from_secs(900),
-        verify_pair(source, library, policy, None, true),
+        verify_pair(source, library, policy, None, Comparison::Independent),
     )
     .await
     .map_err(|_| "Media preservation check timed out")??;
@@ -58,17 +58,52 @@ async fn stamp(path: &Path) -> Result<FileIdentity, String> {
     FileIdentity::from_metadata(&meta).map_err(|e| e.to_string())
 }
 
+enum Comparison<'a> {
+    Transcode,
+    Independent,
+    Historical(&'a mut Vec<String>),
+}
+
+/// A historical inspection can report track preservation even if the video
+/// headers disagree. Record every disagreement as a hold. Never use these
+/// diagnostic results in the automatic retirement path.
+pub(super) async fn inspect_historical(
+    source: &Path,
+    library: &Path,
+    policy: &Policy,
+    selected: Option<&BTreeSet<u64>>,
+    holds: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
+    tokio::time::timeout(
+        Duration::from_secs(900),
+        verify_pair(
+            source,
+            library,
+            policy,
+            selected,
+            Comparison::Historical(holds),
+        ),
+    )
+    .await
+    .map_err(|_| "Historical media checks timed out")?
+}
+
 async fn verify_pair(
     source: &Path,
     library: &Path,
     policy: &Policy,
     selected: Option<&BTreeSet<u64>>,
-    require_same_video: bool,
+    comparison: Comparison<'_>,
 ) -> Result<Vec<String>, String> {
     let before = (stamp(source).await?, stamp(library).await?);
     let old = inspect(source).await?;
     let new = inspect(library).await?;
-    old.compare_shape(&new)?;
+    let require_same_video = matches!(comparison, Comparison::Independent);
+    if let Comparison::Historical(holds) = comparison {
+        old.compare_historical(&new, holds)?;
+    } else {
+        old.compare_shape(&new)?;
+    }
     if require_same_video {
         old.compare_video_codec(&new)?;
     }
@@ -493,10 +528,43 @@ impl Inventory {
         }
         Ok(())
     }
+    fn compare_historical(&self, new: &Self, holds: &mut Vec<String>) -> Result<(), String> {
+        // Positions follow video_shape. Even an absent field is a difference.
+        let labels = [
+            "pixel format",
+            "width",
+            "height",
+            "frame rate",
+            "start time",
+            "aspect ratio",
+            "color range",
+            "color space",
+            "color transfer",
+            "color primaries",
+            "field order",
+        ];
+        if self.video != new.video {
+            let fields = labels
+                .iter()
+                .enumerate()
+                .filter_map(|(i, label)| (self.video[i] != new.video[i]).then_some(*label))
+                .collect::<Vec<_>>();
+            holds.push(format!("Video metadata differs ({})", fields.join(", ")));
+        }
+        if self.depth > new.depth {
+            holds.push("Video bit depth decreased".into());
+        }
+        self.compare_timeline_and_attachments(new)
+    }
+
     fn compare_shape(&self, new: &Self) -> Result<(), String> {
         if self.video != new.video || self.depth > new.depth {
             return Err("Video dimensions, frame rate, color, or bit depth changed".into());
         }
+        self.compare_timeline_and_attachments(new)
+    }
+
+    fn compare_timeline_and_attachments(&self, new: &Self) -> Result<(), String> {
         if (self.duration - new.duration).abs() > 0.1 {
             return Err("Runtime changed".into());
         }

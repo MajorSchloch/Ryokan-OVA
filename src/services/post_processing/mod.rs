@@ -21,6 +21,7 @@ pub mod extras;
 pub mod failed_source_cleanup;
 pub(crate) mod failed_source_review;
 mod failed_upgrades;
+pub mod historical;
 mod nzbget_cleanup;
 mod nzbget_cleanup_files;
 mod preservation;

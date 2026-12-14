@@ -267,7 +267,7 @@ const FFPROBE_STDERR_CAP: usize = 64 << 10;
 /// *why* ffprobe didn't contribute evidence: missing binary vs. probe
 /// refusal vs. oversized or non-UTF8 output are distinct failure modes
 /// with different remediation.
-async fn run_ffprobe(path: &Path) -> Result<String, ProbeError> {
+pub(crate) async fn run_ffprobe(path: &Path) -> Result<String, ProbeError> {
     // Capture stderr so the non-zero-exit branch can surface the reason.
     // kill_on_drop ensures the child is reaped if the surrounding
     // timeout fires (and would otherwise leave an orphan ffprobe

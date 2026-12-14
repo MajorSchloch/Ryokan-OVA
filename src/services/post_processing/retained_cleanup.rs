@@ -489,7 +489,7 @@ async fn check(
 
 /// A separate subtitle or audio file may belong to more than one release.
 /// Keep the original until the external tracks can be verified as a set.
-async fn ensure_self_contained(root: &Path) -> Result<(), String> {
+pub(super) async fn ensure_self_contained(root: &Path) -> Result<(), String> {
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
         for (index, entry) in walkdir::WalkDir::new(root)

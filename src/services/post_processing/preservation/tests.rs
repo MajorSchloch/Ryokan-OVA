@@ -377,3 +377,20 @@ fn independent_video_requires_the_same_codec_and_initialization_bytes() {
         );
     }
 }
+
+#[test]
+fn historical_reports_changed_video_headers_without_relaxing_cleanup() {
+    let mut doc = metadata();
+    let new = inventory(&doc).unwrap();
+    doc["streams"][0]["field_order"] = json!("progressive");
+    let old = inventory(&doc).unwrap();
+    assert!(old.compare_shape(&new).is_err());
+    let mut holds = vec![];
+    old.compare_historical(&new, &mut holds).unwrap();
+    assert_eq!(holds, ["Video metadata differs (field order)"]);
+    doc["chapters"] = json!([]);
+    assert!(
+        old.compare_historical(&inventory(&doc).unwrap(), &mut holds)
+            .is_err()
+    );
+}

@@ -33,6 +33,26 @@ pub(super) async fn database_for_removal(
     c: &Candidate,
     snapshot: Option<i64>,
 ) -> Result<(), String> {
+    match check_import(db, c, snapshot).await? {
+        Route::Unchanged => Ok(()),
+        Route::Changed => Err("Download client settings changed since import".into()),
+    }
+}
+
+// Read-only historical comparisons may still explain the media when the route
+// changed. Every removal caller above must require an unchanged client.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub(super) enum Route {
+    Unchanged,
+    Changed,
+}
+
+pub(super) async fn check_import(
+    db: &mut sqlx::SqliteConnection,
+    c: &Candidate,
+    snapshot: Option<i64>,
+) -> Result<Route, String> {
     crate::models::removal_sources::guard_source(
         db,
         &c.hash,
@@ -43,12 +63,11 @@ pub(super) async fn database_for_removal(
     )
     .await?;
     let wanted = episodes(c)?;
-    let coverage: Option<String> = sqlx::query_scalar(
-        "SELECT g.imported_episode_coverage FROM grabbed_torrents g
+    let receipt: Option<(String, bool)> = sqlx::query_as(
+        "SELECT g.imported_episode_coverage, COALESCE(d.updated_at <= unixepoch(g.grabbed_at),0) FROM grabbed_torrents g
          JOIN download_clients d ON d.id=g.download_client_id
          WHERE g.id=?1 AND g.hash=?2 AND g.grabbed_at=?3 AND g.series_id=?4
            AND d.id=?5 AND d.enabled=1 AND g.state='imported' AND g.imported_at IS NOT NULL
-           AND d.updated_at <= unixepoch(g.grabbed_at)
            AND g.import_mode IN ('copy','hardlink') AND g.client_removed_at IS NULL
            AND g.library_migration_bridge IS NULL AND g.replaced_by_grab_id IS NULL
            AND coalesce(g.failure_reason,'')='' AND g.misgrab_action IS NULL
@@ -86,10 +105,10 @@ pub(super) async fn database_for_removal(
     .fetch_optional(&mut *db)
     .await
     .map_err(|e| format!("Cannot verify cleanup ownership: {e}"))?;
-    let coverage: BTreeMap<i64, Vec<i32>> = serde_json::from_str(
-        &coverage.ok_or("Import ownership, review status or episode tags changed")?,
-    )
-    .map_err(|_| "The imported episode coverage is unreadable")?;
+    let (coverage, route) =
+        receipt.ok_or("Import ownership, review status or episode tags changed")?;
+    let coverage: BTreeMap<i64, Vec<i32>> = serde_json::from_str(&coverage)
+        .map_err(|_| "The imported episode coverage is unreadable")?;
     if coverage.len() != 1
         || !coverage
             .get(&c.series_id)
@@ -97,23 +116,16 @@ pub(super) async fn database_for_removal(
     {
         return Err("The import receipt does not cover these episodes".into());
     }
-    Ok(())
+    Ok(if route {
+        Route::Unchanged
+    } else {
+        Route::Changed
+    })
 }
 
-pub(super) async fn requirements(
-    state: &AppState,
-    cfg: &Config,
-    c: &Candidate,
-) -> Result<media_requirements::Policy, String> {
-    let series = series::get_by_id(&state.db, c.series_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("The imported release has been removed")?;
-    let library = Path::new(&c.library);
-    let release_root = Path::new(&cfg.media_root).join(&series.folder_name);
-    let wanted = episodes(c)?;
+pub(super) async fn verify_title(db: &sqlx::SqlitePool, c: &Candidate) -> Result<(), String> {
     if receive_only::job_id(&c.hash).is_none() {
-        let grab = grabbed_torrents::get_by_id(&state.db, c.grab_id)
+        let grab = grabbed_torrents::get_by_id(db, c.grab_id)
             .await
             .map_err(|e| e.to_string())?
             .ok_or("The import owner was removed")?;
@@ -130,7 +142,7 @@ pub(super) async fn requirements(
                 .and_then(Path::to_str)
                 .ok_or("Invalid imported source location")?;
             let names = vec![name.to_owned()];
-            let aliases = misgrab::aliases_for_grab(&state.db, &grab, &names)
+            let aliases = misgrab::aliases_for_grab(db, &grab, &names)
                 .await
                 .ok_or("Cannot verify source title")?;
             let verdict = misgrab::assess(&misgrab::VerdictInput {
@@ -146,6 +158,22 @@ pub(super) async fn requirements(
             }
         }
     }
+    Ok(())
+}
+
+pub(super) async fn requirements(
+    state: &AppState,
+    cfg: &Config,
+    c: &Candidate,
+) -> Result<media_requirements::Policy, String> {
+    let series = series::get_by_id(&state.db, c.series_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("The imported release has been removed")?;
+    let library = Path::new(&c.library);
+    let release_root = Path::new(&cfg.media_root).join(&series.folder_name);
+    let wanted = episodes(c)?;
+    verify_title(&state.db, c).await?;
     let files = media::scan_series_folder_checked(&cfg.media_root, &series).await?;
     let mut matched = false;
     for file in files
