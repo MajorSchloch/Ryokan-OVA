@@ -228,12 +228,14 @@ def run(args, root, container, base):
                          {"Username": credentials["Name"], "Pw": credentials["Password"]})["AccessToken"]
     for item in (options[0], options[1], sequence[2]):
         web.call(f"/UserItems/{item}/UserData?userId={card_user}", "POST", {"PlaybackPositionTicks": 370000000})
-    rows = {e["Id"]: e for e in web.call(f"/UserItems/Resume?userId={card_user}&mediaTypes=Video")["Items"]}
-    bonus = rows[options[0]]
-    assert bonus["Name"] == labels[2] and bonus.get("IndexNumber") is None
-    for item, name, slot in ((options[1], "Recap", 5), (sequence[2], "Custom film title", 4)):
-        row = rows[item]
-        assert row["Name"] == name and row["ParentIndexNumber"] == slot and row["IndexNumber"] == 1
+    for feed in (web.call(f"/UserItems/Resume?userId={card_user}&mediaTypes=Video")["Items"],
+                 web.call(f"/Items/Latest?userId={card_user}&groupItems=false&limit=100")):
+        rows = {e["Id"]: e for e in feed}
+        bonus = rows[options[0]]
+        assert bonus["Name"] == labels[2] and bonus.get("IndexNumber") is None
+        for item, name, slot in ((options[1], "Recap", 5), (sequence[2], "Custom film title", 4)):
+            row = rows[item]
+            assert row["Name"] == name and row["ParentIndexNumber"] == slot and row["IndexNumber"] == 1
 
     # An unconfirmed branch must leave Jellyfin's ordinary episode list intact.
     ending.pop("optional")

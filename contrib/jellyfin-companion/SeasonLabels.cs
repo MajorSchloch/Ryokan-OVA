@@ -25,10 +25,12 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
         if (context.Result is not ObjectResult result) return;
         var action = context.RouteData.Values["action"]?.ToString();
         var shelf = action == "GetSeasons";
-        var cards = action is "GetNextUp" or "GetResumeItems" or "GetResumeItemsLegacy";
+        var latest = action is "GetLatestMedia" or "GetLatestMediaLegacy";
+        var cards = latest || action is "GetNextUp" or "GetResumeItems" or "GetResumeItemsLegacy";
         IEnumerable<BaseItemDto> items = result.Value switch
         {
             QueryResult<BaseItemDto> list => list.Items,
+            IEnumerable<BaseItemDto> feed when latest => feed,
             BaseItemDto { Type: BaseItemKind.Episode } episode => [episode],
             _ => []
         };
@@ -40,22 +42,40 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
             // Avoid a database lookup for each episode, or any lookup on an
             // unrelated shelf. Names alone never establish an identity.
             var known = groups.SelectMany(g => g.Layout.Seasons).Select(s => s.Title).ToHashSet();
-            var candidates = items.Where(item => shelf
-                    ? item.Type == BaseItemKind.Season && known.Contains(item.Name)
-                    : item.Type == BaseItemKind.Episode && item.SeasonId.HasValue && known.Contains(item.SeasonName))
-                .ToLookup(item => shelf ? item.Id : item.SeasonId!.Value);
+            // Recently Added can return a whole series, a season, or an episode.
+            // Keep Jellyfin's choice, including the link target and child count.
+            if (latest) known.UnionWith(groups.Select(g => g.Layout.Title));
+            var candidates = items.Where(item => item.Type switch
+                {
+                    BaseItemKind.Series => latest && known.Contains(item.Name),
+                    BaseItemKind.Season => (shelf || latest) && known.Contains(item.Name),
+                    BaseItemKind.Episode => !shelf && item.SeasonId.HasValue && known.Contains(item.SeasonName),
+                    _ => false
+                })
+                .ToLookup(item => item.Type == BaseItemKind.Episode ? item.SeasonId!.Value : item.Id);
             if (candidates.Count == 0) return;
             // Validate card identities in the same batch as their seasons. Never
             // add an episode lookup to a regular series page or playback queue.
             var ids = candidates.Select(c => c.Key);
-            if (cards) ids = ids.Concat(candidates.SelectMany(c => c).Select(i => i.Id));
+            if (cards) ids = ids.Concat(candidates.SelectMany(c => c)
+                .Where(i => i.Type == BaseItemKind.Episode).Select(i => i.Id));
             var indexed = library.GetItemList(new InternalItemsQuery
             {
                 ItemIds = ids.Distinct().ToArray(),
-                IncludeItemTypes = cards ? [BaseItemKind.Season, BaseItemKind.Episode] : [BaseItemKind.Season]
+                IncludeItemTypes = latest ? [BaseItemKind.Series, BaseItemKind.Season, BaseItemKind.Episode]
+                    : cards ? [BaseItemKind.Season, BaseItemKind.Episode] : [BaseItemKind.Season]
             });
             var episodes = indexed.OfType<Episode>().ToDictionary(e => e.Id);
-            var client = cards ? await authorization.GetAuthorizationInfo(context.HttpContext).ConfigureAwait(false) : null;
+            var client = episodes.Count > 0 ? await authorization.GetAuthorizationInfo(context.HttpContext).ConfigureAwait(false) : null;
+            foreach (var series in indexed.OfType<Series>())
+            {
+                if (!NativeViewBuilder.IsBelow(series.Path, NativeLayoutState.LibraryPath)
+                    || groups.SingleOrDefault(g => g.Layout.SeriesPath == series.Path) is not { Guide: { } guide } group
+                    || guide.FranchiseId != group.Layout.FranchiseId || series.Name != group.Layout.Title) continue;
+                foreach (var item in candidates[series.Id])
+                    if (item.Type == BaseItemKind.Series && item.Name == series.Name && guide.Title.Length < series.Name.Length)
+                        item.Name = guide.Title;
+            }
             var labels = new Dictionary<string, ReleaseNames>();
             foreach (var season in indexed.OfType<Season>())
             {
@@ -71,12 +91,20 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
                 var label = names.Label(release);
                 foreach (var item in candidates[season.Id])
                 {
-                    if (shelf && item.Name == saved.Title) item.Name = label;
-                    else if (!shelf && item.SeasonName == saved.Title)
+                    if (item.Type == BaseItemKind.Season && item.Name == saved.Title)
+                    {
+                        if (latest && (item.SeriesId != season.ParentId || item.IndexNumber != saved.Number)) continue;
+                        item.Name = label;
+                        if (latest) LabelSeries(item, group.Layout.Title, guide.Title);
+                    }
+                    else if (item.Type == BaseItemKind.Episode && item.SeasonName == saved.Title)
                     {
                         item.SeasonName = label;
                         if (cards && episodes.TryGetValue(item.Id, out var episode) && Matches(item, episode, saved))
-                            LabelCard(item, group.Layout.Title, guide.Title, saved, release, names, client?.Client == "Jellyfin Web");
+                        {
+                            LabelSeries(item, group.Layout.Title, guide.Title);
+                            LabelCard(item, saved, release, names, client?.Client == "Jellyfin Web");
+                        }
                     }
                 }
             }
@@ -94,13 +122,14 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
         && saved.Videos.Any(v => v.TargetPath == episode.Path && v.Number == episode.IndexNumber
             && (v.End ?? v.Number) == (episode.IndexNumberEnd ?? episode.IndexNumber));
 
-    private static void LabelCard(BaseItemDto item, string storedTitle, string guideTitle, NativeSeason saved,
-        GuideRelease release, ReleaseNames names, bool web)
+    private static void LabelSeries(BaseItemDto item, string storedTitle, string guideTitle)
     {
-        // Use the same franchise heading for regular episodes and standalone releases.
         if (item.SeriesName == storedTitle && guideTitle.Length < storedTitle.Length)
             item.SeriesName = guideTitle;
+    }
 
+    private static void LabelCard(BaseItemDto item, NativeSeason saved, GuideRelease release, ReleaseNames names, bool web)
+    {
         // A single file on disk could just be the first part of a longer release.
         // Require independent confirmation from the guide and preserve distinct episode titles.
         if (release is not { Episodes: 1, Format: ReleaseFormat.Movie or ReleaseFormat.Ova or ReleaseFormat.Special or ReleaseFormat.Ona }
