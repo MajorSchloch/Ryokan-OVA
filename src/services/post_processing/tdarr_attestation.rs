@@ -229,11 +229,86 @@ fn check_report(
     ))
 }
 
+async fn read_file(db: &mut SqliteConnection, library: &str) -> Result<String, String> {
+    sqlx::query_scalar("SELECT json_data FROM filejsondb WHERE id=? AND length(CAST(json_data AS BLOB)) <= 4194304")
+        .bind(library).fetch_optional(&mut *db).await.map_err(|_| "Cannot read the Tdarr file record")?.ok_or_else(||"Tdarr has no supported record for this file".into())
+}
+
+fn checked_output(
+    data: &str,
+    library: &str,
+    current: &str,
+) -> Result<(FileRecord, Snapshot), String> {
+    let record: FileRecord = serde_json::from_str(data)
+        .map_err(|_| "Tdarr has no complete file identity or transcode record")?;
+    let snapshot: Snapshot =
+        serde_json::from_str(data).map_err(|_| "Tdarr has no complete output file identity")?;
+    let footprint = snapshot.footprint.clone();
+    if !safe_id(&footprint) || !snapshot.matches(library, &footprint, current) {
+        return Err("The current library file differs from Tdarr’s verified output".into());
+    }
+    if record.decision != "Transcode success"
+        || record.health != "Success"
+        || record.transcode_ms <= 0
+        || record.health_ms < record.transcode_ms
+    {
+        return Err("Tdarr has no successful health check after this transcode".into());
+    }
+    Ok((record, snapshot))
+}
+
+async fn check_job(
+    db: &mut SqliteConnection,
+    job: &Job,
+    library: &str,
+    footprint: &str,
+    end: i64,
+) -> Result<(), String> {
+    // Query one primary key. Searching json_data for every stored job would
+    // scan the entire Tdarr history once per download.
+    let completed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobsjsondb WHERE id=?1
+        AND json_extract(json_data,'$._id')=?1 AND json_extract(json_data,'$.job.jobId')=?1
+        AND json_extract(json_data,'$.file')=?2 AND json_extract(json_data,'$.job.footprintId')=?3
+        AND json_extract(json_data,'$.job.fileId')=?4 AND json_extract(json_data,'$.job.type')='transcode'
+        AND json_extract(json_data,'$.status')='Transcode success' AND json_extract(json_data,'$.start')=?5
+        AND json_extract(json_data,'$.end')=?6)")
+        .bind(&job.id).bind(library).bind(footprint).bind(job.report.file_name().and_then(|v|v.to_str()))
+        .bind(job.start).bind(end).fetch_one(&mut *db).await.map_err(|_| "Cannot read the completed Tdarr job")?;
+    if !completed {
+        return Err("The Tdarr report does not match the successful job".into());
+    }
+    Ok(())
+}
+
 pub(super) async fn verify(
     db_path: &Path,
     library: &Path,
     original_library_identity: &str,
     current_library_identity: &FileIdentity,
+) -> Result<Option<BTreeSet<u64>>, String> {
+    verify_inner(
+        db_path,
+        library,
+        original_library_identity,
+        current_library_identity,
+        None,
+    )
+    .await
+}
+
+pub(super) struct HistoricalImport<'a> {
+    pub renamed: Option<(&'a Path, &'a Path)>,
+    pub imported_ms: i64,
+}
+
+/// Only the report-only verifier can supply a historical path. The deletion
+/// worker always requires the current library path throughout the chain.
+pub(super) async fn verify_inner(
+    db_path: &Path,
+    library: &Path,
+    original_library_identity: &str,
+    current_library_identity: &FileIdentity,
+    history: Option<HistoricalImport<'_>>,
 ) -> Result<Option<BTreeSet<u64>>, String> {
     let current = current_library_identity.cache_key();
     if original_library_identity == current {
@@ -262,23 +337,9 @@ pub(super) async fn verify(
     let mut db = SqliteConnection::connect_with(&options)
         .await
         .map_err(|_| "Cannot open the read-only Tdarr database")?;
-    let data: String = sqlx::query_scalar("SELECT json_data FROM filejsondb WHERE id=? AND length(CAST(json_data AS BLOB)) <= 4194304")
-        .bind(library).fetch_optional(&mut db).await.map_err(|_| "Cannot read the Tdarr file record")?.ok_or("Tdarr has no supported record for this file")?;
-    let record: FileRecord = serde_json::from_str(&data)
-        .map_err(|_| "Tdarr has no complete file identity or transcode record")?;
-    let snapshot: Snapshot =
-        serde_json::from_str(&data).map_err(|_| "Tdarr has no complete output file identity")?;
+    let data = read_file(&mut db, library).await?;
+    let (record, snapshot) = checked_output(&data, library, &current)?;
     let footprint = snapshot.footprint.clone();
-    if !safe_id(&footprint) || !snapshot.matches(library, &footprint, &current) {
-        return Err("The current library file differs from Tdarr’s verified output".into());
-    }
-    if record.decision != "Transcode success"
-        || record.health != "Success"
-        || record.transcode_ms <= 0
-        || record.health_ms < record.transcode_ms
-    {
-        return Err("Tdarr has no successful health check after this transcode".into());
-    }
     let staged: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM stagedjsondb s, json_tree(s.json_data) j WHERE j.type='text' AND j.atom IN (?1,?2))")
         .bind(library).bind(&footprint).fetch_one(&mut db).await.map_err(|_| "Cannot check Tdarr’s active work")?;
     if staged {
@@ -289,20 +350,62 @@ pub(super) async fn verify(
     let job = tokio::task::spawn_blocking(move || select_report(&directory, &fp, end))
         .await
         .map_err(|_| "Cannot locate the Tdarr report")??;
-    // Query one primary key. Searching json_data for every stored job would
-    // scan the entire Tdarr history once per download.
-    let completed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobsjsondb WHERE id=?1
-        AND json_extract(json_data,'$._id')=?1 AND json_extract(json_data,'$.job.jobId')=?1
-        AND json_extract(json_data,'$.file')=?2 AND json_extract(json_data,'$.job.footprintId')=?3
-        AND json_extract(json_data,'$.job.fileId')=?4 AND json_extract(json_data,'$.job.type')='transcode'
-        AND json_extract(json_data,'$.status')='Transcode success' AND json_extract(json_data,'$.start')=?5
-        AND json_extract(json_data,'$.end')=?6)")
-        .bind(&job.id).bind(library).bind(&footprint).bind(job.report.file_name().and_then(|v|v.to_str()))
-        .bind(job.start).bind(end).fetch_one(&mut db).await.map_err(|_| "Cannot read the completed Tdarr job")?;
-    if !completed {
-        return Err("The Tdarr report does not match the successful job".into());
+    let mut worker_path = library;
+    if let Some(history) = history {
+        if history.imported_ms <= 0 || job.start < history.imported_ms {
+            return Err("Tdarr job predates the import".into());
+        }
+        if let Some((old, backup)) = history.renamed {
+            let path = old.to_str().ok_or("Invalid former library path")?;
+            if !matches!(tokio::fs::symlink_metadata(old).await, Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+            {
+                return Err("The former library path is still occupied or unreadable".into());
+            }
+            if !backup.is_absolute()
+                || tokio::fs::canonicalize(backup).await.ok().as_deref() != Some(backup)
+            {
+                return Err("No pre-rename Tdarr snapshot".into());
+            }
+            // Immutable mode must never silently omit an uncheckpointed journal.
+            for suffix in ["-wal", "-journal"] {
+                let mut sidecar = backup.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                if !matches!(tokio::fs::symlink_metadata(&sidecar).await, Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+                {
+                    return Err(
+                        "The pre-rename snapshot must be a self-contained SQLite backup".into(),
+                    );
+                }
+            }
+            let mut prior = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new()
+                    .filename(backup)
+                    .immutable(true)
+                    .read_only(true)
+                    .create_if_missing(false)
+                    .pragma("query_only", "ON"),
+            )
+            .await
+            .map_err(|_| "Cannot open the pre-rename Tdarr snapshot")?;
+            let old_data = read_file(&mut prior, path).await?;
+            let (before, old_snapshot) = checked_output(&old_data, path, &current)?;
+            if old_snapshot.footprint != footprint
+                || old_snapshot.stat != snapshot.stat
+                || before.transcode_ms != end
+            {
+                return Err("The Tdarr records disagree across the rename".into());
+            }
+            let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM stagedjsondb s, json_tree(s.json_data) j WHERE j.type='text' AND j.atom=?)")
+                .bind(path).fetch_one(&mut db).await.map_err(|_|"Cannot check the former Tdarr path")?;
+            if busy {
+                return Err("The former path is in Tdarr's work queue".into());
+            }
+            check_job(&mut prior, &job, path, &footprint, end).await?;
+            worker_path = path;
+        }
     }
-    let library = library.to_owned();
+    check_job(&mut db, &job, worker_path, &footprint, end).await?;
+    let library = worker_path.to_owned();
     let original = original_library_identity.to_owned();
     tokio::task::spawn_blocking(move || {
         check_report(
@@ -319,7 +422,7 @@ pub(super) async fn verify(
 }
 
 #[cfg(test)]
-pub(crate) use tests::write_mapped_test_job;
+pub(crate) use tests::{write_historical_test_job, write_mapped_test_job};
 
 #[cfg(test)]
 mod tests {
@@ -361,6 +464,17 @@ mod tests {
         old: &FileIdentity,
         new: &FileIdentity,
     ) -> PathBuf {
+        write_historical_test_job(base, library, old, new, 100).await
+    }
+
+    pub(crate) async fn write_historical_test_job(
+        base: &Path,
+        library: &Path,
+        old: &FileIdentity,
+        new: &FileIdentity,
+        start: i64,
+    ) -> PathBuf {
+        let filename = REPORT.replace("()100.txt", &format!("(){start}.txt"));
         std::fs::create_dir(base.join("SQL")).unwrap();
         std::fs::create_dir_all(base.join("JobReports").join(FP)).unwrap();
         let path = base.join("SQL/database.db");
@@ -382,13 +496,13 @@ mod tests {
         let mut file = snapshot(library, new);
         file.as_object_mut().unwrap().extend(
             json!({"HealthCheck":"Success","TranscodeDecisionMaker":"Transcode success",
-            "lastTranscodeDate":200,"lastHealthCheckDate":210})
+            "lastTranscodeDate":start+100,"lastHealthCheckDate":start+110})
             .as_object()
             .unwrap()
             .clone(),
         );
-        let job = json!({"_id":"job7","file":library,"status":"Transcode success","start":100,"end":200,
-            "job":{"jobId":"job7","fileId":REPORT,"type":"transcode","footprintId":FP}});
+        let job = json!({"_id":"job7","file":library,"status":"Transcode success","start":start,"end":start+100,
+            "job":{"jobId":"job7","fileId":filename,"type":"transcode","footprintId":FP}});
         sqlx::query("INSERT INTO filejsondb VALUES (?,?)")
             .bind(library.to_str().unwrap())
             .bind(file.to_string())
@@ -400,7 +514,7 @@ mod tests {
             .execute(&mut db)
             .await
             .unwrap();
-        let filename = base.join("JobReports").join(FP).join(REPORT);
+        let filename = base.join("JobReports").join(FP).join(filename);
         std::fs::write(&filename, report(library, old, new)).unwrap();
         path
     }
@@ -562,6 +676,71 @@ mod tests {
             std::fs::write(&file, changed).unwrap();
             assert_eq!(verify_plan().await, Ok(None), "unsupported evidence: {to}");
         }
+    }
+
+    #[tokio::test]
+    async fn historical_rename_requires_both_snapshots_and_original_job() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().canonicalize().unwrap();
+        let old = base.join("Old.mkv");
+        let new = base.join("New.mkv");
+        let a = identity(101, 1000);
+        let b = identity(102, 600);
+        let original = a.cache_key();
+        let path = write_test_job(&base, &old, &a, &b).await;
+        let backup = base.join("before.sqlite");
+        std::fs::copy(&path, &backup).unwrap();
+        let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE filejsondb SET id=?1,json_data=replace(json_data,?2,?1)")
+            .bind(new.to_str().unwrap())
+            .bind(old.to_str().unwrap())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let check = |imported_ms| {
+            verify_inner(
+                &path,
+                &new,
+                &original,
+                &b,
+                Some(HistoricalImport {
+                    imported_ms,
+                    renamed: Some((&old, &backup)),
+                }),
+            )
+        };
+        assert_eq!(check(50).await, Ok(None));
+        assert!(verify(&path, &new, &original, &b).await.is_err());
+        assert!(check(101).await.is_err());
+        let journal = base.join("before.sqlite-wal");
+        std::fs::write(&journal, b"pending").unwrap();
+        assert!(check(50).await.is_err());
+        std::fs::remove_file(journal).unwrap();
+        std::fs::write(&old, b"different file").unwrap();
+        assert!(check(50).await.is_err());
+        std::fs::remove_file(&old).unwrap();
+        sqlx::query("INSERT INTO stagedjsondb VALUES ('1',json_array(?))")
+            .bind(old.to_str().unwrap())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert!(check(50).await.is_err());
+        sqlx::query("DELETE FROM stagedjsondb")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(check(50).await, Ok(None));
+        let mut prior =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&backup))
+                .await
+                .unwrap();
+        sqlx::query("DELETE FROM jobsjsondb")
+            .execute(&mut prior)
+            .await
+            .unwrap();
+        assert!(check(50).await.is_err());
     }
 
     #[tokio::test]

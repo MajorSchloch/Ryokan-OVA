@@ -382,6 +382,13 @@ fn resolve_live_db_path() -> std::path::PathBuf {
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--verify-historical-sources") {
+        if let Err(err) = services::post_processing::historical::run(&args).await {
+            eprintln!("Historical verification failed. {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().is_some_and(|arg| {
         matches!(
             arg.as_str(),

@@ -28,6 +28,44 @@ Eligible sources are successful NZBGet jobs with completed-download removal enab
 
 Before removing an original, Ryokan records a private staging path and moves the file there. It rechecks the staged file and library copy before deletion. If the operation is interrupted, **Sources & cleanup** keeps the original name and staging path visible above the latest 50 checks. Check both locations before taking any action. Ryokan will not automatically retry an interrupted removal.
 
+## Checking originals that predate import receipts
+
+Use `--verify-historical-sources` to investigate older single-episode hardlinks after a Tdarr transcode. This read-only command accepts an absolute download directory and 1–32 distinct Ryokan grab IDs. Use the grab ID recorded by Ryokan. The client assigns its own job number. Run one small batch at a time when the disks are quiet. Comparing tracks can read both videos in full.
+
+The command uses the existing Ryokan database, configured clients, media and recovery directories, FFmpeg and the read-only Tdarr mount above. It starts no server or scheduled jobs. With these paths available inside the running container, an example check is
+
+```sh
+docker exec ryokan /app/ryokan --verify-historical-sources /data/downloads 12 23
+```
+
+The download, library and configured recovery directories must be accessible, absolute, canonical and separate. The check queries all configured clients for active references. It requires a unique successful native history entry for NZBGet. Native torrent data always stays protected, including archived jobs. Copies without import-time evidence, packs, ambiguous episode mappings, open reviews and conflicting receipts stay on hold.
+
+### When the library file was renamed
+
+For a single rename within the same directory, mount a private archive read-only and set `RYOKAN_TDARR_HISTORY` to its absolute container path. Only expose these two files.
+
+- `tdarr-before.sqlite` is a standalone, checkpointed SQLite backup from before the rename. Use a consistent backup made with SQLite's backup facility.
+- `renames.json` contains an array of recorded moves, up to 8 MiB. Use the paths as seen by Ryokan. The identity comes from the **pre-move** file stamp. Its fields are version, size in bytes, modification time in nanoseconds since the Unix epoch, device and inode.
+
+```json
+[
+  {
+    "series_id": 42,
+    "before": "/data/anime/Example/Season 01/Old.mkv",
+    "after": "/data/anime/Example/Season 01/New.mkv",
+    "identity": "v2:12345678:1767225600123456789:Some(19):Some(1234)"
+  }
+]
+```
+
+Leave gaps in the history unresolved. Filling in a missing stamp from today's library file would defeat the check. Ryokan compares the move against the original import, the source file, both Tdarr databases, the worker report and the current file. A missing or conflicting record keeps the original on hold. Unchanged paths can be checked without a rename archive.
+
+### Reading the report
+
+Each requested ID produces one JSON line. `held` lists the reasons in `checks.holds`. A successful track comparison can accompany a video header difference or a client hold. A false check flag can also mean that an earlier check stopped the inspection. If the run is interrupted, keep every file without a complete result.
+
+`verified_for_review` means the inspection passed at that moment. **Neither result authorizes deletion.** The command has no apply mode, creates no cleanup receipts and cannot enroll a file in automatic removal. Store the report privately.
+
 ## Downloads after removing a release
 
 When you remove a release and ask Ryokan to delete its files, the library files follow your recycle-bin setting. Ryokan also records which download client and job supplied the release. You can still see downloads that need attention after the release leaves the library. Open **Downloads → Sources & cleanup → Downloads left after release removal** for the job, its recorded path when available, and the reason it was kept.
