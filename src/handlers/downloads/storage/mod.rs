@@ -113,7 +113,12 @@ fn schedule(s: &Source, enabled: bool, now: i64) -> String {
     if !enabled {
         return "Automatic checks off".into();
     }
-    if next <= now || (!s.rejected && s.status == "eligible" && retained_cleanup::applies()) {
+    let apply = if s.rejected {
+        failed_source_cleanup::applies()
+    } else {
+        retained_cleanup::applies()
+    };
+    if next <= now || (s.status == "eligible" && apply) {
         return "Check due".into();
     }
     DateTime::from_timestamp(next, 0)
@@ -228,6 +233,10 @@ fn row(
     if s.archived {
         r.kind = "kept";
         r.label = "Release removed";
+    } else if s.status == "retired" && live.is_none() {
+        r.kind = "kept";
+        r.label = "Rejected torrent";
+        r.reason = "Ryokan removed and blocked this job. A file of the recorded size remains at its old path. Verify it before removal.".into();
     } else if torrent || live.is_some() {
         r.kind = "kept";
         r.reason = "Torrent originals are excluded from Tdarr cleanup.".into();
@@ -296,6 +305,7 @@ impl Report {
             (
                 s.review.is_none(),
                 s.status != "interrupted",
+                s.status == "retired",
                 s.status == "legacy",
                 s.status == "eligible",
                 s.archived,
@@ -343,7 +353,7 @@ impl Report {
                     out.rows.push(duplicate);
                     continue;
                 }
-            } else if s.status == "legacy" && state.is_none() {
+            } else if matches!(s.status.as_str(), "legacy" | "retired") && state.is_none() {
                 // Keep old, unmeasurable paths separate from both proven removals
                 // and open cases. A missing mount is not evidence of a deletion.
                 out.historical_unmeasured += 1;

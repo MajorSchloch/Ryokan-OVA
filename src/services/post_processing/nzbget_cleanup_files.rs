@@ -57,6 +57,34 @@ pub(super) struct VerifiedBatch {
 }
 
 impl VerifiedBatch {
+    /// Persist the exact pair across worker ticks. A same-size edit with
+    /// restored mtime still invalidates the proof via the inode change times.
+    pub(super) fn continuity_stamp(&self) -> Option<String> {
+        #[cfg(unix)]
+        {
+            let [pair] = self.copies.as_slice() else {
+                return None;
+            };
+            let source = pair.source.file.as_ref()?;
+            let library = pair.library.file.as_ref()?;
+            Some(
+                serde_json::json!([
+                    pair.source.parent?,
+                    source.identity.cache_key(),
+                    source.change_time,
+                    pair.library.parent?,
+                    library.identity.cache_key(),
+                    library.change_time
+                ])
+                .to_string(),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     pub(super) fn sources_absent(&self) -> bool {
         self.copies.iter().all(|pair| pair.source.file.is_none())
     }

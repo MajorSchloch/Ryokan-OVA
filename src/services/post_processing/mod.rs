@@ -5099,6 +5099,12 @@ pub async fn run_once(state: &AppState) {
                     &format!("Import finished with existing episodes kept: '{}'", grab.torrent_name),
                     &format!("imported_files={imported_files} skipped_files={skipped_files} failed_episodes={failed_episodes:?}; {cleanup}")).await;
                 if recorded && !needs_review {
+                    if imported_files > 0
+                        && let Err(error) =
+                            failed_source_cleanup::wake_replacements(&state.db, grab.id).await
+                    {
+                        tracing::warn!(grab_id = grab.id, %error, "Could not expedite rejected download checks");
+                    }
                     client_cleanup::remove_after_import(state, &cfg, grab, grab_client_id, &client)
                         .await;
                 }
@@ -5130,6 +5136,11 @@ pub async fn run_once(state: &AppState) {
                         &import_config.post_processing_mode,
                     )
                     .await;
+                }
+                if let Err(error) =
+                    failed_source_cleanup::wake_replacements(&state.db, grab.id).await
+                {
+                    tracing::warn!(grab_id = grab.id, %error, "Could not expedite rejected download checks");
                 }
                 // #27 — log every successful import so there's a trail
                 // from grab → complete in System → Logs. Before this,

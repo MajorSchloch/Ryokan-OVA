@@ -343,3 +343,46 @@ async fn removed_release_keeps_original_and_final_evidence_without_losing_identi
             .any(|s| s.path == "/d/c.mkv" && s.identity == "candidate")
     );
 }
+
+#[tokio::test]
+async fn retired_rejection_is_measured_only_as_a_present_matching_single_file() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("episode.mkv");
+    fs::write(&path, "test").unwrap();
+    let db = in_memory_pool().await;
+    let sid = seed_series(&db, 101, "Example").await;
+    sqlx::query("INSERT INTO download_clients(id,name,kind,url) VALUES(3,'Client','qbittorrent','http://localhost')")
+        .execute(&db).await.unwrap();
+    let id = seed_grabbed_torrent(&db, sid, "abc", "show", &[1]).await;
+    sqlx::query("UPDATE grabbed_torrents SET state='failed',failure_reason='requirements_rejected',download_client_id=3,client_removed_at=CURRENT_TIMESTAMP,client_content_path=? WHERE id=?")
+        .bind(path.to_str()).bind(id).execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control,retired_at,blocked_at,retirement_owner,retirement_attempt,retirement_snapshot)
+        SELECT 3,hash,torrent_name,'Rejected','','',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,id,grabbed_at,
+        json_object('owner',json_object('id',id,'grabbed_at',grabbed_at,'state',state,'series_id',series_id),
+                    'item',json_object('hash',hash,'content_path',client_content_path,'save_path',?),
+                    'files',json_array(json_object('size',4,'name','episode.mkv','wanted',1,'progress',1.0)))
+        FROM grabbed_torrents WHERE id=?")
+        .bind(root.to_str()).bind(id).execute(&db).await.unwrap();
+    let report = || async {
+        Report::build(
+            records::load(&db).await.unwrap(),
+            Clients::default(),
+            Scope::new("", ""),
+            true,
+        )
+    };
+    let shown = report().await;
+    assert_eq!(shown.measured, 1);
+    assert_eq!(shown.preview, 0);
+    assert_eq!(shown.rows[0].label, "Rejected torrent");
+    assert!(shown.rows[0].episodes.is_empty());
+    assert!(shown.rows[0].schedule.is_empty());
+    fs::write(&path, "different").unwrap();
+    assert_eq!(report().await.measured, 0);
+    sqlx::query("UPDATE torrent_seed_reviews SET retirement_attempt='other'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(records::load(&db).await.unwrap().is_empty());
+}
