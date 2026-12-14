@@ -31,11 +31,17 @@ def run(args, root, container, base):
         part["episodes"] = 2 if part in (first, second) else 1
     ending["specialSource"] = {"parentId": 510001, "episode": 1, "title": "Alternate ending"}
     ending["optional"] = recap["optional"] = True
+    recap["episodes"] = 2  # Only the first part has been imported.
     guide = group(510001, "Route fixture", [{"title": "All releases", "releases": parts}], [first, movie, second])
     guide["curatedReleaseOrder"] = True
     guide["optionalBranches"] = [{"title": "Optional on this route", "releases": [ending, recap]}]
     media = root / "media"
     write_media(root, container, [first, movie, second, recap])
+    for part, title in ((movie, "Custom film title"), (recap, "Recap")):
+        video, = (media / part["alias"]).glob("Season 01/*.mp4")
+        video.with_suffix(".nfo").write_text(
+            f"<episodedetails><title>{title}</title><season>1</season><episode>1</episode></episodedetails>"
+        )
     for part in (first, second):
         folder = media / part["alias"] / "Season 01"
         video, = folder.glob("*.mp4")
@@ -214,6 +220,21 @@ def run(args, root, container, base):
     assert after_ending["optionalBeforeNext"] == []
     assert after_ending["playback"]["next"]["itemId"].replace("-", "") == sequence[2]
     assert not progress(user, options[0])["Played"]
+    # A sole optional special qualifies. A partial recap and a custom title keep their numbers.
+    credentials = {"Name": "CardViewer", "Password": uuid.uuid4().hex}
+    card_user = app.call("/Users/New", "POST", credentials)["Id"]
+    web = Jellyfin(base, "Jellyfin Web")
+    web.token = web.call("/Users/AuthenticateByName", "POST",
+                         {"Username": credentials["Name"], "Pw": credentials["Password"]})["AccessToken"]
+    for item in (options[0], options[1], sequence[2]):
+        web.call(f"/UserItems/{item}/UserData?userId={card_user}", "POST", {"PlaybackPositionTicks": 370000000})
+    rows = {e["Id"]: e for e in web.call(f"/UserItems/Resume?userId={card_user}&mediaTypes=Video")["Items"]}
+    bonus = rows[options[0]]
+    assert bonus["Name"] == labels[2] and bonus.get("IndexNumber") is None
+    for item, name, slot in ((options[1], "Recap", 5), (sequence[2], "Custom film title", 4)):
+        row = rows[item]
+        assert row["Name"] == name and row["ParentIndexNumber"] == slot and row["IndexNumber"] == 1
+
     # An unconfirmed branch must leave Jellyfin's ordinary episode list intact.
     ending.pop("optional")
     (media / ".ryokan-franchises.json").write_text(json.dumps({"schemaVersion": 1, "franchises": [guide]}))

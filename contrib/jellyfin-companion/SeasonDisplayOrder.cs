@@ -9,8 +9,8 @@ using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-// The editor saves item.Name from GetItem. Only project season names on
-// the series shelf and the derived SeasonName of authorized episodes.
+// The editor saves item.Name from GetItem. Only the two playback card
+// responses can shorten an episode's Name or SeriesName.
 internal sealed class SeasonDisplayConvention : IApplicationModelConvention
 {
     public void Apply(ApplicationModel application)
@@ -19,6 +19,8 @@ internal sealed class SeasonDisplayConvention : IApplicationModelConvention
         foreach (var action in controller.Actions)
         {
             if (controller.ControllerName == "UserLibrary" && action.ActionName is "GetItem" or "GetItemLegacy")
+                action.Filters.Add(new TypeFilterAttribute(typeof(SeasonLabels)));
+            if (controller.ControllerName == "Items" && action.ActionName is "GetResumeItems" or "GetResumeItemsLegacy")
                 action.Filters.Add(new TypeFilterAttribute(typeof(SeasonLabels)));
             if (controller.ControllerName != "TvShows") continue;
             if (action.ActionName is "GetEpisodes" or "GetNextUp" or "GetSeasons")
