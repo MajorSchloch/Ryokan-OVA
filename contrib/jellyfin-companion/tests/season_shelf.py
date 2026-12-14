@@ -98,6 +98,27 @@ def run(args, root, container, base):
     web = Jellyfin(base, "Jellyfin Web")
     web.token = web.call("/Users/AuthenticateByName", "POST", {"Username": "Viewer", "Pw": password})["AccessToken"]
     film = episodes()[5]
+    film_season = next(item for provider, item, _ in seasons() if provider == ids[2])
+    latest = (f"/Items/Latest?userId={viewer}", f"/Users/{viewer}/Items/Latest?limit=20")
+
+    # A single franchise can arrive as three different DTO types. Keep the
+    # native IDs and the viewer's grouping choice on both routes.
+    for path in latest:
+        for client in (app, web):
+            parent, = client.call(path + "&groupItems=true")
+            assert (parent["Type"], parent["Id"], parent["Name"]) == ("Series", series["Id"], "KonoSuba")
+            rows = {r["Id"]: r for r in client.call(path + "&groupItems=false")}
+            assert set(rows) == set(previous.values()) | {film}
+            tv = rows[previous[2]]
+            assert tv["SeriesName"] == "KonoSuba" and tv["SeasonName"] == "Season 2"
+            assert tv["ParentIndexNumber"] == 2 and tv["IndexNumber"] == 1
+            single = rows[film]
+            assert single["SeriesName"] == "KonoSuba" and single["Name"] == "Legend of Crimson · Movie"
+            assert single["SeasonId"] == film_season and single["SeriesId"] == series["Id"]
+            if client is web:
+                assert single.get("ParentIndexNumber") is None and single.get("IndexNumber") is None
+            else:
+                assert single["ParentIndexNumber"] == 5 and single["IndexNumber"] == 1
 
     def card(path, client):
         url = path + "?userId=" + viewer
@@ -121,7 +142,7 @@ def run(args, root, container, base):
         if args.playwright:
             subprocess.run(["node", str(Path(__file__).with_name("cards_browser.cjs"))], check=True, text=True,
                            input=json.dumps(dict(base=base, series=series["Id"], password=password, film=film,
-                                                 resume=resume, playwright=str(args.playwright.resolve()),
+                                                 season=film_season, resume=resume, playwright=str(args.playwright.resolve()),
                                                  output=str(args.output.resolve()) if args.output else None)))
 
     app.call(f"/UserPlayedItems/{previous[1]}?userId={viewer}", "POST")
@@ -132,6 +153,20 @@ def run(args, root, container, base):
         assert normal["SeriesName"] == "KonoSuba"
     app.call(f"/UserPlayedItems/{previous[2]}?userId={viewer}", "POST")
     check_movie("/Shows/NextUp")
+
+    # Leave only the film unwatched so Recently Added groups it as a season.
+    for slot in (3, 4):
+        app.call(f"/UserPlayedItems/{previous[slot]}?userId={viewer}", "POST")
+    config = app.call(f"/Users/{viewer}")["Configuration"]
+    app.call(f"/Users/Configuration?userId={viewer}", "POST", dict(config, HidePlayedInLatest=True), 204)
+    for path in latest:
+        for client in (app, web):
+            season, = client.call(path + "&groupItems=true&isPlayed=false")
+            assert (season["Type"], season["Id"], season["IndexNumber"]) == ("Season", film_season, 5)
+            assert season["Name"] == "Legend of Crimson · Movie" and season["SeriesName"] == "KonoSuba"
+            assert season["SeriesId"] == series["Id"]
+    assert web.call(f"/Items/{series['Id']}?userId={viewer}")["Name"] == main_title
+    assert web.call(f"/Items/{film_season}?userId={viewer}")["Name"] == parts[2]["title"] + " (Movie)"
     browser(False)
     app.call(f"/UserItems/{film}/UserData?userId={viewer}", "POST", {"PlaybackPositionTicks": 370000000})
     check_movie("/UserItems/Resume")

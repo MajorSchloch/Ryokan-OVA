@@ -65,7 +65,9 @@ Starting in Companion 0.10, **Up next** can show **Optional before continuing** 
 
 The season shelf and episode season labels use shorter names such as *Season 3*, *Legend of Crimson · Movie* and *Sunny Day · Optional special*. Season numbers come from the release titles. Jellyfin keeps the original metadata, item IDs, season slots and progress. The metadata editor and clients that read the stored titles directly still show the full names.
 
-In Companion 0.11.1, **Next Up** and **Continue Watching** use the guide’s shorter franchise title when available. Jellyfin Web shows *KonoSuba* above *Legend of Crimson · Movie* without the internal season number. This applies to single-part movies, OVAs, specials and online releases confirmed by both the guide and the indexed file. Regular episodes, partial releases and distinct episode titles keep their numbers. Other clients receive the shorter labels and can still display the original slot, such as S5:E1.
+Companion 0.11.2 expands the shorter titles from **Next Up** and **Continue Watching** to **Recently Added**. Whether Jellyfin groups new arrivals by series, season or episode, the card still opens the same item. For example, Jellyfin Web shows *KonoSuba* above *Legend of Crimson · Movie*.
+
+Jellyfin Web hides the internal episode number on home cards for single-part movies, OVAs, specials and online releases when the guide and the indexed file agree and the episode title repeats the release name. Regular episodes, partial releases and distinct episode titles keep their numbers. Native clients receive the original season and episode numbers for playback and may display them, such as S5:E1.
 
 The Web entry loader uses the bounded response capture from WatchGuard. The guide reads data with the current Jellyfin user's library access. [WatchGuard](https://github.com/MajorSchloch/jellyfin-plugin-watchguard)
 
@@ -123,7 +125,7 @@ python3 tests/season_posters.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompan
 
 The single-guide test accepts the 0.1.0 DLL with `--legacy` to rehearse removal of the old pilot collection. The library test uses 0.2.0 to verify the native pilot upgrade. It also replaces a scan during activation and cancels activation after Jellyfin removes the original items. Pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory for the desktop, mobile and TV-layout checks in Jellyfin Web. The TV check opens and closes **Watch order**, then presses Down to reach a visible Jellyfin card. The browser tests also open the named season and start playback from the saved resume position.
 
-Pass `--playwright` with the Playwright package directory to `tests/season_shelf.py` to test both home rows in Jellyfin Web. The desktop test opens the movie from Next Up and resumes playback from Continue Watching.
+Pass `--playwright` with the Playwright package directory to `tests/season_shelf.py` to test all three home rows in Jellyfin Web. The desktop test opens the movie from Next Up and resumes playback from Continue Watching. The narrow and TV layouts open the season from Recently Added.
 
 Pass `--catalog` with the published manifest to check that the plugin installer extracts the exact build.
 
