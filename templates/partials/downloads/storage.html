@@ -1,0 +1,75 @@
+<div data-storage-report>
+    {% if partial_clients %}<p class="alert alert-warn" role="status">Some torrent clients are unavailable. Seeding status may be incomplete.</p>{% endif %}
+    {% if truncated %}<p class="alert alert-warn" role="status">Partial results. The disk check reached its time limit. Refresh when storage is less busy.</p>{% endif %}
+    {% if rows.is_empty() %}
+    <div class="storage-empty">
+        <h4>No recorded originals to measure</h4>
+        <p>Ryokan can check downloads when it has a saved file path. Client history alone cannot tell us what remains on disk.</p>
+    </div>
+    {% else %}
+    <section class="storage-summary" aria-label="Space used by recorded originals">
+        <div class="storage-heading">
+            <div class="storage-total">
+                <strong>{% if measured > 0 %}{{ self::display_bytes(self.total()) }}{% else %}Unmeasured{% endif %}</strong>
+                <span>on disk · {{ measured }} unique file{% if measured != 1 %}s{% endif %}</span>
+            </div>
+            <small>Checked {{ measured_at }}</small>
+        </div>
+        {% if self.total() > 0 %}
+        <div class="storage-meter" aria-hidden="true"><span style="width:{{ self.percent() }}%"></span></div>
+        {% endif %}
+        <div class="storage-key">
+            <div><span>Single-link files</span><strong>{{ self::display_bytes(self.exclusive) }}</strong></div>
+            <div><span>Shared by hardlinks</span><strong>{{ self::display_bytes(self.shared) }}</strong></div>
+            <div><span>Passed cleanup preview</span><strong>{{ self::display_bytes(self.preview) }}</strong></div>
+        </div>
+        <details class="storage-notes"><summary>How much space could I free?</summary>
+            <p>Each file counts once, using space allocated on disk. A hardlink shares its data with another path. Removing one link keeps that space in use.</p>
+            <p>Preview counts only single-link files that passed the last preview. Ryokan checks again before automatic cleanup. Actual savings can vary with filesystem snapshots and shared blocks.</p>
+            <p>This checks recorded video paths only. Other downloads, incomplete transfers, the library and recovery folders are outside this report.</p>
+        </details>
+    </section>
+    {% if unknown > 0 %}<p class="storage-note">{{ unknown }} unmeasured record{% if unknown != 1 %}s{% endif %} excluded from totals.</p>{% endif %}
+    <div class="storage-tools">
+        <input type="search" id="storage-search" placeholder="Search title, file or grab…" aria-label="Search originals">
+        <select id="storage-filter" aria-label="Filter download originals">
+            <option value="all">All originals</option>
+            <option value="review">Needs review</option>
+            <option value="waiting">Awaiting checks</option>
+            <option value="verified">Passed preview</option>
+            <option value="seeding">Seeding</option>
+            <option value="kept">Kept</option>
+            <option value="shared">Shared by hardlinks</option>
+            <option value="history">Removed or empty</option>
+            <option value="unknown">Unverified</option>
+        </select>
+        <button type="button" class="btn btn-ghost btn-sm" id="storage-reset">Reset</button>
+        <span id="storage-count" role="status"></span>
+    </div>
+    <div class="storage-list" role="list" aria-label="Recorded download files">
+        <div class="storage-head" aria-hidden="true"><span>Original</span><span>Status</span><span>Reason and next check</span><span>On disk</span></div>
+        {% for r in rows %}
+        <div class="storage-row" role="listitem" data-status="{{ r.kind }}" data-shared="{{ r.shared }}" data-bytes="{% if let Some(bytes) = r.bytes %}{{ bytes }}{% endif %}">
+            <div class="storage-file">
+                <strong title="{{ r.title }}">{{ r.title }}</strong>
+                <details><summary>{% if !r.episodes.is_empty() %}{{ r.episodes }} · {% endif %}{{ r.client }} · Grab #{{ r.grab }}</summary><span>{{ r.name }}</span></details>
+            </div>
+            <div class="storage-status"><span>{{ r.label }}</span></div>
+            <div class="storage-reason">
+                {{ r.reason }}
+                {% if !r.schedule.is_empty() %}<small>{{ r.schedule }}</small>{% endif %}
+                {% if let Some(id) = r.review %}<a href="/system/edition-review/{{ id }}?return_to=%2Fdownloads%3Ftab%3Dstorage">Compare files</a>
+                {% else if r.kind == "review" %}<a href="/downloads?tab=seeding&amp;check_failed=true">View cleanup details</a>{% endif %}
+            </div>
+            <div class="storage-size">{% if let Some(bytes) = r.bytes %}{{ self::display_bytes(*bytes) }}{% else %}Unknown{% endif %}
+                {% if r.shared %}<small>Hardlinked</small>{% endif %}
+            </div>
+        </div>
+        {% endfor %}
+    </div>
+    <p id="storage-no-matches" hidden>No matching downloads. Try a different filter or reset the search.</p>
+    {% endif %}
+    {% if historical_unmeasured > 0 %}<p class="storage-note">{{ historical_unmeasured }} historical path{% if historical_unmeasured != 1 %}s{% endif %} unavailable and excluded from this report. A missing path does not confirm removal.</p>{% endif %}
+    {% if untracked > 0 %}<p class="storage-note">{{ untracked }} completed torrent job{% if untracked != 1 %}s{% endif %} without a measured file. Torrent sizes can include skipped files and are excluded.</p>{% endif %}
+    <p class="storage-foot"><a href="/downloads?tab=seeding">View source checks and client controls</a></p>
+</div>

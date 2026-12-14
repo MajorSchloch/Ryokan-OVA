@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %} - Download storage{% endblock %}
+{% block content %}
+{% let blocklist_count = 0 %}
+{% include "partials/downloads/tabs.html" %}
+<section id="download-storage" aria-labelledby="storage-title">
+    <div class="storage-heading">
+        <h3 id="storage-title">Download originals</h3>
+        <button id="storage-refresh" class="btn btn-secondary btn-sm" type="button">
+            <svg width="15" height="15" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6v6h-6M4 18v-6h6M5 8a8 8 0 0 1 15 4M4 12a8 8 0 0 0 15 4"/></svg>
+            Refresh
+        </button>
+    </div>
+    <p id="storage-state" role="status">Checking recorded download files…</p>
+    <noscript>Enable JavaScript to check download storage.</noscript>
+    <div id="storage-result"></div>
+</section>
+{% endblock %}
+{% block page_js %}<script src="/static/js/downloads.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}

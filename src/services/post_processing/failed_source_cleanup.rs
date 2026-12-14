@@ -36,6 +36,43 @@ pub fn enabled() -> bool {
     Mode::current() != Mode::Off
 }
 
+/// Read-only view for Downloads. A check can outlive a re-grab of the same job.
+pub(crate) fn recorded_source(
+    key: &str,
+    detail: &str,
+    grab: i64,
+    attempt: &str,
+    client: i64,
+    hash: &str,
+) -> Option<(String, String, String, Vec<i32>)> {
+    // A held multi-episode or nested file can be measured even though it
+    // must never pass the cleanup worker's stricter parse() below.
+    let r = Rejection::decode(key, detail).ok()?;
+    if (
+        r.grab_id,
+        r.grabbed_at.as_str(),
+        r.download_client_id,
+        r.job_key.as_str(),
+    ) != (grab, attempt, client, hash)
+        || r.source_identity.is_empty()
+        || !Path::new(&r.source_root).is_absolute()
+        || !Path::new(&r.relative_path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        || r.relative_path.is_empty()
+        || !crate::services::download_client::nzbget::owns_job_key(hash, client)
+    {
+        return None;
+    }
+    let source = Path::new(&r.source_root).join(r.relative_path);
+    Some((
+        r.source_root,
+        source.to_str()?.to_owned(),
+        r.source_identity,
+        r.episodes,
+    ))
+}
+
 pub(crate) async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS failed_source_checks (
@@ -77,7 +114,7 @@ struct Replacement {
 }
 
 impl Rejection {
-    fn parse(key: &str, detail: &str) -> Result<Self, String> {
+    fn decode(key: &str, detail: &str) -> Result<Self, String> {
         let r: Self = serde_json::from_str(detail).map_err(|_| "Unreadable rejection receipt")?;
         if key
             != format!(
@@ -85,7 +122,15 @@ impl Rejection {
                 hex::encode(Sha256::digest(detail.as_bytes()))
             )
             || r.version != 1
-            || r.owner_series_id != r.series_id
+        {
+            return Err("Invalid rejection receipt".into());
+        }
+        Ok(r)
+    }
+
+    fn parse(key: &str, detail: &str) -> Result<Self, String> {
+        let r = Self::decode(key, detail)?;
+        if r.owner_series_id != r.series_id
             || r.episodes.len() != 1
             || r.episodes[0] <= 0
             || !Path::new(&r.source_root).is_absolute()

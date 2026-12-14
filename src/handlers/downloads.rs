@@ -15,6 +15,7 @@ use crate::AppState;
 use crate::models::grabbed_torrents;
 use crate::services::download_client::{DownloadClient, DownloadItemState};
 mod cleanup;
+mod storage;
 use std::collections::{HashMap, HashSet};
 
 /// Route a queue-action (pause/resume/delete) to the right client by
@@ -317,6 +318,7 @@ fn client_kind_display(kind: &str) -> &'static str {
 
 fn normalize_tab(tab: Option<String>) -> String {
     match tab.as_deref() {
+        Some("storage") => "storage".to_string(),
         Some("seeding") => "seeding".to_string(),
         Some("history") => "history".to_string(),
         Some("blocklist") => "blocklist".to_string(),
@@ -331,6 +333,9 @@ pub async fn downloads_page(
     let source_fragment = params.fragment.as_deref() == Some("sources");
     let fragment = params.fragment.as_deref() == Some("queue") || source_fragment;
     let tab = normalize_tab(params.tab);
+    if tab == "storage" && !fragment {
+        return storage::page(&state, params.fragment.as_deref() == Some("storage")).await;
+    }
 
     // Load once up-front so history/blocklist queries can honor the
     // user's title_language preference. Queue doesn't need it — the

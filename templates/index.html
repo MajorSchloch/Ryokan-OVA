@@ -209,7 +209,8 @@
         </a>
         <div class="series-info">
             {% if !franchise.alternate_titles.is_empty() %}
-            <p class="franchise-card-aliases">{{ franchise.alternate_titles|join(" · ") }}</p>
+            {% let aliases = franchise.alternate_titles.join(" · ") %}
+            <p class="franchise-card-aliases" title="{{ aliases }}">{{ aliases }}</p>
             {% endif %}
             {% if !franchise.statuses.is_empty() %}
             <ul class="franchise-card-statuses" aria-label="Release status">
