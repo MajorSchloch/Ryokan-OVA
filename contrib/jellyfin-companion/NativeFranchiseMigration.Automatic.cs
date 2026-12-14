@@ -179,7 +179,7 @@ public sealed partial class NativeFranchiseMigration
         {
             throw new InvalidOperationException("The catalog changed an active release folder or identity.");
         }
-        var available = 0;
+        var available = new List<int>();
         var newFiles = false;
         var waitingForIndex = new List<string>();
         foreach (var (providerId, folder) in releases)
@@ -203,7 +203,7 @@ public sealed partial class NativeFranchiseMigration
             {
                 continue;
             }
-            available++;
+            available.Add(providerId);
             if (files.Count == saved.Length)
             {
                 continue;
@@ -227,7 +227,7 @@ public sealed partial class NativeFranchiseMigration
                 waitingForIndex.AddRange(indexedFiles.Except(files, StringComparer.Ordinal).Select(path => "-" + path));
             }
         }
-        if (previous is null && available < (guide.ParentFranchiseId is null ? 2 : 1))
+        if (previous is null && (available.Count == 0 || available is [var only] && !guide.CanStartWith(only)))
         {
             return Availability.Current;
         }

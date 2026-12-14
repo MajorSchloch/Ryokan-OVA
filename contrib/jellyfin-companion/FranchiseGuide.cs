@@ -51,6 +51,45 @@ public sealed record FranchiseGuide(
 
     internal int Owner => OwnerId ?? int.Parse(FranchiseId.AsSpan("anilist:".Length), CultureInfo.InvariantCulture);
 
+    // A saved franchise can begin with a numbered sequel. Never use a
+    // season-like filename or an unrelated movie to establish membership.
+    internal bool CanStartWith(int releaseId) => ParentFranchiseId is not null
+        || SeasonSlot(Releases.Single(r => r.AniListId == releaseId), allowBase: false) is not null;
+
+    internal int? SeasonSlot(GuideRelease release, bool allowBase)
+    {
+        if (!FranchiseId.StartsWith("ryokan:", StringComparison.Ordinal) || ParentFranchiseId is not null
+            || release is not { SourceProviderId: not null, Alias: not null, Optional: false,
+                Format: ReleaseFormat.Tv or ReleaseFormat.Ona,
+                Relation: ReleaseRelation.Main or ReleaseRelation.Sequel or ReleaseRelation.Prequel })
+            return null;
+        if (allowBase && release.Relation != ReleaseRelation.Sequel
+            && release.Title.Equals(Title, StringComparison.OrdinalIgnoreCase))
+            return 1;
+        return ReleaseNames.ExplicitSeason(Title, release)?.Number;
+    }
+
+    // When the catalog owner is an unavailable recap, use only a verified
+    // sequence of available seasons. A movie or a gap never bridges two arcs.
+    internal GuideRelease[] LocalSeasons(IEnumerable<GuideRelease> available)
+    {
+        if (CuratedReleaseOrder) return [];
+        var matches = available.Select(r => (Release: r, Number: SeasonSlot(r, allowBase: true)))
+            .Where(item => item.Number.HasValue).OrderBy(item => item.Number).ToArray();
+        if (matches.Length == 0 || matches is [var only] && SeasonSlot(only.Release, allowBase: false) is null)
+            return [];
+        for (var i = 1; i < matches.Length; i++)
+        {
+            var (prior, number) = matches[i - 1];
+            var (next, following) = matches[i];
+            if (following != number + 1
+                || !((next.Relation == ReleaseRelation.Sequel && next.RelatedTo == prior.AniListId)
+                    || (prior.Relation == ReleaseRelation.Prequel && prior.RelatedTo == next.AniListId)))
+                return [];
+        }
+        return matches.Select(item => item.Release).ToArray();
+    }
+
     internal static FranchiseGuide? Read(string path)
     {
         if (!File.Exists(path))

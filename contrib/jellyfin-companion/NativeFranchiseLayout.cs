@@ -218,19 +218,28 @@ internal static class NativeViewBuilder
                 return null;
             }
             var folder = legacy ? null : Path.Combine(sourceRoot!, release.Alias!);
+            // Count only folders with videos when choosing the initial slots.
+            // Empty follow folders may or may not have a Jellyfin series yet.
+            if (folder is not null && !claimed.Contains(folder)
+                && (!Directory.Exists(folder) || !VideoPaths(folder).Any()))
+                return null;
             var matches = candidates.Where(item => (folder is null || item.Path == folder) && HasProvider(item, provider)).ToArray();
             if (matches.Length > 1)
             {
                 throw new InvalidOperationException($"Provider ID {provider} matches several releases in this library.");
             }
 
-            if (matches.Length == 0 && folder is not null && Directory.Exists(folder) && !claimed.Contains(folder))
+            if (matches.Length == 0 && folder is not null && !claimed.Contains(folder))
             {
                 throw new InvalidOperationException($"The indexed release does not match provider ID {provider}.");
             }
             return matches.SingleOrDefault();
         });
 
+        // A series that starts at S2 should also be S2 for clients which
+        // display only the native slot. Never renumber an existing season.
+        var numberedStart = !legacy && guide.ParentFranchiseId is null
+            && (previous is null ? sources.Values.Count(s => s is not null) == 1 : seasons.All(s => s.Number > 1));
         foreach (var release in guide.Releases)
         {
             if (sources[release.AniListId] is not { } source)
@@ -258,14 +267,19 @@ internal static class NativeViewBuilder
             var episodes = children.OfType<Episode>().Where(item => !string.IsNullOrEmpty(item.Path)).ToArray();
             if (episodes.Length == 0)
             {
+                if (!legacy && oldSeasons.Length == 0)
+                    throw new InvalidOperationException("The original release videos have not been indexed yet.");
                 continue;
             }
 
             var episodesBySeason = episodes.ToLookup(episode => episode.ParentIndexNumber);
             var sourceSeasons = children.OfType<Season>().Where(season => episodesBySeason.Contains(season.IndexNumber))
                 .OrderBy(season => season.IndexNumber == 0).ToArray();
+            var preferredSlot = numberedStart && oldSeasons.Length == 0
+                ? guide.SeasonSlot(release, allowBase: previous is not null) : null;
             // A release can have one regular season and an accompanying Season 0.
             if (sourceSeasons.Length is 0 or > 2
+                || (preferredSlot.HasValue && sourceSeasons[0].IndexNumber is null or <= 0)
                 || (sourceSeasons.Length == 2 && (sourceSeasons[0].IndexNumber is null or <= 0 || sourceSeasons[1].IndexNumber != 0))
                 || episodes.Any(item => item.IndexNumber is null or <= 0 || !IsBelow(item.Path, source.Path) || !File.Exists(item.Path)
                     || sourceSeasons.All(season => season.IndexNumber != item.ParentIndexNumber)))
@@ -296,25 +310,29 @@ internal static class NativeViewBuilder
                     }
                     seasons.Remove(oldSeason);
                 }
-                var number = oldSeason?.Number ?? ++slot;
+                var number = oldSeason?.Number ?? slot + 1;
+                if (!specials && preferredSlot is int candidate && seasons.All(s => s.Number != candidate))
+                    number = candidate;
+                slot = Math.Max(slot, number);
                 var seasonTitle = oldSeason?.Title ?? (specials ? $"{release.Title} (Specials)" : legacy ? release.Title : SeasonTitle(release));
                 seasons.Add(BuildSeason(release, source, sourceSeason, episodesBySeason[sourceSeason.IndexNumber], oldSeason,
                     finalSeries, stage, number, seasonTitle, specials));
             }
         }
 
-        if (seasons.Count == 0 || (!legacy && previous is null && guide.ParentFranchiseId is null && seasons.Count(season => !season.IsSpecials) < 2))
+        var regular = seasons.Where(season => !season.IsSpecials).ToArray();
+        if (regular.Length == 0 || (!legacy && previous is null && regular is [var only] && !guide.CanStartWith(only.AniListId)))
         {
             return null;
         }
         if (previous is null)
         {
-            var owner = sources.GetValueOrDefault(guide.Owner);
+            var owner = sources.GetValueOrDefault(guide.Owner) ?? sources.GetValueOrDefault(regular[0].AniListId);
             WriteNfo(Path.Combine(stage, "tvshow.nfo"), new XElement("tvshow",
                 new XElement("title", title), new XElement("plot", owner?.Overview),
                 owner?.Genres.Select(genre => new XElement("genre", genre)),
                 new XElement("uniqueid", new XAttribute("type", "RyokanFranchise"), guide.FranchiseId)));
-            CopyPoster(owner ?? sources.GetValueOrDefault(seasons[0].AniListId), stage);
+            CopyPoster(owner, stage);
         }
 
         return new NativeLayout(previous?.FranchiseId ?? guide.FranchiseId, libraryName, title, finalSeries,
@@ -447,13 +465,15 @@ internal static class NativeViewBuilder
             && value == Math.Abs((long)id);
     }
 
-    internal static HashSet<string> SourceVideos(string folder) =>
+    private static IEnumerable<string> VideoPaths(string folder) =>
         Directory.EnumerateFiles(folder, "*", new EnumerationOptions
         {
             RecurseSubdirectories = true,
             IgnoreInaccessible = false,
             AttributesToSkip = 0
-        }).Where(file => VideoExtensions.Contains(Path.GetExtension(file))).ToHashSet(StringComparer.Ordinal);
+        }).Where(file => VideoExtensions.Contains(Path.GetExtension(file)));
+
+    internal static HashSet<string> SourceVideos(string folder) => VideoPaths(folder).ToHashSet(StringComparer.Ordinal);
 
     internal static bool StillCoversSource(string folder, IEnumerable<NativeSeason> seasons)
     {

@@ -27,6 +27,8 @@ Library-wide grouping requires a Ryokan build that exports the franchise catalog
 
 Jellyfin shows one series for each verified franchise with two or more available releases. Movies, OVAs, and specials have their format in the named season. Jellyfin Web also shows Ryokan's watch guide beside the season list.
 
+Starting with Companion 0.11, a single numbered TV or online season can also appear under its saved franchise name. Update Ryokan as well so it publishes franchises with just one tracked release. Companion requires a matching parent title, explicit season number, provider ID and source folder. For example, if you have only **An Adventure Season 2**, Jellyfin shows **An Adventure** with season 2 inside. No empty season 1 appears. When you add the first season later, it can take the vacant slot without changing the existing IDs. Side stories and standalone movies still need their own verified grouping.
+
 The initial season order uses the first-watch route or a verified watch sequence when available. Otherwise, it follows Ryokan's storyline sections and premiere order. A later import gets the next free season number. When Ryokan publishes a reviewed first-watch order, the standard Jellyfin season shelf displays each release at its guide position. For example, a late import of *Legend of Crimson* appears after KONOSUBA Season 2 and before Megumin’s prequel. Clients that sort seasons locally by number still show the assigned numbers.
 
 Activation verifies the original media paths, scans the new links, and transfers watched status, resume positions, play counts, last-played dates, and favourites. The original files and their external audio and subtitle tracks play through links. Jellyfin uses new item IDs for newly grouped items and keeps the IDs of active grouped items when episodes or releases are added.
@@ -41,7 +43,7 @@ The first batch may take time because Jellyfin processes the media at its new pa
 
 ## Automatic updates
 
-Companion 0.4 updates an enrolled Anime library after ordinary Jellyfin scans, at startup, and every 15 minutes. Ryokan requests an ordinary scan after an import. Companion checks the source files even when the franchise catalog is identical. A new episode, release, or attached special can join its franchise automatically. A newly eligible franchise appears as one entry once two releases have playable media.
+Companion updates an enrolled Anime library after ordinary Jellyfin scans, at startup, and every 15 minutes. Ryokan requests an ordinary scan after an import. Companion checks the source files even when the franchise catalog is identical. A new episode, release, or attached special can join its franchise automatically. New franchises use the same eligibility checks as a manual preview.
 
 Companion waits while someone plays the affected franchise and checks again when playback stops. An update keeps the item IDs of previously grouped episodes. If the source and Jellyfin index disagree, Companion can request a scan. Repeated checks of the same incomplete inventory share that request. Uncertain mappings appear in the Jellyfin log and in the plugin’s `native-franchise/automatic-review.json`. Companion retains the registered mapping when a source disappears or changes identity.
 
@@ -112,6 +114,7 @@ Run the tests with a disposable Jellyfin server and generated media.
 python3 tests/verify.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/library.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll --legacy /path/to/0.2.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/single_release.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/season_shelf.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/season_posters.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 ```

@@ -26,7 +26,9 @@ internal sealed class ReleaseNames
         foreach (var release in releases)
         {
             var title = release.Title.Trim();
-            if (numbered && release == owner)
+            if (ExplicitSeason(series, release) is { } explicitSeason)
+                title = explicitSeason.Label;
+            else if (numbered && release == owner)
                 title = "Season 1";
             else if (numbered && seasons.TryGetValue(release.AniListId, out var season)
                 && main.Equals(season.Root, StringComparison.OrdinalIgnoreCase))
@@ -46,6 +48,26 @@ internal sealed class ReleaseNames
     }
 
     internal string Title(GuideRelease release) => titles[release.AniListId];
+
+    // A folder may use " - " where the original release has a colon. Only
+    // shorten a complete season designation following the exact parent title.
+    // A bare number is ambiguous without the numbered family checked above.
+    internal static (int Number, string Label)? ExplicitSeason(string series, GuideRelease release)
+    {
+        if (release.Format is not (ReleaseFormat.Tv or ReleaseFormat.Ona)) return null;
+        var match = Regex.Match(release.Title.Trim(),
+            @"^(?<parent>.+?) +(?:(?:season +|s)0?(?<number>[1-9][0-9]?)|(?<number>[1-9][0-9]?)(?:st|nd|rd|th) +season)(?: *[:：–—-] *(?<subtitle>.+))?$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+        if (!match.Success) return null;
+        static string Normal(string text) => Regex.Replace(text.Trim(), @"\s*[:：–—]\s*", " - ");
+        if (!Normal(series).Equals(Normal(match.Groups["parent"].Value), StringComparison.OrdinalIgnoreCase))
+            return null;
+        var number = int.Parse(match.Groups["number"].Value, System.Globalization.CultureInfo.InvariantCulture);
+        var label = "Season " + match.Groups["number"].Value;
+        var subtitle = match.Groups["subtitle"].Value.Trim().TrimEnd('-', '–', '—').TrimEnd();
+        if (subtitle.Length == 0) return (number, label);
+        return char.IsDigit(subtitle[0]) ? null : (number, $"{label} – {subtitle}");
+    }
 
     internal string Label(GuideRelease release)
     {
