@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.11.1.0",
+        "changelog": "See short series and movie titles in Next Up and Continue Watching. Jellyfin Web hides internal season numbers for verified single-part movies and specials. Other apps keep their native episode numbers. No library migration is needed from 0.11.0.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.11.1/Jellyfin.Plugin.RyokanCompanion-v0.11.1.zip",
+        "checksum": "d9d096a94a883672e1333e11eaa71750",
+        "timestamp": "2026-12-14T12:28:28Z"
+      },
+      {
         "version": "0.11.0.0",
         "changelog": "Group a verified later season under its franchise, even when it is the only one available. Season numbers and subtitles stay inside. Update Ryokan too. The first grouping transfers playback data to new Jellyfin item IDs.",
         "targetAbi": "12.4.0.0",
