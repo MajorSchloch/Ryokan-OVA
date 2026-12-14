@@ -2561,14 +2561,14 @@ async fn main() {
                     loop {
                         tokio::time::sleep(Duration::from_secs(60)).await;
                         if let Err(error) =
-                            services::post_processing::retained_cleanup::tick(&state).await
-                        {
-                            tracing::warn!(%error, "Retained download cleanup check failed");
-                        }
-                        if let Err(error) =
                             services::post_processing::failed_source_cleanup::tick(&state).await
                         {
                             tracing::warn!(%error, "Failed NZBGet source cleanup check failed");
+                        }
+                        if let Err(error) =
+                            services::post_processing::retained_cleanup::tick(&state).await
+                        {
+                            tracing::warn!(%error, "Retained download cleanup check failed");
                         }
                     }
                 }

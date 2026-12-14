@@ -71,6 +71,9 @@ impl Scope {
             Err(_) => return Unknown("File metadata unavailable."),
         };
         if source.status == "removed"
+            || source
+                .retired_size
+                .is_some_and(|size| u64::try_from(size) != Ok(meta.len()))
             || (!source.identity.is_empty()
                 && !FileIdentity::from_metadata(&meta)
                     .is_ok_and(|id| id.cache_key() == source.identity))

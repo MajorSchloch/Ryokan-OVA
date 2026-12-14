@@ -1,6 +1,9 @@
 //! Retire a single rejected NZBGet video only after verifying its independent replacement.
 use std::path::{Component, Path};
 
+mod continuity;
+pub(super) use continuity::{Link, before_retirement};
+
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
@@ -30,6 +33,10 @@ impl Mode {
             _ => Self::Off,
         }
     }
+}
+
+pub(crate) fn applies() -> bool {
+    Mode::current() == Mode::Apply
 }
 
 pub fn enabled() -> bool {
@@ -80,6 +87,12 @@ pub(crate) async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
              status TEXT NOT NULL DEFAULT 'waiting', reason TEXT NOT NULL DEFAULT '',
              next_check INTEGER NOT NULL DEFAULT 0, stage TEXT NOT NULL DEFAULT '');
          CREATE INDEX IF NOT EXISTS failed_source_checks_due ON failed_source_checks(next_check,rejection_id);
+         CREATE TABLE IF NOT EXISTS failed_source_preservations (
+             rejection_id INTEGER NOT NULL REFERENCES failed_source_checks(rejection_id) ON DELETE CASCADE,
+             retained_id INTEGER NOT NULL REFERENCES retained_download_files(id) ON DELETE CASCADE,
+             rejection_key TEXT NOT NULL, original_identity TEXT NOT NULL,
+             imported_identity TEXT NOT NULL, output_identity TEXT NOT NULL, library TEXT NOT NULL, pair_stamp TEXT NOT NULL,
+             PRIMARY KEY (rejection_id, retained_id));
          INSERT OR IGNORE INTO failed_source_checks(rejection_id)
          SELECT id FROM library_activity WHERE action='Download file rejected';",
     )
@@ -111,6 +124,8 @@ struct Replacement {
     library: String,
     library_identity: String,
     file: String,
+    retained_id: Option<i64>,
+    pair_stamp: Option<String>,
 }
 
 impl Rejection {
@@ -196,7 +211,8 @@ async fn replacement(
     let source = source.to_str().ok_or("Invalid source path")?;
     let query=concat!(include_str!("failed_source_matches.sql"), "
         SELECT m.grab_id,coalesce(m.installed_path,rf.library) AS library,
-               coalesce(m.installed_identity,rf.library_identity) AS library_identity,m.file
+               coalesce(p.output_identity,m.installed_identity,rf.library_identity) AS library_identity,m.file,
+               rf.id AS retained_id, p.pair_stamp
         FROM eligible f JOIN matches m ON m.failed_id=f.id
         JOIN grabbed_torrents g ON g.id=f.id JOIN download_clients d ON d.id=g.download_client_id
         JOIN series s ON s.id=g.series_id AND s.anilist_id=?8
@@ -204,11 +220,15 @@ async fn replacement(
             AND a.grab_id=g.id AND a.action='Download file rejected'
         LEFT JOIN retained_download_files rf ON rf.grab_id=m.grab_id AND rf.hash=m.hash
             AND rf.grabbed_at=m.grabbed_at AND rf.series_id=s.id AND rf.source_root=m.root
-            AND rf.episodes_json=?9 AND rf.status!='interrupted'
+            AND rf.episodes_json=?9
+        LEFT JOIN failed_source_preservations p ON p.rejection_id=a.id AND p.rejection_key=a.operation_key
+            AND p.retained_id=rf.id AND rf.status='removed' AND rf.retired_library_identity=p.output_identity
+            AND rf.source_identity=p.original_identity AND rf.library_identity=p.imported_identity AND rf.library=p.library
         WHERE f.id=?1 AND f.series_id=?3 AND f.hash=?4 AND g.grabbed_at=?5 AND g.completed_seen_at=?6
             AND g.download_client_id=?7 AND d.enabled=1 AND d.remove_completed=1
             AND d.updated_at<=unixepoch(g.grabbed_at) AND g.failure_reason='requirements_rejected'
             AND g.replaced_by_grab_id IS NULL AND g.imported_at IS NULL AND g.is_batch=0
+            AND (rf.id IS NULL OR rf.status!='interrupted')
             AND ((m.installed_path IS NULL AND m.installed_identity IS NULL)
                  OR (m.installed_path LIKE '/%' AND m.installed_identity!=''
                      AND (rf.library IS NULL OR (rf.library=m.installed_path AND rf.library_identity=m.installed_identity))))
@@ -378,6 +398,33 @@ async fn checked_policy(
     Ok(policy)
 }
 
+/// A committed placement may arrive just after the failed check went to
+/// sleep. Only wake exact episode receipts, never every episode in a pack.
+pub(super) async fn wake_replacements(db: &SqlitePool, grab: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE failed_source_checks SET next_check=unixepoch()
+         WHERE status IN ('waiting','held') AND rejection_id IN (
+            SELECT a.id FROM library_activity i
+            JOIN grabbed_torrents g ON g.id=i.grab_id AND g.state='imported'
+            JOIN json_each(CASE WHEN json_valid(i.detail) THEN i.detail END,'$.episodes') e
+            JOIN library_activity a ON a.series_id=i.series_id AND a.provider_id=i.provider_id
+                AND a.action='Download file rejected' AND a.grab_id!=i.grab_id
+            JOIN grabbed_torrents f ON f.id=a.grab_id AND f.state='failed'
+                AND f.failure_reason='requirements_rejected'
+            WHERE i.grab_id=? AND i.action IN ('Imported','Upgraded') AND e.type='integer'
+              AND i.operation_key='import:'||g.id||':'||g.grabbed_at||':'||i.series_id||':'||
+                   json_extract(CASE WHEN json_valid(i.detail) THEN i.detail END,'$.file')
+              AND CASE WHEN json_valid(a.detail) THEN
+                a.detail->>'$.grabbed_at'=f.grabbed_at AND a.detail->>'$.job_key'=f.hash
+                AND a.detail->'$.episodes'=json_array(e.value) END
+         )",
+    )
+    .bind(grab)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub async fn tick(state: &AppState) -> Result<(), String> {
     let mode = Mode::current();
     if mode == Mode::Off {
@@ -401,21 +448,23 @@ async fn check_next(
     }
     // Select from the durable queue, not the 25-row report. A held source
     // yields its slot so subsequent entries can progress.
-    let row: Option<(i64, String, String)> = sqlx::query_as(
-        "SELECT a.id,a.operation_key,a.detail FROM failed_source_checks c
+    let row: Option<(i64, String, String, i64)> = sqlx::query_as(
+        "SELECT a.id,a.operation_key,a.detail,c.next_check FROM failed_source_checks c
          JOIN library_activity a ON a.id=c.rejection_id AND a.action='Download file rejected'
          JOIN grabbed_torrents g ON g.id=a.grab_id AND g.state='failed'
              AND g.failure_reason='requirements_rejected' AND g.grabbed_at=(CASE WHEN json_valid(a.detail) THEN a.detail END)->>'$.grabbed_at'
              AND g.hash=(CASE WHEN json_valid(a.detail) THEN a.detail END)->>'$.job_key'
-         WHERE c.status NOT IN ('interrupted','removed') AND c.next_check<=unixepoch()
+         WHERE c.status NOT IN ('interrupted','removed')
+             AND (c.next_check<=unixepoch() OR (? AND c.status='eligible'))
              AND NOT EXISTS(SELECT 1 FROM library_activity done WHERE done.operation_key=
                    'failed_source_cleaned:'||g.id||':'||g.grabbed_at||':'||g.hash)
          ORDER BY c.next_check,c.rejection_id LIMIT 1",
     )
+    .bind(mode == Mode::Apply)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| e.to_string())?;
-    let Some((id, key, detail)) = row else {
+    let Some((id, key, detail, scheduled)) = row else {
         return Ok(());
     };
     let result = match Rejection::parse(&key, &detail) {
@@ -430,17 +479,41 @@ async fn check_next(
         ),
         Err(reason) => ("held", reason),
     };
+    // A replacement may have just woken the check during verification.
+    // Do not overwrite that request or an interrupted staging receipt.
     sqlx::query(
-        "UPDATE failed_source_checks SET status=CASE WHEN status='interrupted' THEN status ELSE ? END,
-        reason=?,next_check=unixepoch()+86400 WHERE rejection_id=? AND status!='removed'",
+        "UPDATE failed_source_checks SET status=?,reason=?,next_check=unixepoch()+86400
+         WHERE rejection_id=? AND next_check=? AND status NOT IN ('removed','interrupted')",
     )
     .bind(status)
     .bind(reason)
     .bind(id)
+    .bind(scheduled)
     .execute(&state.db)
     .await
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn download_root<'a>(
+    allowed_root: Option<&'a Path>,
+    download_path: &'a str,
+) -> Result<&'a Path, String> {
+    // When NZBGet chooses the destination by category there is no configured
+    // local download path. Require a separately authorized local root then.
+    let route_root = (!download_path.is_empty()).then(|| Path::new(download_path));
+    let root = allowed_root
+        .or(route_root)
+        .ok_or("Set RYOKAN_FAILED_NZBGET_ROOT to the category's completed-download directory")?;
+    if !root.is_absolute()
+        || root.parent().is_none()
+        || route_root.is_some_and(|path| !root.starts_with(path))
+    {
+        return Err(
+            "The allowed cleanup root must be a dedicated absolute download directory".into(),
+        );
+    }
+    Ok(root)
 }
 
 async fn check(
@@ -460,20 +533,7 @@ async fn check(
         .await
         .map_err(|e| e.to_string())?
         .ok_or("Download client unavailable")?;
-    // When NZBGet chooses the destination by category there is no configured
-    // local download path. Require a separately authorized local root then.
-    let route_root = (!route.download_path.is_empty()).then(|| Path::new(&route.download_path));
-    let root = allowed_root
-        .or(route_root)
-        .ok_or("Set RYOKAN_FAILED_NZBGET_ROOT to the category's completed-download directory")?;
-    if !root.is_absolute()
-        || root.parent().is_none()
-        || route_root.is_some_and(|path| !root.starts_with(path))
-    {
-        return Err(
-            "The allowed cleanup root must be a dedicated absolute download directory".into(),
-        );
-    }
+    let root = download_root(allowed_root, &route.download_path)?;
     exact_folder(r, cfg, root).await?;
     let source = Path::new(&owner.source);
     let library = Path::new(&replaced.library);
@@ -491,7 +551,18 @@ async fn check(
     }
     let policy = checked_policy(state, cfg, r, &replaced).await?;
     retained_source_guard::native(state, &owner).await?;
-    preservation::verify_independent(source, library, &policy).await?;
+    // Only the video comparison is transitive. Even if Tdarr deliberately
+    // dropped an optional track from the accepted input, the current output
+    // must preserve every track from the rejection.
+    if let Some(stamp) = &replaced.pair_stamp {
+        if proof.continuity_stamp().as_ref() != Some(stamp) {
+            return Err("The rejected file or Tdarr output changed after verification".into());
+        }
+        // No Tdarr selection can authorize omissions from a different source.
+        preservation::verify(source, library, &policy, None).await?;
+    } else {
+        preservation::verify_independent(source, library, &policy).await?;
+    }
     proof.recheck()?;
     if mode != Mode::Apply {
         return Ok(false);
@@ -570,7 +641,7 @@ async fn check(
     event.grab_id = Some(r.grab_id);
     event.detail=serde_json::json!({"version":1,"source_root":r.source_root,"source":owner.source,
         "source_identity":r.source_identity,"replacement":replaced.library,"replacement_identity":replaced.library_identity,
-        "replacement_grab":replaced.grab_id,"episodes":r.episodes}).to_string();
+        "replacement_grab":replaced.grab_id,"episodes":r.episodes,"verified_through_tdarr":replaced.pair_stamp.is_some()}).to_string();
     if !library_activity::insert_event(&mut *tx, event)
         .await
         .map_err(|e| e.to_string())?

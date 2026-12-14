@@ -261,3 +261,211 @@ async fn interrupted_checks_stay_visible_after_the_catalog_changes() {
     );
     assert!(f.source.is_file());
 }
+
+#[tokio::test]
+async fn wakes_only_a_held_current_attempt_after_a_matching_placement() {
+    let (f, _, r) = setup(false).await;
+    let db = &f.state.db;
+    let installed: i64 =
+        sqlx::query_scalar("SELECT grab_id FROM library_activity WHERE action='Imported'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    let due = || async {
+        sqlx::query_scalar::<_, bool>("SELECT next_check<=unixepoch() FROM failed_source_checks")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+    for status in ["removed", "interrupted", "held"] {
+        sqlx::query("UPDATE failed_source_checks SET status=?, next_check=unixepoch()+86400")
+            .bind(status)
+            .execute(db)
+            .await
+            .unwrap();
+        wake_replacements(db, installed).await.unwrap();
+        assert_eq!(due().await, status == "held");
+    }
+    sqlx::query("UPDATE failed_source_checks SET next_check=unixepoch()+86400")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE library_activity SET detail=json_set(detail,'$.episodes',json('[2]')) WHERE action='Imported'")
+        .execute(db).await.unwrap();
+    wake_replacements(db, installed).await.unwrap();
+    assert!(!due().await);
+    sqlx::query("UPDATE library_activity SET detail=json_set(detail,'$.episodes',json('[1]')) WHERE action='Imported'")
+        .execute(db).await.unwrap();
+    sqlx::query("UPDATE grabbed_torrents SET grabbed_at='another attempt' WHERE id=?")
+        .bind(installed)
+        .execute(db)
+        .await
+        .unwrap();
+    wake_replacements(db, installed).await.unwrap();
+    assert!(!due().await);
+    sqlx::query("UPDATE grabbed_torrents SET grabbed_at=? WHERE id=?")
+        .bind(PLACED_AT)
+        .bind(installed)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE grabbed_torrents SET grabbed_at='new attempt' WHERE id=?")
+        .bind(r.grab_id)
+        .execute(db)
+        .await
+        .unwrap();
+    wake_replacements(db, installed).await.unwrap();
+    assert!(!due().await);
+    assert!(f.source.is_file());
+}
+
+#[tokio::test]
+async fn interrupted_retirement_blocks_even_a_direct_placement_receipt() {
+    let (f, id, rejection) = setup(false).await;
+    let db = &f.state.db;
+    let mut conn = db.acquire().await.unwrap();
+    let file = replacement(&mut conn, id, &rejection).await.unwrap();
+    sqlx::query("UPDATE library_activity SET detail=json_set(detail,'$.installed_path',?,'$.installed_identity',?) WHERE action='Imported'")
+        .bind(&file.library).bind(&file.library_identity).execute(&mut *conn).await.unwrap();
+    assert_eq!(replacement(&mut conn, id, &rejection).await.unwrap(), file);
+    sqlx::query("UPDATE retained_download_files SET status='interrupted'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert!(replacement(&mut conn, id, &rejection).await.is_err());
+}
+
+#[tokio::test]
+async fn tdarr_handoff_requires_verified_input_committed_retirement_and_unchanged_output() {
+    tdarr_pair(false).await;
+}
+
+#[tokio::test]
+async fn tdarr_handoff_rejects_an_in_place_edit_even_with_restored_mtime() {
+    tdarr_pair(true).await;
+}
+
+async fn tdarr_pair(edit: bool) {
+    if !fixture::tools_available() {
+        return;
+    }
+    let (f, id, r) = setup(true).await;
+    f.verify_native_cleanup();
+    let db = &f.state.db;
+    let root = f.source.parent().unwrap().parent().unwrap();
+    let cfg = config::get_config(db).await.unwrap().unwrap();
+    let mut row: retained_cleanup::Candidate =
+        sqlx::query_as("SELECT * FROM retained_download_files")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    fs::create_dir_all(&row.source_root).unwrap();
+    let source = Path::new(&row.source);
+    fs::rename(&f.library_file, source).unwrap();
+    row.source_identity = row.library_identity.clone();
+    sqlx::query("UPDATE retained_download_files SET source_identity=library_identity")
+        .execute(db)
+        .await
+        .unwrap();
+    // The accepted file has an extra French track unrelated to the
+    // rejection. Tdarr keeps the two selected subtitles.
+    fixture::transcode(source, &f.library_file, &[2]);
+    let encoded = identity(&f.library_file).await.unwrap().cache_key();
+    let policy = Policy::from_config(
+        &language_preferences::effective_config(db, &cfg, r.series_id)
+            .await
+            .unwrap(),
+    );
+    let selected = [0, 1, 2, 3, 5].into_iter().collect();
+    let omissions = preservation::verify(source, &f.library_file, &policy, Some(&selected))
+        .await
+        .unwrap();
+    assert_eq!(omissions.len(), 1);
+    assert!(
+        preservation::verify_independent(&f.source, &f.library_file, &policy)
+            .await
+            .is_err()
+    );
+    // The usual worker has already seen a transcode and is asleep.
+    check_next(&f.state, Mode::Apply, Some(root)).await.unwrap();
+    assert!(f.source.is_file());
+    let links = before_retirement(&f.state, &cfg, &row, &policy, Some(root))
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("UPDATE retained_download_files SET status='interrupted'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    links
+        .into_iter()
+        .next()
+        .unwrap()
+        .record(&mut tx, &row, &encoded)
+        .await
+        .unwrap();
+    assert!(replacement(&mut tx, id, &r).await.is_err());
+    sqlx::query(
+        "UPDATE retained_download_files SET status='removed',retired_library_identity='changed'",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert!(
+        replacement(&mut tx, id, &r)
+            .await
+            .unwrap()
+            .pair_stamp
+            .is_none()
+    );
+    sqlx::query("UPDATE retained_download_files SET retired_library_identity=?")
+        .bind(&encoded)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let verified = replacement(&mut tx, id, &r).await.unwrap();
+    assert!(verified.pair_stamp.is_some());
+    assert_eq!(verified.library_identity, encoded);
+    fs::remove_file(source).unwrap();
+    tx.commit().await.unwrap();
+    if edit {
+        use std::io::Write;
+        let mut handle = fs::OpenOptions::new().write(true).open(&f.source).unwrap();
+        let mtime = handle.metadata().unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        handle.write_all(b"changed").unwrap();
+        handle.set_modified(mtime).unwrap();
+        drop(handle);
+        assert_eq!(
+            identity(&f.source).await.unwrap().cache_key(),
+            r.source_identity
+        );
+        check_next(&f.state, Mode::Apply, Some(root)).await.unwrap();
+        assert!(f.source.is_file());
+        let reason: String = sqlx::query_scalar("SELECT reason FROM failed_source_checks")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        assert!(reason.contains("changed after verification"), "{reason}");
+        return;
+    }
+    check_next(&f.state, Mode::Preview, Some(root))
+        .await
+        .unwrap();
+    assert!(f.source.is_file());
+    let (status, reason): (String, String) =
+        sqlx::query_as("SELECT status,reason FROM failed_source_checks")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(status, "eligible", "{reason}");
+    check_next(&f.state, Mode::Apply, Some(root)).await.unwrap();
+    assert!(!f.source.exists());
+    assert_eq!(
+        identity(&f.library_file).await.unwrap().cache_key(),
+        encoded
+    );
+    let attested:bool=sqlx::query_scalar("SELECT detail->>'$.verified_through_tdarr' FROM library_activity WHERE action='Failed download source cleaned'").fetch_one(db).await.unwrap();
+    assert!(attested);
+}

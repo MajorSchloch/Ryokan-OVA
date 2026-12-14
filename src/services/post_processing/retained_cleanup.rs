@@ -5,7 +5,9 @@ use std::path::Path;
 use sqlx::SqlitePool;
 
 use super::nzbget_cleanup_files::{DownloadCopy, snapshot_retained};
-use super::{preservation, retained_source_guard as guard, tdarr_attestation};
+use super::{
+    failed_source_cleanup, preservation, retained_source_guard as guard, tdarr_attestation,
+};
 use crate::AppState;
 use crate::models::{config, download_clients, grabbed_torrents::GrabbedTorrent};
 use crate::services::{media_info::FileIdentity, paths, receive_only};
@@ -391,6 +393,24 @@ async fn check(
         return Ok(Outcome::new("eligible", evidence, DAY));
     }
 
+    // Before the accepted input disappears, preserve independent media
+    // evidence for any matching rejection. An unverifiable rejection stays
+    // held and cannot prevent normal cleanup of the accepted input.
+    let links = if failed_source_cleanup::enabled() {
+        let root = paths::env_nonblank("RYOKAN_FAILED_NZBGET_ROOT");
+        failed_source_cleanup::before_retirement(
+            state,
+            cfg,
+            row,
+            &policy,
+            root.as_deref().map(Path::new),
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+
     // Only the final ownership check and unlink share the import and source
     // action locks. Slow transcode and packet checks run outside these locks.
     let _importers = super::lock_importers().await;
@@ -462,6 +482,7 @@ async fn check(
         &installed,
         &evidence,
         &stage,
+        links,
     )
     .await
 }
@@ -528,6 +549,7 @@ async fn ensure_self_contained(root: &Path) -> Result<(), String> {
     .map_err(|error| error.to_string())?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_removal(
     state: &AppState,
     row: &Candidate,
@@ -536,6 +558,7 @@ async fn finish_removal(
     installed: &FileIdentity,
     evidence: &str,
     stage: &Path,
+    links: Vec<failed_source_cleanup::Link>,
 ) -> Result<Outcome, String> {
     let mut tx = state
         .db
@@ -554,6 +577,11 @@ async fn finish_removal(
             .bind(&reason).bind(DAY).bind(row.id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         return Err(reason);
+    }
+    for link in links {
+        link.record(&mut tx, row, &installed.cache_key())
+            .await
+            .map_err(|e| e.to_string())?;
     }
     // Never unlink the public name. A concurrent download can reuse that
     // name after the last check. On failure the durable staging record stays.

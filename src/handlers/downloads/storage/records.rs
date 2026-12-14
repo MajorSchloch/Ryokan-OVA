@@ -14,6 +14,7 @@ pub(super) struct Source {
     pub path: String,
     pub episodes: String,
     pub identity: String,
+    pub retired_size: Option<i64>,
     pub status: String,
     pub reason: String,
     pub next_check: Option<i64>,
@@ -61,19 +62,42 @@ WITH files(grab,attempt,hash,client,series,root,path,identity,status,reason,due,
          json_each(CASE WHEN json_valid(a.body->>'$.source_paths') THEN a.body->>'$.source_paths' END) p
     WHERE p.type='text' AND NOT EXISTS (
         SELECT 1 FROM receipts c WHERE c.id=a.id AND c.file->>'$.source'=p.value)
+), retired AS (
+    SELECT r.client_id, r.hash, r.retirement_owner, r.retirement_attempt,
+        CASE WHEN json_valid(r.retirement_snapshot) THEN r.retirement_snapshot END snap
+    FROM torrent_seed_reviews r
+    WHERE r.retired_at IS NOT NULL AND r.blocked_at IS NOT NULL AND r.unblocked_at IS NULL
+      AND r.verdict='Rejected'
 )
 SELECT g.id grab,coalesce(s.title,g.torrent_name) title,coalesce(f.client,0) client,
        coalesce(d.kind,'') kind,f.hash,f.root,f.path,f.identity,f.status,f.reason,
-       f.due next_check,f.review,0 rejected,0 archived,f.episodes
+       f.due next_check,f.review,0 rejected,0 archived,f.episodes,NULL retired_size
 FROM files f JOIN grabbed_torrents g ON g.id=f.grab AND g.hash=f.hash
     AND g.grabbed_at=f.attempt AND g.download_client_id IS f.client
 LEFT JOIN download_clients d ON d.id=f.client LEFT JOIN series s ON s.id=f.series
 UNION ALL
 SELECT r.grab_id,r.title,coalesce(r.client_id,0),coalesce(r.client_kind,''),r.hash,
-       r.content_path,p.path,p.identity,'archive',r.reason,NULL,NULL,0,1,p.episodes
+       r.content_path,p.path,p.identity,'archive',r.reason,NULL,NULL,0,1,p.episodes,NULL
 FROM removed_release_downloads r JOIN archived_paths p ON r.id=p.id
 WHERE r.status IN ('captured','held','protected')
   AND NOT EXISTS(SELECT 1 FROM series s WHERE s.id=r.series_id)
+UNION ALL
+-- Single-file torrents report the *file* as content path. A retirement
+-- snapshot is evidence of a past location, never permission to unlink.
+SELECT g.id,s.title,r.client_id,d.kind,g.hash,r.snap->>'$.item.save_path',g.client_content_path,
+       '','retired','',NULL,NULL,1,0,'',r.snap->>'$.files[0].size'
+FROM retired r JOIN grabbed_torrents g ON g.id=r.retirement_owner AND g.grabbed_at=r.retirement_attempt
+    AND g.hash=r.hash COLLATE NOCASE AND g.download_client_id=r.client_id
+JOIN series s ON s.id=g.series_id
+JOIN download_clients d ON d.id=r.client_id AND d.kind='qbittorrent'
+WHERE g.state='failed' AND g.failure_reason='requirements_rejected' AND g.client_removed_at IS NOT NULL
+  AND r.snap->>'$.owner.id'=g.id AND r.snap->>'$.owner.grabbed_at'=g.grabbed_at
+  AND r.snap->>'$.owner.series_id'=g.series_id AND r.snap->>'$.owner.state'='failed'
+  AND r.snap->>'$.item.hash'=g.hash COLLATE NOCASE AND r.snap->>'$.item.content_path'=g.client_content_path
+  AND json_array_length(r.snap,'$.files')=1 AND json_type(r.snap,'$.files[0].size')='integer'
+  AND r.snap->>'$.files[0].size'>0 AND r.snap->>'$.files[0].wanted'=1 AND r.snap->>'$.files[0].progress'=1
+  AND r.snap->>'$.item.save_path' LIKE '/%' AND instr(r.snap->>'$.files[0].name','/')=0
+  AND g.client_content_path=rtrim(r.snap->>'$.item.save_path','/')||'/'||(r.snap->>'$.files[0].name')
 "#;
 
 #[derive(sqlx::FromRow)]
@@ -128,6 +152,7 @@ pub(super) async fn load(db: &SqlitePool) -> Result<Vec<Source>, sqlx::Error> {
             path,
             episodes: serde_json::json!(episodes).to_string(),
             identity,
+            retired_size: None,
             status: r.status,
             reason: r.reason,
             next_check: r.next_check,
