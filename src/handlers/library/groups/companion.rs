@@ -103,9 +103,19 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         .into_iter()
         .filter(|entry| entry.provider_id != 0 && !entry.title.trim().is_empty())
         .collect();
-    // Include tracked sequels before their first import. The companion
-    // checks which releases have indexed media before creating a series.
-    if entries.iter().filter(|e| e.series_id.is_some()).count() < 2 {
+    // A viewer may start with a later season. Publish its saved parent even
+    // before another release is tracked. Companion verifies the season label,
+    // indexed provider ID, source folder and playable files before grouping.
+    let mut tracked = entries.iter().filter(|e| e.series_id.is_some());
+    let first = tracked.next()?;
+    if tracked.next().is_none()
+        && (group.page_id.is_none()
+            || first.franchise_name.is_none()
+            || first.library_provider_id.is_none()
+            || !first.series_id.is_some_and(|id| aliases.contains_key(&id))
+            || !matches!(first.format.as_str(), "TV" | "TV_SHORT" | "ONA")
+            || title == first.title)
+    {
         return None;
     }
     let members: HashSet<_> = entries.iter().map(|entry| entry.provider_id).collect();
@@ -305,6 +315,50 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_lone_sequel_needs_saved_membership_and_an_exact_alias() {
+        let db = crate::test_support::in_memory_pool().await;
+        let id = crate::test_support::seed_series(&db, 700001, "An Adventure Season 3").await;
+        sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(catalog(&db).await.unwrap().franchises.is_empty());
+        sqlx::query(
+            "INSERT INTO library_franchises(folder, owner_provider_id, page_id)
+             VALUES ('An Adventure', 700001, '1234567890abcdef1234567890abcdef');
+             INSERT INTO library_franchise_members(provider_id, folder)
+             VALUES (700001, 'An Adventure')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(catalog(&db).await.unwrap().franchises.is_empty());
+        sqlx::query("INSERT INTO series_library_aliases(series_id, folder_name) VALUES (?, ?)")
+            .bind(id)
+            .bind("An Adventure Season 3 (2025)")
+            .execute(&db)
+            .await
+            .unwrap();
+        let projected = catalog(&db).await.unwrap().franchises.pop().unwrap();
+        assert_eq!(projected.title, "An Adventure");
+        assert_eq!(
+            projected.franchise_id,
+            "ryokan:1234567890abcdef1234567890abcdef"
+        );
+        let only = &projected.route[0];
+        assert_eq!(only.source_provider_id, Some(700001));
+        assert_eq!(only.alias.as_deref(), Some("An Adventure Season 3 (2025)"));
+        assert_eq!(only.title, "An Adventure Season 3");
+        sqlx::query("UPDATE series SET format = 'MOVIE' WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(catalog(&db).await.unwrap().franchises.is_empty());
     }
 
     #[test]

@@ -137,6 +137,13 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
                 s.File.Id, s.File.Played, null)).ToArray();
         if (unplaced.Length > 0) branches.Add(new BranchView("Additional specials", unplaced));
         IReadOnlyList<GuideRelease> route = guide.Route.Count > 0 ? guide.Route : [releases[guide.Owner]];
+        var routeLabel = guide.Route.Count > 0 ? guide.RouteLabel : "Release order";
+        if ((assignments.Count == 1 || !route.Any(r => assignments.ContainsKey(r.AniListId)))
+            && guide.LocalSeasons(assignments.Keys.Select(id => releases[id])) is { Length: > 0 } local)
+        {
+            route = local;
+            routeLabel = "In this library";
+        }
         string? nativeTvNote = null;
         if (entry is not null && NativeWatchOrder.Enrolled(guide.FranchiseId))
         {
@@ -179,7 +186,7 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
             ? Array.FindIndex(route.ToArray(), release => Files(release).Any(file => file.Id == id))
             : -1;
         var nextRelease = index >= 0 && playback.Next?.ItemId is Guid nextId ? Choice(route[index], nextId) : null;
-        return new GuideView(guide.Route.Count > 0 ? guide.RouteLabel : "Release order", guide.RouteNote,
+        return new GuideView(routeLabel, guide.RouteNote,
             route.Select(View).ToArray(), branches, (guide.Storylines ?? []).Select(Section).ToArray(),
             playback, nativeTvNote, nextRelease, OptionalChoices(index, playback.Next).ToArray());
     }
