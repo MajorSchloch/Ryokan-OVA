@@ -1521,22 +1521,30 @@ pub async fn api_force_library_classify(
         )
         .await;
         let report = post_processing::scan_library_for_unclassified(&state).await;
-        let message = format!(
-            "Library classify scan complete. Series scanned: {}. Files scanned: {}. Classified: {}. Needs review: {}.",
+        let mut message = format!(
+            "Library scan complete. Scanned {} series and {} files. Classified {} files. {} need review. Refreshed {} file inspections. {} inspections failed.",
             report.series_scanned,
             report.files_scanned,
             report.files_classified,
             report.files_needing_review,
+            report.probes_refreshed,
+            report.probes_failed,
         );
+        if report.recheck_incomplete {
+            message.push_str(" File inspection stopped early. Check System logs.");
+        }
         let _ =
-            scheduled_tasks::mark_finished(&state.db, "library_classify", "ok", &message).await;
+            scheduled_tasks::mark_finished(&state.db, "library_classify", report.status(), &message).await;
         Ok(Json(serde_json::json!({
-            "ok": true,
+            "ok": report.status() == "ok",
             "message": message,
             "series_scanned": report.series_scanned,
             "files_scanned": report.files_scanned,
             "files_classified": report.files_classified,
             "files_needing_review": report.files_needing_review,
+            "probes_refreshed": report.probes_refreshed,
+            "probes_failed": report.probes_failed,
+            "recheck_incomplete": report.recheck_incomplete,
         })))
     })
     .await?

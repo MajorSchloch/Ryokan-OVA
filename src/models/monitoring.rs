@@ -73,13 +73,20 @@ pub async fn replace_series_states(
     Ok(())
 }
 
+/// A confirmed total supersedes sparse calendar slots above that total.
+/// Preserve dormant switches in case the provider later corrects the count.
+pub(crate) const BOUNDED_STATES: &str =
+    "SELECT m.series_id,m.episode_number,m.monitored FROM episode_monitor_state m
+     JOIN series s ON s.id=m.series_id
+     WHERE s.monitor_mode!='all' OR coalesce(s.episodes,0)<=0 OR m.episode_number<=s.episodes";
+
 pub async fn get_series_states(
     db: &SqlitePool,
     series_id: i64,
 ) -> Result<Vec<EpisodeMonitorState>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT episode_number, monitored FROM episode_monitor_state WHERE series_id = ? ORDER BY episode_number ASC",
-    )
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT episode_number,monitored FROM ({BOUNDED_STATES}) WHERE series_id=? ORDER BY episode_number"
+    )))
     .bind(series_id)
     .fetch_all(db)
     .await?;
@@ -112,16 +119,81 @@ pub async fn set_episode_monitored(
     Ok(())
 }
 
+// A release can have a confirmed schedule before it has an episode count.
+// Only exact, already aired calendar entries can supply missing monitor rows.
+// A sparse schedule is never evidence for a 1..=max range.
+pub(crate) fn calendar_slots() -> String {
+    format!(
+        "SELECT a.series_id,a.episode AS episode_number
+         FROM episode_airings a JOIN series s ON s.id=a.series_id
+         WHERE s.monitor_mode='all' AND (s.episodes IS NULL OR s.episodes=0)
+           AND s.status NOT IN('NOT_YET_RELEASED','NOT_YET_AIRED','UNRELEASED','UPCOMING')
+           AND s.format IN('TV','TV_SHORT','ONA','OVA','MOVIE','SPECIAL','MUSIC')
+           AND (s.format!='MOVIE' OR a.episode=1)
+           AND a.episode BETWEEN 1 AND {} AND a.airing_at BETWEEN 1 AND unixepoch('now')",
+        crate::services::anilist::MAX_PLAUSIBLE_EPISODES
+    )
+}
+
+fn new_calendar_slots() -> String {
+    format!(
+        "SELECT c.series_id,c.episode_number FROM ({}) c
+         WHERE NOT EXISTS (SELECT 1 FROM episode_monitor_state m
+                           WHERE m.series_id=c.series_id AND m.episode_number=c.episode_number)",
+        calendar_slots()
+    )
+}
+
+/// Read-only consumers see a newly aired slot even before the next worker tick.
+/// A saved episode switch (including off) always wins.
+pub(crate) fn monitored_slots() -> String {
+    format!(
+        "SELECT series_id,episode_number FROM ({BOUNDED_STATES}) WHERE monitored=1
+         UNION ALL {}",
+        new_calendar_slots()
+    )
+}
+
+/// Fill in missing rows without resetting the user's episode switches.
+pub(crate) async fn reconcile_all(
+    db: &SqlitePool,
+    tracked: &super::series::Series,
+    missing: &[i32],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO episode_monitor_state(series_id,episode_number,monitored)
+         SELECT s.id,j.value,1 FROM series s,json_each(?1) j
+         WHERE s.id=?2 AND s.monitor_mode='all' AND s.episodes IS ?3 AND s.anilist_id=?4
+         ON CONFLICT(series_id,episode_number) DO NOTHING",
+    )
+    .bind(serde_json::to_string(missing).map_err(|e| sqlx::Error::Encode(Box::new(e)))?)
+    .bind(tracked.id)
+    .bind(tracked.episodes)
+    .bind(tracked.anilist_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn record_aired_slots(db: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO episode_monitor_state(series_id,episode_number,monitored)
+         SELECT series_id,episode_number,1 FROM ({})",
+        new_calendar_slots()
+    )))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Every series' monitored episode numbers in one query, for the
 /// Wanted page's library-wide missing list.
 pub async fn get_monitored_all_series(
     db: &SqlitePool,
 ) -> Result<std::collections::HashMap<i64, std::collections::HashSet<i32>>, sqlx::Error> {
-    let rows: Vec<(i64, i32)> = sqlx::query_as(
-        "SELECT series_id, episode_number FROM episode_monitor_state WHERE monitored = 1",
-    )
-    .fetch_all(db)
-    .await?;
+    let rows: Vec<(i64, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(monitored_slots()))
+        .fetch_all(db)
+        .await?;
     let mut out: std::collections::HashMap<i64, std::collections::HashSet<i32>> =
         std::collections::HashMap::new();
     for (sid, ep) in rows {
@@ -134,9 +206,10 @@ pub async fn get_monitored_episode_numbers(
     db: &SqlitePool,
     series_id: i64,
 ) -> Result<Vec<i32>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT episode_number FROM episode_monitor_state WHERE series_id = ? AND monitored = 1 ORDER BY episode_number ASC",
-    )
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT episode_number FROM ({}) WHERE series_id=? ORDER BY episode_number",
+        monitored_slots()
+    )))
     .bind(series_id)
     .fetch_all(db)
     .await?;

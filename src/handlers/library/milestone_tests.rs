@@ -375,6 +375,40 @@ async fn file_summary_counts_range_once_and_invalidates_changed_video() {
         .unwrap();
     assert_eq!(s.target, 0);
     assert_eq!(s.unverified, 1);
+    assert_eq!(s.changed, 1);
+    assert!(s.quality().contains("1 awaiting recheck"));
+    assert_eq!(s.gates[&2].label, "Awaiting recheck");
+}
+
+#[tokio::test]
+async fn recognized_specials_count_toward_size_without_failing_episode_checks() {
+    let db = in_memory_pool().await;
+    let temp = tempfile::tempdir().unwrap();
+    let id = seed_series(&db, 7001, "Example").await;
+    let folder = temp.path().join("Example");
+    std::fs::create_dir_all(folder.join("Specials")).unwrap();
+    cached_file(&db, &folder.join("Example - E01.mkv"), "jpn", 1080).await;
+    std::fs::write(folder.join("Specials/Bonus.mkv"), b"bonus").unwrap();
+    std::fs::write(folder.join("Example - S00E02.mkv"), b"extra").unwrap();
+    let cfg = config::Config {
+        media_root: temp.path().display().to_string(),
+        ..policy()
+    };
+    config::save_config(&db, &cfg).await.unwrap();
+    let rows = series::get_all(&db).await.unwrap();
+    let s = summary::load(&db, &cfg.media_root, &rows)
+        .await
+        .unwrap()
+        .remove(&id)
+        .unwrap();
+    assert_eq!((s.files, s.bytes, s.specials), (3, 26, 2));
+    assert_eq!((s.episodes, s.target, s.unverified), (1, 1, 0));
+    assert!(s.quality().contains("2 specials outside episode checks"));
+    let progress = CardProgress {
+        files: s,
+        ..Default::default()
+    };
+    assert!(!progress.matches_overview_status("attention"));
 }
 
 #[tokio::test]

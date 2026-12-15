@@ -35,6 +35,226 @@ async fn fixture() -> (SqlitePool, config::Config, Target, tempfile::TempDir) {
 }
 
 #[tokio::test]
+async fn calendar_only_monitoring_is_sparse_durable_and_honors_episode_switches() {
+    use crate::models::{episode_airings, monitoring};
+    use crate::services::monitoring::{ensure_series_monitoring_rows, recompute_series_monitoring};
+    let (db, cfg, t, _root) = fixture().await;
+    let id = t.series_id;
+    sqlx::query("UPDATE series SET status='RELEASING', format='ONA',episodes=NULL WHERE id=?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    monitoring::set_episode_monitored(&db, id, 7, false)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO episode_airings(series_id,episode,airing_at)
+        VALUES (?1,1,unixepoch()-30*86400),(?1,5,unixepoch()+3600),(?1,9,0),(?1,5001,unixepoch()-60)")
+        .bind(id).execute(&db).await.unwrap();
+    // Both the single-series search and the global Wanted view see E01
+    // before a worker or a release-page visit has populated its monitor row.
+    assert_eq!(
+        monitoring::get_monitored_episode_numbers(&db, id)
+            .await
+            .unwrap(),
+        [1]
+    );
+    assert_eq!(
+        monitoring::get_monitored_all_series(&db).await.unwrap()[&id],
+        HashSet::from([1])
+    );
+    assert_eq!(
+        monitored_aired_episodes(&db, id, t.provider_id)
+            .await
+            .unwrap(),
+        [1]
+    );
+    assert_eq!(
+        monitoring::get_series_states(&db, id).await.unwrap().len(),
+        1
+    );
+    episode_airings::prune_older_than(&db, chrono::Utc::now().timestamp() - 14 * 86400)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let rows = targets(&db, &cfg).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].episode, 1);
+        demand(&db, &cfg, &rows[0], DemandOrigin::Scheduled)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        monitoring::get_series_states(&db, id).await.unwrap().len(),
+        2
+    );
+    sqlx::query("UPDATE episode_airings SET airing_at=unixepoch()-60 WHERE episode=5")
+        .execute(&db)
+        .await
+        .unwrap();
+    let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+    let summary = ensure_series_monitoring_rows(&db, &row).await.unwrap();
+    assert_eq!((summary.monitored_count, summary.total_count), (2, 3));
+    assert_eq!(
+        monitoring::get_monitored_episode_numbers(&db, id)
+            .await
+            .unwrap(),
+        [1, 5]
+    );
+    // Reapplying All intentionally re-enables E07.
+    let reset = recompute_series_monitoring(&db, id).await.unwrap();
+    assert_eq!((reset.monitored_count, reset.total_count), (3, 3));
+    // Saving a monitor switch doesn't freeze the timestamp. A correction
+    // can still remove a slot from both Wanted and automatic recovery.
+    sqlx::query("UPDATE episode_airings SET airing_at=0 WHERE episode=1")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        !episode_airings::aired_by_episode(&db, Some(id))
+            .await
+            .unwrap()[&(id, 1)]
+    );
+    assert!(
+        !targets(&db, &cfg)
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.episode == 1)
+    );
+}
+
+#[tokio::test]
+async fn calendar_only_monitoring_keeps_switches_and_reconciles_a_confirmed_total() {
+    use crate::models::monitoring;
+    for total in [1, 6] {
+        let (db, cfg, t, _root) = fixture().await;
+        let id = t.series_id;
+        sqlx::query("DELETE FROM episode_monitor_state")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE episode_airings SET episode=5")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(targets(&db, &cfg).await.unwrap()[0].episode, 5);
+        if total == 6 {
+            monitoring::set_episode_monitored(&db, id, 1, false)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE series SET episodes=?,status='FINISHED'")
+            .bind(total)
+            .execute(&db)
+            .await
+            .unwrap();
+        if total == 1 {
+            // E05 is out of bounds immediately, even before RSS repairs the
+            // equally sized but incorrectly numbered set of stored rows.
+            assert!(targets(&db, &cfg).await.unwrap().is_empty());
+            assert!(
+                monitoring::get_monitored_episode_numbers(&db, id)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        crate::services::monitoring::ensure_series_monitoring_rows(&db, &row)
+            .await
+            .unwrap();
+        let expected = if total == 1 {
+            vec![1]
+        } else {
+            vec![2, 3, 4, 5, 6]
+        };
+        assert_eq!(
+            monitoring::get_series_states(&db, id).await.unwrap().len(),
+            total as usize
+        );
+        assert_eq!(
+            monitoring::get_monitored_episode_numbers(&db, id)
+                .await
+                .unwrap(),
+            expected
+        );
+        let mut wanted: Vec<_> = targets(&db, &cfg)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.episode)
+            .collect();
+        wanted.sort_unstable();
+        assert_eq!(wanted, expected);
+    }
+}
+
+#[tokio::test]
+async fn calendar_only_monitoring_opt_out_survives_a_temporary_lower_total() {
+    use crate::models::monitoring;
+    let (db, _cfg, t, _root) = fixture().await;
+    let id = t.series_id;
+    monitoring::set_episode_monitored(&db, id, 7, false)
+        .await
+        .unwrap();
+    for total in [4, 7] {
+        sqlx::query("UPDATE series SET episodes=?")
+            .bind(total)
+            .execute(&db)
+            .await
+            .unwrap();
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let summary = crate::services::monitoring::ensure_series_monitoring_rows(&db, &row)
+            .await
+            .unwrap();
+        assert_eq!(summary.total_count, total as usize);
+        assert_eq!(summary.monitored_count, total.min(6) as usize);
+    }
+    assert!(
+        !monitoring::get_monitored_episode_numbers(&db, id)
+            .await
+            .unwrap()
+            .contains(&7)
+    );
+}
+
+#[tokio::test]
+async fn calendar_only_monitoring_requires_all_mode_and_confirmed_release() {
+    let (db, cfg, t, _root) = fixture().await;
+    sqlx::query("DELETE FROM episode_monitor_state")
+        .execute(&db)
+        .await
+        .unwrap();
+    for (mode, status, count) in [
+        ("none", "RELEASING", None),
+        ("existing", "RELEASING", None),
+        ("missing", "RELEASING", None),
+        ("future", "RELEASING", None),
+        ("all", "NOT_YET_RELEASED", None),
+        ("all", "RELEASING", Some(6)),
+    ] {
+        sqlx::query("UPDATE series SET monitor_mode=?,status=?,episodes=?")
+            .bind(mode)
+            .bind(status)
+            .bind(count)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            targets(&db, &cfg).await.unwrap().is_empty(),
+            "{mode} {status} {count:?}"
+        );
+        assert!(
+            crate::models::monitoring::get_series_states(&db, t.series_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
 async fn initial_search_uses_only_aired_monitored_slots_of_the_exact_release() {
     let (db, _, target, _) = fixture().await;
     sqlx::query("INSERT INTO episode_airings(series_id,episode,airing_at) VALUES(?,8,unixepoch('now')+86400)")

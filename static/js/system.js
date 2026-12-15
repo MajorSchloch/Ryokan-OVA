@@ -464,16 +464,17 @@ async function rebuildAniListCache(btn) {
 async function classifyLibrary(btn) {
     const confirmed = await window.ryokanConfirm({
         title: 'Classify library',
-        body: 'Run the source/resolution classifier on every tracked series folder? Files that already have a structured classification row are skipped. This can take a while for large libraries because it runs ffprobe on each unclassified file.',
+        body: 'Check unclassified files and refresh missing or outdated stream details? This also checks files with upgrades turned off. Large libraries can take a while.',
         yesLabel: 'Classify',
     });
     if (!confirmed.ok) return;
     runDebugAction(btn, {
         url: '/api/tasks/library-classify',
         startTitle: 'Classifying imported files',
-        startBody: 'Running ffprobe on unclassified files.',
+        startBody: 'Checking unclassified files and refreshing stream details.',
         successTitle: 'Library classify complete',
         successBody: 'Library classify complete.',
+        warnTitle: 'Some file checks need attention',
         failureTitle: 'Library classify failed',
     });
 }

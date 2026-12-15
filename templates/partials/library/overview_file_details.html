@@ -5,7 +5,9 @@
         {% if files.target > 0 %}<li>{{ files.target }} target met</li>{% endif %}
         {% if files.minimum > 0 %}<li>{{ files.minimum }} minimum only</li>{% endif %}
         {% if files.unmet > 0 %}<li>{{ files.unmet }} requirements unmet</li>{% endif %}
-        {% if files.unverified > 0 %}<li>{{ files.unverified }} unverified</li>{% endif %}
+        {% if files.unverified > files.changed %}<li>{{ files.unverified - files.changed }} unverified</li>{% endif %}
+        {% if files.changed > 0 %}<li title="These files changed since the last inspection. The library scan checks them automatically.">{{ files.changed }} awaiting recheck</li>{% endif %}
+        {% if files.specials > 0 %}<li>{{ files.specials_label() }} outside episode checks</li>{% endif %}
         {% if files.disabled > 0 %}<li>{{ files.disabled }} checks disabled</li>{% endif %}
     </ul>
 </div>

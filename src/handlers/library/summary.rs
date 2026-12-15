@@ -27,6 +27,9 @@ pub struct FileSummary {
     pub minimum: usize,
     pub unmet: usize,
     pub unverified: usize,
+    /// Subset of unverified files with a known change since the last probe.
+    pub changed: usize,
+    pub specials: usize,
     pub disabled: usize,
     pub gates: HashMap<i32, FileGate>,
 }
@@ -49,17 +52,33 @@ impl FileSummary {
         if self.files == 0 {
             return "No episode files".into();
         }
-        format!(
-            "{} target · {} minimum only · {} unmet · {} unverified{}",
+        let mut label = format!(
+            "{} target · {} minimum only · {} unmet · {} unverified",
             self.target,
             self.minimum,
             self.unmet,
-            self.unverified,
-            if self.disabled > 0 {
-                format!(" · {} checks disabled", self.disabled)
-            } else {
-                String::new()
-            }
+            self.unverified - self.changed,
+        );
+        if self.changed > 0 {
+            label.push_str(&format!(" · {} awaiting recheck", self.changed));
+        }
+        if self.disabled > 0 {
+            label.push_str(&format!(" · {} checks disabled", self.disabled));
+        }
+        if self.specials > 0 {
+            label.push_str(&format!(
+                " · {} outside episode checks",
+                self.specials_label()
+            ));
+        }
+        label
+    }
+
+    pub fn specials_label(&self) -> String {
+        format!(
+            "{} special{}",
+            self.specials,
+            if self.specials == 1 { "" } else { "s" }
         )
     }
     pub fn add(&mut self, other: &Self) {
@@ -75,6 +94,8 @@ impl FileSummary {
         self.minimum += other.minimum;
         self.unmet += other.unmet;
         self.unverified += other.unverified;
+        self.changed += other.changed;
+        self.specials += other.specials;
         self.disabled += other.disabled;
     }
 }
@@ -154,7 +175,8 @@ pub(super) async fn load_scanned(
             media_requirements::Policy::from_config(resolved.map(|p| &p.config).unwrap_or(&cfg));
         for (path, file) in files {
             episodes.extend(file.episodes());
-            let info = match path.to_str().and_then(|p| probes.get(p)) {
+            let cached = path.to_str().and_then(|p| probes.get(p));
+            let info = match cached {
                 Some((identity, json)) => sidecars.inspect_cached_json(&path, identity, json).await,
                 _ => None,
             };
@@ -204,6 +226,17 @@ pub(super) async fn load_scanned(
                 FileGate{state:"unverified",label:"Unverified",reason:"Current stream facts are unavailable or stale. Inspect the file to verify it.".into()}
             };
             let mut gate = gate;
+            if !policy_error
+                && gate.state == "unverified"
+                && let Some((identity, _)) = cached
+                && let Ok(meta) = tokio::fs::metadata(&path).await
+                && let Ok(current) = media_info::FileIdentity::from_metadata(&meta)
+                && current.cache_key() != *identity
+            {
+                summary.changed += 1;
+                gate.label = "Awaiting recheck";
+                gate.reason = "This file changed since its last inspection. The library scan will recheck it automatically. Open file details to check it now.".into();
+            }
             if policy.required_audio_languages.is_empty() {
                 gate.reason
                     .push_str(" Audio language check disabled: no requirement.");
@@ -313,7 +346,27 @@ fn list_release(
             listing.episodes.push((path, file));
         }
     }
-    summary.unverified = summary.files - listing.episodes.len();
+    // The checked scan intentionally excludes season zero. Keep those bytes
+    // in the library total without attaching their checks to regular slots.
+    // Unrecognized files outside Specials still need attention.
+    summary.specials = summary
+        .paths
+        .keys()
+        .filter(|path| {
+            !seen.contains(*path)
+                && path.strip_prefix(&real_base).is_ok_and(|relative| {
+                    media::path_names_specials(relative)
+                        || relative
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .and_then(|name| {
+                                media::parse_library_episode_span(&name.to_lowercase())
+                            })
+                            .is_some_and(|span| span.season == Some(0))
+                })
+        })
+        .count();
+    summary.unverified = summary.files - listing.episodes.len() - summary.specials;
     Ok(listing)
 }
 

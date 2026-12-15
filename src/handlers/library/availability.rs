@@ -173,7 +173,7 @@ pub(crate) fn is_monitored(
 pub(super) fn finish(mut p: CardProgress) -> CardProgress {
     let actionable = p.downloaded + p.downloading + p.missing;
     p.aired = actionable;
-    p.monitored |= actionable + p.future + p.unknown > 0;
+    p.monitored |= actionable + p.future + p.dates_pending + p.unknown > 0;
     p.pct = if actionable > 0 {
         (p.downloaded * 100 / actionable).clamp(0, 100)
     } else {
@@ -220,6 +220,7 @@ pub(super) fn finish(mut p: CardProgress) -> CardProgress {
         ("downloading", "Downloading", p.downloading),
         ("missing", "Missing", p.missing),
         ("future", "Future", p.future),
+        ("future", "Air dates pending", p.dates_pending),
         ("unmonitored", "Unmonitored", p.unmonitored),
         ("unknown", "Unknown", p.unknown),
     ];
@@ -260,6 +261,7 @@ pub(super) fn aggregate<'a>(rows: impl Iterator<Item = &'a CardProgress>) -> Car
         p.active_episodes += row.active_episodes;
         p.missing += row.missing;
         p.future += row.future;
+        p.dates_pending += row.dates_pending;
         p.unmonitored += row.unmonitored;
         p.unknown += row.unknown;
         p.reviews += row.reviews;
@@ -274,7 +276,7 @@ pub(super) async fn load(
 ) -> Result<HashMap<i64, CardProgress>, sqlx::Error> {
     let (facts, monitor_rows, pending, details, followed) = tokio::join!(
         inventory::load_with_files(db,root,library),
-        sqlx::query_as::<_,(i64,i32,bool)>("SELECT series_id,episode_number,monitored FROM episode_monitor_state").fetch_all(db),
+        sqlx::query_as::<_,(i64,i32,bool)>(crate::models::monitoring::BOUNDED_STATES).fetch_all(db),
         grabbed_torrents::pending_library_slots(db),
         sqlx::query_as::<_,(i64,Option<String>)>("SELECT s.id,coalesce(sc.detail_json,pc.detail_json) FROM series s LEFT JOIN series_metadata_cache sc ON sc.series_id=s.id LEFT JOIN provider_metadata_cache pc ON pc.provider_id=s.anilist_id").fetch_all(db),
         sqlx::query_scalar::<_,i64>(sqlx::AssertSqlSafe(format!("{} SELECT l.series_id FROM local_anilist_ids l JOIN (
@@ -376,6 +378,14 @@ pub(super) async fn load(
             next_airing,
             ..Default::default()
         };
+        // The published calendar can stop before the end of a running show.
+        // Keep this tail separate from missing dates inside the schedule.
+        // An arbitrary future airing never establishes an acquisition bound.
+        let calendar_end = facts.upcoming.last().copied().filter(|last| {
+            matches!(row.status.as_str(), "RELEASING" | "CURRENTLY_AIRING")
+                && aired.last().is_none_or(|ep| ep < last)
+                && facts.have.is_some()
+        });
         for ep in slots {
             let have = facts.have.as_ref().is_some_and(|have| have.contains(&ep));
             let future = upcoming_status(&row.status)
@@ -404,6 +414,8 @@ pub(super) async fn load(
                 p.downloading += 1;
             } else if future {
                 p.future += 1;
+            } else if ep <= total && calendar_end.is_some_and(|last| ep > last) {
+                p.dates_pending += 1;
             } else if facts.have.is_none() || !is_aired {
                 p.unknown += 1;
             } else {

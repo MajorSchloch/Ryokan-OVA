@@ -72,6 +72,12 @@ static RE_LIBRARY_EPISODE_FIELD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|[ _]-[ _])(e[0-9]{1,4}(?:[-~]e?[0-9]{1,4})*)[ _]-[ _]")
         .expect("RE_LIBRARY_EPISODE_FIELD compiles")
 });
+// A season number can suppress anitomy's credit classification and fall
+// through as the episode in "Show Season 2 - Creditless Ending 2 [1080p]".
+static RE_LIBRARY_CREDITLESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[ _]-[ _])creditless[ _]+(?:opening|ending)(?:[ _]*[0-9]+)?(?:[ _]*[\[(]|\.[a-z0-9]+$|$)")
+        .expect("RE_LIBRARY_CREDITLESS compiles")
+});
 static RE_EPISODE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"episode\s*(\d{1,4})(?:[-~](\d{1,4}))?").expect("RE_EPISODE compiles")
 });
@@ -1177,13 +1183,37 @@ fn parse_episode_filename(lower: &str, library_file: bool) -> Option<EpisodeSpan
     // The anitomy gate runs last and only when a number was found, so
     // the (comparatively) expensive tokenizer pass is skipped for the
     // NC / bare-marker shapes the regex branches already reject.
-    if is_non_episodic_extra(lower) {
+    if is_non_episodic_extra(lower) && !(library_file && library_credit_title(lower, parsed)) {
         return None;
     }
     if !parsed.special && (parsed.season == Some(0) || has_special_marker(lower)) {
         parsed.special = true;
     }
     Some(parsed)
+}
+
+/// Anitomy treats a whole episode title like "Opening" as a credit sequence.
+/// Only an installed, delimited single-episode slot can disambiguate it. Keep
+/// the slot chosen by the normal parser and reject independent extra markers.
+fn library_credit_title(lower: &str, parsed: EpisodeSpan) -> bool {
+    static TITLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|[ _]-[ _])((?:s[0-9]{1,2})?e[0-9]{2,4})[ _]-[ _](opening|ending)(?:[ _]*\[[^\[\]]+\])*\.[a-z0-9]+$",
+        )
+        .expect("library credit title pattern compiles")
+    });
+    let Some(captures) = TITLE.captures(lower) else {
+        return false;
+    };
+    let slot = captures.get(1).unwrap();
+    let tags = &lower[captures.get(2).unwrap().end()..];
+    parse_episode_span_inner(slot.as_str(), false) == Some(parsed)
+        && !is_non_episodic_extra(&lower[..slot.end()])
+        && !tags
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| {
+                NON_EPISODIC_ANIME_TYPES.contains(&word) || matches!(word, "creditless" | "sample")
+            })
 }
 
 /// True when the name carries a special marker in a shape that does
@@ -1253,7 +1283,7 @@ fn parse_episode_span_inner(lower: &str, library_file: bool) -> Option<EpisodeSp
     // clobber the real ep1. Bail before any pattern fires. Matched
     // with a token-boundary regex so incidental substring hits like
     // `synced`, `convinced`, `announced` don't false-positive.
-    if RE_NCOP_NCED.is_match(lower) {
+    if RE_NCOP_NCED.is_match(lower) || (library_file && RE_LIBRARY_CREDITLESS.is_match(lower)) {
         return None;
     }
 
@@ -2270,6 +2300,36 @@ mod tests {
             None
         );
         assert_eq!(parse("[Group] Show - Web Preview 01 [1080p].mkv"), None);
+    }
+
+    #[test]
+    fn library_credit_title_keeps_explicit_episode_but_not_source_or_extras() {
+        let dir = tempfile::tempdir().unwrap();
+        let season = dir.path().join("Show Season 2/Season 01");
+        std::fs::create_dir_all(&season).unwrap();
+        let episode = "Show Season 2 - E09 - Opening [1080p BluRay] [BDRip].mkv";
+        assert_eq!(parse(episode), None);
+        assert!(super::is_non_episodic_file(&episode.to_lowercase()));
+        for file in [
+            episode,
+            "Show Season 2 - S01E12 - Ending.mkv",
+            "Show Season 2 - NCOP 1.mkv",
+            "Show Season 2 - Creditless Ending 2 [1080p].mkv",
+            "Show Season 2 - E03 - Preview.mkv",
+            "Show Season 2 - E04 - Opening [NCOP].mkv",
+            "Show Season 2 - E05 - Opening [Sample].mkv",
+            "Show Season 2 - E06 - Ending [ED].mkv",
+            "Show Season 2 - 07 - Opening [1080p].mkv",
+            "Show Season 2 - 08 - E09 - Opening [1080p].mkv",
+        ] {
+            std::fs::write(season.join(file), b"x").unwrap();
+        }
+        let (episodes, specials) =
+            super::scan_series_folder_split(dir.path().to_str().unwrap(), "Show Season 2");
+        let mut numbers: Vec<_> = episodes.iter().map(|file| file.episode_number).collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, [9, 12]);
+        assert!(specials.is_empty());
     }
 
     #[test]

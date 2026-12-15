@@ -6,6 +6,8 @@ The Wanted page lists what the library is still after, the way Sonarr's Wanted p
 
 Every monitored episode that has already aired and is not on disk or downloading, grouped by series. A series whose monitoring is off does not appear, and neither do episodes that have not aired yet. When a Calendar timestamp is available for an episode, Wanted uses that timestamp to determine if it has aired. Each row links to the series page and shows the episode numbers it is short of. For episodes eligible for automatic recovery, Wanted shows the last check result and when another check can start. A retry time is the earliest eligible time. A busy pass can check the episode later.
 
+With **Monitor all**, an episode can appear here before the provider announces a season total. Ryokan uses confirmed calendar airings and respects individual episode switches. A gap in the published schedule does not create missing episodes. The Library shows **air dates pending** for later episodes beyond the published schedule of an ongoing release.
+
 ## Upgrade targets
 
 The tab is **Below good enough target** in requirements mode and **Quality cutoff unmet** in advanced mode. It lists every episode on disk that is below the selected upgrade target (Settings → Quality & Releases), for series that allow upgrades. In Minimum + good enough mode, actual resolution and selectable subtitle languages determine this status. In advanced mode, the existing source and resolution cutoff applies. Each entry shows the quality of the file you have. This is the same list the daily upgrade search works through.

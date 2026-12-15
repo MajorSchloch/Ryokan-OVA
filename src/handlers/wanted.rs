@@ -233,8 +233,8 @@ pub fn build_missing_rows(
         if s.monitor_mode == "none" {
             continue;
         }
-        // No monitor rows at all means monitoring never computed for
-        // the series (no episode count yet); nothing to want.
+        // Includes confirmed calendar slots for all-mode releases whose
+        // total is still unknown. No remaining monitored demand means skip.
         let Some(monitored_eps) = monitored.get(&s.id) else {
             continue;
         };
@@ -1368,6 +1368,37 @@ mod tests {
         .await
         .0;
         assert!(cutoff.contains("Nothing is below the cutoff"), "{cutoff}");
+    }
+
+    #[tokio::test]
+    async fn calendar_only_monitoring_wanted_matches_menu_without_a_known_total() {
+        use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 1, "Example").await;
+        sqlx::query("UPDATE series SET format='ONA',monitor_mode='all',episodes=NULL,status='RELEASING' WHERE id=?")
+            .bind(id).execute(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO episode_airings(series_id,episode,airing_at)
+             VALUES (?1,1,unixepoch()-60),(?1,2,unixepoch()-30),(?1,4,unixepoch()+3600)",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        monitoring::set_episode_monitored(&db, id, 2, false)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db, None);
+        let release = series::get_by_id(&state.db, id).await.unwrap().unwrap();
+        let cfg = config::Config::default();
+        for rows in [
+            rows_for(&state, &cfg, std::slice::from_ref(&release), "missing").await,
+            rows_for_series(&state, &cfg, &release, "missing").await,
+        ] {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].slots.len(), 1);
+            assert_eq!(rows[0].slots[0].episode, 1);
+        }
     }
 
     #[tokio::test]

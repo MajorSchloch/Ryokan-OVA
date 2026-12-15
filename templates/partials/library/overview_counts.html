@@ -10,5 +10,6 @@
     {% if availability.active_episodes > 0 %}<li><span class="availability-dot availability-downloading" aria-hidden="true"></span>{{ availability.active_episodes }} in Downloads</li>{% endif %}
     {% if availability.missing > 0 %}<li><span class="availability-dot availability-missing" aria-hidden="true"></span>{{ availability.missing }} missing</li>{% endif %}
     {% if availability.future > 0 %}<li><span class="availability-dot availability-future" aria-hidden="true"></span>{{ availability.future }} upcoming</li>{% endif %}
+    {% if availability.dates_pending > 0 %}<li><span class="availability-dot availability-future" aria-hidden="true"></span>{{ availability.dates_pending }} air date{% if availability.dates_pending != 1 %}s{% endif %} pending</li>{% endif %}
     {% if availability.unknown > 0 %}<li><span class="availability-dot availability-unknown" aria-hidden="true"></span>{{ availability.unknown }} unconfirmed</li>{% endif %}
 </ul>

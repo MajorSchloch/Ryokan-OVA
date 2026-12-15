@@ -45,6 +45,12 @@ When to come here:
 - After updating Ryokan, to confirm tasks resumed cleanly on the new image.
 - A specific recurring action (watch-list sync, upgrade search) hasn't happened recently and you want to confirm timing.
 
+### File inspections
+
+Every six hours, **Library classify sweep** refreshes missing or outdated stream details for tracked episodes, including releases with upgrades turned off. A changed file shows **Awaiting recheck** until Ryokan can verify it again. The scan preserves manual source labels and leaves media files in place. To start a scan sooner, use **Classify imported files**.
+
+Specials stored under `Specials` or numbered as season zero count toward media size. They appear separately from regular episode checks. An OVA tracked as its own release still has its own episode checks.
+
 ## Import Library
 
 A one-time wizard for anime you already have on disk: it walks a folder, matches each series on AniList, previews what would happen to every file, then imports. It has its own page: [Manual import](manual-import.md).
