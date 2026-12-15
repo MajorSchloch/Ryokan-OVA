@@ -184,7 +184,7 @@ async fn historical_media_without_job_evidence_is_held_without_mutation() {
         client_rows: &clients,
         root: f.source.parent().unwrap().parent().unwrap(),
         cfg: &cfg,
-        tdarr: &work.path().join("absent.db"),
+        tdarr: Some(&work.path().join("absent.db")),
         history: &history::Archive::default(),
     };
     let mut out = Report {
@@ -208,7 +208,7 @@ async fn historical_media_without_job_evidence_is_held_without_mutation() {
     )
     .await;
     let complete = Audit {
-        tdarr: &job,
+        tdarr: Some(&job),
         ..audit
     };
     let mut verified = Report {
@@ -232,5 +232,180 @@ async fn historical_media_without_job_evidence_is_held_without_mutation() {
             .await
             .unwrap_err()
             .contains("settings changed")
+    );
+}
+
+#[tokio::test]
+async fn historical_copy_requires_independent_media_and_separate_ownership_proof() {
+    if !media_fixture::tools_available() {
+        return;
+    }
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = nzbget_cleanup_fixture().await;
+    let work = tempfile::tempdir().unwrap();
+    media_fixture::original(work.path(), &f.source);
+    post_processing::run_once(&f.state).await;
+    let db = &f.state.db;
+    simulate_pre_receipt(db, f.grab_id).await;
+    sqlx::query("UPDATE grabbed_torrents SET import_mode='copy' WHERE id=?")
+        .bind(f.grab_id)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE download_clients SET updated_at=1, cleanup_saved_at=NULL, cleanup_route_since=NULL",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let cfg = config::get_config(db).await.unwrap().unwrap();
+    let clients = download_clients::list_all(db).await.unwrap();
+    f.verify_native_cleanup();
+    let audit = Audit {
+        db,
+        clients: &f.state.download_clients,
+        client_rows: &clients,
+        root: f.source.parent().unwrap().parent().unwrap(),
+        cfg: &cfg,
+        tdarr: None,
+        history: &history::Archive::default(),
+    };
+    let inspect = || async {
+        let mut out = Report {
+            grab_id: f.grab_id,
+            ..Default::default()
+        };
+        if let Err(e) = audit.check(&mut out).await {
+            out.holds.push(e);
+        }
+        out
+    };
+    // A shared inode is never an independent replacement.
+    assert!(!inspect().await.holds.is_empty());
+    let original = fs::read(&f.source).unwrap();
+    fs::remove_file(&f.library_file).unwrap();
+    fs::copy(&f.source, &f.library_file).unwrap();
+    let good = inspect().await;
+    assert!(good.holds.is_empty(), "{:?}", good.holds);
+    assert!(good.import_checked && good.activity_matched && good.client_checks_passed);
+    assert!(good.independent_media_verified && good.track_and_playback_checks_passed);
+    assert!(good.current_requirements.unwrap().target_met && !good.tdarr_checked);
+
+    // A successful client lookup cannot establish the route at import time.
+    sqlx::query("UPDATE download_clients SET updated_at=unixepoch('now')+10")
+        .execute(db)
+        .await
+        .unwrap();
+    let changed_rows = download_clients::list_all(db).await.unwrap();
+    let changed_route = Audit {
+        client_rows: &changed_rows,
+        ..audit
+    };
+    let mut held = Report {
+        grab_id: f.grab_id,
+        ..Default::default()
+    };
+    changed_route.check(&mut held).await.unwrap();
+    assert!(held.independent_media_verified && held.client_checks_passed);
+    assert!(
+        held.holds
+            .iter()
+            .any(|h| h.contains("settings changed since import"))
+    );
+    sqlx::query("UPDATE download_clients SET updated_at=1")
+        .execute(db)
+        .await
+        .unwrap();
+
+    let extra = f.source.with_file_name("Another episode.mkv");
+    fs::write(&extra, b"other video").unwrap();
+    let extra_file = inspect().await;
+    assert!(!extra_file.holds.is_empty() && !extra_file.independent_media_verified);
+    fs::remove_file(extra).unwrap();
+    // A current setting that the video does not satisfy blocks the comparison.
+    sqlx::query("UPDATE config SET required_audio_languages='zh'")
+        .execute(db)
+        .await
+        .unwrap();
+    let missing_audio = inspect().await;
+    assert!(!missing_audio.holds.is_empty() && !missing_audio.independent_media_verified);
+    assert!(
+        !missing_audio
+            .current_requirements
+            .unwrap()
+            .audio_languages_satisfied
+    );
+    sqlx::query("UPDATE config SET required_audio_languages='ja'")
+        .execute(db)
+        .await
+        .unwrap();
+
+    // A populated, conflicting activity must not drop into the missing-record path.
+    for update in [
+        "UPDATE library_activity SET detail='invalid' WHERE action='Imported'",
+        "UPDATE library_activity SET series_id=NULL WHERE action='Imported'",
+        "UPDATE library_activity SET detail=json_remove(detail,'$.file') WHERE action='Imported'",
+        "UPDATE library_activity SET detail=json_set(detail,'$.file','../x.mkv'),operation_key='invalid' WHERE action='Imported'",
+    ] {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(update).execute(&mut *tx).await.unwrap();
+        assert!(receipt(&mut *tx, f.grab_id).await.is_err(), "{update}");
+        tx.rollback().await.unwrap();
+    }
+    // Internally consistent activity at another filename still needs a rename record.
+    sqlx::query("UPDATE library_activity SET operation_key=replace(operation_key,detail->>'$.file','Before.mkv'),
+        detail=json_set(detail,'$.file','Before.mkv') WHERE grab_id=? AND action='Imported'")
+        .bind(f.grab_id).execute(db).await.unwrap();
+    let unlinked = inspect().await;
+    assert!(
+        !unlinked.activity_matched
+            && !unlinked.import_checked
+            && unlinked.independent_media_verified
+    );
+    assert!(
+        unlinked
+            .holds
+            .iter()
+            .any(|h| h.contains("No rename record"))
+    );
+
+    sqlx::query("DELETE FROM library_activity WHERE grab_id=?")
+        .bind(f.grab_id)
+        .execute(db)
+        .await
+        .unwrap();
+    let missing = inspect().await;
+    assert!(
+        missing.independent_media_verified && !missing.import_checked && !missing.activity_matched,
+        "{:?}",
+        missing.holds
+    );
+    assert!(
+        missing
+            .holds
+            .iter()
+            .any(|reason| reason.contains("No original import activity"))
+    );
+    assert_eq!(fs::read(&f.library_file).unwrap(), original);
+
+    // Re-encoding can still meet the target. Without lineage the packets must match.
+    media_fixture::transcode(&f.source, &f.library_file, &[]);
+    let encoded = fs::read(&f.library_file).unwrap();
+    let changed = inspect().await;
+    assert!(changed.current_requirements.unwrap().target_met);
+    assert!(!changed.independent_media_verified && !changed.track_and_playback_checks_passed);
+    assert!(
+        changed.holds.iter().any(|r| r.contains("video")),
+        "{:?}",
+        changed.holds
+    );
+    assert_eq!(fs::read(&f.library_file).unwrap(), encoded);
+    assert_eq!(fs::read(&f.source).unwrap(), original);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM retained_download_files")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        0
     );
 }
