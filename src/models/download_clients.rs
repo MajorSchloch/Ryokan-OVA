@@ -76,6 +76,12 @@ const SELECT_COLS: &str = "id, name, kind, url, username, password, label, \
                            download_path, enabled, is_default, remove_completed, \
                            remove_failed";
 
+/// Legacy clients retain the original updated_at check. Once the route is
+/// tracked, an unmatched settings timestamp cannot establish ownership.
+pub(crate) const CLEANUP_ROUTE_SINCE: &str = "CASE
+    WHEN d.cleanup_saved_at IS NULL AND d.cleanup_route_since IS NULL THEN d.updated_at
+    WHEN d.cleanup_saved_at = d.updated_at THEN d.cleanup_route_since END";
+
 /// Wire-protocol family for routing and client selection.
 ///
 /// Drives the per-protocol uniqueness invariant for `is_default`: at
@@ -471,6 +477,87 @@ mod tests {
             download_path: "",
             enabled: true,
             is_default: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_route_survives_preferences_and_default_promotion() {
+        let db = in_memory_pool().await;
+        let first = insert(&db, form("One", "nzbget", "http://one"))
+            .await
+            .unwrap();
+        let mut second = form("Two", "nzbget", "http://two");
+        second.download_path = "/inbox";
+        let id = insert(&db, second).await.unwrap();
+        sqlx::query("UPDATE download_clients SET updated_at=100")
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut edit = form("New name", "nzbget", " http://two ");
+        edit.is_default = true;
+        edit.download_path = " /inbox/ ";
+        update(&db, id, edit).await.unwrap();
+        set_remove_completed(&db, id, false).await.unwrap();
+        set_remove_failed(&db, id, false).await.unwrap();
+        set_default(&db, first).await.unwrap();
+        delete(&db, first).await.unwrap();
+        let row = get_by_id(&db, id).await.unwrap().unwrap();
+        assert!(row.is_default && !row.remove_completed && !row.remove_failed);
+        assert_eq!(row.name, "New name");
+        let (since, saved, updated): (i64, i64, i64) = sqlx::query_as(
+            "SELECT cleanup_route_since,cleanup_saved_at,updated_at FROM download_clients",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(since, 100);
+        assert!(updated > 100);
+        assert_eq!(updated, saved);
+    }
+
+    #[tokio::test]
+    async fn every_route_field_invalidates_prior_and_same_second_grabs_even_after_revert() {
+        let db = in_memory_pool().await;
+        let original = || form("Client", "nzbget", "http://server");
+        for field in [
+            "kind",
+            "url",
+            "username",
+            "password",
+            "label",
+            "download_path",
+            "enabled",
+        ] {
+            let id = insert(&db, original()).await.unwrap();
+            let mut change = original();
+            match field {
+                "kind" => change.kind = "qbittorrent",
+                "url" => change.url = "http://other",
+                "username" => change.username = "other",
+                "password" => change.password = " ",
+                "label" => change.label = "other",
+                "download_path" => change.download_path = "/other",
+                "enabled" => change.enabled = false,
+                _ => unreachable!(),
+            }
+            update(&db, id, change).await.unwrap();
+            let (since, edit): (i64, i64) = sqlx::query_as(
+                "SELECT cleanup_route_since,updated_at FROM download_clients WHERE id=?",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert_eq!(since, edit + 1, "{field}");
+            update(&db, id, original()).await.unwrap();
+            set_remove_completed(&db, id, true).await.unwrap();
+            let after: i64 =
+                sqlx::query_scalar("SELECT cleanup_route_since FROM download_clients WHERE id=?")
+                    .bind(id)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert!(after >= since, "{field}");
         }
     }
 

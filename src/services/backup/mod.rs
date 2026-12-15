@@ -1012,6 +1012,8 @@ async fn prepare_staged_database(path: &Path, sanitized: bool) -> Result<(), Res
     // what each table really is (`pragma_table_list`) are checked.
     let foreign_objects: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE lower(type) NOT IN ('table', 'index') \
+                 AND NOT (type IS 'trigger' AND name IS 'track_download_client_route' \
+                          AND tbl_name IS 'download_clients' AND sql IS ?) \
                  AND NOT (type IS 'trigger' AND name IS 'series_clear_reviewed_offset' \
                           AND tbl_name IS 'series' AND sql IS ?) \
                  AND NOT (type IS 'trigger' AND name IS 'refuse_retired_source_insert' \
@@ -1020,6 +1022,7 @@ async fn prepare_staged_database(path: &Path, sanitized: bool) -> Result<(), Res
                           AND tbl_name IS 'grabbed_torrents' AND sql IS ?)) \
               + (SELECT COUNT(*) FROM pragma_table_list WHERE schema = 'main' AND type != 'table')",
     )
+    .bind(crate::models::migrations::CLEANUP_ROUTE_TRIGGER.replacen(" IF NOT EXISTS", "", 1))
     .bind(crate::models::migrations::REVIEWED_OFFSET_TRIGGER.replacen(" IF NOT EXISTS", "", 1))
     .bind(crate::models::seed_policy::RETIREMENT_INSERT_TRIGGER.replacen(" IF NOT EXISTS", "", 1))
     .bind(crate::models::seed_policy::RETIREMENT_UPDATE_TRIGGER.replacen(" IF NOT EXISTS", "", 1))

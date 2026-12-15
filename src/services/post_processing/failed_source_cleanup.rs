@@ -209,7 +209,7 @@ async fn replacement(
 ) -> Result<Replacement, String> {
     let source = Path::new(&r.source_root).join(&r.relative_path);
     let source = source.to_str().ok_or("Invalid source path")?;
-    let query=concat!(include_str!("failed_source_matches.sql"), "
+    let query = format!("{matches}
         SELECT m.grab_id,coalesce(m.installed_path,rf.library) AS library,
                coalesce(p.output_identity,m.installed_identity,rf.library_identity) AS library_identity,m.file,
                rf.id AS retained_id, p.pair_stamp
@@ -226,7 +226,7 @@ async fn replacement(
             AND rf.source_identity=p.original_identity AND rf.library_identity=p.imported_identity AND rf.library=p.library
         WHERE f.id=?1 AND f.series_id=?3 AND f.hash=?4 AND g.grabbed_at=?5 AND g.completed_seen_at=?6
             AND g.download_client_id=?7 AND d.enabled=1 AND d.remove_completed=1
-            AND d.updated_at<=unixepoch(g.grabbed_at) AND g.failure_reason='requirements_rejected'
+            AND {since} <= unixepoch(g.grabbed_at) AND g.failure_reason='requirements_rejected'
             AND g.replaced_by_grab_id IS NULL AND g.imported_at IS NULL AND g.is_batch=0
             AND (rf.id IS NULL OR rf.status!='interrupted')
             AND ((m.installed_path IS NULL AND m.installed_identity IS NULL)
@@ -246,8 +246,11 @@ async fn replacement(
                 AND other.grab_id=g.id AND other.id!=a.id AND
                     (CASE WHEN json_valid(other.detail) THEN other.detail->>'$.grabbed_at'=g.grabbed_at ELSE 1 END))
             AND NOT EXISTS(SELECT 1 FROM library_activity b WHERE b.operation_key=?14)
-            LIMIT 2");
-    let rows = sqlx::query_as::<_, Replacement>(query)
+            LIMIT 2",
+        matches = include_str!("failed_source_matches.sql"),
+        since = download_clients::CLEANUP_ROUTE_SINCE,
+    );
+    let rows = sqlx::query_as::<_, Replacement>(sqlx::AssertSqlSafe(query))
         .bind(r.grab_id)
         .bind(rejection_id)
         .bind(r.series_id)

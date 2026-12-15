@@ -130,6 +130,33 @@ pub(crate) const REVIEWED_OFFSET_TRIGGER: &str =
                              cumulative_prior_episodes = 0 WHERE id = NEW.id;
          END";
 
+// Capture client edits in the same statement, including writes from an older
+// binary. Only the two cleanup columns are written here, so recursive triggers
+// cannot re-enter this trigger. Keep updated_at unchanged for other consumers.
+// Timestamps have one-second precision. A route edit and a grab in the same
+// second cannot be ordered. The first eligible grab is in the next second.
+pub(crate) const CLEANUP_ROUTE_TRIGGER: &str =
+    "CREATE TRIGGER IF NOT EXISTS track_download_client_route
+         AFTER UPDATE OF name, kind, url, username, password, label, download_path,
+                         enabled, is_default, remove_completed, remove_failed ON download_clients
+         BEGIN
+           UPDATE download_clients
+           SET cleanup_saved_at = NEW.updated_at,
+               cleanup_route_since = CASE
+                 WHEN OLD.kind IS NOT NEW.kind OR OLD.url IS NOT NEW.url
+                   OR OLD.username IS NOT NEW.username OR OLD.password IS NOT NEW.password
+                   OR OLD.label IS NOT NEW.label OR OLD.download_path IS NOT NEW.download_path
+                   OR OLD.enabled IS NOT NEW.enabled
+                 THEN max(unixepoch()+1, NEW.updated_at+1, OLD.updated_at,
+                          coalesce(OLD.cleanup_route_since, OLD.updated_at))
+                 WHEN OLD.cleanup_saved_at IS NULL AND OLD.cleanup_route_since IS NULL
+                 THEN OLD.updated_at
+                 WHEN OLD.cleanup_saved_at = OLD.updated_at THEN OLD.cleanup_route_since
+                 ELSE max(OLD.updated_at+1, OLD.cleanup_saved_at+1, OLD.cleanup_route_since)
+               END
+           WHERE id = NEW.id;
+         END";
+
 /// Run all database migrations.
 pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -3271,6 +3298,20 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     ] {
         sqlx::query(sql).execute(db).await.ok();
     }
+
+    // Never infer historical routing from the currently configured client.
+    // New columns start NULL and the first known save carries the prior
+    // updated_at forward. Abort startup if either column cannot be added.
+    for column in ["cleanup_route_since", "cleanup_saved_at"] {
+        if !column_exists(db, "download_clients", column).await {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE download_clients ADD COLUMN {column} INTEGER"
+            )))
+            .execute(db)
+            .await?;
+        }
+    }
+    sqlx::query(CLEANUP_ROUTE_TRIGGER).execute(db).await?;
 
     // Old MAL cache rows may contain titles appended from sequels. Derived
     // episode caches may also pair raw MAL numbers with AniList slots. They

@@ -47,6 +47,11 @@ async fn after_transcode(kept_german: bool) {
     )
     .await;
     f.verify_native_cleanup();
+    // Saving a default between import and cleanup must not invalidate the
+    // stored owner or weaken the track checks below.
+    crate::models::download_clients::set_default(&f.state.db, 1)
+        .await
+        .unwrap();
     let cfg = config::get_config(&f.state.db).await.unwrap().unwrap();
     let state = || {
         sqlx::query_as::<_, (String, String)>(
