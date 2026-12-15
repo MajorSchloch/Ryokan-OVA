@@ -222,6 +222,11 @@ async fn delete_finishes_catalog_and_client_cleanup_after_request_disconnect() {
 #[tokio::test]
 async fn delete_with_disabled_client_retires_import_provenance_before_restore() {
     let f = Fixture::new().await;
+    sqlx::query("INSERT INTO series_library_aliases(series_id,folder_name) VALUES(?, 'Alias')")
+        .bind(f.series_id)
+        .execute(&f.db)
+        .await
+        .unwrap();
     let source = f._tmp.path().join("download.mkv");
     std::fs::write(&source, VIDEO).unwrap();
     sqlx::query("INSERT INTO download_clients (id, name, kind, url, enabled) VALUES (7, 'Held client', 'qbittorrent', 'http://127.0.0.1:1', 0)")
@@ -261,8 +266,27 @@ async fn delete_with_disabled_client_retires_import_provenance_before_restore() 
 
     let entries = bin::list_entries(&f.bin).await.unwrap();
     assert_eq!(entries.len(), 1);
+    let (alias, paths): (String, String) = sqlx::query_as(
+        "SELECT alias, paths FROM jellyfin_retirements
+         WHERE source_provider_id=1519 AND whole_release=0 AND replacement IS NULL",
+    )
+    .fetch_one(&f.db)
+    .await
+    .unwrap();
+    assert_eq!(alias, "Alias");
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&paths).unwrap(),
+        ["Season 01/Show - S01E06-E07 [1080p WEB].mkv"]
+    );
     let response = recycle::restore(State(state), Path(entries[0].entry_id.clone())).await;
     assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM jellyfin_retirements")
+            .fetch_one(&f.db)
+            .await
+            .unwrap(),
+        0
+    );
     f.assert_library_bytes();
     assert_eq!(std::fs::read(&source).unwrap(), VIDEO);
     for ep in [6, 7] {

@@ -10,6 +10,7 @@ use crate::models::{
     config, episode_tags, grabbed_torrents, local_metadata, metadata_cache, series,
 };
 use crate::services::download_client::{DownloadClient, DownloadItem, DownloadItemState};
+use crate::services::jellyfin_view::retirements;
 use crate::services::recycle::{self, RecycleKind};
 use crate::services::source::{self, SeriesContext};
 use crate::services::upgrade::outcomes::{self, ImportRejection};
@@ -3187,6 +3188,7 @@ async fn import_torrent(
             do_file_op_reporting(&cfg.post_processing_mode, &src, &landing).await
         };
 
+        let mut retirement = None;
         if placed.is_ok() && is_upgrade {
             // Check if this is an upgrade replacing a previously imported file.
             // If an older imported grab exists for this episode, this is an
@@ -3260,8 +3262,19 @@ async fn import_torrent(
             // the upgrade path always did.
             let mut retire_failed = false;
             if !required_transaction {
+                let old_paths = existing_for_ep
+                    .iter()
+                    .map(|(p, _)| p.clone())
+                    .collect::<Vec<_>>();
+                retirement = retirements::capture(
+                    &state.db,
+                    target_series_id,
+                    &cfg.media_root,
+                    retirements::Change::Upgrade(&old_paths, &dest_video),
+                )
+                .await;
                 for (old_file, _) in &existing_for_ep {
-                    if let Err(e) = recycle::recycle_with_reason(
+                    let result = recycle::recycle_with_reason(
                         &state.db,
                         &cfg.recycle_bin_path,
                         RecycleKind::Episode,
@@ -3270,8 +3283,11 @@ async fn import_torrent(
                         old_file,
                         "Retired for an upgrade during import.",
                     )
-                    .await
-                    {
+                    .await;
+                    if matches!(result, Ok(recycle::RecycleOutcome::Missing)) {
+                        retirement = None;
+                    }
+                    if let Err(e) = result {
                         retire_failed = true;
                         logger::error(
                             &state.db,
@@ -3462,6 +3478,10 @@ async fn import_torrent(
 
         match placed {
             Ok(link_error) => {
+                retirements::installed(&state.db, &dest_video).await;
+                if let Some(receipt) = retirement {
+                    receipt.commit(&state.db).await;
+                }
                 // Tie this placement to the installed file even when no download
                 // copy is retained. A later source cleanup rechecks its identity.
                 let installed_identity = retained_cleanup::identity(&dest_video)

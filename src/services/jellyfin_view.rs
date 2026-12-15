@@ -18,6 +18,7 @@ const RELEASE_SCAN_DEPTH: usize = 8;
 const RELEASE_SCAN_ENTRIES: usize = 10_000;
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type Links = BTreeMap<String, String>;
+pub(crate) mod retirements;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,6 +155,19 @@ async fn aliases(
                         && !path.eq_ignore_ascii_case(candidate))
             })
         });
+        // A newly assigned alias must never inherit an old permission to
+        // retire links. Invalidate in the same transaction, even for re-adds
+        // whose alias changed. Restore deliberately disallows new triggers.
+        sqlx::query(
+            "DELETE FROM jellyfin_retirements WHERE alias=? COLLATE NOCASE
+             OR folder=? COLLATE NOCASE OR source_provider_id=(SELECT anilist_id FROM series WHERE id=?)",
+        )
+        .bind(&alias)
+        .bind(&path)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(error)?;
         sqlx::query("INSERT INTO series_library_aliases(series_id,folder_name) VALUES(?,?)")
             .bind(id)
             .bind(&alias)
@@ -470,7 +484,8 @@ fn sync_files(
     Ok(changed)
 }
 
-async fn publish_catalog(db: &SqlitePool, view: PathBuf) -> Result<(), String> {
+async fn publish_catalog(db: &SqlitePool, view: PathBuf, root: &Path) -> Result<(), String> {
+    let changes = retirements::snapshot(db, root).await?;
     let catalog = crate::handlers::library::groups::companion::catalog(db)
         .await
         .map_err(error)?;
@@ -479,7 +494,7 @@ async fn publish_catalog(db: &SqlitePool, view: PathBuf) -> Result<(), String> {
         if path.is_symlink() {
             return Err("The Jellyfin companion catalog cannot be a link".into());
         }
-        let json = serde_json::to_vec(&catalog).map_err(error)?;
+        let json = changes.encode(catalog, 8 * 1024 * 1024)?;
         if fs::read(&path).is_ok_and(|old| old == json) {
             return Ok(());
         }
@@ -507,11 +522,12 @@ pub async fn sync_with_paths(
     let _lock = LOCK.lock().await;
     let (aliases, parents) = aliases(db, &root, &view).await?;
     let target = view.clone();
+    let media_root = root.clone();
     let changed =
         tokio::task::spawn_blocking(move || sync_files(&root, &view, &source, aliases, parents))
             .await
             .map_err(error)??;
-    if let Err(error) = publish_catalog(db, target).await {
+    if let Err(error) = publish_catalog(db, target, &media_root).await {
         tracing::warn!(%error, "Could not export the Jellyfin franchise catalog");
     }
     Ok(changed)
@@ -528,7 +544,11 @@ pub async fn refresh_companion_catalog(db: &SqlitePool) -> Result<(), String> {
     let view = PathBuf::from(view);
     let _lock = LOCK.lock().await;
     if view.join(STATE).is_file() {
-        publish_catalog(db, view).await?;
+        let cfg = crate::models::config::get_config(db)
+            .await
+            .map_err(error)?
+            .ok_or("Missing media configuration")?;
+        publish_catalog(db, view, Path::new(&cfg.media_root)).await?;
     }
     Ok(())
 }

@@ -2631,6 +2631,11 @@ async fn live_upgrade_retires_a_strm_stub() {
     let db = in_memory_pool().await;
     seed_config(&db, &media).await;
     let series_id = seed_series(&db, 9010, "Show").await;
+    sqlx::query("INSERT INTO series_library_aliases(series_id,folder_name) VALUES(?, 'Alias')")
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .unwrap();
     let (old_video, old_grab_id) = seed_imported_e05(&db, &media, series_id).await;
     let stub = old_video.with_extension("strm");
     std::fs::rename(&old_video, &stub).expect("swap the video for a stub");
@@ -2665,6 +2670,17 @@ async fn live_upgrade_retires_a_strm_stub() {
         collect_files(&media, "strm").is_empty(),
         "the stub was retired by the upgrade"
     );
+    let (old, new): (String, String) = sqlx::query_as(
+        "SELECT paths,replacement FROM jellyfin_retirements WHERE source_provider_id=9010 AND alias='Alias'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&old).unwrap(),
+        ["Season 01/Show - S01E05.strm"]
+    );
+    assert_eq!(new, "Season 01/Show - S01E05.mkv");
     assert_eq!(grab_state(&db, old_grab_id).await, "replaced");
     assert_eq!(grab_state(&db, grab_id).await, "imported");
 

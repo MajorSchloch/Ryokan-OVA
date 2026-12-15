@@ -45,9 +45,19 @@ The first batch may take time because Jellyfin processes the media at its new pa
 
 Companion updates an enrolled Anime library after ordinary Jellyfin scans, at startup, and every 15 minutes. Ryokan requests an ordinary scan after an import. Companion checks the source files even when the franchise catalog is identical. A new episode, release, or attached special can join its franchise automatically. New franchises use the same eligibility checks as a manual preview.
 
-Companion waits while someone plays the affected franchise and checks again when playback stops. An update keeps the item IDs of previously grouped episodes. If the source and Jellyfin index disagree, Companion can request a scan. Repeated checks of the same incomplete inventory share that request. Uncertain mappings appear in the Jellyfin log and in the plugin’s `native-franchise/automatic-review.json`. Companion retains the registered mapping when a source disappears or changes identity.
+Companion waits while someone plays the affected franchise and checks again when playback stops. An update keeps the item IDs of previously grouped episodes. If the source and Jellyfin index disagree, Companion can request a scan. Repeated checks of the same incomplete inventory share that request. Uncertain mappings appear in the Jellyfin log and in the plugin’s `native-franchise/automatic-review.json`. Companion keeps the registration if a source disappears without a confirmed Ryokan change. Jellyfin may temporarily hide an unavailable episode until storage comes back and it scans again.
 
 Automatic updates start after the first successful library activation. Set `EnableAutomaticUpdates` to `false` to pause them. For a limited rollout, set `AutomaticFranchiseIds` to the catalog IDs to update. An empty list covers the enrolled library. An outstanding manual preview or a nonempty `PreviewFranchiseIds` reserves the library for the operator.
+
+### Replacements and removals
+
+Use Companion 0.11.3 or later with a Ryokan build that exports `retirementRevision` and `retirements`. Allow a scan with all sources online after updating both applications. Companion records the verified episode IDs and starts tracking future changes. Older catalogs still support additions. Earlier missing files stay on hold.
+
+- **Upgrades** keep the same native episode path. Companion switches the video and external track links after checking the release, season, episode range, file extension and replacement size. It checks the item IDs and each viewer's playback data after the scan.
+- **Removals** require a matching record of a successful removal in Ryokan. Removing a library entry while keeping its files leaves the native registration alone. A later release cannot take a retired release’s season number. A group that shrinks to one release keeps receiving episodes.
+- **Holds** include ambiguous replacements, changed video extensions, attached specials and incomplete source inventories. Check the original files and the next scan before intervening. Ryokan retains up to 256 recent change records and exports the newest verified records that fit the catalog. A restore or path reuse invalidates the corresponding evidence.
+
+Companion only archives generated links and metadata under `native-franchise/maintenance-history`. It never moves the source media. It finishes or reverses interrupted view changes before applying another update. Back up the plugin data directory with the Jellyfin library so the registration, saved IDs and recovery records stay together.
 
 ## Use a single guide
 
@@ -64,6 +74,8 @@ The **Branches** tab appears when the guide has additional releases. Its **Optio
 Starting in Companion 0.10, **Up next** can show **Optional before continuing** between two releases. It appears when you finish the previous release and have yet to start the next one. Only available, unwatched extras that Ryokan explicitly places there in a reviewed order appear. Select one to open its details. **Watch next**, Next Up and autoplay stay on the main route. You can always find optional releases under **Branches**.
 
 The season shelf and episode season labels use shorter names such as *Season 3*, *Legend of Crimson · Movie* and *Sunny Day · Optional special*. Season numbers come from the release titles. Jellyfin keeps the original metadata, item IDs, season slots and progress. The metadata editor and clients that read the stored titles directly still show the full names.
+
+Companion 0.11.3 avoids repeating a format already in a release title. For example, an optional *Bridge Crossing OVA* appears as *Bridge Crossing OVA · Optional*. Existing season folders and stored titles stay in place.
 
 Companion 0.11.2 expands the shorter titles from **Next Up** and **Continue Watching** to **Recently Added**. Whether Jellyfin groups new arrivals by series, season or episode, the card still opens the same item. For example, Jellyfin Web shows *KonoSuba* above *Legend of Crimson · Movie*.
 
@@ -118,6 +130,9 @@ Run the tests with a disposable Jellyfin server and generated media.
 python3 tests/verify.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/library.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll --legacy /path/to/0.2.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/native_routes.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/maintenance.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/storylines.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/single_release.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/season_shelf.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/season_posters.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll

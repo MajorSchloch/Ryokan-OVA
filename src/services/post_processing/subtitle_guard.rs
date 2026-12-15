@@ -8,6 +8,7 @@ use sqlx::SqlitePool;
 use tempfile::TempDir;
 
 use crate::models::config::Config;
+use crate::services::jellyfin_view::retirements;
 use crate::services::media::EpisodeSpan;
 use crate::services::media_info::{self, FileIdentity};
 use crate::services::recycle;
@@ -596,9 +597,16 @@ pub(super) async fn import_required_with_edition(
         let _ = tokio::fs::remove_file(&landing).await;
         return Err(reason);
     }
+    let mut retirement = retirements::capture(
+        db,
+        series_id,
+        &cfg.media_root,
+        retirements::Change::Upgrade(old_videos, dest),
+    )
+    .await;
     let outcome = async {
         for old in old_videos {
-            recycle::recycle_with_reason(
+            let retired = recycle::recycle_with_reason(
                 db,
                 &cfg.recycle_bin_path,
                 recycle::RecycleKind::Episode,
@@ -609,6 +617,9 @@ match &edition { EditionReview::Confirm(_) => "You selected another edition in R
             )
             .await
             .map_err(|e| format!("Subtitle requirement: could not retire existing media: {e}"))?;
+            if matches!(retired, recycle::RecycleOutcome::Missing) {
+                retirement = None;
+            }
         }
         if matches!(&edition, EditionReview::PackBackfill) {
             tokio::fs::hard_link(&landing, dest).await.map_err(|e| {
@@ -639,6 +650,9 @@ match &edition { EditionReview::Confirm(_) => "You selected another edition in R
             Ok(()) => reason,
             Err(recovery) => format!("{reason}; {recovery}"),
         });
+    }
+    if let Some(receipt) = retirement {
+        receipt.commit(db).await;
     }
     if let Err(reason) = transaction.finish(mode).await {
         // A source cleanup failure does not undo a valid library file.

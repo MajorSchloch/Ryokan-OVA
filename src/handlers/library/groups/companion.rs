@@ -10,11 +10,15 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct Catalog {
     schema_version: u8,
     franchises: Vec<Guide>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    registered_only: Vec<Guide>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Guide {
+    #[serde(skip)]
+    registered_only: bool,
     schema_version: u8,
     franchise_id: String,
     owner_id: i64,
@@ -108,16 +112,20 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
     // indexed provider ID, source folder and playable files before grouping.
     let mut tracked = entries.iter().filter(|e| e.series_id.is_some());
     let first = tracked.next()?;
-    if tracked.next().is_none()
+    let singleton = tracked.next().is_none();
+    if singleton
         && (group.page_id.is_none()
             || first.franchise_name.is_none()
             || first.library_provider_id.is_none()
-            || !first.series_id.is_some_and(|id| aliases.contains_key(&id))
-            || !matches!(first.format.as_str(), "TV" | "TV_SHORT" | "ONA")
-            || title == first.title)
+            || !first.series_id.is_some_and(|id| aliases.contains_key(&id)))
     {
         return None;
     }
+    // After an intentional removal, an enrolled group can shrink to its
+    // base release. Export its guide separately so it can keep receiving
+    // updates without enrolling unrelated standalone titles.
+    let registered_only = singleton
+        && (!matches!(first.format.as_str(), "TV" | "TV_SHORT" | "ONA") || title == first.title);
     let members: HashSet<_> = entries.iter().map(|entry| entry.provider_id).collect();
     let owner_id = group
         .owner
@@ -259,6 +267,7 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         .filter(|id| placed.insert(*id))
         .collect();
     Some(Guide {
+        registered_only,
         schema_version: 1,
         franchise_id,
         owner_id,
@@ -283,13 +292,15 @@ pub(crate) async fn catalog(db: &SqlitePool) -> Result<Catalog, sqlx::Error> {
     .await?
     .into_iter()
     .collect();
+    let (registered_only, franchises) = groups
+        .groups
+        .into_iter()
+        .filter_map(|g| guide(g, &aliases))
+        .partition(|g| g.registered_only);
     Ok(Catalog {
         schema_version: 1,
-        franchises: groups
-            .groups
-            .into_iter()
-            .filter_map(|g| guide(g, &aliases))
-            .collect(),
+        franchises,
+        registered_only,
     })
 }
 
@@ -358,7 +369,17 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        assert!(catalog(&db).await.unwrap().franchises.is_empty());
+        let movie = catalog(&db).await.unwrap();
+        assert!(movie.franchises.is_empty());
+        assert_eq!(movie.registered_only.len(), 1);
+        sqlx::query("UPDATE series SET format = 'TV', title = 'An Adventure', title_romaji = 'An Adventure' WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let base = catalog(&db).await.unwrap();
+        assert!(base.franchises.is_empty());
+        assert_eq!(base.registered_only[0].franchise_id, projected.franchise_id);
     }
 
     #[test]

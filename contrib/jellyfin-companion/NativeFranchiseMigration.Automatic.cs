@@ -20,6 +20,12 @@ public sealed partial class NativeFranchiseMigration
         }
         try
         {
+            if (File.Exists(MaintenanceJournal))
+            {
+                if (ScanRunning()) return;
+                await RecoverMaintenance(token).ConfigureAwait(false);
+                return;
+            }
             if (File.Exists(StorylineJournal))
             {
                 if (tasks.ScheduledTasks.Any(t => t.ScheduledTask.Key == "RefreshLibrary" && t.State != TaskState.Idle)) return;
@@ -57,7 +63,8 @@ public sealed partial class NativeFranchiseMigration
             }
             if (!Plugin.Instance.Configuration.EnableAutomaticUpdates) return;
             var current = state.Registry();
-            if (!current.Groups.Any(group => group.Guide is not null))
+            if (!current.Groups.Any(group => group.Guide is not null)
+                && !(current.Groups.Length == 0 && File.Exists(CursorPath)))
             {
                 return; // The administrator has not enrolled a library in franchise grouping yet.
             }
@@ -95,6 +102,11 @@ public sealed partial class NativeFranchiseMigration
             var needsScan = new Dictionary<string, string>(StringComparer.Ordinal);
             var held = new List<string>();
             if (watchRecovery.Reason is { } reason) held.Add(reason);
+            if (pendingWatch is null && await MaintainSources(catalog, root, scope, indexed, held, token).ConfigureAwait(false))
+            {
+                RecordAutomaticHolds(held);
+                return;
+            }
             if (pendingWatch is null && await UpdateStorylines(catalog, root, scope, held, token).ConfigureAwait(false))
             {
                 RecordAutomaticHolds(held);
@@ -104,6 +116,7 @@ public sealed partial class NativeFranchiseMigration
                 || (g.ParentFranchiseId is { } parent && scope.Contains(parent))))
             {
                 token.ThrowIfCancellationRequested();
+                if (held.Any(issue => issue.StartsWith($"{guide.Title} ({guide.FranchiseId}): ", StringComparison.Ordinal))) continue;
                 try
                 {
                     var previous = NativeLibraryPlan.PreviousRegistration(guide, current, name);

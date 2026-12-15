@@ -29,6 +29,7 @@ use crate::AppState;
 use crate::models::{
     config, episode_tags, local_metadata, log::LogCategory, metadata_cache, series,
 };
+use crate::services::jellyfin_view::retirements;
 use crate::services::monitoring as monitoring_service;
 use crate::services::naming;
 use crate::services::post_processing::subtitle_guard;
@@ -646,6 +647,7 @@ pub async fn run_import(
             } else {
                 Vec::new()
             };
+            let mut retirement = None;
             if replacing {
                 // Retire the old file(s) first, through the recycle bin
                 // when one is configured. A refused recycle must not
@@ -666,9 +668,17 @@ pub async fn run_import(
                     continue;
                 }
                 if !required_transaction {
+                    let old_paths = old.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
+                    retirement = retirements::capture(
+                        &state.db,
+                        row.id,
+                        &media_root,
+                        retirements::Change::Upgrade(&old_paths, &dest),
+                    )
+                    .await;
                     let mut retire_failed = None;
                     for (old_path, _) in &old {
-                        if let Err(e) = recycle::recycle_with_reason(
+                        let result = recycle::recycle_with_reason(
                             &state.db,
                             &cfg.recycle_bin_path,
                             RecycleKind::Episode,
@@ -677,8 +687,11 @@ pub async fn run_import(
                             old_path,
                             "Replaced during manual library import.",
                         )
-                        .await
-                        {
+                        .await;
+                        if matches!(result, Ok(recycle::RecycleOutcome::Missing)) {
+                            retirement = None;
+                        }
+                        if let Err(e) = result {
                             retire_failed = Some(format!("{}: {e}", old_path.display()));
                             break;
                         }
@@ -751,6 +764,10 @@ pub async fn run_import(
             };
             match outcome {
                 Ok(()) => {
+                    retirements::installed(&state.db, &dest).await;
+                    if let Some(receipt) = retirement {
+                        receipt.commit(&state.db).await;
+                    }
                     if replacing {
                         if required_transaction {
                             for held in ep..ep + file.episode_count.max(1) {
