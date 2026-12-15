@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.11.3.0",
+        "changelog": "Keeps grouped episodes in sync after verified Ryokan upgrades and removals. Playback history is checked and missing mounts stay on hold. Avoids duplicate Movie and OVA labels. Update Ryokan too and let a scan finish with sources online.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.11.3/Jellyfin.Plugin.RyokanCompanion-v0.11.3.zip",
+        "checksum": "914d253725e277e8d6d8ecc1f29eb624",
+        "timestamp": "2026-12-15T09:23:30Z"
+      },
+      {
         "version": "0.11.2.0",
         "changelog": "Recently Added now shows shorter franchise and release titles for series, seasons and episodes. Cards still open the same items. Native clients keep playback numbers and watched progress stays intact. No library migration is needed from 0.11.1.",
         "targetAbi": "12.4.0.0",
