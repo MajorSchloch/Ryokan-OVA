@@ -36,15 +36,17 @@ Before removing an original, Ryokan records a private staging path and moves the
 
 ## Checking originals that predate import receipts
 
-Use `--verify-historical-sources` to investigate older single-episode hardlinks after a Tdarr transcode. This read-only command accepts an absolute download directory and 1–32 distinct Ryokan grab IDs. Use the grab ID recorded by Ryokan. The client assigns its own job number. Run one small batch at a time when the disks are quiet. Comparing tracks can read both videos in full.
+Use `--verify-historical-sources` to investigate older single-episode NZBGet copies and hardlink imports. This read-only command accepts an absolute download directory and 1–32 distinct Ryokan grab IDs. Use the grab ID recorded by Ryokan. The client assigns its own job number. Run one small batch at a time when the disks are quiet. Comparing tracks can read both videos in full.
 
-The command uses the existing Ryokan database, configured clients, media and recovery directories, FFmpeg and the read-only Tdarr mount above. It starts no server or scheduled jobs. With these paths available inside the running container, an example check is
+The command uses the existing Ryokan database, configured clients, media and recovery directories, FFmpeg and ffprobe. The read-only Tdarr mount above allows Ryokan to verify transcodes of hardlinked imports. It starts no server or scheduled jobs. With these paths available inside the running container, an example check is
 
 ```sh
 docker exec ryokan /app/ryokan --verify-historical-sources /data/downloads 12 23
 ```
 
-The download, library and configured recovery directories must be accessible, absolute, canonical and separate. The check queries all configured clients for active references. It requires a unique successful native history entry for NZBGet. Native torrent data always stays protected, including archived jobs. Copies without import-time evidence, packs, ambiguous episode mappings, open reviews and conflicting receipts stay on hold.
+The download, library and configured recovery directories must be accessible, absolute, canonical and separate. The check queries all configured clients for active references. It requires a unique successful native history entry for NZBGet. Native torrent data always stays protected, including archived jobs. An NZBGet job directory must contain only the recorded download. Packs, ambiguous episode mappings, open reviews and conflicting receipts stay on hold.
+
+For a copied download, the library file had its own filesystem identity from the start. Ryokan compares the media directly. It also uses this comparison when Tdarr is unconfigured or the import cannot be connected to the current filename. This requires matching video initialization, compressed video packets and timing, along with the audio, subtitle, attachment, chapter and playback checks. A re-encode can meet your quality target and still fail this comparison. Missing import activity, an unexplained rename or a change to the client connection keeps the download on hold even when the media matches.
 
 ### When the library file was renamed
 
@@ -68,7 +70,9 @@ Leave gaps in the history unresolved. Filling in a missing stamp from today's li
 
 ### Reading the report
 
-Each requested ID produces one JSON line. `held` lists the reasons in `checks.holds`. A successful track comparison can accompany a video header difference or a client hold. A false check flag can also mean that an earlier check stopped the inspection. If the run is interrupted, keep every file without a complete result.
+Each requested ID produces one JSON line. Read `checks.current_requirements` for the library file’s minimum and target results under the current release settings. Ryokan uses embedded streams for this check. A null result means no stable assessment was available. `checks.independent_media_verified` is true only after a successful direct comparison. The Tdarr path reports its own results in `tdarr_checked` and `tdarr_track_selection_verified`.
+
+`held` lists the reasons in `checks.holds`. A successful track comparison can accompany a video header difference or a client hold. A false check flag can also mean that an earlier check stopped the inspection. If the run is interrupted, keep every file without a complete result.
 
 `verified_for_review` means the inspection passed at that moment. **Neither result authorizes deletion.** The command has no apply mode, creates no cleanup receipts and cannot enroll a file in automatic removal. Store the report privately.
 

@@ -35,6 +35,10 @@ struct Report {
     series_id: Option<i64>,
     source_bytes: Option<u64>,
     import_checked: bool,
+    import_mode: Option<String>,
+    activity_matched: bool,
+    current_requirements: Option<media_requirements::Status>,
+    independent_media_verified: bool,
     tdarr_checked: bool,
     tdarr_track_selection_verified: bool,
     client_checks_passed: bool,
@@ -89,8 +93,7 @@ async fn open(path: &Path) -> Result<SqlitePool, String> {
 /// One JSON object per requested job. An incomplete report is never approval.
 pub async fn run(args: &[String]) -> Result<(), String> {
     let (root, ids) = selection(args)?;
-    let tdarr = paths::env_nonblank("RYOKAN_TDARR_DB")
-        .ok_or("Set RYOKAN_TDARR_DB to the read-only database")?;
+    let tdarr = paths::env_nonblank("RYOKAN_TDARR_DB").map(PathBuf::from);
     let history =
         history::Archive::load(paths::env_nonblank("RYOKAN_TDARR_HISTORY").map(PathBuf::from))?;
     let db = open(&paths::live_db_path()).await?;
@@ -111,7 +114,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         client_rows: &client_rows,
         root,
         cfg: &cfg,
-        tdarr: Path::new(&tdarr),
+        tdarr: tdarr.as_deref(),
         history: &history,
     };
     for grab_id in ids {
@@ -162,12 +165,13 @@ struct Audit<'a> {
     client_rows: &'a [download_clients::DownloadClientRow],
     root: &'a Path,
     cfg: &'a config::Config,
-    tdarr: &'a Path,
+    tdarr: Option<&'a Path>,
     history: &'a history::Archive,
 }
 
 #[derive(sqlx::FromRow, Debug, PartialEq)]
 struct Import {
+    import_mode: String,
     series_id: i64,
     client_id: i64,
     kind: String,
@@ -177,7 +181,7 @@ struct Import {
     episode: i32,
     source: String,
     source_root: String,
-    filename: String,
+    filename: Option<String>,
 }
 
 async fn receipt<'a>(
@@ -190,7 +194,7 @@ async fn receipt<'a>(
         .await
         .map_err(|_| "Cannot verify historical import data")?;
     if records.len() != 1 {
-        return Err("Need one original hardlink, one current episode and one matching import record without an open review or protected mapping".into());
+        return Err("Need one unambiguous single-episode import with a completed tag and no conflicting activity, review or protected mapping".into());
     }
     Ok(records.pop().unwrap())
 }
@@ -214,6 +218,18 @@ async fn locate(db: &SqlitePool, cfg: &config::Config, r: &Import) -> Result<Pat
         return Err("Multiple files or episodes share this slot".into());
     }
     Ok(path)
+}
+
+async fn single_download(job: &Path, source: &Path) -> Result<(), String> {
+    let read_error = |_| "Cannot inspect the complete NZBGet job directory";
+    let mut items = tokio::fs::read_dir(job).await.map_err(read_error)?;
+    let first = items.next_entry().await.map_err(read_error)?;
+    if first.is_none_or(|entry| entry.path() != source)
+        || items.next_entry().await.map_err(read_error)?.is_some()
+    {
+        return Err("The job does not contain exactly the original download file".into());
+    }
+    Ok(())
 }
 
 impl Audit<'_> {
@@ -269,7 +285,7 @@ impl Audit<'_> {
     async fn check(&self, out: &mut Report) -> Result<(), String> {
         let r = receipt(self.db, out.grab_id).await?;
         out.episode = Some(r.episode);
-        out.series_id = Some(r.series_id);
+        out.import_mode = Some(r.import_mode.clone());
         let source = Path::new(&r.source);
         let job = Path::new(&r.source_root);
         let torrent = r.kind == "qbittorrent";
@@ -304,6 +320,30 @@ impl Audit<'_> {
             },
             &original,
         )?;
+        // A bind mount can expose a single-link file under two names.
+        if (source_stat.device, source_stat.inode) == (installed.device, installed.inode) {
+            return Err("The library and download paths refer to the same file".into());
+        }
+        let resolve = || {
+            let filename = r
+                .filename
+                .as_deref()
+                .ok_or("No original import activity connects this download to the library file")?;
+            let renamed = self
+                .history
+                .resolve(&path, filename, r.series_id, &installed)?;
+            if let Some((old, _)) = renamed
+                && !matches!(std::fs::symlink_metadata(old), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err("The former library path is still occupied or unreadable".into());
+            }
+            Ok::<_, String>(renamed)
+        };
+        let activity = resolve();
+        if let Err(reason) = &activity {
+            out.holds.push(reason.clone());
+        }
+        out.activity_matched = activity.is_ok();
         let c = Candidate {
             id: 0,
             grab_id: out.grab_id,
@@ -316,7 +356,7 @@ impl Audit<'_> {
             source: r.source.clone(),
             library: path.to_str().ok_or("Invalid library filename")?.into(),
             source_identity: original.clone(),
-            library_identity: original.clone(),
+            library_identity: installed.cache_key(),
         };
         let route = {
             let mut connection = self
@@ -330,7 +370,7 @@ impl Audit<'_> {
         if let Err(reason) = &title {
             out.holds.push(reason.clone());
         }
-        out.import_checked = title.is_ok();
+        out.import_checked = title.is_ok() && out.activity_matched;
         if route == guard::Route::Changed {
             out.holds
                 .push("Download client settings changed since import".into())
@@ -338,7 +378,7 @@ impl Audit<'_> {
         if torrent {
             out.holds.push("Native torrent data is protected. Retain the job archive and review the original separately".into());
         } else {
-            retained_cleanup::ensure_self_contained(job).await?;
+            single_download(job, source).await?;
         }
         let owner_check = || async {
             tokio::time::timeout(Duration::from_secs(30), self.owners(&r))
@@ -349,12 +389,13 @@ impl Audit<'_> {
         if let Err(reason) = &owners {
             out.holds.push(reason.clone())
         }
+        // A copy never shared the original download inode. Even if Tdarr
+        // has a job for this path, its input stamp cannot certify this copy.
         let verify = || async {
-            let renamed = self
-                .history
-                .resolve(&path, &r.filename, r.series_id, &installed)?;
+            let renamed = resolve()?;
             tdarr_attestation::verify_inner(
-                self.tdarr,
+                self.tdarr
+                    .ok_or("The read-only Tdarr database is unavailable")?,
                 &path,
                 &original,
                 &installed,
@@ -365,15 +406,20 @@ impl Audit<'_> {
             )
             .await
         };
-        let evidence = verify().await;
-        out.tdarr_checked = evidence.is_ok();
-        let selection = match &evidence {
-            Ok(result) => result.as_ref(),
-            Err(reason) => {
-                out.holds.push(reason.clone());
-                None
+        let independent = r.import_mode == "copy" || !out.activity_matched || self.tdarr.is_none();
+        let evidence = if independent {
+            None
+        } else {
+            match verify().await {
+                Ok(selection) => Some(selection),
+                Err(reason) => {
+                    out.holds.push(reason);
+                    None
+                }
             }
         };
+        out.tdarr_checked = evidence.is_some();
+        let selection = evidence.as_ref().and_then(Option::as_ref);
         out.tdarr_track_selection_verified = selection.is_some();
         let policy = || async {
             let current = config::get_config(self.db)
@@ -400,16 +446,26 @@ impl Audit<'_> {
         let info = media_info::parse_probe_json(&raw, installed.clone(), false)
             .map_err(|_| "Invalid library media information")?;
         // Never credit an external track in a historical file comparison.
-        policy_at_start.validate_minimum(&info)?;
-        out.requirements_met = true;
-        out.omitted_tracks = preservation::inspect_historical(
-            source,
-            &path,
-            &policy_at_start,
-            selection,
-            &mut out.holds,
-        )
-        .await?;
+        let status = policy_at_start.status(&info);
+        // Keep the current policy assessment separate from preservation.
+        // A codec change may meet the target but cannot prove a remux.
+        let result = async {
+            policy_at_start.validate_minimum(&info)?;
+            if independent {
+                preservation::verify_independent(source, &path, &policy_at_start).await?;
+                Ok(Vec::new())
+            } else {
+                preservation::inspect_historical(
+                    source,
+                    &path,
+                    &policy_at_start,
+                    selection,
+                    &mut out.holds,
+                )
+                .await
+            }
+        }
+        .await;
         proof.recheck()?;
         if receipt(self.db, out.grab_id).await? != r
             || locate(self.db, self.cfg, &r).await? != path
@@ -417,10 +473,15 @@ impl Audit<'_> {
         {
             return Err("Import, library or media requirements changed during inspection".into());
         }
-        if evidence.is_ok() {
+        if out.activity_matched {
             self.history.recheck()?;
+            if activity != resolve() {
+                return Err("Historical filename evidence changed during inspection".into());
+            }
         }
-        if evidence.is_ok() && evidence != verify().await {
+        if let Some(previous) = evidence
+            && previous != verify().await?
+        {
             return Err("Tdarr evidence changed during inspection".into());
         }
         if let Ok(native_id) = owners {
@@ -440,12 +501,16 @@ impl Audit<'_> {
             }
         }
         if !torrent {
-            retained_cleanup::ensure_self_contained(job).await?;
+            single_download(job, source).await?;
         }
         if title.is_ok() {
             guard::verify_title(self.db, &c).await?;
         }
         proof.recheck()?;
+        out.requirements_met = status.minimum_met;
+        out.current_requirements = Some(status);
+        out.omitted_tracks = result?;
+        out.independent_media_verified = independent;
         out.track_and_playback_checks_passed = true;
         Ok(())
     }
