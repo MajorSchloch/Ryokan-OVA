@@ -479,14 +479,23 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
 
         let batch_lookups = auto_search::BatchLookups::default();
         let mut results = HashMap::new();
-        let mut metadata_retries = HashSet::new();
-        for target in targets {
+        // A pack can cover many upgrade slots. Remember its hash only for
+        // this release and sweep, so removing a job allows a later retry.
+        let mut attempted_packs = HashSet::new();
+        let mut dispatched_slots = HashSet::new();
+        let mut targets = targets.into_iter();
+        let mut retry_pack = None;
+        while let Some((target, attempt)) =
+            retry_pack.take().or_else(|| targets.next().map(|t| (t, 0)))
+        {
             let label = auto_search::target_label(&target);
             let slot = match target {
                 auto_search::SearchTarget::Episode(ep) => ep,
                 auto_search::SearchTarget::Single => 1,
             };
-            if matches!(results.get(&slot), Some(Outcome::Queued(_))) {
+            if dispatched_slots.contains(&slot)
+                || matches!(results.get(&slot), Some(Outcome::Queued(_)))
+            {
                 continue;
             }
             let previous = *results.entry(slot).or_insert(Outcome::NoEligibleCandidate);
@@ -500,13 +509,13 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 }
                 auto_search::SearchTarget::Single => target.clone(),
             };
-            let waiting_on_metadata = |result: &crate::services::nyaa::SearchResult| {
-                !metadata_retries.is_empty()
-                    && metadata_retries.contains(&result.info_hash.to_ascii_lowercase())
+            let skip_pack = |result: &crate::services::nyaa::SearchResult| {
+                !attempted_packs.is_empty()
+                    && attempted_packs.contains(&result.info_hash.to_ascii_lowercase())
             };
             let eligible = |result: &crate::services::nyaa::SearchResult,
                             incoming: &ClassificationResult| {
-                if release_covers_multiple(result) || waiting_on_metadata(result) {
+                if release_covers_multiple(result) || skip_pack(result) {
                     return false;
                 }
                 if duplicates.contains(row.id, slot, result) {
@@ -562,18 +571,24 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     });
                 !(requirements.enabled && pack) && eligible(result, incoming)
             };
-            let (ranked, _) = auto_search::ranked_for_target_with_filter(
-                &state.db,
-                &detail,
-                &cfg,
-                &search_target,
-                false,
-                false,
-                &cfs,
-                &state.indexers,
-                Some(&standalone),
-            )
-            .await;
+            let ranked = if attempt == 0 {
+                auto_search::ranked_for_target_with_filter(
+                    &state.db,
+                    &detail,
+                    &cfg,
+                    &search_target,
+                    false,
+                    false,
+                    &cfs,
+                    &state.indexers,
+                    Some(&standalone),
+                )
+                .await
+                .0
+            } else {
+                // Standalone search was exhausted. Reuse this sweep's batch lookups.
+                Vec::new()
+            };
             let availability =
                 crate::services::release_availability::Policy::load(&cfg, &state.indexers).await;
             let selection =
@@ -590,7 +605,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         let Some(existing) = upgrade_classifications.get(&ep) else {
                             return false;
                         };
-                        !waiting_on_metadata(result)
+                        !skip_pack(result)
+                            && !dispatched_slots.contains(&ep)
                             && !matches!(results.get(&ep), Some(Outcome::Queued(_)))
                             && judge_replacement_file(
                                 &requirements,
@@ -633,7 +649,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             }
 
             let Some(result) = best else {
-                if previous == Outcome::SourceMetadataRetry {
+                if matches!(
+                    previous,
+                    Outcome::SourceMetadataRetry | Outcome::PackOccupied
+                ) {
                     continue;
                 }
                 if diagnostics
@@ -824,8 +843,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     results.insert(slot, Outcome::PolicyHold);
                     continue;
                 }
-                if skipped_duplicate
-                    && let Some(id) = result.indexer_id
+                if let Some(id) = result.indexer_id
                     && !state
                         .indexers
                         .read()
@@ -907,21 +925,67 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 .as_ref()
                 .filter(|mapping| mapping.bound_source().is_some())
             {
-                crate::services::source_numbering_grab::add_bound(
-                    client.as_ref(),
-                    &url,
-                    &result.info_hash,
-                    mapping,
-                )
-                .await
-                .and_then(|prepared| {
-                    if used_batch_fallback && !prepared.newly_added {
-                        return Err("Batch is already in the client; its file selection and ownership were preserved".into());
+                let prepared = if used_batch_fallback {
+                    attempted_packs.insert(result.info_hash.to_ascii_lowercase());
+                    match crate::services::source_numbering_grab::add_new_bound(
+                        client.as_ref(),
+                        &url,
+                        &result.info_hash,
+                        mapping,
+                    )
+                    .await
+                    {
+                        // Only an explicit existing-job result can advance to
+                        // another pack. An uncertain add or readback stays held.
+                        Ok(None) => {
+                            for ep in mapping.episodes() {
+                                if !matches!(results.get(&ep), Some(Outcome::Queued(_))) {
+                                    results.insert(ep, Outcome::PackOccupied);
+                                }
+                            }
+                            drop(dispatch_guard);
+                            logger::info(
+                                &state.db,
+                                LogCategory::AutoSearch,
+                                "Upgrade skipped a pack already in the download client",
+                                &result.title,
+                            )
+                            .await;
+                            if attempt + 1 < auto_search::MAX_OCCUPIED_SOURCES {
+                                retry_pack = Some((target, attempt + 1));
+                            }
+                            continue;
+                        }
+                        Ok(Some(prepared)) => Ok(prepared),
+                        Err(error) => Err(error),
                     }
+                } else {
+                    crate::services::source_numbering_grab::add_bound(
+                        client.as_ref(),
+                        &url,
+                        &result.info_hash,
+                        mapping,
+                    )
+                    .await
+                };
+                // Once a new job may exist, a later slot must not mistake it
+                // for a pre-existing job and submit another pack. Protect all
+                // selected slots even if recording ownership or resuming fails.
+                if used_batch_fallback
+                    && !prepared.as_ref().is_err_and(|reason| {
+                        crate::services::source_numbering_grab::is_metadata_retryable(reason)
+                    })
+                {
+                    for ep in mapping.episodes() {
+                        dispatched_slots.insert(ep);
+                        results.insert(ep, Outcome::SourceHold);
+                    }
+                }
+                prepared.map(|prepared| {
                     let submitted = prepared.newly_added;
                     let id = prepared.info_hash.clone();
                     prepared_bound = Some(prepared);
-                    Ok((submitted, id))
+                    (submitted, id)
                 })
             } else {
                 client
@@ -1121,7 +1185,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         .is_some_and(|m| m.bound_source().is_some())
                         && crate::services::source_numbering_grab::is_metadata_retryable(&err) =>
                 {
-                    metadata_retries.insert(result.info_hash.to_ascii_lowercase());
+                    attempted_packs.insert(result.info_hash.to_ascii_lowercase());
                     let episodes = result
                         .release_mapping
                         .as_ref()

@@ -10,6 +10,10 @@ Every monitored episode that has already aired and is not on disk or downloading
 
 The tab is **Below good enough target** in requirements mode and **Quality cutoff unmet** in advanced mode. It lists every episode on disk that is below the selected upgrade target (Settings → Quality & Releases), for series that allow upgrades. In Minimum + good enough mode, actual resolution and selectable subtitle languages determine this status. In advanced mode, the existing source and resolution cutoff applies. Each entry shows the quality of the file you have. This is the same list the daily upgrade search works through.
 
+If an upgrade pack already has a job in the download client, Ryokan preserves that job’s file selection and tries the next eligible pack. The scan skips the same pack for the rest of that release. If no alternative qualifies, Wanted explains the hold. The next upgrade scan can reconsider the pack.
+
+If the client cannot confirm which files it selected for a new job, Ryokan holds the affected episodes for the rest of the scan. Each replacement still has to pass your configured audio, subtitle and quality checks before import.
+
 ## Searching
 
 Each row has the same pair of buttons the series page offers for an episode. **Auto search** runs the series' automatic search and grabs the best release for every listed episode. **Interactive** opens the release list so you can pick one yourself.

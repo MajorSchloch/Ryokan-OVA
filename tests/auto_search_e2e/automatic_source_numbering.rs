@@ -134,6 +134,7 @@ struct StrictAutomaticClient {
     hash: String,
     expected_provider: i64,
     occupied: Mutex<Option<(DownloadItem, Vec<DownloadFile>)>>,
+    occupied_reads: AtomicUsize,
     expected_episodes: Vec<i32>,
     expected_names: Vec<String>,
     proof_origin: Mutex<ProofOrigin>,
@@ -143,6 +144,7 @@ struct StrictAutomaticClient {
     added: AtomicBool,
     paused: AtomicBool,
     metadata_unavailable: AtomicBool,
+    ignore_priority: AtomicBool,
     adds: AtomicUsize,
     resumes: AtomicUsize,
 }
@@ -193,6 +195,7 @@ impl DownloadClient for StrictAutomaticClient {
         if let Some((item, files)) = self.occupied.lock().unwrap().as_ref()
             && hash == item.hash
         {
+            self.occupied_reads.fetch_add(1, Ordering::SeqCst);
             return Ok(files.clone());
         }
         assert_eq!(hash, self.hash);
@@ -260,6 +263,9 @@ impl DownloadClient for StrictAutomaticClient {
     ) -> Result<(), String> {
         assert_eq!(hash, self.hash);
         assert!(self.paused.load(Ordering::SeqCst));
+        if self.ignore_priority.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let mut files = self.files.lock().unwrap();
         for index in indices {
             files[*index].wanted = wanted;
@@ -338,6 +344,7 @@ async fn install_client(
         hash: source.hash.clone(),
         expected_provider: provider_id,
         occupied: Mutex::new(None),
+        occupied_reads: AtomicUsize::new(0),
         expected_episodes: episodes.to_vec(),
         expected_names: raw_numbers
             .iter()
@@ -374,6 +381,7 @@ async fn install_client(
         added: AtomicBool::new(false),
         paused: AtomicBool::new(true),
         metadata_unavailable: AtomicBool::new(false),
+        ignore_priority: AtomicBool::new(false),
         adds: AtomicUsize::new(0),
         resumes: AtomicUsize::new(0),
     });
@@ -1322,24 +1330,49 @@ async fn automatic_source_numbering_daily_upgrade_narrows_the_pack_and_stops_at_
 
 #[tokio::test]
 async fn daily_upgrade_verifies_a_complete_relative_pack_and_limits_selection() {
-    assert_scoped_daily_upgrade(None, false).await;
+    assert_scoped_daily_upgrade(None, UpgradePack::Available).await;
 }
 
 #[tokio::test]
 async fn daily_upgrade_retries_waiting_pack_metadata_on_a_later_scan() {
-    assert_scoped_daily_upgrade(None, true).await;
+    assert_scoped_daily_upgrade(None, UpgradePack::MetadataTimeout).await;
+}
+
+#[tokio::test]
+async fn daily_upgrade_skips_occupied_pack_and_verifies_only_needed_files_from_next_pack() {
+    assert_scoped_daily_upgrade(None, UpgradePack::OccupiedFirst).await;
+}
+
+#[tokio::test]
+async fn daily_upgrade_holds_occupied_pack_once_when_no_alternative_exists() {
+    assert_scoped_daily_upgrade(None, UpgradePack::OccupiedOnly).await;
+}
+
+#[tokio::test]
+async fn daily_upgrade_never_retries_a_new_pack_with_unconfirmed_priorities_as_occupied() {
+    assert_scoped_daily_upgrade(None, UpgradePack::Unconfirmed).await;
 }
 
 #[tokio::test]
 async fn daily_upgrade_verifies_continuous_pack_from_provider_episode_titles() {
     assert_scoped_daily_upgrade(
         Some(["Last Light", "Pilot’s Promise", "A Long Way", "Arrival"]),
-        false,
+        UpgradePack::Available,
     )
     .await;
 }
 
-async fn assert_scoped_daily_upgrade(names: Option<[&str; 4]>, metadata_timeout: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum UpgradePack {
+    Available,
+    MetadataTimeout,
+    OccupiedFirst,
+    OccupiedOnly,
+    Unconfirmed,
+}
+
+async fn assert_scoped_daily_upgrade(names: Option<[&str; 4]>, scenario: UpgradePack) {
+    let metadata_timeout = scenario == UpgradePack::MetadataTimeout;
     let _gate = ENV_LOCK.lock().await;
     let owner = 99_834;
     let title = if names.is_some() {
@@ -1388,13 +1421,46 @@ async fn assert_scoped_daily_upgrade(names: Option<[&str; 4]>, metadata_timeout:
         description: "Full season with selectable subtitles",
     };
     let server = MockServer::start().await;
-    serve(
-        &server,
-        &source,
-        Some(published_page(&source, &source.hash, &source.files)),
+    let occupied = matches!(
+        scenario,
+        UpgradePack::OccupiedFirst | UpgradePack::OccupiedOnly
+    );
+    let mut first = source.clone();
+    first.hash = "8383838383838383838383838383838383838383".into();
+    first.view += 1;
+    first.title = format!("[Fixture] {title} - 01 ~ 04 [BD Remux 1080p] [Batch]");
+    let unconfirmed = scenario == UpgradePack::Unconfirmed;
+    let (temp, state, sid, client) = fixture(
+        if unconfirmed { &first } else { &source },
+        owner,
+        &[1, 3],
+        &[1, 3],
     )
     .await;
-    let (temp, state, sid, client) = fixture(&source, owner, &[1, 3], &[1, 3]).await;
+    if occupied || unconfirmed {
+        existing_bound_sources::serve_candidates(
+            &server,
+            &first,
+            (scenario != UpgradePack::OccupiedOnly).then_some(&source),
+        )
+        .await;
+        if occupied {
+            // A stopped job with no Ryokan ownership. Every file is still selected.
+            let mut item = client.item.lock().unwrap().clone();
+            item.hash = first.hash.clone();
+            item.name = first.title.clone();
+            *client.occupied.lock().unwrap() = Some((item, client.files.lock().unwrap().clone()));
+        } else {
+            client.ignore_priority.store(true, Ordering::SeqCst);
+        }
+    } else {
+        serve(
+            &server,
+            &source,
+            Some(published_page(&source, &source.hash, &source.files)),
+        )
+        .await;
+    }
     let mut config = ryokan::models::config::get_config(&state.db)
         .await
         .unwrap()
@@ -1505,6 +1571,60 @@ async fn assert_scoped_daily_upgrade(names: Option<[&str; 4]>, metadata_timeout:
     }
     let summary = ryokan::services::upgrade::run_once(&state).await.unwrap();
     assert_eq!(summary.episodes_checked, 2);
+    if occupied {
+        assert_eq!(
+            client.occupied_reads.load(Ordering::SeqCst),
+            1,
+            "{}",
+            dump_logs(&state.db).await
+        );
+        assert!(
+            client
+                .get_files(&first.hash)
+                .await
+                .unwrap()
+                .iter()
+                .all(|file| file.wanted)
+        );
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM grabbed_torrents WHERE hash=?)"
+            )
+            .bind(&first.hash)
+            .fetch_one(&state.db)
+            .await
+            .unwrap()
+        );
+        assert!(!dump_logs(&state.db).await.contains("Upgrade grab failed"));
+    }
+    if scenario == UpgradePack::OccupiedOnly || unconfirmed {
+        assert_eq!(summary.upgrades_grabbed, 0);
+        assert_eq!(client.adds.load(Ordering::SeqCst), usize::from(unconfirmed));
+        assert_eq!(client.resumes.load(Ordering::SeqCst), 0);
+        assert!(client.paused.load(Ordering::SeqCst));
+        assert!(
+            grabbed_torrents::get_all_pending(&state.db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let outcomes: Vec<String> = sqlx::query_scalar(
+            "SELECT outcome FROM episode_upgrade_outcomes WHERE series_id=? ORDER BY episode",
+        )
+        .bind(sid)
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        let expected = if unconfirmed {
+            "source_hold"
+        } else {
+            "pack_occupied"
+        };
+        assert_eq!(outcomes, [expected, expected]);
+        assert!(originals.iter().all(|file| file.exists()));
+        unset_nyaa_base();
+        return;
+    }
     assert_eq!(
         summary.upgrades_grabbed,
         1,

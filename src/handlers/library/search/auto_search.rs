@@ -483,7 +483,6 @@ async fn emit_auto_search_terminal(
 
 const SOURCE_ALREADY_PRESENT: &str =
     "source already exists in the client; its ownership and selection were preserved";
-const MAX_OCCUPIED_SOURCES: usize = 5;
 
 #[derive(Default)]
 struct EpisodeChoices {
@@ -1668,7 +1667,7 @@ async fn run_auto_search_targets_with_upgrades(
                             &result.title,
                         )
                         .await;
-                        if choices.occupied.len() < MAX_OCCUPIED_SOURCES {
+                        if choices.occupied.len() < auto_search::MAX_OCCUPIED_SOURCES {
                             retry_target = Some((idx, target));
                             continue;
                         }
