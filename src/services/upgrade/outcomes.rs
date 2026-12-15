@@ -14,6 +14,7 @@ pub(crate) enum Outcome {
     NoEligibleCandidate,
     NumberingHold,
     SourceHold,
+    PackOccupied,
     SourceMetadataRetry,
     Unavailable,
     PolicyHold,
@@ -30,6 +31,7 @@ impl Outcome {
             Self::NoEligibleCandidate => ("no_candidate", None),
             Self::NumberingHold => ("numbering_hold", None),
             Self::SourceHold => ("source_hold", None),
+            Self::PackOccupied => ("pack_occupied", None),
             Self::SourceMetadataRetry => ("source_metadata_retry", None),
             Self::Unavailable => ("unavailable", None),
             Self::PolicyHold => ("policy_hold", None),
@@ -123,6 +125,9 @@ impl Recorded {
         match self.outcome.as_str() {
             "numbering_hold" => "Could not verify episode numbering for the candidate releases.",
             "source_hold" => "Could not verify the source or its saved file selection.",
+            "pack_occupied" => {
+                "This pack is already in the download client. Ryokan kept its file selection and will check again on the next upgrade scan."
+            }
             "source_metadata_retry" => {
                 "Numbering verified. Ryokan can retry loading the torrent's file list on a later upgrade check."
             }

@@ -70,7 +70,7 @@ pub(super) async fn old_snapshot(state: &AppState, id: i64) -> String {
         .bind(id).fetch_one(&state.db).await.unwrap()
 }
 
-async fn serve_candidates(server: &MockServer, old: &Source, fallback: Option<&Source>) {
+pub(super) async fn serve_candidates(server: &MockServer, old: &Source, fallback: Option<&Source>) {
     let mut rows = nyaa_row(&old.hash, old.view, &old.title, "3 GiB", 1000);
     if let Some(source) = fallback {
         rows.push_str(&nyaa_row(

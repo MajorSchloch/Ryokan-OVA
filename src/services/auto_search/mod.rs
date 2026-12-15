@@ -32,6 +32,9 @@ mod seadex_lookup;
 mod search_target;
 pub(crate) mod verified_source;
 
+/// Bound the number of client collisions we follow for one target.
+pub(crate) const MAX_OCCUPIED_SOURCES: usize = 5;
+
 pub(crate) use aliases::{SiblingRejectPrecompute, collect_synonym_aliases, sibling_match_rejects};
 pub use aliases::{
     classify_match, collect_aliases, collect_extended_aliases, collect_related_identity_aliases,
