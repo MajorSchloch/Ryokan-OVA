@@ -170,10 +170,13 @@ async fn historical_media_without_job_evidence_is_held_without_mutation() {
     let new = fs::read(&f.library_file).unwrap();
     let cfg = config::get_config(db).await.unwrap().unwrap();
     f.verify_native_cleanup();
-    sqlx::query("UPDATE download_clients SET updated_at=1")
-        .execute(db)
-        .await
-        .unwrap();
+    // This grab predates both client route tracking and import receipts.
+    sqlx::query(
+        "UPDATE download_clients SET updated_at=1, cleanup_saved_at=NULL, cleanup_route_since=NULL",
+    )
+    .execute(db)
+    .await
+    .unwrap();
     let clients = download_clients::list_all(db).await.unwrap();
     let audit = Audit {
         db,

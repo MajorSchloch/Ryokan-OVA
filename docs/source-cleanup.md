@@ -26,6 +26,10 @@ For AAC tracks explicitly selected by Tdarr, Ryokan allows millisecond rounding 
 
 Eligible sources are successful NZBGet jobs with completed-download removal enabled, and private receive-only outputs with a verified selection. Native torrent data, outstanding reviews, active client references and interrupted removals stay available for review. Older NZBGet imports qualify when a saved receipt proves that the original and the library file shared the same inode. Enable preview or apply during new copy imports so Ryokan can compare separate files at import time. Other historical jobs appear as a count for separate review.
 
+Renaming a download client, changing the default client or saving cleanup preferences preserves ownership evidence for earlier grabs. Ryokan still honors the current cleanup switches. Changing the client type, address, credentials, category, download path or enabled state puts earlier grabs and grabs from that same second on hold, even if you undo the change. These rules also apply to rejected downloads with verified replacements. Older holds remain in place when Ryokan cannot tell what changed.
+
+Keep a backup from before upgrading if you plan to roll back. Older Ryokan versions reject backups that contain the new client ownership trigger.
+
 **Protected** means the torrent client manages the file. No action is needed. **Waiting** means the library still has its original file. Ryokan checks again in an hour. **Held** means that a check failed. Ryokan keeps the original and retries the next day.
 
 Before removing an original, Ryokan records a private staging path and moves the file there. It rechecks the staged file and library copy before deletion. If the operation is interrupted, **Sources & cleanup** keeps the original name and staging path visible above the latest 50 checks. Check both locations before taking any action. Ryokan will not automatically retry an interrupted removal.

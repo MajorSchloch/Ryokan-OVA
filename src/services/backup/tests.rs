@@ -630,7 +630,15 @@ async fn stage_restore_refuses_links_bad_keys_and_foreign_schema_objects() {
         .execute(&db)
         .await
         .unwrap();
-    let crafts: [(&str, &[&'static str], &str); 5] = [
+    let crafts: [(&str, &[&'static str], &str); 6] = [
+        (
+            "forged-cleanup-route",
+            &[
+                "DROP TRIGGER track_download_client_route",
+                "CREATE TRIGGER track_download_client_route AFTER UPDATE ON download_clients BEGIN DELETE FROM sessions; END",
+            ],
+            "views, triggers",
+        ),
         (
             "forged-source-retirement",
             &[

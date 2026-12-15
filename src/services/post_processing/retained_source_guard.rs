@@ -63,8 +63,8 @@ pub(super) async fn check_import(
     )
     .await?;
     let wanted = episodes(c)?;
-    let receipt: Option<(String, bool)> = sqlx::query_as(
-        "SELECT g.imported_episode_coverage, COALESCE(d.updated_at <= unixepoch(g.grabbed_at),0) FROM grabbed_torrents g
+    let sql = format!(
+        "SELECT g.imported_episode_coverage, COALESCE({since} <= unixepoch(g.grabbed_at),0) FROM grabbed_torrents g
          JOIN download_clients d ON d.id=g.download_client_id
          WHERE g.id=?1 AND g.hash=?2 AND g.grabbed_at=?3 AND g.series_id=?4
            AND d.id=?5 AND d.enabled=1 AND g.state='imported' AND g.imported_at IS NOT NULL
@@ -92,19 +92,21 @@ pub(super) async fn check_import(
                   AND t.state='completed' AND t.needs_review=0))
            AND NOT EXISTS(SELECT 1 FROM torrent_seed_reviews WHERE hash=g.hash COLLATE NOCASE
                            AND blocked_at IS NOT NULL AND unblocked_at IS NULL)",
-    )
-    .bind(c.grab_id)
-    .bind(&c.hash)
-    .bind(&c.grabbed_at)
-    .bind(c.series_id)
-    .bind(c.client_id)
-    .bind(&c.source_root)
-    .bind(&c.source)
-    .bind(&c.library)
-    .bind(&c.episodes_json)
-    .fetch_optional(&mut *db)
-    .await
-    .map_err(|e| format!("Cannot verify cleanup ownership: {e}"))?;
+        since = download_clients::CLEANUP_ROUTE_SINCE,
+    );
+    let receipt: Option<(String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(c.grab_id)
+        .bind(&c.hash)
+        .bind(&c.grabbed_at)
+        .bind(c.series_id)
+        .bind(c.client_id)
+        .bind(&c.source_root)
+        .bind(&c.source)
+        .bind(&c.library)
+        .bind(&c.episodes_json)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(|e| format!("Cannot verify cleanup ownership: {e}"))?;
     let (coverage, route) =
         receipt.ok_or("Import ownership, review status or episode tags changed")?;
     let coverage: BTreeMap<i64, Vec<i32>> = serde_json::from_str(&coverage)
@@ -280,8 +282,7 @@ mod tests {
     use crate::test_support::{in_memory_pool, seed_series};
     use serde_json::json;
 
-    #[tokio::test]
-    async fn retained_original_requires_exact_completed_attempt_and_no_other_claims() {
+    async fn retained_original() -> (sqlx::SqlitePool, Candidate) {
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 601, "Example").await;
         sqlx::query("INSERT INTO download_clients(id,name,kind,url,updated_at) VALUES(14,'Example','nzbget','http://example.invalid',1)")
@@ -308,6 +309,84 @@ mod tests {
             .execute(&db).await.unwrap();
         sqlx::query("INSERT INTO episode_quality_tags(series_id,episode_number,state) VALUES(?1,1,'completed'),(?1,2,'completed')")
             .bind(series_id).execute(&db).await.unwrap();
+        (db, candidate)
+    }
+
+    #[tokio::test]
+    async fn cleanup_route_keeps_unknown_edits_held_across_later_settings_saves() {
+        let (db, c) = retained_original().await;
+        let route = || async {
+            let mut conn = db.acquire().await.unwrap();
+            check_import(&mut conn, &c, None).await.unwrap()
+        };
+        download_clients::set_default(&db, c.client_id)
+            .await
+            .unwrap();
+        assert_eq!(route().await, Route::Unchanged);
+        // An older writer advances the general save time without recording
+        // which fields it changed. A subsequent preference cannot clear this.
+        sqlx::query("UPDATE download_clients SET updated_at=unixepoch('2026-01-03')")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(route().await, Route::Changed);
+        download_clients::set_remove_failed(&db, c.client_id, false)
+            .await
+            .unwrap();
+        assert_eq!(route().await, Route::Changed);
+    }
+
+    #[tokio::test]
+    async fn cleanup_route_catches_a_route_change_even_without_a_new_save_timestamp() {
+        let (db, mut c) = retained_original().await;
+        download_clients::set_default(&db, c.client_id)
+            .await
+            .unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        let saved: i64 = sqlx::query_scalar("SELECT updated_at FROM download_clients WHERE id=14")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        for url in ["http://other.invalid", "http://example.invalid"] {
+            sqlx::query("UPDATE download_clients SET url=?,updated_at=? WHERE id=14")
+                .bind(url)
+                .bind(saved)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(
+                check_import(&mut conn, &c, None).await.unwrap(),
+                Route::Changed
+            );
+        }
+        for (offset, expected) in [(-1, Route::Changed), (0, Route::Unchanged)] {
+            c.grabbed_at = sqlx::query_scalar("UPDATE grabbed_torrents SET grabbed_at=datetime(
+                (SELECT cleanup_route_since FROM download_clients WHERE id=14)+?, 'unixepoch') WHERE id=31 RETURNING grabbed_at")
+                .bind(offset).fetch_one(&mut *conn).await.unwrap();
+            assert_eq!(check_import(&mut conn, &c, None).await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_original_requires_exact_completed_attempt_and_no_other_claims() {
+        let (db, candidate) = retained_original().await;
+        download_clients::update(
+            &db,
+            candidate.client_id,
+            download_clients::DownloadClientForm {
+                name: "Renamed",
+                kind: "nzbget",
+                url: "http://example.invalid",
+                username: "",
+                password: "",
+                label: "",
+                download_path: "",
+                enabled: true,
+                is_default: false,
+            },
+        )
+        .await
+        .unwrap();
         let mut connection = db.acquire().await.unwrap();
         database(&mut connection, &candidate).await.unwrap();
         for change in [

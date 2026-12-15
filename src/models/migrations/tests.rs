@@ -1,6 +1,43 @@
 use super::*;
 
 #[tokio::test]
+async fn cleanup_route_migration_preserves_legacy_holds_and_subsequent_saves() {
+    let db = crate::test_support::in_memory_pool().await;
+    for sql in [
+        "DROP TRIGGER track_download_client_route",
+        "ALTER TABLE download_clients DROP COLUMN cleanup_route_since",
+        "ALTER TABLE download_clients DROP COLUMN cleanup_saved_at",
+        "INSERT INTO download_clients(id,name,kind,url,updated_at) VALUES(7,'News','nzbget','local',123)",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    migrate(&db).await.unwrap();
+    let before: (i64, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT updated_at,cleanup_route_since,cleanup_saved_at FROM download_clients WHERE id=7",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(before, (123, None, None));
+    crate::models::download_clients::set_remove_completed(&db, 7, false)
+        .await
+        .unwrap();
+    migrate(&db).await.unwrap();
+    let after: (i64, i64, i64) = sqlx::query_as(
+        "SELECT updated_at,cleanup_route_since,cleanup_saved_at FROM download_clients WHERE id=7",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(after.0 > 123);
+    assert_eq!(after.1, 123);
+    assert_eq!(after.2, after.0);
+}
+
+#[tokio::test]
 async fn legacy_folder_backfill_recovers_the_original_underscore_path() {
     let db = crate::test_support::in_memory_pool().await;
     sqlx::query(

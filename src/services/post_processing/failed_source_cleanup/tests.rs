@@ -19,6 +19,10 @@ const SEEN_AT: &str = "2026-03-10 10:30:00";
 const PLACED_AT: &str = "2026-03-11 12:00:00";
 
 async fn setup(real_media: bool) -> (NzbgetCleanupFixture, i64, Rejection) {
+    setup_with_path(real_media, true).await
+}
+
+async fn setup_with_path(real_media: bool, mapped: bool) -> (NzbgetCleanupFixture, i64, Rejection) {
     let f = nzbget_cleanup_fixture().await;
     let db = &f.state.db;
     let root = f.source.parent().unwrap();
@@ -40,13 +44,18 @@ async fn setup(real_media: bool) -> (NzbgetCleanupFixture, i64, Rejection) {
     } else {
         fs::write(&f.library_file, "replacement").unwrap();
     }
-    sqlx::query(
-        "UPDATE download_clients SET download_path=?, updated_at=1,remove_failed=0 WHERE id=1",
-    )
-    .bind(downloads.to_str().unwrap())
-    .execute(db)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE download_clients SET download_path=?,remove_failed=0 WHERE id=1")
+        .bind(if mapped {
+            downloads.to_str().unwrap()
+        } else {
+            ""
+        })
+        .execute(db)
+        .await
+        .unwrap();
+    // Backdate the fixture's initial route along with the historical attempt.
+    sqlx::query("UPDATE download_clients SET updated_at=1,cleanup_saved_at=NULL,cleanup_route_since=NULL WHERE id=1")
+        .execute(db).await.unwrap();
     sqlx::query("UPDATE grabbed_torrents SET grabbed_at=?,completed_seen_at=?,client_content_path=? WHERE id=?")
         .bind(FAILED_AT).bind(SEEN_AT).bind(root.to_str().unwrap()).bind(f.grab_id).execute(db).await.unwrap();
     let grab = grabbed_torrents::get_by_id(db, f.grab_id)
@@ -100,6 +109,52 @@ async fn setup(real_media: bool) -> (NzbgetCleanupFixture, i64, Rejection) {
 }
 
 #[tokio::test]
+async fn cleanup_route_keeps_replacement_evidence_but_respects_opt_out_and_route_edits() {
+    let (f, id, r) = setup(false).await;
+    let db = &f.state.db;
+    let client = r.download_client_id;
+    let eligible = || async {
+        let mut conn = db.acquire().await.unwrap();
+        replacement(&mut conn, id, &r).await.is_ok()
+    };
+    download_clients::set_default(db, client).await.unwrap();
+    assert!(eligible().await);
+    download_clients::set_remove_completed(db, client, false)
+        .await
+        .unwrap();
+    assert!(!eligible().await);
+    download_clients::set_remove_completed(db, client, true)
+        .await
+        .unwrap();
+    assert!(eligible().await);
+    let row = download_clients::get_by_id(db, client)
+        .await
+        .unwrap()
+        .unwrap();
+    for label in ["other", row.label.as_str()] {
+        download_clients::update(
+            db,
+            client,
+            download_clients::DownloadClientForm {
+                name: &row.name,
+                kind: &row.kind,
+                url: &row.url,
+                username: &row.username,
+                password: &row.password,
+                label,
+                download_path: &row.download_path,
+                enabled: true,
+                is_default: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!eligible().await);
+    }
+    assert!(f.source.is_file() && f.library_file.is_file());
+}
+
+#[tokio::test]
 async fn requires_exact_identity_no_competing_owner_and_no_extra_files() {
     let (f, id, r) = setup(false).await;
     let db = &f.state.db;
@@ -140,12 +195,11 @@ async fn holds_unavailable_native_owner_then_deletes_only_verified_source_once()
     if !fixture::tools_available() {
         return;
     }
-    let (f, _, r) = setup(true).await;
+    // NZBGet can own its category's folder and keep failed history.
+    let (f, _, r) = setup_with_path(true, false).await;
     let db = &f.state.db;
     let allowed_root = f.source.parent().unwrap().parent().unwrap();
-    // NZBGet can own its category's folder and keep failed history.
-    sqlx::query("UPDATE download_clients SET download_path='' WHERE id=1")
-        .execute(db)
+    download_clients::set_remove_failed(db, 1, false)
         .await
         .unwrap();
     let placement = json!({"installed_path":f.library_file,"installed_identity":identity(&f.library_file).await.unwrap().cache_key()});
