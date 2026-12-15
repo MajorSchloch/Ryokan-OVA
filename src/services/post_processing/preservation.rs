@@ -310,6 +310,7 @@ struct Track {
     default: Option<bool>,
     label: String,
     properties: Value,
+    aac_lc_rate: Option<u32>,
 }
 
 struct Inventory {
@@ -385,6 +386,17 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
                 if kind == "audio" && s["channels"].as_u64().unwrap_or(0) == 0 {
                     return Err("Missing audio channel count".into());
                 }
+                let codec_private = extra(s)?;
+                let aac_lc_rate = if kind == "audio"
+                    && codec == "aac"
+                    && s["profile"] == "LC"
+                    && codec_private.is_some()
+                    && s["extradata_size"] == 2
+                {
+                    s["sample_rate"].as_str().and_then(|v| v.parse().ok())
+                } else {
+                    None
+                };
                 let properties = serde_json::json!([
                     title
                         .split_whitespace()
@@ -392,7 +404,7 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
                         .join(" ")
                         .to_lowercase(),
                     roles,
-                    extra(s)?,
+                    codec_private,
                     s["channels"],
                     s["channel_layout"],
                     s["sample_rate"],
@@ -406,6 +418,7 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
                     default,
                     label: format!("{lang} {kind} {title}").trim_end().to_owned(),
                     properties,
+                    aac_lc_rate,
                 });
             }
             "attachment" => {
@@ -727,6 +740,9 @@ fn match_tracks(
                     a[i].matches(
                         &b[j],
                         selected.is_some_and(|ids| ids.contains(&track.index)),
+                        track
+                            .aac_lc_rate
+                            .filter(|_| track.aac_lc_rate == other.aac_lc_rate),
                     )
                 })
         });
