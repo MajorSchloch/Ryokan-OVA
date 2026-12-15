@@ -358,6 +358,7 @@ public sealed partial class NativeFranchiseMigration(
             throw;
         }
 
+        RememberActivated(plan, accepted);
         NativeLibraryPlan.Complete();
         return deferred.ToArray();
     }

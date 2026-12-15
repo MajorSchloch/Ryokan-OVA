@@ -16,6 +16,7 @@ use std::path::Path;
 
 use crate::AppState;
 use crate::models::{grabbed_torrents, removal_sources, series};
+use crate::services::jellyfin_view::retirements;
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
 
 /// Outcome of a single series's filesystem + torrent cleanup pass. Each
@@ -49,6 +50,8 @@ pub struct SeriesCleanupReport {
     /// work (delete_files=true); `"skipped"` is the no-Jellyfin
     /// posture, distinct from "we didn't ask."
     pub jellyfin_status: &'static str,
+    media_root: Option<String>,
+    retirement: Option<retirements::Pending>,
 }
 
 impl SeriesCleanupReport {
@@ -132,9 +135,8 @@ pub(super) use crate::services::post_processing::lock_importers as lock_media_re
 ///    stops removal before touching the download jobs or the catalog.
 /// 3. Retire verified source copies and stop eligible native jobs. Save a
 ///    review record when source files or ownership need further checks.
-/// 4. Nudge Jellyfin to rescan so the user's library doesn't show
-///    ghost entries until the next refresh tick. Best-effort; logged
-///    on failure but doesn't gate cleanup success.
+/// 4. Return the captured file inventory for publishing to Jellyfin only
+///    after the caller has committed the catalog removal.
 ///
 /// The DB cascade (`series::remove`) is **not** part of this helper —
 /// callers run it after the helper returns a report.
@@ -155,6 +157,13 @@ pub async fn cleanup_series_files(
             stage: "capture_download_ownership",
             message: format!("Could not save the download ownership records ({error})."),
         })?;
+    let retirement = retirements::capture(
+        &state.db,
+        series_id,
+        media_root.unwrap_or_default(),
+        retirements::Change::Release(folder_name),
+    )
+    .await;
     let (folder_status, folder_detail, recycled_entry) = match remove_series_folder(
         state,
         series_id,
@@ -185,6 +194,8 @@ pub async fn cleanup_series_files(
         folder_status,
         folder_detail,
         jellyfin_status: "skipped",
+        media_root: media_root.map(String::from),
+        retirement,
     };
 
     for source in &sources {
@@ -196,15 +207,24 @@ pub async fn cleanup_series_files(
     // series::remove cancels the private receiver and cascades grab rows.
     // Keep them until that transaction so it can also capture newly added jobs.
 
-    // Nudge Jellyfin. Best-effort.
-    if let Some(root) = media_root
+    Ok(report)
+}
+
+/// Publish only after the release row and its alias have been removed.
+async fn publish_removal(state: &AppState, report: &mut SeriesCleanupReport) {
+    if matches!(report.folder_status, "recycled" | "removed")
+        && let Some(receipt) = report.retirement.take()
+    {
+        receipt.commit(&state.db).await;
+    }
+    if let Some(root) = report.media_root.as_deref()
         && let Err(e) = crate::services::jellyfin_view::sync(&state.db, root).await
     {
         report.jellyfin_status = "error";
         report
             .folder_detail
             .push_str(&format!("; Jellyfin view: {e}"));
-        return Ok(report);
+        return;
     }
     let jellyfin_opt = state.jellyfin.read().await.clone();
     if let Some(jelly) = jellyfin_opt {
@@ -213,8 +233,6 @@ pub async fn cleanup_series_files(
             Err(_) => "error",
         };
     }
-
-    Ok(report)
 }
 
 /// The final DELETE also snapshots jobs that arrived while the folder was
@@ -224,6 +242,7 @@ pub(super) async fn finish_removal(
     series_id: i64,
     report: &mut SeriesCleanupReport,
 ) -> Result<(), String> {
+    publish_removal(state, report).await;
     for source in removal_sources::late_jobs(&state.db, series_id)
         .await
         .map_err(|e| e.to_string())?
@@ -589,6 +608,46 @@ mod removal_source_tests {
     use crate::test_support::{
         build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
     };
+
+    #[tokio::test]
+    async fn whole_release_retirement_needs_a_confirmed_folder_removal_and_catalog_deletion() {
+        let db = in_memory_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let state = build_test_app_state(db.clone(), None);
+        for (provider, folder) in [(-312, "Missing"), (-315, "Present")] {
+            let sid = seed_series(&db, provider, folder).await;
+            sqlx::query("INSERT INTO series_library_aliases(series_id,folder_name) VALUES(?,?)")
+                .bind(sid)
+                .bind(folder)
+                .execute(&db)
+                .await
+                .unwrap();
+            if folder == "Present" {
+                std::fs::create_dir(root.join(folder)).unwrap();
+                std::fs::write(root.join(folder).join("Episode.mkv"), b"example").unwrap();
+            }
+            let mut report = cleanup_series_files(&state, sid, folder, folder, root.to_str(), "")
+                .await
+                .unwrap();
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM jellyfin_retirements")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap(),
+                0
+            );
+            series::remove(&db, sid).await.unwrap();
+            finish_removal(&state, sid, &mut report).await.unwrap();
+        }
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT source_provider_id,alias FROM jellyfin_retirements WHERE whole_release=1",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(rows, vec![(-315, "Present".into())]);
+    }
 
     #[tokio::test]
     async fn failed_nzbget_download_stays_owned_after_removal_without_source_stamps() {

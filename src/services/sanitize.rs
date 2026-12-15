@@ -224,6 +224,12 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
     .await
     .map_err(|e| format!("scrub activity: {e}"))?;
 
+    // A diagnostic copy must not authorize maintenance of any live view.
+    sqlx::query("DELETE FROM jellyfin_retirements")
+        .execute(&pool)
+        .await
+        .map_err(|e| format!("scrub Jellyfin retirement receipts: {e}"))?;
+
     // Removal receipts can contain native errors, notes and provider URLs.
     // The debug copy only needs the references that prevent a later cleanup
     // from removing a file another release still owns.
@@ -1019,6 +1025,14 @@ mod tests {
                 .await
                 .unwrap();
             sqlx::query("INSERT INTO library_activity(operation_key,action,title,reason,detail,note) VALUES('activity-key-sekrit','Failed','Show','http://client/api?apikey=activity-reason-sekrit','token=activity-detail-sekrit','activity-note-sekrit')").execute(&pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO jellyfin_retirements
+                 (series_id,source_provider_id,alias,folder,media_root,paths,whole_release)
+                 VALUES(42,43,'Alias','Release','/private/retired-sekrit','[\"E01.mkv\"]',1)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
             let evidence = serde_json::json!({
                 "failure": "removal-error-sekrit",
                 "numbering": "https://example.invalid/?apikey=removal-provider-sekrit",
@@ -1053,6 +1067,7 @@ mod tests {
             "activity-reason-sekrit",
             "activity-detail-sekrit",
             "activity-note-sekrit",
+            "retired-sekrit",
             "removal-error-sekrit",
             "removal-review-sekrit",
             "removal-provider-sekrit",

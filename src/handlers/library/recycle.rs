@@ -440,6 +440,7 @@ async fn restore_owned(state: AppState, entry_id: String) -> Response {
     }
     match recycle::restore(&bin, &entry_id, &media_root).await {
         Ok(RestoreOutcome::Restored { final_path }) => {
+            crate::services::jellyfin_view::retirements::installed(&state.db, &final_path).await;
             if let Some(release) = tracked.as_ref() {
                 retag_restored_episode(&state, release, &media_root, &final_path).await;
             }
@@ -463,6 +464,10 @@ async fn restore_owned(state: AppState, entry_id: String) -> Response {
             event.detail = final_path.display().to_string();
             event.recycle_entry_id = Some(entry_id.clone());
             crate::models::library_activity::append(&state.db, event).await;
+            // Withdraw any previously published retirement before the scan.
+            if let Err(error) = crate::services::jellyfin_view::sync(&state.db, &media_root).await {
+                tracing::warn!(%error, "Could not update Jellyfin after restore");
+            }
             nudge_jellyfin(&state).await;
             let name = final_path
                 .file_name()

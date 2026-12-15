@@ -174,7 +174,10 @@ public sealed record FranchiseGuide(
     }
 }
 
-internal sealed record FranchiseCatalog(int SchemaVersion, FranchiseGuide[] Franchises)
+internal sealed record Retirement(long Id, int SourceProviderId, string Alias, string[] Paths, string? Replacement, bool WholeRelease, long? ReplacementBytes);
+
+internal sealed record FranchiseCatalog(int SchemaVersion, FranchiseGuide[] Franchises,
+    long? RetirementRevision = null, Retirement[]? Retirements = null, FranchiseGuide[]? RegisteredOnly = null)
 {
     internal const string FileName = ".ryokan-franchises.json";
 
@@ -229,8 +232,11 @@ internal sealed record FranchiseCatalog(int SchemaVersion, FranchiseGuide[] Fran
             throw new InvalidDataException("Expected a version 1 Ryokan franchise catalog.");
         }
 
+        var enrolled = (registered?.Groups ?? []).Select(g => g.Layout.FranchiseId).ToHashSet(StringComparer.Ordinal);
+        var eligible = catalog.Franchises.Concat((catalog.RegisteredOnly ?? [])
+            .Where(g => enrolled.Contains(g.FranchiseId))).ToArray();
         var ids = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var guide in catalog.Franchises)
+        foreach (var guide in eligible)
         {
             guide.Validate();
             if (!ids.Add(guide.FranchiseId))
@@ -240,7 +246,7 @@ internal sealed record FranchiseCatalog(int SchemaVersion, FranchiseGuide[] Fran
         }
         // Finish an ordinary in-flight import under its existing owner first.
         // A later inventory pass can then transfer the complete registered release.
-        var projected = catalog.Franchises.SelectMany(guide =>
+        var projected = eligible.SelectMany(guide =>
         {
             if (guide.PlaybackStorylines is { Length: > 0 } sections && registered?.Groups
                 .SingleOrDefault(g => g.Layout.FranchiseId == guide.FranchiseId) is { } previous
@@ -256,6 +262,6 @@ internal sealed record FranchiseCatalog(int SchemaVersion, FranchiseGuide[] Fran
         }).ToArray();
         if (projected.Select(guide => guide.FranchiseId).Distinct(StringComparer.Ordinal).Count() != projected.Length)
             throw new InvalidDataException("Two franchises claim the same playback storyline.");
-        return catalog with { Franchises = projected };
+        return catalog with { Franchises = projected, RegisteredOnly = null };
     }
 }

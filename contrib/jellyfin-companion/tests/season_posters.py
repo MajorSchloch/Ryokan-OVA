@@ -10,9 +10,10 @@ from verify import Jellyfin, main, wait_for, write_media
 def run(args, root, container, base):
     app = Jellyfin(base)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
-    app.setup("PosterFixture", uuid.uuid4().hex)
+    user = app.setup("PosterFixture", uuid.uuid4().hex)
     parts = [release(100, "First Series"), release(101, "Required OVA", "ova"),
-             release(102, "Optional OVA", "ova"), release(103, "Feature Film", "movie")]
+             release(102, "Extra (OVA)", "ova"), release(103, "The Movie: Finale", "movie"),
+             release(104, "Nova", "ova")]
     write_media(root, container, parts)
     guide = group(100, "Poster fixture", [{"title": "Guide", "releases": parts}], parts[:2])
     catalog = root / "media/.ryokan-franchises.json"
@@ -39,6 +40,14 @@ def run(args, root, container, base):
     seasons = {int(s["ProviderIds"]["AniList"]): s["Id"]
                for s in app.items("Season", ParentId=series["Id"], Fields="ProviderIds")}
 
+    def labels():
+        shelf = app.call(f"/Shows/{series['Id']}/Seasons?userId={user}&fields=ProviderIds")
+        return {int(s["ProviderIds"]["AniList"]): s["Name"] for s in shelf["Items"]}
+
+    original_labels = {100: "First Series", 101: "Required OVA", 102: "Extra (OVA)",
+                       103: "The Movie: Finale", 104: "Nova · OVA"}
+    assert labels() == original_labels
+
     def primary(id):
         return next((i for i in app.call(f"/Items/{id}/Images") if i["ImageType"] == "Primary"), {})
 
@@ -63,6 +72,8 @@ def run(args, root, container, base):
     publish()
     app.run_task("RefreshLibrary")
     wait_for(lambda: artwork(seasons[102]) != before[102], 120)
+    assert labels() == {**original_labels, 102: "Extra (OVA) · Optional"}
+    assert app.call(f"/Items/{seasons[102]}?userId={user}")["Name"] == "Extra (OVA)"
     after = {provider: artwork(id) for provider, id in seasons.items()}
     assert len(set(after.values())) == 4 and after[101] == before[101]
     assert after[100] == before[100] and after[103] == before[103]
@@ -75,6 +86,7 @@ def run(args, root, container, base):
     publish()
     app.run_task("RefreshLibrary")
     wait_for(lambda: artwork(seasons[102]) == before[102], 120)
+    assert labels() == original_labels
     assert original == covers()
     if args.output:
         for id, data in after.items():

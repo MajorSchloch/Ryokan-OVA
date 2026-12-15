@@ -69,8 +69,20 @@ internal sealed class ReleaseNames
         return char.IsDigit(subtitle[0]) ? null : (number, $"{label} – {subtitle}");
     }
 
+    // A standalone format at the end or before a subtitle already labels
+    // the release. A title like "Nova" should still get its OVA marker.
+    internal static Match FormatMarker(string title, ReleaseFormat format) =>
+        format is ReleaseFormat.Movie or ReleaseFormat.Ova or ReleaseFormat.Special or ReleaseFormat.Ona
+        ? Regex.Match(title, $@"\b(?<optional>Optional\s+)?{format}s?[)\]]?(?:$|\s*[:：–—]|\s+-\s+)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)
+        : Match.Empty;
+
     internal string Label(GuideRelease release)
     {
+        var title = Title(release);
+        var marker = FormatMarker(title, release.Format);
+        if (marker.Success)
+            return release.Optional && !marker.Groups["optional"].Success ? $"{title} · Optional" : title;
         var format = release.Format switch
         {
             ReleaseFormat.Movie => release.Optional ? "Optional movie" : "Movie",
@@ -79,7 +91,6 @@ internal sealed class ReleaseNames
             ReleaseFormat.Ona => release.Optional ? "Optional ONA" : "ONA",
             _ => release.Optional ? "Optional" : null
         };
-        var title = Title(release);
         return format is null ? title : $"{title} · {format}";
     }
 

@@ -19,6 +19,7 @@ use serde::Serialize;
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents};
+use crate::services::jellyfin_view::retirements;
 use crate::services::post_processing::client_cleanup::{RemovalReason, delete_eligible_source};
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
 use crate::services::{auto_search, logger, media};
@@ -385,6 +386,13 @@ async fn delete_episode_file_owned(
             // bin configured `recycle` unlinks them permanently, which is
             // what this handler did before (minus the companion sweep,
             // which used to leak subtitles).
+            let retirement = retirements::capture(
+                &state.db,
+                tracked.id,
+                &cfg.media_root,
+                retirements::Change::Episode(&full_path),
+            )
+            .await;
             let recycle_entry_id: Option<String> = match recycle::recycle_with_reason(
                 &state.db,
                 &cfg.recycle_bin_path,
@@ -722,6 +730,18 @@ async fn delete_episode_file_owned(
             event.note = note;
             event.recycle_entry_id = recycle_entry_id.clone();
             crate::models::library_activity::append(&state.db, event).await;
+            if let Some(receipt) = retirement {
+                receipt.commit(&state.db).await;
+                if let Err(error) =
+                    crate::services::jellyfin_view::sync(&state.db, &cfg.media_root).await
+                {
+                    tracing::warn!(%error, "Could not update Jellyfin after episode removal");
+                } else if let Some(client) = state.jellyfin.read().await.clone()
+                    && let Err(error) = client.refresh_library().await
+                {
+                    tracing::warn!(%error, "Could not refresh Jellyfin after episode removal");
+                }
+            }
 
             logger::info(
                 &state.db,

@@ -157,7 +157,7 @@ public sealed class NativeFranchiseIgnoreRule(NativeLayoutState state) : IResolv
 internal static class NativeViewBuilder
 {
     private static readonly HashSet<string> VideoExtensions = new(new NamingOptions().VideoFileExtensions, StringComparer.OrdinalIgnoreCase);
-    private static readonly HashSet<string> CompanionExtensions = new(StringComparer.OrdinalIgnoreCase)
+    internal static readonly HashSet<string> CompanionExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".srt", ".ass", ".ssa", ".vtt", ".sup", ".sub", ".idx", ".smi",
         ".mka", ".aac", ".ac3", ".eac3", ".flac", ".mp3", ".opus", ".wav"
@@ -208,7 +208,8 @@ internal static class NativeViewBuilder
         var title = previous?.Title ?? guide.Title;
         var seasons = (previous?.Seasons ?? []).OrderBy(season => season.Number).ToList();
         var existing = seasons.ToLookup(season => season.AniListId);
-        var slot = seasons.LastOrDefault()?.Number ?? 0;
+        var reserved = legacy ? [] : NativeFranchiseMigration.RetiredSlots(finalSeries);
+        var slot = Math.Max(seasons.LastOrDefault()?.Number ?? 0, reserved.Keys.DefaultIfEmpty().Max());
         var claimed = seasons.Select(season => season.SourceFolder).ToHashSet(StringComparer.Ordinal);
         var sources = guide.Releases.ToDictionary(release => release.AniListId, release =>
         {
@@ -311,7 +312,10 @@ internal static class NativeViewBuilder
                     seasons.Remove(oldSeason);
                 }
                 var number = oldSeason?.Number ?? slot + 1;
-                if (!specials && preferredSlot is int candidate && seasons.All(s => s.Number != candidate))
+                if (!specials && oldSeason is null && reserved.FirstOrDefault(r => r.Value == release.AniListId).Key is > 0 and var restored
+                    && seasons.All(s => s.Number != restored))
+                    number = restored;
+                else if (!specials && preferredSlot is int candidate && !reserved.ContainsKey(candidate) && seasons.All(s => s.Number != candidate))
                     number = candidate;
                 slot = Math.Max(slot, number);
                 var seasonTitle = oldSeason?.Title ?? (specials ? $"{release.Title} (Specials)" : legacy ? release.Title : SeasonTitle(release));
@@ -440,7 +444,8 @@ internal static class NativeViewBuilder
         return new NativeLayout(guide.FranchiseId, old.LibraryName, guide.Title, target, seasons.ToArray());
     }
 
-    private static string SeasonTitle(GuideRelease release) => release.Format switch
+    private static string SeasonTitle(GuideRelease release) =>
+        ReleaseNames.FormatMarker(release.Title, release.Format).Success ? release.Title : release.Format switch
     {
         ReleaseFormat.Movie => release.Title + " (Movie)",
         ReleaseFormat.Ova => release.Title + " (OVA)",
@@ -456,7 +461,7 @@ internal static class NativeViewBuilder
             && id > 0 && id != parent.AniListId && id != parent.SourceProviderId ? id : null;
     }
 
-    private static bool HasProvider(BaseItem item, int id)
+    internal static bool HasProvider(BaseItem item, int id)
     {
         var key = id > 0 ? "AniList" : "MyAnimeList";
         var values = item.ProviderIds.Where(pair => pair.Key.Equals(key, StringComparison.OrdinalIgnoreCase))

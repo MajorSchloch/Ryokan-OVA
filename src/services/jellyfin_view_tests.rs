@@ -1,6 +1,132 @@
 use super::*;
 use crate::test_support::{in_memory_pool, seed_series};
 
+async fn retirement_catalog(
+    db: &SqlitePool,
+    root: &Path,
+    view: &Path,
+    source: &Path,
+) -> serde_json::Value {
+    sync_with_paths(db, root.to_owned(), view.to_owned(), source.to_owned())
+        .await
+        .unwrap();
+    serde_json::from_slice(&fs::read(view.join(COMPANION_CATALOG)).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn retirement_snapshot_is_exact_and_cannot_replay_after_a_new_install() {
+    let (_temp, db, root, view, source, id) = setup().await;
+    let init = retirement_catalog(&db, &root, &view, &source).await;
+    assert_eq!(init["retirementRevision"], 0);
+    assert_eq!(init["retirements"], serde_json::json!([]));
+    let dir = root.join("Original release (2020)/Season 01");
+    let prior = dir.join("S01E01.mkv");
+    let video = dir.join("Feature - E01.mp4");
+    let change = retirements::Change::Upgrade(std::slice::from_ref(&prior), &video);
+    let proof = retirements::capture(&db, id, root.to_str().unwrap(), change)
+        .await
+        .unwrap();
+    fs::remove_file(&prior).unwrap();
+    // Missing files, including those absent during staged replacement, never suffice.
+    let missing = retirement_catalog(&db, &root, &view, &source).await;
+    assert_eq!(missing, init);
+    fs::write(&video, b"new media").unwrap();
+    proof.commit(&db).await;
+    let export = retirement_catalog(&db, &root, &view, &source).await;
+    assert_eq!(export["retirementRevision"], 1);
+    assert_eq!(
+        export["retirements"],
+        serde_json::json!([{
+            "id":1, "sourceProviderId":1, "alias":"Original release (2020)",
+            "paths":["Season 01/S01E01.mkv"],"replacement":"Season 01/Feature - E01.mp4",
+            "replacementBytes":9,"wholeRelease":false
+        }])
+    );
+    assert_eq!(retirement_catalog(&db, &root, &view, &source).await, export);
+    // A transiently unavailable replacement must withhold permission
+    // without discarding evidence. Its identity must still match on return.
+    let offline = video.with_extension("tmp");
+    fs::rename(&video, &offline).unwrap();
+    let held = retirement_catalog(&db, &root, &view, &source).await;
+    assert_eq!(held["retirementRevision"], 1);
+    assert_eq!(held["retirements"], serde_json::json!([]));
+    fs::rename(&offline, &video).unwrap();
+    assert_eq!(retirement_catalog(&db, &root, &view, &source).await, export);
+    fs::write(&video, b"changed after import").unwrap();
+    let changed = retirement_catalog(&db, &root, &view, &source).await;
+    assert_eq!(changed["retirementRevision"], 1);
+    assert_eq!(changed["retirements"], serde_json::json!([]));
+    let proof = retirements::capture(
+        &db,
+        id,
+        root.to_str().unwrap(),
+        retirements::Change::Episode(&video),
+    )
+    .await
+    .unwrap();
+    fs::remove_file(&video).unwrap();
+    proof.commit(&db).await;
+    let removed = retirement_catalog(&db, &root, &view, &source).await;
+    assert_eq!(removed["retirements"][0]["id"], 2);
+    fs::write(&video, b"reappeared").unwrap();
+    let restored = retirement_catalog(&db, &root, &view, &source).await;
+    assert_eq!(restored["retirements"], serde_json::json!([]));
+    fs::remove_file(&video).unwrap();
+    assert_eq!(
+        retirement_catalog(&db, &root, &view, &source).await,
+        restored
+    );
+}
+
+#[tokio::test]
+async fn retirement_rejects_bad_paths_and_linked_inventory_and_invalidates_reassigned_aliases() {
+    let (_temp, db, root, view, source, id) = setup().await;
+    let folder = "Original release (2020)";
+    let release = root.join(folder);
+    let file = release.join("Season 01/S01E01.mkv");
+    let root_str = root.to_str().unwrap();
+    retirement_catalog(&db, &root, &view, &source).await;
+    use retirements::Change;
+    for bad in [
+        Change::Upgrade(std::slice::from_ref(&file), &file),
+        Change::Episode(&release.join("Season 01/../Season 01/S01E01.mkv")),
+        Change::Episode(&root.join("elsewhere.mkv")),
+        Change::Release("Other"),
+    ] {
+        assert!(retirements::capture(&db, id, root_str, bad).await.is_none());
+    }
+    let linked = release.join("linked.mkv");
+    std::os::unix::fs::symlink(&file, &linked).unwrap();
+    assert!(
+        retirements::capture(&db, id, root_str, Change::Release(folder))
+            .await
+            .is_none()
+    );
+    fs::remove_file(linked).unwrap();
+    fs::write(file.with_extension("nfo"), b"sidecar").unwrap();
+    fs::write(release.join("Season 01/S01E02.mkv"), b"episode two").unwrap();
+    let retired = retirements::capture(&db, id, root_str, Change::Release(folder))
+        .await
+        .unwrap();
+    fs::remove_dir_all(&release).unwrap();
+    series::remove(&db, id).await.unwrap();
+    retired.commit(&db).await;
+    let payload = retirement_catalog(&db, &root, &view, &source).await;
+    assert_eq!(
+        payload["retirements"],
+        serde_json::json!([{
+            "id":1,"alias":folder,"sourceProviderId":1,"wholeRelease":true,
+            "paths":["Season 01/S01E01.mkv","Season 01/S01E02.mkv"]
+        }])
+    );
+    let new_owner = seed_series(&db, 2, folder).await;
+    let reused = retirement_catalog(&db, &root, &view, &source).await;
+    assert_eq!(reused["retirementRevision"], 1);
+    assert_eq!(reused["retirements"], serde_json::json!([]));
+    series::remove(&db, new_owner).await.unwrap();
+    assert_eq!(retirement_catalog(&db, &root, &view, &source).await, reused);
+}
+
 async fn setup() -> (
     tempfile::TempDir,
     SqlitePool,

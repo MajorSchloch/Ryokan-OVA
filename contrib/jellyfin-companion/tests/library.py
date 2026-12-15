@@ -496,7 +496,7 @@ def run(args, root, container, base):
     assert progress(special_episode["Id"]) == special_progress
     new_group, = [item for item in app.items("Series") if item["Name"] == "Newly eligible franchise"]
     new_seasons = seasons(new_group["Id"])
-    assert len(new_seasons) == 2 and new_seasons[2][0] == "Unrelated Anime Movie (Movie)"
+    assert len(new_seasons) == 2 and new_seasons[2][0] == "Unrelated Anime Movie"
     assert progress(episodes(new_seasons[1][1])[1]["Id"]) == single_progress
     assert not {unrelated[0]["title"], new_movie["title"]}.intersection(item["Name"] for item in app.items("Series"))
     assert (root / "media/.ryokan-franchises.json").read_bytes() == catalog_before
