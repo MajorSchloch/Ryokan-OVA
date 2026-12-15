@@ -34,6 +34,24 @@ Keep a backup from before upgrading if you plan to roll back. Older Ryokan versi
 
 Before removing an original, Ryokan records a private staging path and moves the file there. It rechecks the staged file and library copy before deletion. If the operation is interrupted, **Sources & cleanup** keeps the original name and staging path visible above the latest 50 checks. Check both locations before taking any action. Ryokan will not automatically retry an interrupted removal.
 
+### Intentional changes to a replacement that meets the target
+
+Set `RYOKAN_TDARR_TARGET_CLEANUP=preview` to check a narrow set of additional changes. The default is off. **Downloads → Sources & cleanup** shows the effective mode and the reason for each hold.
+
+| Base cleanup | Target cleanup | Effect on originals that need this exception |
+|---|---|---|
+| Off | Any | No worker runs |
+| Preview or apply | Off | Keep the original under the usual comparison rules |
+| Preview | Preview or apply | Keep and report |
+| Apply | Preview | Keep and report. Ordinary cleanup continues |
+| Apply | Apply | Remove only the verified download original |
+
+Use preview for **both** settings to keep every download checked by this worker. Target previews stay held until the next daily check. Switching both settings to apply still requires a fresh check.
+
+Ryokan requires a verified Tdarr stream map and a library file that reaches the release's configured target using embedded tracks. It can accept a missing progressive flag, a reported frame rate rounded within 0.01%, or one required dialogue subtitle becoming the default when there was no previous default. That subtitle must be the only one in its language on each side. A signs-only or forced track cannot qualify.
+
+For these exceptions Ryokan decodes both videos in full, which can take longer. The frames must be progressive, with matching counts, identical first and last timestamps and at most 1 ms difference at each intervening frame. All other checks still apply, including ownership, episode coverage, playback, chapters, attachments and retained track contents. A timeout or uncertain result keeps the original.
+
 ## Checking originals that predate import receipts
 
 Use `--verify-historical-sources` to investigate older single-episode NZBGet copies and hardlink imports. This read-only command accepts an absolute download directory and 1–32 distinct Ryokan grab IDs. Use the grab ID recorded by Ryokan. The client assigns its own job number. Run one small batch at a time when the disks are quiet. Comparing tracks can read both videos in full.
@@ -73,6 +91,8 @@ Leave gaps in the history unresolved. Filling in a missing stamp from today's li
 Each requested ID produces one JSON line. Read `checks.current_requirements` for the library file’s minimum and target results under the current release settings. Ryokan uses embedded streams for this check. A null result means no stable assessment was available. `checks.independent_media_verified` is true only after a successful direct comparison. The Tdarr path reports its own results in `tdarr_checked` and `tdarr_track_selection_verified`.
 
 `held` lists the reasons in `checks.holds`. A successful track comparison can accompany a video header difference or a client hold. A false check flag can also mean that an earlier check stopped the inspection. If the run is interrupted, keep every file without a complete result.
+
+With `RYOKAN_TDARR_TARGET_CLEANUP=preview`, a mapped replacement that reaches the target but has a preservation discrepancy can also report `checks.target_comparison`. Its status is `verified_media` or `held`. This extra media check leaves the original verdict and all ownership holds intact.
 
 `verified_for_review` means the inspection passed at that moment. **Neither result authorizes deletion.** The command has no apply mode, creates no cleanup receipts and cannot enroll a file in automatic removal. Store the report privately.
 

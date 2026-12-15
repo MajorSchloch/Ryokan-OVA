@@ -13,6 +13,14 @@ fn ffmpeg() -> Command {
 }
 
 pub(in crate::services::post_processing) fn original(work: &Path, path: &Path) {
+    original_with_default(work, path, true);
+}
+
+pub(in crate::services::post_processing) fn original_with_default(
+    work: &Path,
+    path: &Path,
+    default: bool,
+) {
     let english = work.join("english.srt");
     let german = work.join("german.srt");
     fs::write(&english, "1\n00:00:00,000 --> 00:00:00,700\nHello there.\n").unwrap();
@@ -74,11 +82,35 @@ pub(in crate::services::post_processing) fn original(work: &Path, path: &Path) {
                 "language=deu",
                 "-metadata:s:s:2",
                 "language=fra",
+                "-disposition:s:0",
+                if default { "default" } else { "0" },
                 "-attach"
             ])
             .arg(&font)
             .args(["-metadata:s:t:0", "mimetype=application/x-truetype-font"])
             .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+pub(in crate::services::post_processing) fn promote_english(source: &Path, output: &Path) {
+    assert!(
+        ffmpeg()
+            .arg("-i")
+            .arg(source)
+            .args([
+                "-map",
+                "0",
+                "-map",
+                "-0:s:2",
+                "-c",
+                "copy",
+                "-disposition:s:0",
+                "default"
+            ])
+            .arg(output)
             .status()
             .unwrap()
             .success()

@@ -71,7 +71,9 @@ fn selected(args: &[String], library: &str, output: &str) -> Option<BTreeSet<u64
         if index.is_empty() || !index.bytes().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        indices.insert(index.parse().ok()?);
+        if !indices.insert(index.parse().ok()?) {
+            return None;
+        }
         item = args.next()?;
     }
     if indices.is_empty() || item != "-map_metadata" {

@@ -12,6 +12,7 @@ use crate::services::{
 };
 
 mod packets;
+mod target;
 use packets::{PacketProof, read_hashes};
 
 #[cfg(test)]
@@ -62,6 +63,40 @@ enum Comparison<'a> {
     Transcode,
     Independent,
     Historical(&'a mut Vec<String>),
+    Target(&'a mut Vec<&'static str>),
+}
+
+/// Supplemental media evidence only. Caller must have a verified Tdarr map
+/// and must recheck the import, native ownership, file stamps and settings.
+#[derive(Debug, serde::Serialize)]
+pub(super) struct TargetEvidence {
+    pub changes: Vec<&'static str>,
+    pub omitted_tracks: Vec<String>,
+}
+
+pub(super) async fn verify_target(
+    source: &Path,
+    library: &Path,
+    policy: &Policy,
+    selected: &BTreeSet<u64>,
+) -> Result<TargetEvidence, String> {
+    let mut changes = Vec::new();
+    let omitted_tracks = tokio::time::timeout(
+        Duration::from_secs(900),
+        verify_pair(
+            source,
+            library,
+            policy,
+            Some(selected),
+            Comparison::Target(&mut changes),
+        ),
+    )
+    .await
+    .map_err(|_| "Target comparison timed out")??;
+    Ok(TargetEvidence {
+        changes,
+        omitted_tracks,
+    })
 }
 
 /// A historical inspection can report track preservation even if the video
@@ -96,13 +131,24 @@ async fn verify_pair(
     comparison: Comparison<'_>,
 ) -> Result<Vec<String>, String> {
     let before = (stamp(source).await?, stamp(library).await?);
-    let old = inspect(source).await?;
+    let mut old = inspect(source).await?;
     let new = inspect(library).await?;
     let require_same_video = matches!(comparison, Comparison::Independent);
-    if let Comparison::Historical(holds) = comparison {
-        old.compare_historical(&new, holds)?;
-    } else {
-        old.compare_shape(&new)?;
+    let mut additional_checks = false;
+    let mut promoted = None;
+    match comparison {
+        Comparison::Historical(holds) => old.compare_historical(&new, holds)?,
+        Comparison::Target(changes) => {
+            (*changes, promoted) = target::prepare(
+                &mut old,
+                &new,
+                policy,
+                selected.ok_or("Missing Tdarr selection")?,
+            )?;
+            additional_checks = !changes.is_empty();
+            old.compare_shape(&new)?;
+        }
+        _ => old.compare_shape(&new)?,
     }
     if require_same_video {
         old.compare_video_codec(&new)?;
@@ -114,6 +160,9 @@ async fn verify_pair(
     }
     // Reject known mismatches before scanning either complete file.
     match_tracks(&old.tracks, &new.tracks, None, policy, selected)?;
+    if additional_checks {
+        target::embedded_target(library, &before.1, policy, promoted).await?;
+    }
     for seconds in [
         0.0,
         new.duration * 0.5,
@@ -145,6 +194,12 @@ async fn verify_pair(
         policy,
         selected,
     )?;
+    if additional_checks {
+        if omitted.len() + new.tracks.len() != old.tracks.len() {
+            return Err("The replacement has unexpected audio or subtitle tracks".into());
+        }
+        target::compare_frames(source, library, old.duration, new.duration).await?;
+    }
     if before != (stamp(source).await?, stamp(library).await?) {
         return Err("A media file changed during the preservation check".into());
     }

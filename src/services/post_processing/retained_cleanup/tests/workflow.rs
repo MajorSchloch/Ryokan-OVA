@@ -60,7 +60,7 @@ async fn after_transcode(kept_german: bool) {
         .bind(f.grab_id)
         .fetch_one(&f.state.db)
     };
-    check_next(&f.state, &cfg, Mode::Preview, Some(&db_path))
+    check_next(&f.state, &cfg, Mode::Preview, Mode::Off, Some(&db_path))
         .await
         .unwrap();
     let (status, reason) = state().await.unwrap();
@@ -78,10 +78,10 @@ async fn after_transcode(kept_german: bool) {
         .execute(&f.state.db)
         .await
         .unwrap();
-    check_next(&f.state, &cfg, Mode::Apply, Some(&db_path))
+    check_next(&f.state, &cfg, Mode::Apply, Mode::Off, Some(&db_path))
         .await
         .unwrap();
-    check_next(&f.state, &cfg, Mode::Apply, Some(&db_path))
+    check_next(&f.state, &cfg, Mode::Apply, Mode::Off, Some(&db_path))
         .await
         .unwrap();
     let (status, reason) = state().await.unwrap();
@@ -122,4 +122,91 @@ async fn tdarr_omits_french_subtitle_preserves_german_and_retires_original() {
 #[tokio::test]
 async fn transcode_losing_selected_german_keeps_original_in_both_modes() {
     after_transcode(false).await;
+}
+
+#[tokio::test]
+async fn target_cleanup_requires_both_switches_a_mapped_default_and_embedded_target() {
+    if !media::tools_available() {
+        return;
+    }
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = nzbget_cleanup_fixture().await;
+    let work = tempfile::tempdir().unwrap();
+    media::original_with_default(work.path(), &f.source, false);
+    post_processing::run_once(&f.state).await;
+    let before = identity(&f.library_file).await.unwrap();
+    let original = fs::read(&f.source).unwrap();
+    let replacement = work.path().join("replacement.mkv");
+    media::promote_english(&f.source, &replacement);
+    fs::rename(&replacement, &f.library_file).unwrap();
+    let after = identity(&f.library_file).await.unwrap();
+    let encoded = fs::read(&f.library_file).unwrap();
+    let db_path = write_mapped_test_job(
+        work.path(),
+        &f.library_file,
+        &before,
+        &after,
+        &[0, 1, 2, 3, 5],
+    )
+    .await;
+    f.verify_native_cleanup();
+    let db = &f.state.db;
+    for (mode, target, resolution, expected, message) in [
+        (Mode::Apply, Mode::Off, "1080", "held", "matching eng"),
+        (
+            Mode::Apply,
+            Mode::Apply,
+            "2160",
+            "held",
+            "configured target",
+        ),
+        (
+            Mode::Apply,
+            Mode::Preview,
+            "1080",
+            "held",
+            "Target preview only",
+        ),
+        (
+            Mode::Preview,
+            Mode::Apply,
+            "1080",
+            "held",
+            "Target preview only",
+        ),
+        (
+            Mode::Apply,
+            Mode::Apply,
+            "1080",
+            "removed",
+            "required subtitle became default",
+        ),
+    ] {
+        sqlx::query("UPDATE config SET target_resolution=? WHERE id=1")
+            .bind(resolution)
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE retained_download_files SET next_check=0 WHERE grab_id=?")
+            .bind(f.grab_id)
+            .execute(db)
+            .await
+            .unwrap();
+        let cfg = config::get_config(db).await.unwrap().unwrap();
+        check_next(&f.state, &cfg, mode, target, Some(&db_path))
+            .await
+            .unwrap();
+        let (status,reason,due):(String,String,bool)=sqlx::query_as("SELECT status,reason,next_check>unixepoch() FROM retained_download_files WHERE grab_id=?")
+            .bind(f.grab_id).fetch_one(db).await.unwrap();
+        assert_eq!(status, expected, "{reason}");
+        assert!(reason.contains(message), "{reason}");
+        if expected == "held" {
+            assert!(due);
+            assert_eq!(fs::read(&f.source).unwrap(), original);
+        } else {
+            assert!(!f.source.exists());
+        }
+        assert_eq!(fs::read(&f.library_file).unwrap(), encoded);
+        assert_eq!(identity(&f.library_file).await.unwrap(), after);
+    }
 }

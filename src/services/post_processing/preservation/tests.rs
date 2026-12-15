@@ -567,3 +567,139 @@ async fn regrouping_rejects_drift_gaps_changed_packets_and_sustained_offsets() {
     }
     assert!(!compare(frames(&drift), frames(&shifted)).await);
 }
+
+#[test]
+fn target_header_exceptions_are_narrow_and_cannot_hide_other_video_changes() {
+    let policy = release_policy();
+    let map = BTreeSet::from([0, 1, 2, 3]);
+    let mut before = metadata();
+    before["streams"][0]["field_order"] = json!("progressive");
+    before["streams"][0]["avg_frame_rate"] = json!("18965/791");
+    let new = metadata();
+    let compare = |doc: &Value| -> Result<Vec<&'static str>, String> {
+        let mut old = inventory(&before)?;
+        let replacement = inventory(doc)?;
+        let (changes, _) = target::prepare(&mut old, &replacement, &policy, &map)?;
+        old.compare_shape(&replacement)?;
+        Ok(changes)
+    };
+    assert_eq!(
+        compare(&new).unwrap(),
+        ["omitted progressive flag", "rounded frame rate"]
+    );
+    for (field, val) in [
+        ("width", json!(1280)),
+        ("pix_fmt", json!("yuv420p")),
+        ("field_order", json!("tt")),
+        ("color_range", json!("pc")),
+        ("color_primaries", json!("bt709")),
+        ("color_transfer", json!("smpte2084")),
+        ("avg_frame_rate", json!("24/1")),
+        ("avg_frame_rate", json!("1/0")),
+        ("start_time", json!("3.2")),
+    ] {
+        let mut broken = new.clone();
+        broken["streams"][0][field] = val;
+        assert!(compare(&broken).is_err(), "{field}");
+    }
+    let mut cut = new;
+    cut["chapters"][0]["end_time"] = json!("10");
+    assert!(compare(&cut).is_err());
+}
+
+#[test]
+fn only_a_unique_mapped_required_subtitle_can_become_the_default() {
+    let mut before = metadata();
+    before["streams"][2]["disposition"]["default"] = json!(0);
+    let mut after = before.clone();
+    after["streams"][2]["disposition"]["default"] = json!(1);
+    let map = BTreeSet::from([0, 1, 2, 3]);
+    let policy = release_policy();
+    let accepted = |a: &Value, b: &Value, selected: &BTreeSet<u64>, cfg: &Policy| {
+        let mut old = inventory(a).unwrap();
+        let new = inventory(b).unwrap();
+        !target::prepare(&mut old, &new, cfg, selected)
+            .unwrap()
+            .0
+            .is_empty()
+    };
+    assert!(accepted(&before, &after, &map, &policy));
+    assert!(!accepted(
+        &before,
+        &after,
+        &BTreeSet::from([0, 1, 3]),
+        &policy
+    ));
+    let mut other = policy.clone();
+    other.required_languages = vec!["de".to_string()];
+    assert!(!accepted(&before, &after, &map, &other));
+    for (where_, val) in [
+        ("/disposition/forced", json!(1)),
+        ("/tags/title", json!("Signs")),
+        ("/tags/language", json!("und")),
+        (
+            "/extradata_hash",
+            json!(format!("SHA256:{}", "d".repeat(64))),
+        ),
+    ] {
+        let mut broken = after.clone();
+        *broken["streams"][2].pointer_mut(where_).unwrap() = val;
+        assert!(!accepted(&before, &broken, &map, &policy));
+    }
+    let duplicate = |value: &Value| {
+        let mut d = value.clone();
+        let mut s = d["streams"][2].clone();
+        s["index"] = json!(4);
+        d["streams"].as_array_mut().unwrap().push(s);
+        d
+    };
+    assert!(!accepted(&duplicate(&before), &after, &map, &policy));
+    assert!(!accepted(&before, &duplicate(&after), &map, &policy));
+    let mut old = inventory(&before).unwrap();
+    let new = inventory(&after).unwrap();
+    assert!(match_tracks(&old.tracks, &new.tracks, None, &policy, Some(&map)).is_err());
+    target::prepare(&mut old, &new, &policy, &map).unwrap();
+    let a = [PacketProof::from("audio"), PacketProof::from("caption")];
+    let b = [PacketProof::from("audio"), PacketProof::from("different")];
+    assert!(
+        match_tracks(
+            &old.tracks,
+            &new.tracks,
+            Some((&a, &b)),
+            &policy,
+            Some(&map)
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn language_alternatives_cannot_hide_a_promoted_signs_or_forced_track() {
+    let mut policy = release_policy();
+    policy.language_match = "any".into();
+    policy.required_languages.push("de".into());
+    let id = FileIdentity {
+        size: 1024,
+        mtime_ns: "100".into(),
+        device: None,
+        inode: None,
+    };
+    for (title, forced, ok) in [
+        ("Dialogue", 0, true),
+        ("Signs & Songs", 0, false),
+        ("Dialogue", 1, false),
+    ] {
+        let mut d = metadata();
+        let mut german = d["streams"][2].clone();
+        german["tags"]["language"] = json!("deu");
+        german["index"] = json!(4);
+        d["streams"].as_array_mut().unwrap().push(german);
+        d["streams"][2]["tags"]["title"] = json!(title);
+        d["streams"][2]["disposition"] = json!({"default":1,"forced":forced});
+        let info = crate::services::media_info::parse_probe_json(&d.to_string(), id.clone(), false)
+            .unwrap();
+        assert!(policy.status(&info).target_met);
+        assert_eq!(target::check_target(&info, &policy, Some(2)).is_ok(), ok);
+        assert!(target::check_target(&info, &policy, Some(4)).is_err());
+    }
+}
