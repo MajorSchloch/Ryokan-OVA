@@ -44,8 +44,21 @@ struct Report {
     client_checks_passed: bool,
     requirements_met: bool,
     track_and_playback_checks_passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_comparison: Option<TargetComparison>,
     omitted_tracks: Vec<String>,
     holds: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum TargetComparison {
+    VerifiedMedia {
+        evidence: preservation::TargetEvidence,
+    },
+    Held {
+        reason: String,
+    },
 }
 
 fn selection(args: &[String]) -> Result<(&Path, Vec<i64>), String> {
@@ -284,6 +297,7 @@ impl Audit<'_> {
 
     async fn check(&self, out: &mut Report) -> Result<(), String> {
         let r = receipt(self.db, out.grab_id).await?;
+        out.series_id = Some(r.series_id);
         out.episode = Some(r.episode);
         out.import_mode = Some(r.import_mode.clone());
         let source = Path::new(&r.source);
@@ -449,6 +463,7 @@ impl Audit<'_> {
         let status = policy_at_start.status(&info);
         // Keep the current policy assessment separate from preservation.
         // A codec change may meet the target but cannot prove a remux.
+        let prior_holds = out.holds.len();
         let result = async {
             policy_at_start.validate_minimum(&info)?;
             if independent {
@@ -466,6 +481,24 @@ impl Audit<'_> {
             }
         }
         .await;
+        // This is a separate media diagnostic. Preserve every original hold,
+        // including changed client routes, and never create a cleanup receipt.
+        let target_comparison = if retained_cleanup::preview_target()
+            && !torrent
+            && status.target_met
+            && status.minimum_met
+            && (result.is_err() || prior_holds != out.holds.len())
+            && let Some(selected) = selection
+        {
+            Some(
+                match preservation::verify_target(source, &path, &policy_at_start, selected).await {
+                    Ok(evidence) => TargetComparison::VerifiedMedia { evidence },
+                    Err(reason) => TargetComparison::Held { reason },
+                },
+            )
+        } else {
+            None
+        };
         proof.recheck()?;
         if receipt(self.db, out.grab_id).await? != r
             || locate(self.db, self.cfg, &r).await? != path
@@ -508,6 +541,7 @@ impl Audit<'_> {
         }
         proof.recheck()?;
         out.requirements_met = status.minimum_met;
+        out.target_comparison = target_comparison;
         out.current_requirements = Some(status);
         out.omitted_tracks = result?;
         out.independent_media_verified = independent;

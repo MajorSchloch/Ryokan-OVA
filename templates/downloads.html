@@ -19,6 +19,7 @@
     {% if !queue_error.is_empty() %}<div class="alert alert-warn" role="status">{{ queue_error }} Counts include only currently reported sources.</div>{% endif %}
     <p>{{ cleanup_summary }}</p>
     <details class="dl-section"><summary>Original downloads after Tdarr · {{ retention.mode }}</summary>
+    <p>Target-based exceptions · {{ retention.target_mode }}. Changes to subtitle defaults or video headers require a verified Tdarr selection, the full quality target and matching playback timing.</p>
     {% if !retention.error.is_empty() %}<p role="status">{{ retention.error }}</p>{% endif %}
     {% if retention.legacy > 0 %}<p>{{ retention.legacy }} imported jobs lack a saved source-to-library file pair. Any remaining originals need a separate check.</p>{% endif %}
     {% if retention.rows.is_empty() %}<p>No retained downloads have a recorded check yet.</p>{% else %}

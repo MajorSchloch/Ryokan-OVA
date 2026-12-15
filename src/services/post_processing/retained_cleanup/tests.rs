@@ -131,7 +131,7 @@ async fn retained_worker_leaves_uncertain_and_interrupted_sources_alone() {
             .execute(&db)
             .await
             .unwrap();
-        check_next(&app, &cfg, mode, None).await.unwrap();
+        check_next(&app, &cfg, mode, Mode::Off, None).await.unwrap();
         let view = overview(&db).await;
         assert_eq!(view.rows.len(), 1);
         assert_eq!(view.rows[0].status, "held");
@@ -139,7 +139,9 @@ async fn retained_worker_leaves_uncertain_and_interrupted_sources_alone() {
         assert_eq!(fs::read(&source).unwrap(), b"original");
     }
     sqlx::query("UPDATE retained_download_files SET status='interrupted',reason='Needs review',next_check=0").execute(&db).await.unwrap();
-    check_next(&app, &cfg, Mode::Apply, None).await.unwrap();
+    check_next(&app, &cfg, Mode::Apply, Mode::Apply, None)
+        .await
+        .unwrap();
     assert_eq!(overview(&db).await.rows[0].reason, "Needs review");
     assert!(source.exists());
     // Keep an interrupted operation visible even after newer checks fill
@@ -184,7 +186,9 @@ async fn native_torrent_is_protected_before_directory_checks_but_receiver_still_
             .execute(&db)
             .await
             .unwrap();
-        check_next(&app, &cfg, Mode::Apply, None).await.unwrap();
+        check_next(&app, &cfg, Mode::Apply, Mode::Apply, None)
+            .await
+            .unwrap();
         assert_eq!(overview(&db).await.rows[0].status, status);
         assert_eq!(fs::read(&source).unwrap(), b"torrent");
     }

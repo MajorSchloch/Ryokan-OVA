@@ -192,6 +192,11 @@ async fn historical_media_without_job_evidence_is_held_without_mutation() {
         ..Default::default()
     };
     audit.check(&mut out).await.unwrap();
+    assert_eq!(
+        out.series_id,
+        Some(receipt(db, f.grab_id).await.unwrap().series_id)
+    );
+    assert!(out.target_comparison.is_none());
     assert!(out.import_checked && out.requirements_met && out.track_and_playback_checks_passed);
     assert!(!out.tdarr_checked);
     assert!(

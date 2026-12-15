@@ -661,6 +661,7 @@ mod tests {
                 "Running tdarr-ffmpeg -hide_banner -i another.mkv",
             ),
             (" -map 0:6 ", " -map -0:6 "),
+            (" -map 0:6 ", " -map 0:1 "),
             (
                 "CLI tdarr-ffmpeg exited with code: 0",
                 "CLI tdarr-ffmpeg exited with code: 1",

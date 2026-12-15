@@ -21,7 +21,15 @@ enum Mode {
 
 impl Mode {
     fn current() -> Self {
-        match paths::env_nonblank("RYOKAN_TDARR_CLEANUP").as_deref() {
+        Self::read("RYOKAN_TDARR_CLEANUP")
+    }
+
+    fn target() -> Self {
+        Self::read("RYOKAN_TDARR_TARGET_CLEANUP")
+    }
+
+    fn read(name: &str) -> Self {
+        match paths::env_nonblank(name).as_deref() {
             Some("preview") => Self::Preview,
             Some("apply") => Self::Apply,
             _ => Self::Off,
@@ -35,6 +43,18 @@ impl Mode {
             Self::Apply => "Automatic",
         }
     }
+
+    fn limited_by(self, base: Self) -> Self {
+        match (self, base) {
+            (Self::Off, _) | (_, Self::Off) => Self::Off,
+            (Self::Apply, Self::Apply) => Self::Apply,
+            _ => Self::Preview,
+        }
+    }
+}
+
+pub(super) fn preview_target() -> bool {
+    Mode::target() != Mode::Off
 }
 
 pub fn enabled() -> bool {
@@ -198,6 +218,7 @@ pub(super) async fn record(
 #[derive(Default)]
 pub(crate) struct Overview {
     pub mode: &'static str,
+    pub target_mode: &'static str,
     pub legacy: i64,
     pub rows: Vec<ReportRow>,
     pub error: String,
@@ -211,6 +232,7 @@ pub(crate) struct ReportRow {
 
 pub(crate) async fn overview(db: &SqlitePool) -> Overview {
     let mode = Mode::current().label();
+    let target_mode = Mode::target().limited_by(Mode::current()).label();
     let result = async {
         let legacy = sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents g WHERE state='imported'
             AND client_removed_at IS NULL AND json_array_length(CASE WHEN json_valid(imported_source_paths) THEN imported_source_paths END)>0
@@ -225,10 +247,11 @@ pub(crate) async fn overview(db: &SqlitePool) -> Overview {
         for row in &mut rows {
             row.name = Path::new(&row.name).file_name().unwrap_or_default().to_string_lossy().into_owned();
         }
-        Ok::<_,sqlx::Error>(Overview { mode, legacy, rows, error: String::new() })
+        Ok::<_,sqlx::Error>(Overview { mode, target_mode, legacy, rows, error: String::new() })
     }.await;
     result.unwrap_or_else(|_| Overview {
         mode,
+        target_mode,
         error: "Cleanup history is unavailable.".into(),
         ..Default::default()
     })
@@ -268,21 +291,32 @@ pub async fn tick(state: &AppState) -> Result<(), String> {
         return Ok(());
     }
     let db_path = paths::env_nonblank("RYOKAN_TDARR_DB");
-    check_next(state, &cfg, mode, db_path.as_deref().map(Path::new)).await
+    check_next(
+        state,
+        &cfg,
+        mode,
+        Mode::target(),
+        db_path.as_deref().map(Path::new),
+    )
+    .await
 }
 
 async fn check_next(
     state: &AppState,
     cfg: &config::Config,
     mode: Mode,
+    target: Mode,
     db_path: Option<&Path>,
 ) -> Result<(), String> {
+    if mode == Mode::Off {
+        return Ok(());
+    }
     let row: Option<Candidate> = sqlx::query_as("SELECT r.* FROM retained_download_files r
         JOIN grabbed_torrents g ON g.id=r.grab_id AND g.hash=r.hash AND g.grabbed_at=r.grabbed_at AND g.state='imported'
         WHERE r.status NOT IN ('removed','interrupted') AND (r.next_check <= unixepoch() OR (? AND r.status='eligible'))
         ORDER BY r.next_check,r.id LIMIT 1").bind(mode == Mode::Apply).fetch_optional(&state.db).await.map_err(|e| e.to_string())?;
     let Some(row) = row else { return Ok(()) };
-    let outcome = check(state, cfg, &row, mode, db_path)
+    let outcome = check(state, cfg, &row, mode, target.limited_by(mode), db_path)
         .await
         .unwrap_or_else(|reason| Outcome::new("held", reason, DAY));
     sqlx::query("UPDATE retained_download_files SET status=?,reason=?,next_check=unixepoch()+?,checked_at=unixepoch()
@@ -297,6 +331,7 @@ async fn check(
     cfg: &config::Config,
     row: &Candidate,
     mode: Mode,
+    target: Mode,
     db_path: Option<&Path>,
 ) -> Result<Outcome, String> {
     let source = Path::new(&row.source);
@@ -379,16 +414,39 @@ async fn check(
     let selection =
         tdarr_attestation::verify(db_path, library, &row.library_identity, &installed).await?;
     let policy = guard::requirements(state, cfg, row).await?;
-    let omissions = preservation::verify(source, library, &policy, selection.as_ref()).await?;
-    let evidence = if omissions.is_empty() {
-        "Verified library replacement".to_owned()
-    } else {
-        format!(
-            "Verified library replacement. Tdarr deliberately omitted {}",
+    let (omissions, changes) =
+        if let Some(selected) = selection.as_ref().filter(|_| target != Mode::Off) {
+            let report = preservation::verify_target(source, library, &policy, selected).await?;
+            (report.omitted_tracks, report.changes)
+        } else {
+            (
+                preservation::verify(source, library, &policy, selection.as_ref()).await?,
+                Vec::new(),
+            )
+        };
+    let mut evidence = "Verified library replacement".to_owned();
+    if !changes.is_empty() {
+        evidence.push_str(&format!(
+            ". Target met with matching tracks and decoded timeline ({})",
+            changes.join(", ")
+        ));
+    }
+    if !omissions.is_empty() {
+        evidence.push_str(&format!(
+            ". Tdarr deliberately omitted {}",
             omissions.join(", ")
-        )
-    };
+        ));
+    }
     proof.recheck()?;
+    // Base apply checks eligible rows immediately. A target-only preview
+    // stays held on the normal daily cadence even when base cleanup is live.
+    if !changes.is_empty() && target != Mode::Apply {
+        return Ok(Outcome::new(
+            "held",
+            format!("Target preview only. {evidence}"),
+            DAY,
+        ));
+    }
     if mode != Mode::Apply {
         return Ok(Outcome::new("eligible", evidence, DAY));
     }
