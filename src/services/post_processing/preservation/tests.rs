@@ -325,7 +325,7 @@ async fn only_mapped_millisecond_aac_tolerates_one_tick_per_matching_packet() {
     let compare = |a: String, b: String, aac: bool, mapped: bool| async move {
         let old = read_hashes(a.as_bytes(), &[aac]).await.unwrap();
         let new = read_hashes(b.as_bytes(), &[aac]).await.unwrap();
-        old[0].matches(&new[0], mapped)
+        old[0].matches(&new[0], mapped, Some(48000))
     };
     assert!(compare(original.clone(), rounded.clone(), true, true).await);
     assert!(!compare(original.clone(), rounded.clone(), false, true).await);
@@ -393,4 +393,137 @@ fn historical_reports_changed_video_headers_without_relaxing_cleanup() {
         old.compare_historical(&inventory(&doc).unwrap(), &mut holds)
             .is_err()
     );
+}
+
+// Move one two-tick correction from the first to the last step of a
+// group. Both timelines still have the same encoded packets and anchors.
+fn lc_timing(rate: i64) -> (Vec<i64>, Vec<i64>) {
+    let source: Vec<_> = (0_i64..800)
+        .map(|i| {
+            let group_end = (i + 7) / 8 * 8;
+            group_end * 1_024_000 / rate - (group_end - i) * (1_024_000 / rate) - 100
+        })
+        .collect();
+    let mut output = source.clone();
+    let start = if rate == 44100 { 9 } else { 25 };
+    for pts in &mut output[start..start + 7] {
+        *pts -= 2;
+    }
+    (source, output)
+}
+
+fn lc_frames(pts: &[i64], rate: i64) -> String {
+    use std::fmt::Write;
+    let mut frames = String::from("#tb 0: 1/1000\n");
+    for (i, ts) in pts.iter().enumerate() {
+        writeln!(frames, "0, {ts}, {ts}, {}, 320, {i:064x}", 1_024_000 / rate).unwrap();
+    }
+    frames
+}
+
+#[tokio::test]
+async fn regrouping_requires_a_selected_lc_track_and_both_decoder_configs() {
+    for rate in [44100, 48000] {
+        let (source, output) = lc_timing(rate);
+        let mut doc = metadata();
+        let audio = &mut doc["streams"][1];
+        audio["sample_rate"] = json!(rate.to_string());
+        audio["profile"] = json!("LC");
+        audio["extradata_size"] = json!(2);
+        audio["extradata_hash"] = json!(format!("SHA256:{}", "a".repeat(64)));
+        let old = read_hashes(lc_frames(&source, rate).as_bytes(), &[true])
+            .await
+            .unwrap();
+        let new = read_hashes(lc_frames(&output, rate).as_bytes(), &[true])
+            .await
+            .unwrap();
+        let check = |a: &Value, b: &Value, selected| {
+            let x = inventory(a).unwrap();
+            let y = inventory(b).unwrap();
+            match_tracks(
+                &x.tracks[..1],
+                &y.tracks[..1],
+                Some((&old, &new)),
+                &release_policy(),
+                selected,
+            )
+            .is_ok()
+        };
+        let keep = BTreeSet::from([1]);
+        assert!(check(&doc, &doc, Some(&keep)));
+        assert!(!check(&doc, &doc, None));
+        let other = BTreeSet::from([2]);
+        assert!(!check(&doc, &doc, Some(&other)));
+        for (field, value) in [
+            ("profile", json!("HE-AAC")),
+            ("profile", Value::Null),
+            ("sample_rate", json!("32000")),
+            ("codec_name", json!("ac3")),
+            ("extradata_size", json!(5)),
+        ] {
+            let mut changed = doc.clone();
+            changed["streams"][1][field] = value;
+            assert!(!check(&changed, &changed, Some(&keep)), "{field}");
+            assert!(!check(&doc, &changed, Some(&keep)), "{field}");
+            assert!(!check(&changed, &doc, Some(&keep)), "{field}");
+        }
+        let mut changed = doc.clone();
+        let a = changed["streams"][1].as_object_mut().unwrap();
+        a.remove("extradata_hash");
+        a.remove("extradata_size");
+        assert!(!check(&changed, &changed, Some(&keep)));
+        changed["streams"][1]["extradata_size"] = json!(2);
+        changed["streams"][1]["extradata_hash"] = json!(format!("SHA256:{}", "b".repeat(64)));
+        assert!(!check(&doc, &changed, Some(&keep)));
+    }
+}
+
+#[tokio::test]
+async fn regrouping_rejects_drift_gaps_changed_packets_and_sustained_offsets() {
+    let (source, output) = lc_timing(44100);
+    let frames = |pts: &[i64]| lc_frames(pts, 44100);
+    let original = frames(&source);
+    let remux = frames(&output);
+    let compare = |a: String, b: String| async move {
+        let old = read_hashes(a.as_bytes(), &[true]).await.unwrap();
+        let new = read_hashes(b.as_bytes(), &[true]).await.unwrap();
+        old[0].matches(&new[0], true, Some(44100))
+    };
+    assert!(compare(original.clone(), remux.clone()).await);
+    assert!(!compare(remux.clone(), original.clone()).await);
+    let payload = format!("{:064x}", 12);
+    for changed in [
+        remux.replace(&payload, &"a".repeat(64)),
+        remux.replace(&payload, &format!("{payload}, S=1, 16, {}", "d".repeat(64))),
+        remux.replace("1/1000", "1/48000"),
+        remux.replacen(", 23, 320,", ", 24, 320,", 3),
+        frames(&output[..output.len() - 1]),
+    ] {
+        assert!(!compare(original.clone(), changed).await);
+    }
+    for i in [0, 10, 16, 799] {
+        let mut changed = output.clone();
+        changed[i] -= 1;
+        assert!(!compare(original.clone(), frames(&changed)).await);
+    }
+    // Eight shifted packets would still be exactly 1% here.
+    let mut eight = output.clone();
+    eight[16] -= 2;
+    assert!(!compare(original.clone(), frames(&eight)).await);
+    // Seven shifts in 700 are allowed, seven in 699 are too frequent.
+    assert!(compare(frames(&source[..700]), frames(&output[..700])).await);
+    assert!(!compare(frames(&source[..699]), frames(&output[..699])).await);
+    let mut drift = source.clone();
+    let mut shifted = output.clone();
+    for series in [&mut drift, &mut shifted] {
+        for (i, time) in series.iter_mut().enumerate().skip(100) {
+            *time += (i / 100) as i64;
+        }
+    }
+    assert!(!compare(frames(&drift), frames(&shifted)).await);
+    let (mut drift, mut shifted) = (source.clone(), output.clone());
+    for series in [&mut drift, &mut shifted] {
+        series[40] += 5;
+    }
+    assert!(!compare(frames(&drift), frames(&shifted)).await);
 }

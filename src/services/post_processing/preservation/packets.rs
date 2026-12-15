@@ -24,7 +24,7 @@ pub(super) struct PacketProof {
 }
 
 impl PacketProof {
-    pub(super) fn matches(&self, other: &Self, mapped: bool) -> bool {
+    pub(super) fn matches(&self, other: &Self, mapped: bool, aac_lc_rate: Option<u32>) -> bool {
         if self.exact == other.exact {
             return true;
         }
@@ -43,11 +43,81 @@ impl PacketProof {
         // per-packet differences cannot add up to drift. DTS equals PTS on
         // every packet in both streams and the encoded bytes determine order.
         let end = |list: &[(i64, u64)]| list.last().and_then(|(p, d)| p.checked_add_unsigned(*d));
-        end(x).zip(end(y)).is_some_and(|(a, b)| a.abs_diff(b) <= 1)
+        let rounded = end(x).zip(end(y)).is_some_and(|(a, b)| a.abs_diff(b) <= 1)
             && x.iter()
                 .zip(y)
-                .all(|((ap, ad), (bp, bd))| ap.abs_diff(*bp) <= 1 && ad.abs_diff(*bd) <= 1)
+                .all(|((ap, ad), (bp, bd))| ap.abs_diff(*bp) <= 1 && ad.abs_diff(*bd) <= 1);
+        rounded || aac_lc_rate.is_some_and(|rate| regrouped_aac_lc(x, y, rate))
     }
+}
+
+// A remux can move a small millisecond correction to the end of a short
+// group of AAC packets. Require an exact common timestamp on both sides,
+// a flat early offset in between, and continuous 1024-sample AAC-LC audio.
+// The caller already proved identical ordered payloads and an explicit map.
+fn regrouped_aac_lc(source: &[(i64, u64)], output: &[(i64, u64)], rate: u32) -> bool {
+    const FRAME: i128 = 1024 * 1000; // samples multiplied by ms/s
+    if !matches!(rate, 44100 | 48000) || source.is_empty() {
+        return false;
+    }
+    let rate = i128::from(rate);
+    let step = FRAME / rate;
+    let origin = i128::from(source[0].0);
+    if source.last() != output.last() {
+        return false;
+    }
+
+    // Keep at least 99% of PTS exact. At most seven early packets
+    // may precede the next shared timestamp, regardless of track length.
+    let shift_budget = source.len() / 100;
+    let mut duration_delta = 0_i128;
+    let mut shifted = 0;
+    let mut run = 0;
+    let mut offset = 0;
+    for (i, (&(old, old_len), &(new, new_len))) in source.iter().zip(output).enumerate() {
+        let continuous = |pts: i64, len: u64| {
+            let elapsed = (i128::from(pts) - origin) * rate;
+            // Each timestamp must remain within a quarter frame of the
+            // sample clock, including across long runs of identical PTS.
+            (elapsed - i as i128 * FRAME).abs() <= FRAME / 4
+                && (step..=step + 1).contains(&i128::from(len))
+        };
+        if !continuous(old, old_len) || !continuous(new, new_len) {
+            return false;
+        }
+        duration_delta += i128::from(old_len) - i128::from(new_len);
+        if duration_delta.abs() > 2 {
+            return false;
+        }
+        if i == 0 {
+            continue;
+        }
+        let old_step = i128::from(old) - i128::from(source[i - 1].0);
+        let new_step = i128::from(new) - i128::from(output[i - 1].0);
+        // No holes, compressed steps, or jumps disguised by matching endpoints.
+        let steps = step..=step + 4;
+        if !steps.contains(&old_step) || !steps.contains(&new_step) {
+            return false;
+        }
+        if old == new {
+            run = 0;
+            continue;
+        }
+        let early = i128::from(old) - i128::from(new);
+        shifted += 1;
+        run += 1;
+        if !(1..=2).contains(&early)
+            || new_step != step
+            || (run > 1 && early != offset)
+            || early + i128::from(old_len) - i128::from(new_len) > 2
+            || run > 7
+            || shifted > shift_budget
+        {
+            return false;
+        }
+        offset = early;
+    }
+    true
 }
 
 #[cfg(test)]
