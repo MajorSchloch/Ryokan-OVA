@@ -301,6 +301,36 @@ fn extra(s: &Value) -> Result<Option<&str>, String> {
     }
 }
 
+// Some ffprobe builds omit the AAC profile. For a missing profile only,
+// prove the complete two-byte MPEG-4 AudioSpecificConfig using the digest
+// we already collected. Never infer the profile from rate or channels.
+fn aac_lc_rate(stream: &Value, private: Option<&str>) -> Option<u32> {
+    use sha2::{Digest, Sha256};
+
+    let digest = private?;
+    if stream["codec_type"] != "audio"
+        || stream["codec_name"] != "aac"
+        || stream["extradata_size"] != 2
+    {
+        return None;
+    }
+    let rate = stream["sample_rate"].as_str()?.parse().ok()?;
+    if let Some(profile) = stream.get("profile") {
+        return (profile == "LC").then_some(rate);
+    }
+    if stream["channels"] != 2 || stream.get("channel_layout").is_some_and(|v| v != "stereo") {
+        return None;
+    }
+    // Object type 2 (LC), frequency index 4 or 3, channel configuration 2,
+    // 1024-sample frames, no core dependency and no extension flag.
+    let config: [u8; 2] = match rate {
+        44100 => [0x12, 0x10],
+        48000 => [0x11, 0x90],
+        _ => return None,
+    };
+    (digest == hex::encode(Sha256::digest(config))).then_some(rate)
+}
+
 #[derive(Debug)]
 struct Track {
     index: u64,
@@ -387,16 +417,6 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
                     return Err("Missing audio channel count".into());
                 }
                 let codec_private = extra(s)?;
-                let aac_lc_rate = if kind == "audio"
-                    && codec == "aac"
-                    && s["profile"] == "LC"
-                    && codec_private.is_some()
-                    && s["extradata_size"] == 2
-                {
-                    s["sample_rate"].as_str().and_then(|v| v.parse().ok())
-                } else {
-                    None
-                };
                 let properties = serde_json::json!([
                     title
                         .split_whitespace()
@@ -418,7 +438,7 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
                     default,
                     label: format!("{lang} {kind} {title}").trim_end().to_owned(),
                     properties,
-                    aac_lc_rate,
+                    aac_lc_rate: aac_lc_rate(s, codec_private),
                 });
             }
             "attachment" => {

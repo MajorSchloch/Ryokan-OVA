@@ -452,6 +452,46 @@ async fn regrouping_requires_a_selected_lc_track_and_both_decoder_configs() {
         let keep = BTreeSet::from([1]);
         assert!(check(&doc, &doc, Some(&keep)));
         assert!(!check(&doc, &doc, None));
+        // Probe output for stereo AAC-LC generated as ADTS and remuxed
+        // into Matroska. The packaged probe can omit both optional fields.
+        let mut bare = doc.clone();
+        let audio = bare["streams"][1].as_object_mut().unwrap();
+        audio.remove("profile");
+        audio.remove("channel_layout");
+        audio.insert(
+            "extradata_hash".into(),
+            json!(if rate == 44100 {
+                "SHA256:ba3d722a88cacce18f22962612eda4d50e7a61cd9b7db60694043efed2a61448"
+            } else {
+                "SHA256:b65f22439176f7827a0d82a66b34477888f0287450985d8e3dc836d7e32ce79b"
+            }),
+        );
+        assert!(check(&bare, &bare, Some(&keep)));
+        assert!(!check(&bare, &bare, None));
+        let mut labelled = bare.clone();
+        labelled["streams"][1]["profile"] = json!("LC");
+        assert!(check(&bare, &labelled, Some(&keep)));
+        for (field, value) in [
+            ("profile", json!("HE-AAC")),
+            ("profile", Value::Null),
+            (
+                "sample_rate",
+                json!(if rate == 44100 { "48000" } else { "44100" }),
+            ),
+            ("channels", json!(1)),
+            ("channel_layout", json!("mono")),
+            ("codec_name", json!("ac3")),
+            ("extradata_size", json!(5)),
+            (
+                "extradata_hash",
+                json!(format!("SHA256:{}", "a".repeat(64))),
+            ),
+        ] {
+            let mut wrong = bare.clone();
+            wrong["streams"][1][field] = value;
+            assert!(!check(&wrong, &wrong, Some(&keep)), "{field}");
+            assert!(!check(&bare, &wrong, Some(&keep)), "{field}");
+        }
         let other = BTreeSet::from([2]);
         assert!(!check(&doc, &doc, Some(&other)));
         for (field, value) in [
