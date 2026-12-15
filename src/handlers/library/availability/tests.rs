@@ -426,6 +426,46 @@ async fn explicit_episode_choice_overrides_the_series_mode_and_unknown_is_not_mi
 }
 
 #[tokio::test]
+async fn schedule_tail_is_pending_but_an_unexplained_gap_still_needs_attention() {
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture(root.path()).await;
+    let row = release(&db, 100, "Example", Some(5), "RELEASING", "all", "Parent").await;
+    sqlx::query(
+        "INSERT INTO episode_airings(series_id,episode,airing_at)
+        VALUES (?1,1,unixepoch()-3600),(?1,2,unixepoch()+3600),(?1,3,unixepoch()+7200)",
+    )
+    .bind(row.id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let rows = std::slice::from_ref(&row);
+    let p = load(&db, root.path().to_str().unwrap(), rows)
+        .await
+        .unwrap();
+    let combined = aggregate(p.values());
+    assert_eq!(
+        (
+            combined.missing,
+            combined.future,
+            combined.dates_pending,
+            combined.unknown
+        ),
+        (1, 2, 2, 0)
+    );
+    assert!(combined.description.contains("Air dates pending: 2"));
+    assert!(!combined.matches_overview_status("attention"));
+    sqlx::query("DELETE FROM episode_airings WHERE episode=2")
+        .execute(&db)
+        .await
+        .unwrap();
+    let p = load(&db, root.path().to_str().unwrap(), rows)
+        .await
+        .unwrap();
+    assert_eq!((p[&row.id].unknown, p[&row.id].dates_pending), (1, 2));
+    assert!(p[&row.id].matches_overview_status("attention"));
+}
+
+#[tokio::test]
 async fn future_unknown_counts_and_dates_keep_their_precision() {
     let root = tempfile::tempdir().unwrap();
     let db = fixture(root.path()).await;

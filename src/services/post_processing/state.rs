@@ -17,6 +17,8 @@ use crate::services::{logger, media};
 
 use super::POST_PROC_LOCK;
 
+mod inspection;
+
 /// Seconds elapsed since a SQLite `CURRENT_TIMESTAMP` value
 /// (`"YYYY-MM-DD HH:MM:SS"`, UTC). `None` when the text does not parse.
 pub fn sqlite_age_secs(timestamp: &str) -> Option<i64> {
@@ -83,6 +85,19 @@ pub struct LibraryClassifyReport {
     pub files_scanned: usize,
     pub files_classified: usize,
     pub files_needing_review: usize,
+    pub probes_refreshed: usize,
+    pub probes_failed: usize,
+    pub recheck_incomplete: bool,
+}
+
+impl LibraryClassifyReport {
+    pub fn status(&self) -> &'static str {
+        if self.probes_failed > 0 || self.recheck_incomplete {
+            "warn"
+        } else {
+            "ok"
+        }
+    }
 }
 
 /// One file queued up by the lock-held enumeration phase, carried over
@@ -167,7 +182,7 @@ async fn scan_for_unclassified(
     let mut report = LibraryClassifyReport::default();
 
     let mut failed_series = Vec::new();
-    let pending: Vec<PendingClassification> = {
+    let (pending, rechecks) = {
         // Lock scope: enumerate only. Dropped before the classify loop.
         let _guard = POST_PROC_LOCK.lock().await;
 
@@ -191,6 +206,7 @@ async fn scan_for_unclassified(
             None => series::get_all(&state.db).await.unwrap_or_default(),
         };
         let mut pending = Vec::new();
+        let mut rechecks = inspection::Rechecks::new(&cfg);
 
         for row in &tracked {
             if row.folder_name.is_empty() {
@@ -307,6 +323,12 @@ async fn scan_for_unclassified(
                     }
                 };
                 if !file.episodes().any(needs_row) {
+                    // A source label can stay pinned across a transcode. Its
+                    // old stream facts cannot. Classification probes the
+                    // remaining files itself, so only queue skipped files.
+                    if file.is_own_season() && !media::is_stream_stub(&file.filename) {
+                        rechecks.push(&row.folder_name, &file.filename);
+                    }
                     continue;
                 }
 
@@ -362,7 +384,7 @@ async fn scan_for_unclassified(
             }
         }
 
-        pending
+        (pending, rechecks)
     };
 
     // Unlocked classification + persist phase. ffprobe shell-outs are the
@@ -501,16 +523,29 @@ async fn scan_for_unclassified(
         }
     }
 
+    if let Err(error) = rechecks.refresh(&state.db, &mut report).await {
+        report.recheck_incomplete = true;
+        logger::warn(
+            &state.db,
+            LogCategory::PostProcess,
+            "Could not refresh library file inspections",
+            &error.to_string(),
+        )
+        .await;
+    }
+
     logger::info(
         &state.db,
         LogCategory::PostProcess,
         "Library classify scan finished",
         &format!(
-            "series={}, files_scanned={}, classified={}, needs_review={}",
+            "series={}, files_scanned={}, classified={}, needs_review={}, probes_refreshed={}, probes_failed={}",
             report.series_scanned,
             report.files_scanned,
             report.files_classified,
-            report.files_needing_review
+            report.files_needing_review,
+            report.probes_refreshed,
+            report.probes_failed
         ),
     )
     .await;

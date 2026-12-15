@@ -57,6 +57,8 @@ pub struct CardProgress {
     pub downloading: i64,
     pub missing: i64,
     pub future: i64,
+    /// Later slots beyond the published schedule of an ongoing release.
+    pub dates_pending: i64,
     pub unmonitored: i64,
     pub unknown: i64,
     pub reviews: i64,

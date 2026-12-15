@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AIRED_TARGETS, FINISHED, RETRY_DISABLED, STARTED, TASK, Target, enabled,
+    FINISHED, RETRY_DISABLED, STARTED, TASK, Target, aired_targets, enabled,
     retry::failure_cooldowns,
 };
 use crate::models::config;
@@ -247,10 +247,10 @@ pub(crate) async fn retry_statuses(
     let scope = serde_json::to_string(series_ids).map_err(|e| e.to_string())?;
     // Wanted can include a slot from the declared episode total while recovery
     // still needs a confirmed airing. Explain that gap without promising a date.
-    let slots: Vec<(i64, i32, Option<i64>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{AIRED_TARGETS} SELECT series_id, episode, airing_at FROM due
-         WHERE series_id IN (SELECT value FROM json_each(?1))"
-    )))
+    let slots: Vec<(i64, i32, Option<i64>)> = sqlx::query_as(aired_targets(
+        "SELECT series_id, episode, airing_at FROM due
+         WHERE series_id IN (SELECT value FROM json_each(?1))",
+    ))
     .bind(scope)
     .fetch_all(db)
     .await

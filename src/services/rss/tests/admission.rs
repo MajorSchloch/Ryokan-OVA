@@ -114,6 +114,47 @@ async fn late_admission_preserves_authorized_same_group_queued_revision() {
     assert_eq!(client.0.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
+async fn calendar_only_monitoring_rss_rechecks_rescheduled_episodes_before_dispatch() {
+    let (state, _client, _root, _server) = fixture("failed", false).await;
+    let db = &state.db;
+    sqlx::query("UPDATE series SET episodes=NULL WHERE id=1")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO episode_airings(series_id,episode,airing_at) VALUES(1,7,unixepoch()-3600)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let row = series::get_by_id(db, 1).await.unwrap().unwrap();
+    crate::services::monitoring::ensure_series_monitoring_rows(db, &row)
+        .await
+        .unwrap();
+    let cfg = config::get_config(db).await.unwrap().unwrap();
+    let effective = crate::services::language_preferences::effective_config(db, &cfg, 1)
+        .await
+        .unwrap();
+    let snapshot = history::Settings::capture(&state, &cfg).await.unwrap();
+    let monitored = HashSet::from([7]);
+    snapshot
+        .recheck(&state, &row, &effective, &monitored)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE episode_airings SET airing_at=unixepoch()+3600")
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(rss_monitored_episodes(db, &row).await.unwrap().is_empty());
+    assert!(
+        snapshot
+            .recheck(&state, &row, &effective, &monitored)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn late_rss_settings_receipt_ignores_poll_metrics_but_holds_policy_or_client_changes() {
     let (state, _client, _root, _server) = fixture("failed", false).await;
     let cfg = config::get_config(&state.db).await.unwrap().unwrap();

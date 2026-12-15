@@ -42,8 +42,7 @@ pub async fn recompute_series_monitoring(
     };
 
     let mode = row.monitor_mode_enum();
-    let total = effective_episode_count(db, &row).await;
-    let episode_numbers: Vec<i32> = (1..=total).collect();
+    let episode_numbers = monitorable_episodes(db, &row).await?;
 
     if episode_numbers.is_empty() {
         monitoring::replace_series_states(db, row.id, &[])
@@ -91,11 +90,35 @@ pub async fn ensure_series_monitoring_rows(
     db: &SqlitePool,
     tracked: &series::Series,
 ) -> Result<MonitoringSummary, String> {
-    let total = effective_episode_count(db, tracked).await;
-    let episode_numbers: Vec<i32> = (1..=total).collect();
-    let existing = monitoring::get_series_states(db, tracked.id)
+    let episode_numbers = monitorable_episodes(db, tracked).await?;
+    let mut existing = monitoring::get_series_states(db, tracked.id)
         .await
         .map_err(|e| e.to_string())?;
+
+    // RSS and the release page maintain coverage. They must not reset a
+    // per-episode opt-out when a sparse schedule grows or a date shifts.
+    // Explicit mode changes still go through recompute_series_monitoring.
+    if tracked.monitor_mode_enum() == MonitorMode::All {
+        let known: HashSet<_> = existing.iter().map(|s| s.episode_number).collect();
+        let missing: Vec<_> = episode_numbers
+            .iter()
+            .filter(|n| !known.contains(*n))
+            .copied()
+            .collect();
+        if !missing.is_empty() {
+            monitoring::reconcile_all(db, tracked, &missing)
+                .await
+                .map_err(|e| e.to_string())?;
+            existing = monitoring::get_series_states(db, tracked.id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(MonitoringSummary {
+            mode: MonitorMode::All,
+            monitored_count: existing.iter().filter(|s| s.monitored).count(),
+            total_count: existing.len(),
+        });
+    }
 
     // Recompute from scratch whenever the row count diverges from the
     // effective episode count. `recompute_series_monitoring` uses a single
@@ -111,6 +134,25 @@ pub async fn ensure_series_monitoring_rows(
         monitored_count,
         total_count: episode_numbers.len(),
     })
+}
+
+async fn monitorable_episodes(db: &SqlitePool, row: &series::Series) -> Result<Vec<i32>, String> {
+    let total = effective_episode_count(db, row).await;
+    let mut numbers: Vec<i32> = (1..=total).collect();
+    if row.monitor_mode_enum() == MonitorMode::All && row.episodes.unwrap_or(0) == 0 {
+        let extra: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT episode_number FROM ({})
+             WHERE series_id=? AND episode_number>? ORDER BY episode_number",
+            monitoring::calendar_slots()
+        )))
+        .bind(row.id)
+        .bind(total)
+        .fetch_all(db)
+        .await
+        .map_err(|e| e.to_string())?;
+        numbers.extend(extra);
+    }
+    Ok(numbers)
 }
 
 /// Returns the effective episode count for a tracked series, preferring the

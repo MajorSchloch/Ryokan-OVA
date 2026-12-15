@@ -72,14 +72,18 @@ pub async fn upsert_for_series(
 
 /// Drop airings whose `airing_at` is more than `older_than_secs`
 /// seconds in the past. Called from the refresh task to keep the
-/// table from growing unbounded — there's no value in retaining
-/// last-month's episodes once the calendar's "this week" / "this
-/// month" windows have moved past them.
+/// table from growing unbounded. For shows without a total the calendar
+/// may be the only airing evidence. Keep it while monitoring all so an
+/// unresolved episode does not silently age out of Wanted and retries.
 pub async fn prune_older_than(db: &SqlitePool, older_than_unix: i64) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM episode_airings WHERE airing_at < ?")
-        .bind(older_than_unix)
-        .execute(db)
-        .await?;
+    let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM episode_airings WHERE airing_at < ?
+         AND (series_id,episode) NOT IN ({})",
+        super::monitoring::calendar_slots()
+    )))
+    .bind(older_than_unix)
+    .execute(db)
+    .await?;
     Ok(result.rows_affected())
 }
 
@@ -91,7 +95,7 @@ pub(crate) async fn aired_by_episode(
     series_id: Option<i64>,
 ) -> Result<HashMap<(i64, i32), bool>, sqlx::Error> {
     let mut query = QueryBuilder::new(
-        "SELECT series_id, episode, airing_at <= unixepoch('now') FROM episode_airings",
+        "SELECT series_id, episode, airing_at BETWEEN 1 AND unixepoch('now') FROM episode_airings",
     );
     if let Some(series_id) = series_id {
         query.push(" WHERE series_id = ").push_bind(series_id);

@@ -1106,7 +1106,29 @@ pub(super) async fn build_episodes(
     // air dates are calendar dates, not timestamps.
     let today = chrono::Utc::now().date_naive();
 
-    for ep_num in 1..=ep_count.max(0) {
+    // Unknown totals can still have exact aired slots. Show those slots
+    // (including opt-outs) without inventing every episode up to the last.
+    let mut numbers: std::collections::BTreeSet<_> = (1..=ep_count).collect();
+    let mut calendar_dates = HashMap::new();
+    if let Some(id) = db_id
+        && detail.episodes.unwrap_or(0) == 0
+    {
+        let rows = sqlx::query_as::<_, (i32, String)>(sqlx::AssertSqlSafe(format!(
+            "SELECT c.episode_number, date(a.airing_at,'unixepoch') FROM ({}) c
+             JOIN episode_airings a ON a.series_id=c.series_id AND a.episode=c.episode_number
+             WHERE c.series_id=?",
+            monitoring::calendar_slots()
+        )))
+        .bind(id)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+        for (number, date) in rows {
+            numbers.insert(number);
+            calendar_dates.insert(number, date);
+        }
+    }
+    for ep_num in numbers {
         // `holds`: a multi-episode file (issue #246) answers for every
         // episode in its span, so `S01E05-E06` fills both rows.
         let disk_match = disk_files.iter().find(|f| {
@@ -1137,7 +1159,7 @@ pub(super) async fn build_episodes(
             }
         }
 
-        let use_series_fallback = ep_count <= 1;
+        let use_series_fallback = ep_count == 1 && ep_num == 1;
         let fallback_title = if use_series_fallback {
             preferred_title(
                 &detail.title_english,
@@ -1253,6 +1275,7 @@ pub(super) async fn build_episodes(
                 }
             };
 
+        let ep_aired = calendar_dates.remove(&ep_num).unwrap_or(ep_aired);
         let monitored = monitored_lookup.contains(&ep_num);
         if monitored {
             monitored_count += 1;

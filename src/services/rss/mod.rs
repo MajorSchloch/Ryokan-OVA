@@ -19,6 +19,24 @@ use crate::{
 pub mod feed;
 use feed::{build_item_key, detect_batch, extract_group, extract_resolution, fetch_feeds};
 
+// For open-ended releases, a saved All-mode switch may have originated
+// from a calendar slot whose date has since moved. Recheck the date both
+// during discovery and immediately before dispatch.
+async fn rss_monitored_episodes(
+    db: &sqlx::SqlitePool,
+    row: &series::Series,
+) -> Result<Vec<i32>, sqlx::Error> {
+    if row.monitor_mode_enum() == monitoring::MonitorMode::All && row.episodes.unwrap_or(0) == 0 {
+        return crate::services::recent_episodes::monitored_aired_episodes(
+            db,
+            row.id,
+            row.anilist_id,
+        )
+        .await;
+    }
+    monitoring::get_monitored_episode_numbers(db, row.id).await
+}
+
 /// multi-rss commit F — flatten an `RssSource` to the
 /// `(source_str, source_id_opt)` pair `rss_seen.source` +
 /// `rss_seen.source_id` actually store. Used at every record_decision
@@ -1534,12 +1552,11 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         let monitored_eps = if let Some(cached) = monitored_cache.get(&found.series.id) {
             cached.clone()
         } else {
-            let values: HashSet<i32> =
-                monitoring::get_monitored_episode_numbers(&state.db, found.series.id)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
+            let values: HashSet<i32> = rss_monitored_episodes(&state.db, &found.series)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
             monitored_cache.insert(found.series.id, values.clone());
             values
         };

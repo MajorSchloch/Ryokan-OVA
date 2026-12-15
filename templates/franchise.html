@@ -28,6 +28,7 @@
             {% include "partials/library/availability_bar.html" %}
             {% if !availability.files.complete_scan %}<p class="card-date">Incomplete file scan</p>{% endif %}
             {% if availability.future > 0 %}<p class="card-date">{{ availability.future }} upcoming</p>{% endif %}
+            {% if availability.dates_pending > 0 %}<p class="card-date">{{ availability.dates_pending }} air date{% if availability.dates_pending != 1 %}s{% endif %} pending</p>{% endif %}
             {% if availability.unknown > 0 %}<p class="card-date">{{ availability.unknown }} unconfirmed</p>{% endif %}
             {% if !release.downloading_episodes.is_empty() %}<p class="release-queue-status"><a href="{{ release.path }}?tab=downloads">{{ release.downloading_episodes }} in Downloads</a></p>{% endif %}
             {% if availability.missing > 0 %}

@@ -150,12 +150,11 @@ impl Settings {
         let policy =
             crate::services::language_preferences::effective_config(&state.db, &cfg, row.id)
                 .await?;
-        let current_monitored: HashSet<_> =
-            monitoring::get_monitored_episode_numbers(&state.db, row.id)
-                .await
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .collect();
+        let current_monitored: HashSet<_> = rss_monitored_episodes(&state.db, row)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
         if !cfg.rss_master_enabled
             || self.config != serde_json::to_value(&cfg).map_err(|e| e.to_string())?
             || self.clients

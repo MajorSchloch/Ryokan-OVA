@@ -2632,7 +2632,7 @@ async fn main() {
                         let _ = models::scheduled_tasks::mark_started(
                             &classify_state.db,
                             "library_classify",
-                            "Re-classifying unknown / unclassified files",
+                            "Checking source labels and refreshing changed files",
                         )
                         .await;
                         // Hold the process-wide lock so a Run-now
@@ -2648,16 +2648,19 @@ async fn main() {
                         .await;
                         drop(_guard);
                         let detail = format!(
-                            "series={}, files_scanned={}, classified={}, needs_review={}",
+                            "series={}, files_scanned={}, classified={}, needs_review={}, probes_refreshed={}, probes_failed={}, recheck_incomplete={}",
                             report.series_scanned,
                             report.files_scanned,
                             report.files_classified,
                             report.files_needing_review,
+                            report.probes_refreshed,
+                            report.probes_failed,
+                            report.recheck_incomplete,
                         );
                         let _ = models::scheduled_tasks::mark_finished(
                             &classify_state.db,
                             "library_classify",
-                            "ok",
+                            report.status(),
                             &detail,
                         )
                         .await;

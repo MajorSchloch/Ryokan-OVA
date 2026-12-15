@@ -51,6 +51,43 @@ fn empty_anime_detail(id: i64, title_english: &str, episodes: Option<i32>) -> an
 }
 
 #[tokio::test]
+async fn calendar_only_monitoring_release_shows_sparse_airings_and_switches() {
+    let db = crate::test_support::in_memory_pool().await;
+    let id = crate::test_support::seed_series(&db, 500, "Example").await;
+    sqlx::query("UPDATE series SET episodes=NULL, monitor_mode='all', status='RELEASING', format='ONA' WHERE id=?")
+        .bind(id).execute(&db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO episode_airings(series_id,episode,airing_at)
+        VALUES (?1,1,unixepoch()-7200),(?1,5,unixepoch()-3600),(?1,6,unixepoch()+3600)",
+    )
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    monitoring::set_episode_monitored(&db, id, 1, false)
+        .await
+        .unwrap();
+    let mut detail = empty_anime_detail(500, "Example", None);
+    detail.status = "RELEASING".into();
+    detail.format = "ONA".into();
+    let (episodes, _, _, _, monitored, _) =
+        build_episodes(&db, &detail, Some(id), "Example", "").await;
+    assert_eq!(monitored, 1);
+    assert_eq!(
+        episodes
+            .iter()
+            .map(|ep| (ep.number, ep.monitored))
+            .collect::<Vec<_>>(),
+        [(5, true), (1, false)]
+    );
+    assert!(
+        episodes
+            .iter()
+            .all(|ep| !ep.unaired && !ep.aired.is_empty())
+    );
+}
+
+#[tokio::test]
 async fn franchise_poster_shows_main_title_aliases_and_keeps_sequel_search() {
     use crate::{
         models::{library_layout, metadata_cache},
