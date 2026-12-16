@@ -703,3 +703,76 @@ fn language_alternatives_cannot_hide_a_promoted_signs_or_forced_track() {
         assert!(target::check_target(&info, &policy, Some(4)).is_err());
     }
 }
+
+#[tokio::test]
+async fn recurring_rounding_needs_exact_selected_stereo_lc_and_matching_payloads() {
+    use sha2::{Digest, Sha256};
+    for (rate, asc) in [(44100, [0x12_u8, 0x10]), (48000, [0x11, 0x90])] {
+        let clock: Vec<i64> = (0..801)
+            .map(|i| (i * 1_024_000 + rate / 2) / rate)
+            .collect();
+        let grouped: Vec<i64> = (0..801_usize)
+            .map(|i| clock[i / 8 * 8] + (i % 8) as i64 * (1_024_000 / rate))
+            .collect();
+        let mut doc = metadata();
+        let audio = &mut doc["streams"][1];
+        audio["sample_rate"] = json!(rate.to_string());
+        audio["profile"] = json!("LC");
+        audio["extradata_size"] = json!(2);
+        audio["extradata_hash"] = json!(format!("SHA256:{}", hex::encode(Sha256::digest(asc))));
+        let original = read_hashes(lc_frames(&clock, rate).as_bytes(), &[true])
+            .await
+            .unwrap();
+        let output = read_hashes(lc_frames(&grouped, rate).as_bytes(), &[true])
+            .await
+            .unwrap();
+        let policy = release_policy();
+        let keep = BTreeSet::from([1]);
+        let check = |doc: &Value, mapped: bool, extra: bool, b: &[PacketProof]| {
+            let inventory = inventory(doc).unwrap();
+            let tracks = &inventory.tracks[..1];
+            match_tracks_inner(
+                tracks,
+                tracks,
+                Some((&original, b)),
+                &policy,
+                mapped.then_some(&keep),
+                extra,
+            )
+            .is_ok()
+        };
+        assert!(!check(&doc, true, false, &output));
+        assert!(!check(&doc, false, true, &output));
+        assert!(check(&doc, true, true, &output));
+        let bad_hash =
+            lc_frames(&grouped, rate).replacen(&format!("{:064x}", 5), &"a".repeat(64), 1);
+        let altered = read_hashes(bad_hash.as_bytes(), &[true]).await.unwrap();
+        assert!(!check(&doc, true, true, &altered));
+        let mut sustained = grouped.clone();
+        // Some rounded starts coincide. Extend until eight consecutive
+        // packets have lost their common anchor.
+        for i in 8..=10 {
+            sustained[i] = sustained[i - 1] + 1_024_000 / rate;
+        }
+        for data in [
+            sustained,
+            grouped[..800].to_vec(),
+            grouped.iter().map(|t| t + 1).collect(),
+        ] {
+            let unsafe_times = read_hashes(lc_frames(&data, rate).as_bytes(), &[true])
+                .await
+                .unwrap();
+            assert!(!check(&doc, true, true, &unsafe_times));
+        }
+        let mut shifted = clock.clone();
+        for p in &mut shifted[100..400] {
+            *p += 4;
+        }
+        let shifted = read_hashes(lc_frames(&shifted, rate).as_bytes(), &[true])
+            .await
+            .unwrap();
+        assert!(!shifted[0].matches_clock(&shifted[0], rate as u32));
+        doc["streams"][1]["extradata_hash"] = json!(format!("SHA256:{}", "b".repeat(64)));
+        assert!(!check(&doc, true, true, &output));
+    }
+}

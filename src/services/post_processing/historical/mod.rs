@@ -1,6 +1,7 @@
 //! Explicit, read-only inspection of pre-receipt imports. Never run this from
 //! the cleanup scheduler or turn the result into a synthetic import receipt.
 mod history;
+mod routes;
 
 use super::{
     nzbget_cleanup_files::{DownloadCopy, snapshot_retained},
@@ -42,6 +43,8 @@ struct Report {
     tdarr_checked: bool,
     tdarr_track_selection_verified: bool,
     client_checks_passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived_route_correlated: Option<bool>,
     requirements_met: bool,
     track_and_playback_checks_passed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,6 +112,9 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     let tdarr = paths::env_nonblank("RYOKAN_TDARR_DB").map(PathBuf::from);
     let history =
         history::Archive::load(paths::env_nonblank("RYOKAN_TDARR_HISTORY").map(PathBuf::from))?;
+    let snapshots =
+        routes::Snapshots::load(paths::env_nonblank("RYOKAN_IMPORT_SNAPSHOTS").map(PathBuf::from))
+            .await?;
     let db = open(&paths::live_db_path()).await?;
     let cfg = config::get_config(&db)
         .await
@@ -129,6 +135,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         cfg: &cfg,
         tdarr: tdarr.as_deref(),
         history: &history,
+        snapshots: snapshots.as_ref(),
     };
     for grab_id in ids {
         let mut report = Report {
@@ -180,6 +187,7 @@ struct Audit<'a> {
     cfg: &'a config::Config,
     tdarr: Option<&'a Path>,
     history: &'a history::Archive,
+    snapshots: Option<&'a routes::Snapshots>,
 }
 
 #[derive(sqlx::FromRow, Debug, PartialEq)]
@@ -538,6 +546,19 @@ impl Audit<'_> {
         }
         if title.is_ok() {
             guard::verify_title(self.db, &c).await?;
+        }
+        // Backup matches explain an old hold. They cannot establish
+        // continuous ownership or replace any of the live checks.
+        if route == guard::Route::Changed
+            && r.kind == "nzbget"
+            && out.client_checks_passed
+            && out.import_checked
+            && let Some(snapshots) = self.snapshots
+        {
+            match snapshots.correlates(self.db, out.grab_id).await {
+                Ok(matched) => out.archived_route_correlated = Some(matched),
+                Err(reason) => out.holds.push(reason),
+            }
         }
         proof.recheck()?;
         out.requirements_met = status.minimum_met;

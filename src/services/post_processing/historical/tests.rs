@@ -186,6 +186,7 @@ async fn historical_media_without_job_evidence_is_held_without_mutation() {
         cfg: &cfg,
         tdarr: Some(&work.path().join("absent.db")),
         history: &history::Archive::default(),
+        snapshots: None,
     };
     let mut out = Report {
         grab_id: f.grab_id,
@@ -246,8 +247,21 @@ async fn historical_copy_requires_independent_media_and_separate_ownership_proof
         return;
     }
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    let f = nzbget_cleanup_fixture().await;
+    // VACUUM INTO needs an on-disk main database.
     let work = tempfile::tempdir().unwrap();
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(work.path().join("live.sqlite"))
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    crate::models::migrations::migrate(&pool).await.unwrap();
+    sqlx::query("UPDATE library_path_policy SET enabled=0 WHERE id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let f = post_processing::tests::client_cleanup::nzbget_cleanup_fixture_with_db(pool).await;
     media_fixture::original(work.path(), &f.source);
     post_processing::run_once(&f.state).await;
     let db = &f.state.db;
@@ -274,6 +288,7 @@ async fn historical_copy_requires_independent_media_and_separate_ownership_proof
         cfg: &cfg,
         tdarr: None,
         history: &history::Archive::default(),
+        snapshots: None,
     };
     let inspect = || async {
         let mut out = Report {
@@ -297,12 +312,32 @@ async fn historical_copy_requires_independent_media_and_separate_ownership_proof
     assert!(good.current_requirements.unwrap().target_met && !good.tdarr_checked);
 
     // A successful client lookup cannot establish the route at import time.
+    assert!(good.archived_route_correlated.is_none());
+    let dir = work.path().canonicalize().unwrap();
+    let snapshot = |filename: &str| {
+        let path = dir.join(filename).to_str().unwrap().to_string();
+        async move {
+            sqlx::query("VACUUM INTO ?")
+                .bind(path)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+    };
+    snapshot("before.sqlite").await;
+    assert!(routes::Snapshots::load(Some(dir.clone())).await.is_err());
     sqlx::query("UPDATE download_clients SET updated_at=unixepoch('now')+10")
         .execute(db)
         .await
         .unwrap();
+    snapshot("after.sqlite").await;
+    let snapshots = routes::Snapshots::load(Some(dir.clone()))
+        .await
+        .unwrap()
+        .unwrap();
     let changed_rows = download_clients::list_all(db).await.unwrap();
     let changed_route = Audit {
+        snapshots: Some(&snapshots),
         client_rows: &changed_rows,
         ..audit
     };
@@ -312,6 +347,29 @@ async fn historical_copy_requires_independent_media_and_separate_ownership_proof
     };
     changed_route.check(&mut held).await.unwrap();
     assert!(held.independent_media_verified && held.client_checks_passed);
+    assert_eq!(held.archived_route_correlated, Some(true));
+    for statement in [
+        "UPDATE download_clients SET url=url||'/changed'",
+        "UPDATE download_clients SET updated_at=updated_at+1",
+        "UPDATE library_activity SET detail='{}'",
+        "UPDATE grabbed_torrents SET imported_source_paths='[]'",
+        "DELETE FROM library_activity",
+    ] {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(statement).execute(&mut *tx).await.unwrap();
+        assert!(!snapshots.correlates(&mut *tx, f.grab_id).await.unwrap());
+        tx.rollback().await.unwrap();
+    }
+    fs::write(dir.join("after.sqlite-wal"), b"pending").unwrap();
+    let mut stale = Report {
+        grab_id: f.grab_id,
+        ..Default::default()
+    };
+    changed_route.check(&mut stale).await.unwrap();
+    assert!(stale.archived_route_correlated.is_none());
+    assert!(stale.holds.len() > held.holds.len());
+    assert!(stale.independent_media_verified && stale.client_checks_passed);
+    assert!(stale.current_requirements.unwrap().target_met);
     assert!(
         held.holds
             .iter()

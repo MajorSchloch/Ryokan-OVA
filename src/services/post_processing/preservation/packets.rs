@@ -24,6 +24,15 @@ pub(super) struct PacketProof {
 }
 
 impl PacketProof {
+    // Supplemental Tdarr path only. Both inputs must already have the
+    // exact two-byte stereo AAC-LC decoder configuration for this rate.
+    pub(super) fn matches_clock(&self, other: &Self, rate: u32) -> bool {
+        let (Some((a, x)), Some((b, y))) = (&self.aac, &other.aac) else {
+            return false;
+        };
+        a == b && sample_clock(x, y, rate)
+    }
+
     pub(super) fn matches(&self, other: &Self, mapped: bool, aac_lc_rate: Option<u32>) -> bool {
         if self.exact == other.exact {
             return true;
@@ -49,6 +58,67 @@ impl PacketProof {
                 .all(|((ap, ad), (bp, bd))| ap.abs_diff(*bp) <= 1 && ad.abs_diff(*bd) <= 1);
         rounded || aac_lc_rate.is_some_and(|rate| regrouped_aac_lc(x, y, rate))
     }
+}
+
+// Accept groups of at most eight AAC frames between anchors.
+// Test the actual packet starts and durations. Repeated
+// rounding within a group must never accumulate across group boundaries.
+// The input may itself be grouped. Anchor it to the absolute sample clock,
+// then require the new groups to return to the exact input timestamps.
+fn sample_clock(input: &[(i64, u64)], output: &[(i64, u64)], rate: u32) -> bool {
+    const SAMPLES_MS: i128 = 1024 * 1000;
+    if !matches!(rate, 44100 | 48000)
+        || input.len() < 8
+        || input.len() != output.len()
+        || input[0].0 != 0
+        || output[0].0 != 0
+    {
+        return false;
+    }
+    let rate = i128::from(rate);
+    let step = SAMPLES_MS / rate;
+    let mut runs = [0; 2];
+    for (i, (&(a, da), &(b, db))) in input.iter().zip(output).enumerate() {
+        let a = i128::from(a);
+        let b = i128::from(b);
+        let end_delta = (a + i128::from(da) - b - i128::from(db)).abs();
+        if (a - b).abs() > 4
+            || end_delta > 4
+            || (i + 1 == input.len() && ((a - b).abs() > 2 || end_delta > 2))
+        {
+            return false;
+        }
+        let nominal = i as i128 * SAMPLES_MS;
+        for (j, stream) in [input, output].into_iter().enumerate() {
+            let (p, d) = stream[i];
+            let delta = i128::from(p) * rate - nominal;
+            let near_clock = delta.abs() * 100 <= rate * 51;
+            if delta < -4 * rate
+                || delta * 100 > 51 * rate
+                || !(step..=step + 1).contains(&i128::from(d))
+            {
+                return false;
+            }
+            if i == 0 {
+                continue;
+            }
+            let (prev, len) = stream[i - 1];
+            let elapsed = i128::from(p) - i128::from(prev);
+            if !(step..=step + 4).contains(&elapsed) {
+                return false;
+            }
+            let anchor = if j == 0 { near_clock } else { a == b };
+            if anchor {
+                runs[j] = 0;
+            } else {
+                runs[j] += 1;
+                if runs[j] > 7 || elapsed != i128::from(len) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 // A remux can move a small millisecond correction to the end of a short

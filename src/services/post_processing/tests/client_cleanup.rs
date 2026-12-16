@@ -859,6 +859,12 @@ async fn pin_nzbget_client(state: &crate::AppState, client: Arc<CleanupClient>) 
 }
 
 pub(in crate::services::post_processing) async fn nzbget_cleanup_fixture() -> NzbgetCleanupFixture {
+    nzbget_cleanup_fixture_with_db(in_memory_pool().await).await
+}
+
+pub(in crate::services::post_processing) async fn nzbget_cleanup_fixture_with_db(
+    db: sqlx::SqlitePool,
+) -> NzbgetCleanupFixture {
     let root = tempfile::tempdir().unwrap();
     let base = root.path().canonicalize().unwrap();
     let job = base.join("downloads").join(NZBGET_RELEASE);
@@ -869,7 +875,6 @@ pub(in crate::services::post_processing) async fn nzbget_cleanup_fixture() -> Nz
     let library_file = media.join("Example Anime/Season 01/Example Anime - S01E01.mkv");
     std::fs::write(&source, NZBGET_VIDEO).unwrap();
 
-    let db = in_memory_pool().await;
     seed_config_for_client(&db, &media, "hardlink", true, "nzbget").await;
     sqlx::query(
         "UPDATE config SET media_requirements_enabled=1, minimum_resolution='720', \

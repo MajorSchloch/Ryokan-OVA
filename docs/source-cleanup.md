@@ -50,7 +50,12 @@ Use preview for **both** settings to keep every download checked by this worker.
 
 Ryokan requires a verified Tdarr stream map and a library file that reaches the release's configured target using embedded tracks. It can accept a missing progressive flag, a reported frame rate rounded within 0.01%, or one required dialogue subtitle becoming the default when there was no previous default. That subtitle must be the only one in its language on each side. A signs-only or forced track cannot qualify.
 
-For these exceptions Ryokan decodes both videos in full, which can take longer. The frames must be progressive, with matching counts, identical first and last timestamps and at most 1 ms difference at each intervening frame. All other checks still apply, including ownership, episode coverage, playback, chapters, attachments and retained track contents. A timeout or uncertain result keeps the original.
+The same target setting covers two narrow timing checks.
+
+- For mapped stereo AAC-LC at 44.1 or 48 kHz, the decoder configuration and every compressed packet must match in order. Both tracks must start at zero. Ryokan checks each timestamp against the 1,024-sample clock. It allows up to seven consecutive rounded steps that follow the previous packet's duration, with at most 4 ms difference and at most 2 ms at the end.
+- For all target exceptions, Ryokan decodes both videos in full. This can take longer. The frames must be progressive and the counts must match. Normally, the first and last timestamps must match exactly and the rest must agree within 1 ms. If the original follows decimal 23.976 fps and the replacement follows 24000/1001 fps, Ryokan can verify each frame against its own clock instead. Both tracks must start at zero and the difference must stay within 2 ms throughout.
+
+All other checks still apply, including ownership, episode coverage, playback, chapters, attachments and retained track contents. A timeout or uncertain result keeps the original.
 
 ## Checking originals that predate import receipts
 
@@ -85,6 +90,12 @@ For a single rename within the same directory, mount a private archive read-only
 ```
 
 Leave gaps in the history unresolved. Filling in a missing stamp from today's library file would defeat the check. Ryokan compares the move against the original import, the source file, both Tdarr databases, the worker report and the current file. A missing or conflicting record keeps the original on hold. Unchanged paths can be checked without a rename archive.
+
+### When download client settings changed
+
+To investigate a historical NZBGet import, set `RYOKAN_IMPORT_SNAPSHOTS` for the verifier to the absolute path of a private, read-only directory. Supply two standalone Ryokan SQLite backups. Use `before.sqlite` from after the import but before the settings save, and `after.sqlite` from after the save. Use trusted, checkpointed backups and keep them private because they contain credentials.
+
+For an import with a client hold that passes the live client, activity and title checks, `checks.archived_route_correlated` reports whether the client configuration, grab and import activity match across both backups and the live database. A missing field means no comparison was available. Even matching snapshots cannot rule out changes between backups. The ownership hold stays in place. The automatic cleanup worker never reads these backups.
 
 ### Reading the report
 
