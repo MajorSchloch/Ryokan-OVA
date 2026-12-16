@@ -13,6 +13,53 @@ pub struct SourceRef<'a> {
     pub required_replay: bool,
 }
 
+impl<'a> From<&'a crate::services::nyaa::SearchResult> for SourceRef<'a> {
+    fn from(result: &'a crate::services::nyaa::SearchResult) -> Self {
+        Self {
+            url: if result.magnet.is_empty() {
+                &result.torrent
+            } else {
+                &result.magnet
+            },
+            guid: &result.source_guid,
+            indexer_id: result.indexer_id,
+            ..Default::default()
+        }
+    }
+}
+
+/// Compare a listing with its recorded indexer identity. URL equality is
+/// only a fallback for older records or listings with no usable GUID.
+#[derive(sqlx::FromRow)]
+pub(crate) struct IndexedSource {
+    pub indexer_id: Option<i64>,
+    indexer_kind: Option<String>,
+    indexer_url: Option<String>,
+    source_identity: Option<String>,
+    source_url: Option<String>,
+}
+
+impl IndexedSource {
+    pub(crate) fn matches(&self, candidate: SourceRef<'_>) -> bool {
+        let Some(id) = self
+            .indexer_id
+            .filter(|&id| candidate.indexer_id == Some(id))
+        else {
+            return false;
+        };
+        if let Some(identity) = &self.source_identity
+            && !candidate.guid.trim().is_empty()
+        {
+            let (Some(kind), Some(url)) = (&self.indexer_kind, &self.indexer_url) else {
+                return false;
+            };
+            return indexer_identity(id, kind, url, candidate.guid)
+                .is_ok_and(|key| key.as_ref() == Some(identity));
+        }
+        !candidate.url.is_empty() && self.source_url.as_deref() == Some(candidate.url)
+    }
+}
+
 pub struct SavedGrab {
     pub id: i64,
     pub episodes: Vec<i32>,
@@ -360,6 +407,42 @@ mod tests {
             required_replay: false,
         }
     }
+    #[test]
+    fn indexed_source_uses_scoped_guid_then_exact_legacy_url() {
+        let mut listing = IndexedSource {
+            indexer_id: Some(1),
+            indexer_kind: Some("newznab".into()),
+            indexer_url: Some("https://index.invalid".into()),
+            source_identity: indexer_identity(1, "newznab", "https://index.invalid", "release-123")
+                .unwrap(),
+            source_url: Some("https://index.invalid/original".into()),
+        };
+        let original = source("https://index.invalid/original");
+        let rotated = source("https://index.invalid/rotated");
+        assert!(listing.matches(rotated));
+        assert!(!listing.matches(SourceRef {
+            guid: "another",
+            ..original
+        }));
+        assert!(!listing.matches(SourceRef {
+            indexer_id: Some(2),
+            ..original
+        }));
+        assert!(listing.matches(SourceRef {
+            guid: "",
+            ..original
+        }));
+        listing.source_identity = None;
+        assert!(listing.matches(original));
+        assert!(!listing.matches(rotated));
+        assert!(!listing.matches(SourceRef {
+            indexer_id: Some(2),
+            ..original
+        }));
+        listing.source_url = None;
+        assert!(!listing.matches(source("")));
+    }
+
     #[tokio::test]
     async fn receive_only_claim_requires_the_same_stopped_client_and_disjoint_missing_slots() {
         use crate::services::{

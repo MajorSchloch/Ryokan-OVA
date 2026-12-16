@@ -264,22 +264,27 @@ async fn compare(
     }
 }
 
+enum Evidence {
+    CrossSeries(Reference),
+    Special(special::Source),
+}
+
 pub(super) struct Conflict {
-    reference: Option<Reference>,
+    evidence: Evidence,
     identity: FileIdentity,
     expected: f64,
 }
 
 impl Conflict {
     pub(super) fn explanation(&self) -> String {
-        match &self.reference {
-            Some(peer) => format!("{MATCH} {} E{:02} in another series", peer.title, peer.episode),
-            None => "The recorded import is a numbered special with video over twice the regular episode length".into(),
+        match &self.evidence {
+            Evidence::CrossSeries(peer) => format!("{MATCH} {} E{:02} in another series", peer.title, peer.episode),
+            Evidence::Special(_) => "The recorded import is a numbered special with video over twice the regular episode length".into(),
         }
     }
 
     pub(super) fn is_special(&self) -> bool {
-        self.reference.is_none()
+        matches!(self.evidence, Evidence::Special(_))
     }
 
     pub(super) fn recovery_reason(&self) -> &'static str {
@@ -300,9 +305,9 @@ impl Conflict {
 
     pub(super) async fn still_current(&self, incumbent: &Path) -> bool {
         checked(incumbent).await.as_ref() == Some(&self.identity)
-            && match &self.reference {
-                Some(peer) => peer.still_current().await,
-                None => true,
+            && match &self.evidence {
+                Evidence::CrossSeries(peer) => peer.still_current().await,
+                Evidence::Special(_) => true,
             }
     }
 }
@@ -335,10 +340,11 @@ impl Slot<'_> {
                 && regular(owner)
                 && owners.next().is_none()
                 && root.join(self.folder).join(&owner.filename) == path
-                && special::confirmed(db, self, path, identity, duration).await?
+                && let Some(listing) =
+                    special::confirmed(db, self, path, identity, duration).await?
             {
                 return Ok(Some(Conflict {
-                    reference: None,
+                    evidence: Evidence::Special(listing),
                     identity: identity.clone(),
                     expected,
                 }));
@@ -356,10 +362,34 @@ impl Slot<'_> {
         .map_err(|_| format!("{HOLD}. The comparison timed out."))?
         .map_err(|why| format!("{HOLD}. {why}"))?;
         Ok(reference.map(|reference| Conflict {
-            reference: Some(reference),
+            evidence: Evidence::CrossSeries(reference),
             identity: identity.clone(),
             expected,
         }))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SearchObservations {
+    pub files: HashMap<i32, Observed>,
+    specials: HashMap<i32, special::Source>,
+}
+
+impl SearchObservations {
+    pub(crate) fn needs_repair(&self, episode: i32) -> bool {
+        self.files
+            .get(&episode)
+            .is_some_and(|file| file.wrong_episode)
+    }
+
+    pub(crate) fn is_installed_special(
+        &self,
+        episode: i32,
+        result: &crate::services::nyaa::SearchResult,
+    ) -> bool {
+        self.specials
+            .get(&episode)
+            .is_some_and(|source| source.matches(result))
     }
 }
 
@@ -371,10 +401,14 @@ pub(crate) async fn observe_for_search(
     cfg: &Config,
     folder: &str,
     files: &[EpisodeFile],
-) -> HashMap<i32, Observed> {
-    let mut facts = media_requirements::observe_files(db, cfg, folder, files).await;
+) -> SearchObservations {
+    let mut observations = SearchObservations {
+        files: media_requirements::observe_files(db, cfg, folder, files).await,
+        ..Default::default()
+    };
+    let facts = &mut observations.files;
     if cfg.recycle_bin_path.trim().is_empty() || facts.len() < 4 {
-        return facts;
+        return observations;
     }
     let Some(normal) = typical(
         files
@@ -383,7 +417,7 @@ pub(crate) async fn observe_for_search(
             .filter_map(|f| facts.get(&f.episode_number)?.duration_seconds)
             .collect(),
     ) else {
-        return facts;
+        return observations;
     };
     for file in files.iter().filter(|f| regular(f)) {
         let episode = file.episode_number;
@@ -413,6 +447,9 @@ pub(crate) async fn observe_for_search(
             Ok(Some(conflict)) => {
                 tracing::warn!(episode, folder, reason = %conflict.explanation(), "Searching for a replacement for a mismatched episode");
                 value.wrong_episode = true;
+                if let Evidence::Special(listing) = conflict.evidence {
+                    observations.specials.insert(episode, listing);
+                }
             }
             Err(reason) => {
                 tracing::warn!(episode, folder, %reason, "Skipping upgrade while content identity is unresolved");
@@ -421,7 +458,7 @@ pub(crate) async fn observe_for_search(
             Ok(None) => {}
         }
     }
-    facts
+    observations
 }
 
 #[cfg(test)]
@@ -448,7 +485,7 @@ mod tests {
             std::fs::write(&current, b"old").unwrap();
             std::fs::write(&peer, b"peer").unwrap();
             let conflict = Conflict {
-                reference: Some(Reference {
+                evidence: Evidence::CrossSeries(Reference {
                     path: peer.clone(),
                     identity: stamp(&peer).await.unwrap(),
                     title: "Peer".into(),

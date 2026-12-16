@@ -386,7 +386,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 &on_disk_eps,
                 &quality_tags,
                 &requirements,
-                &observed,
+                &observed.files,
             )
         } else {
             auto_search::build_upgrade_targets(
@@ -520,7 +520,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             };
             let eligible = |result: &crate::services::nyaa::SearchResult,
                             incoming: &ClassificationResult| {
-                if release_covers_multiple(result) || skip_pack(result) {
+                if release_covers_multiple(result)
+                    || skip_pack(result)
+                    || observed.is_installed_special(slot, result)
+                {
                     return false;
                 }
                 if duplicates.contains(row.id, slot, result) {
@@ -545,7 +548,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 }
                 judge_release_with_requirements(
                     &requirements,
-                    observed.get(ep),
+                    observed.files.get(ep),
                     &policy,
                     &cfs,
                     existing,
@@ -611,11 +614,12 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             return false;
                         };
                         !skip_pack(result)
+                            && !observed.is_installed_special(ep, result)
                             && !dispatched_slots.contains(&ep)
                             && !matches!(results.get(&ep), Some(Outcome::Queued(_)))
                             && judge_replacement_file(
                                 &requirements,
-                                observed.get(&ep),
+                                observed.files.get(&ep),
                                 existing,
                                 quality_tags.get(&ep),
                                 disk_files.iter().find(|file| file.holds(ep)),
@@ -756,7 +760,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 let decision = if used_batch_fallback && requirements.enabled {
                     judge_replacement_file(
                         &requirements,
-                        observed.get(ep_num),
+                        observed.files.get(ep_num),
                         existing_classification,
                         tag,
                         disk_file,
@@ -766,7 +770,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 } else {
                     judge_release_with_requirements(
                         &requirements,
-                        observed.get(ep_num),
+                        observed.files.get(ep_num),
                         &policy,
                         &cfs,
                         existing_classification,
@@ -813,8 +817,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 continue;
             }
 
-            // Check current ownership before a pack or duplicate fallback.
-            let dispatch_guard = if used_batch_fallback || skipped_duplicate {
+            // A repair may have no quality tag. Recheck actual ownership under the dispatch locks.
+            let recheck_ownership =
+                used_batch_fallback || skipped_duplicate || observed.needs_repair(slot);
+            let dispatch_guard = if recheck_ownership {
                 let rss = crate::services::rss::RSS_SYNC_LOCK.lock().await;
                 let processing = crate::services::post_processing::POST_PROC_LOCK
                     .lock()

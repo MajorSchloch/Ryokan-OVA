@@ -9,8 +9,26 @@ pub(super) fn abnormally_long(seconds: f64, expected: f64) -> bool {
     seconds.is_finite() && seconds > expected * 2.5 && seconds - expected > 300.0
 }
 
+// Retain the identity of this one proven import for the search only. A
+// renamed listing can otherwise win again when the provisional tag is gone.
+#[derive(sqlx::FromRow)]
+pub(super) struct Source {
+    hash: String,
+    #[sqlx(flatten)]
+    indexed: crate::models::grabbed_torrents::source_replay::IndexedSource,
+}
+
+impl Source {
+    pub(super) fn matches(&self, result: &crate::services::nyaa::SearchResult) -> bool {
+        (!result.info_hash.is_empty() && self.hash.eq_ignore_ascii_case(&result.info_hash))
+            || self.indexed.matches(result.into())
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct Import {
+    #[sqlx(flatten)]
+    listing: Source,
     format: String,
     episodes: Option<i32>,
     torrent_name: String,
@@ -73,16 +91,22 @@ pub(super) async fn confirmed(
     path: &Path,
     identity: &FileIdentity,
     duration: f64,
-) -> Result<bool, String> {
+) -> Result<Option<Source>, String> {
     let incomplete = || format!("{HOLD}. Cannot verify the installed special.");
+    // A discarded replacement can remove its provisional tag. The completed
+    // history and exact receipt still identify the installed file. A present
+    // tag must explicitly allow automatic classification.
     let imports: Vec<Import> = sqlx::query_as(
         "SELECT s.format,s.episodes,g.torrent_name,g.grabbed_at,g.nzbget_cleanup_receipt AS receipt,
+                g.hash,g.indexer_id,g.source_identity,g.source_url,i.kind AS indexer_kind,i.url AS indexer_url,
                 json_extract(g.imported_source_paths,'$[0]') AS source
-         FROM series s JOIN episode_quality_tags t ON t.series_id=s.id AND t.episode_number=?1
+         FROM series s LEFT JOIN episode_quality_tags t ON t.series_id=s.id AND t.episode_number=?1
          JOIN episode_grab_history h ON h.id=(SELECT max(id) FROM episode_grab_history
             WHERE series_id=s.id AND episode_number=?1 AND state='completed')
          JOIN grabbed_torrents g ON g.series_id=s.id AND g.torrent_name=h.release_title
-         WHERE s.folder_name=?2 AND s.allow_upgrades=1 AND t.manual_override=0
+         LEFT JOIN indexers i ON i.id=g.indexer_id
+         WHERE s.folder_name=?2 AND s.allow_upgrades=1
+           AND (t.series_id IS NULL OR t.manual_override=0)
            AND h.file_name=?3 AND h.is_batch=0 AND g.state='imported' AND g.is_batch=0
            AND g.episode_numbers=json_array(?1) AND g.nzbget_cleanup_receipt IS NOT NULL
            AND g.imported_episode_coverage=json_object(CAST(s.id AS TEXT),json_array(?1))
@@ -90,8 +114,8 @@ pub(super) async fn confirmed(
          LIMIT 2")
         .bind(slot.episode).bind(slot.folder).bind(path.file_name().and_then(|n| n.to_str()))
         .fetch_all(db).await.map_err(|_|incomplete())?;
-    let [record] = imports.as_slice() else {
-        return Ok(false);
+    let Ok([record]) = <[_; 1]>::try_from(imports) else {
+        return Ok(None);
     };
     let source = Path::new(&record.source);
     if !regular_episode_format(&record.format, record.episodes)
@@ -101,12 +125,12 @@ pub(super) async fn confirmed(
             .and_then(|n| n.to_str())
             .is_some_and(conflicting_numbered_special)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let receipt: Receipt = serde_json::from_str(&record.receipt).map_err(|_| incomplete())?;
     let Some((original, installed)) = receipt.single_import(&record.grabbed_at, source, path)
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if identity.cache_key() != installed {
         let before = media_probe_cache::get_identified(db, &record.source, original).await;
@@ -117,7 +141,7 @@ pub(super) async fn confirmed(
         )
         .await;
         if !matches!((before, after), (Some(a), Some(b)) if clocks_match(&a, &b, duration)) {
-            return Ok(false);
+            return Ok(None);
         }
     }
     // A real decoded frame beyond even a double-length episode rules out
@@ -128,7 +152,7 @@ pub(super) async fn confirmed(
     if checked(path).await.as_ref() != Some(identity) {
         return Err(incomplete());
     }
-    Ok(true)
+    Ok(Some(record.listing))
 }
 
 pub(super) async fn has_picture(path: &Path, duration: f64) -> bool {

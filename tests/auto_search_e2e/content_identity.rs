@@ -164,15 +164,27 @@ async fn cross_series_match_rejects_even_when_tracks_pass_and_retries_next_sourc
 
 #[tokio::test]
 async fn scheduled_scan_repairs_already_imported_duplicate_at_equal_quality() {
-    scheduled_repair(false).await
+    scheduled_repair(Installed::Duplicate).await
 }
 
 #[tokio::test]
 async fn scheduled_scan_recovers_a_numbered_special_at_equal_quality() {
-    scheduled_repair(true).await
+    scheduled_repair(Installed::Special).await
 }
 
-async fn scheduled_repair(special: bool) {
+#[tokio::test]
+async fn scheduled_scan_recovers_a_numbered_special_after_a_discarded_upgrade() {
+    scheduled_repair(Installed::DiscardedUpgrade).await
+}
+
+enum Installed {
+    Duplicate,
+    Special,
+    DiscardedUpgrade,
+}
+
+async fn scheduled_repair(installed: Installed) {
+    let special = !matches!(installed, Installed::Duplicate);
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         return;
     }
@@ -214,6 +226,85 @@ async fn scheduled_repair(special: bool) {
     .execute(&state.db)
     .await
     .unwrap();
+    if matches!(installed, Installed::DiscardedUpgrade) {
+        // A pinned incumbent is never a repair target, even with exact
+        // import evidence. A discarded upgrade, on the other hand, can
+        // leave no current tag at all while the installed file is intact.
+        sqlx::query("UPDATE episode_quality_tags SET manual_override=1 WHERE series_id=? AND episode_number=3")
+            .bind(grab.series_id).execute(&state.db).await.unwrap();
+        ryokan::services::upgrade::run_scheduled_once(&state)
+            .await
+            .unwrap();
+        assert!(client.add_calls().is_empty());
+        assert_eq!(fs::read(&old).unwrap(), fs::read(&source).unwrap());
+        sqlx::query("UPDATE episode_quality_tags SET manual_override=0 WHERE series_id=? AND episode_number=3")
+            .bind(grab.series_id).execute(&state.db).await.unwrap();
+        use ryokan::models::{episode_tags, grabbed_torrents};
+        let candidate = "[Other] Research Show - 03 (1080p) [WEB].mkv";
+        let id = grabbed_torrents::record_grab(
+            &state.db,
+            "discarded",
+            candidate,
+            grab.series_id,
+            &[3],
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let attempt = grabbed_torrents::get_by_id(&state.db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let quality = ryokan::services::source::classify_release_sync(candidate, None);
+        episode_tags::record_grab(
+            &state.db,
+            grab.series_id,
+            3,
+            &quality,
+            candidate,
+            "Other",
+            100,
+            false,
+        )
+        .await
+        .unwrap();
+        grabbed_torrents::cancel_pending_grab(&state.db, &attempt)
+            .await
+            .unwrap();
+        assert!(
+            !episode_tags::get_for_series(&state.db, grab.series_id)
+                .await
+                .unwrap()
+                .contains_key(&3)
+        );
+
+        // A separate pending owner still blocks another dispatch even
+        // without a tag. Once it is gone, the relisted special must lose
+        // by identity, not title, to the next eligible source.
+        let other_id = grabbed_torrents::record_grab(
+            &state.db,
+            "pending-owner",
+            candidate,
+            grab.series_id,
+            &[3],
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let other = grabbed_torrents::get_by_id(&state.db, other_id)
+            .await
+            .unwrap()
+            .unwrap();
+        ryokan::services::upgrade::run_scheduled_once(&state)
+            .await
+            .unwrap();
+        assert!(client.add_calls().is_empty());
+        grabbed_torrents::cancel_pending_grab(&state.db, &other)
+            .await
+            .unwrap();
+    }
     let (mut job, mut list) = client.completed_for_import.lock().unwrap().pop().unwrap();
     let summary = ryokan::services::upgrade::run_scheduled_once(&state)
         .await
