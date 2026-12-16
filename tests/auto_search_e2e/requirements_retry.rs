@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "content_identity.rs"]
+mod content_identity;
+
 #[tokio::test]
 async fn series_search_with_unknown_tv_count_grabs_each_missing_monitored_episode() {
     let _gate = ENV_LOCK.lock().await;

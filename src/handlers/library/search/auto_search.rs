@@ -550,13 +550,14 @@ async fn run_auto_search_targets_with_upgrades(
             upgrades.quality_tags = episode_tags::get_for_series(&state.db, tracked.id)
                 .await
                 .unwrap_or_default();
-            upgrades.observed = crate::services::media_requirements::observe_files(
-                &state.db,
-                &cfg,
-                &tracked.folder_name,
-                &upgrades.disk_files,
-            )
-            .await;
+            upgrades.observed =
+                crate::services::post_processing::content_guard::observe_for_search(
+                    &state.db,
+                    &cfg,
+                    &tracked.folder_name,
+                    &upgrades.disk_files,
+                )
+                .await;
         }
         upgrades.classifications = upgrades
             .disk_files
@@ -2272,7 +2273,7 @@ async fn search_series(
     );
     let requirements = crate::services::media_requirements::Policy::from_config(&cfg);
     let observed = if requirements.enabled {
-        crate::services::media_requirements::observe_files(
+        crate::services::post_processing::content_guard::observe_for_search(
             &state.db,
             &cfg,
             folder_name,

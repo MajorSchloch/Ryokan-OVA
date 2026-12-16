@@ -1,0 +1,431 @@
+//! An anomalously short episode justifies a comparison, never a rejection.
+//! Only a full cross-series match can reopen a completed slot. Nothing here
+//! identifies new media from a filename or grants permission to delete it.
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use sqlx::SqlitePool;
+
+use super::preservation::stamp;
+use crate::models::{config::Config, media_probe_cache, series};
+use crate::services::{
+    media::{self, EpisodeFile},
+    media_info::{self, FileIdentity, MediaInfo},
+    media_requirements::{self, Observed},
+};
+
+mod evidence;
+
+pub(super) const HOLD: &str = "Import protection: Episode identity check incomplete";
+pub(crate) const MATCH: &str = "Audio, dialogue subtitles and video match";
+const INCOMPLETE: &str = "The files could not be compared reliably.";
+
+pub(super) struct Slot<'a> {
+    pub folder: &'a str,
+    pub files: &'a [EpisodeFile],
+    pub episode: i32,
+    pub allow_repair: bool,
+}
+
+fn regular(file: &EpisodeFile) -> bool {
+    file.is_own_season()
+        && file.episode_number > 0
+        && !file.is_special
+        && !file.is_multi_episode()
+        && !media::is_stream_stub(&file.filename)
+}
+
+fn typical(mut times: Vec<f64>) -> Option<f64> {
+    times.retain(|d| d.is_finite() && *d > 0.0);
+    if times.len() < 3 {
+        return None;
+    }
+    times.sort_by(f64::total_cmp);
+    let median = times[times.len() / 2];
+    (times.iter().filter(|d| near(**d, median)).count() * 4 >= times.len() * 3).then_some(median)
+}
+
+fn near(value: f64, expected: f64) -> bool {
+    (value - expected).abs() <= expected * 0.1
+}
+
+fn suspicious(duration: f64, expected: f64) -> bool {
+    duration >= 120.0 && duration < expected * 0.70 && expected - duration > 300.0
+}
+
+async fn checked(path: &Path) -> Option<FileIdentity> {
+    if tokio::fs::canonicalize(path).await.ok()? != path {
+        return None;
+    }
+    stamp(path).await.ok()
+}
+
+async fn cached(db: &SqlitePool, path: &Path) -> Option<MediaInfo> {
+    let identity = checked(path).await?;
+    let json = media_probe_cache::get_identified(db, path.to_str()?, &identity.cache_key()).await?;
+    media_info::parse_probe_json(&json, identity, true).ok()
+}
+
+impl Slot<'_> {
+    // Limit filesystem work on the import path. Missing probes and duplicate
+    // slots cannot supply a vote. Never substitute the calendar default.
+    async fn baseline(&self, db: &SqlitePool, root: &Path) -> Option<f64> {
+        let folder = root.join(self.folder);
+        if !folder.starts_with(root) || folder == root {
+            return None;
+        }
+        let mut neighbors: Vec<_> = self
+            .files
+            .iter()
+            .filter(|f| regular(f) && f.episode_number != self.episode)
+            .collect();
+        if neighbors.len() < 3 {
+            return None;
+        }
+        neighbors.sort_by_key(|f| f.episode_number.abs_diff(self.episode));
+        let mut seen = HashSet::new();
+        let mut times = Vec::new();
+        for f in neighbors.into_iter().take(8) {
+            let path = folder.join(&f.filename);
+            if path.starts_with(&folder)
+                && self
+                    .files
+                    .iter()
+                    .filter(|other| other.holds(f.episode_number))
+                    .count()
+                    == 1
+                && let Some(info) = cached(db, &path).await
+                && let Some(time) = info.duration_seconds
+                && seen.insert(info.identity.cache_key())
+            {
+                times.push(time);
+            }
+        }
+        typical(times)
+    }
+}
+
+struct Reference {
+    path: PathBuf,
+    identity: FileIdentity,
+    title: String,
+    episode: i32,
+}
+
+impl Reference {
+    pub(super) async fn still_current(&self) -> bool {
+        checked(&self.path).await.as_ref() == Some(&self.identity)
+    }
+}
+
+async fn compare(
+    db: &SqlitePool,
+    root: &Path,
+    slot: &Slot<'_>,
+    file: &Path,
+    identity: &FileIdentity,
+    duration: f64,
+) -> Result<Option<Reference>, &'static str> {
+    let source = cached(db, file).await.ok_or(INCOMPLETE)?;
+    if source.identity != *identity || source.duration_seconds != Some(duration) {
+        return Err(INCOMPLETE);
+    }
+    let Some(tracks) = evidence::Tracks::select(&source) else {
+        return Ok(None);
+    };
+    let root_str = root.to_str().ok_or(INCOMPLETE)?;
+    // Duration limits the candidate set, including when another encode has
+    // completely different file size and video codec. Revalidate each entry
+    // against its current library folder, episode scan and disk identity.
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT path FROM media_probe_cache WHERE identity LIKE 'v2:%'
+         AND substr(path,1,length(?))=?
+         AND abs(CAST(CASE WHEN json_valid(probe_json) THEN json_extract(probe_json,'$.format.duration') END AS REAL)-?) <= 0.05
+         ORDER BY path LIMIT 48"
+    )
+    .bind(root_str)
+    .bind(root_str)
+    .bind(duration)
+    .fetch_all(db).await.map_err(|_|INCOMPLETE)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let library = series::get_all(db).await.map_err(|_| INCOMPLETE)?;
+    let mut scans = HashMap::new();
+    let mut prefix = None;
+    let mut probes = 0;
+    let mut incomplete = rows.len() == 48;
+    for row in rows {
+        let path = PathBuf::from(row);
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        if relative.starts_with(slot.folder)
+            || relative.components().next() == Path::new(slot.folder).components().next()
+        {
+            continue;
+        }
+        let mut owners = library
+            .iter()
+            .filter(|s| !s.folder_name.is_empty() && relative.starts_with(&s.folder_name));
+        let Some(owner) = owners.next() else { continue };
+        if owners.next().is_some() {
+            continue;
+        }
+        let Some(peer) = cached(db, &path).await else {
+            continue;
+        };
+        if peer.identity == source.identity
+            || !peer
+                .duration_seconds
+                .is_some_and(|v| (v - duration).abs() <= 0.05)
+        {
+            continue;
+        }
+        let Some(other) = evidence::Tracks::select(&peer) else {
+            continue;
+        };
+        if let std::collections::hash_map::Entry::Vacant(entry) = scans.entry(owner.id) {
+            entry.insert(
+                media::scan_series_folder_for_import(root_str, owner.into())
+                    .await
+                    .map_err(|_| INCOMPLETE)?,
+            );
+        }
+        let files = &scans[&owner.id];
+        let Some(found) = files
+            .iter()
+            .find(|f| regular(f) && Path::new(&owner.folder_name).join(&f.filename) == relative)
+        else {
+            continue;
+        };
+        let episode = found.episode_number;
+        if files.iter().filter(|f| f.holds(episode)).count() != 1 {
+            continue;
+        }
+        if probes >= 16 {
+            incomplete = true;
+            break;
+        }
+        probes += 1;
+        if prefix.is_none() {
+            prefix = Some(
+                evidence::audio(file, &tracks, true)
+                    .await
+                    .ok_or(INCOMPLETE)?,
+            );
+        }
+        let Some(peer_prefix) = evidence::audio(&path, &other, true).await else {
+            incomplete = true;
+            continue;
+        };
+        if Some(peer_prefix) != prefix {
+            continue;
+        }
+        let reference = Slot {
+            folder: &owner.folder_name,
+            files,
+            episode,
+            allow_repair: false,
+        };
+        if !reference
+            .baseline(db, root)
+            .await
+            .is_some_and(|v| near(duration, v))
+        {
+            continue;
+        }
+        let Some(matches) = evidence::confirm((file, &tracks), (&path, &other), duration).await
+        else {
+            incomplete = true;
+            continue;
+        };
+        if checked(file).await.as_ref() != Some(identity)
+            || checked(&path).await.as_ref() != Some(&peer.identity)
+        {
+            return Err(INCOMPLETE);
+        }
+        if matches {
+            return Ok(Some(Reference {
+                path,
+                identity: peer.identity,
+                title: owner.title.clone(),
+                episode,
+            }));
+        }
+    }
+    if incomplete {
+        Err(INCOMPLETE)
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) struct Conflict {
+    reference: Reference,
+    identity: FileIdentity,
+    expected: f64,
+}
+
+impl Conflict {
+    pub(super) fn explanation(&self) -> String {
+        format!(
+            "{MATCH} {} E{:02} in another series",
+            self.reference.title, self.reference.episode
+        )
+    }
+
+    pub(super) fn fits(&self, replacement: &Observed) -> bool {
+        replacement
+            .duration_seconds
+            .is_some_and(|s| near(s, self.expected))
+    }
+
+    pub(super) async fn still_current(&self, incumbent: &Path) -> bool {
+        checked(incumbent).await.as_ref() == Some(&self.identity)
+            && self.reference.still_current().await
+    }
+}
+
+impl Slot<'_> {
+    pub(super) async fn inspect(
+        &self,
+        db: &SqlitePool,
+        cfg: &Config,
+        path: &Path,
+        identity: &FileIdentity,
+        duration: Option<f64>,
+    ) -> Result<Option<Conflict>, String> {
+        let Some(duration) = duration else {
+            return Ok(None);
+        };
+        if self.files.len() < 3 || self.episode <= 0 || self.folder.is_empty() {
+            return Ok(None);
+        }
+        let Ok(root) = tokio::fs::canonicalize(&cfg.media_root).await else {
+            return Ok(None);
+        };
+        let Some(expected) = self.baseline(db, &root).await else {
+            return Ok(None);
+        };
+        if !suspicious(duration, expected) {
+            return Ok(None);
+        }
+        let reference = tokio::time::timeout(
+            Duration::from_secs(120),
+            compare(db, &root, self, path, identity, duration),
+        )
+        .await
+        .map_err(|_| format!("{HOLD}. The comparison timed out."))?
+        .map_err(|why| format!("{HOLD}. {why}"))?;
+        Ok(reference.map(|reference| Conflict {
+            reference,
+            identity: identity.clone(),
+            expected,
+        }))
+    }
+}
+
+// Explicit and scheduled automatic searches may identify a bad incumbent.
+// Browsing, RSS evaluation and the usual target checks never decode media.
+// The result only enables a search. Import obtains independent fresh proof.
+pub(crate) async fn observe_for_search(
+    db: &SqlitePool,
+    cfg: &Config,
+    folder: &str,
+    files: &[EpisodeFile],
+) -> HashMap<i32, Observed> {
+    let mut facts = media_requirements::observe_files(db, cfg, folder, files).await;
+    if cfg.recycle_bin_path.trim().is_empty() || facts.len() < 4 {
+        return facts;
+    }
+    let Some(normal) = typical(
+        files
+            .iter()
+            .filter(|f| regular(f))
+            .filter_map(|f| facts.get(&f.episode_number)?.duration_seconds)
+            .collect(),
+    ) else {
+        return facts;
+    };
+    for file in files.iter().filter(|f| regular(f)) {
+        let episode = file.episode_number;
+        let Some(value) = facts.get_mut(&episode) else {
+            continue;
+        };
+        if !value
+            .duration_seconds
+            .is_some_and(|d| suspicious(d, normal))
+        {
+            continue;
+        }
+        let path = Path::new(&cfg.media_root).join(folder).join(&file.filename);
+        let Some(info) = cached(db, &path).await else {
+            continue;
+        };
+        let slot = Slot {
+            folder,
+            files,
+            episode,
+            allow_repair: true,
+        };
+        match slot
+            .inspect(db, cfg, &path, &info.identity, value.duration_seconds)
+            .await
+        {
+            Ok(Some(conflict)) => {
+                tracing::warn!(episode, folder, reason = %conflict.explanation(), "Searching for a replacement for a mismatched episode");
+                value.wrong_episode = true;
+            }
+            Err(reason) => {
+                tracing::warn!(episode, folder, %reason, "Skipping upgrade while content identity is unresolved");
+                facts.remove(&episode);
+            }
+            Ok(None) => {}
+        }
+    }
+    facts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn short_runtime_needs_a_consistent_baseline() {
+        assert_eq!(typical(vec![1455.0, 1454.0]), None);
+        assert_eq!(typical(vec![1455.0, 1454.0, 722.0, 721.0]), None);
+        let expected = typical(vec![1455.0, 1454.9, 1455.2, 722.7]).unwrap();
+        assert!(suspicious(722.7, expected));
+        assert!(!suspicious(1320.0, expected));
+        assert!(!suspicious(60.0, expected));
+        assert!(!suspicious(260.0, 480.0));
+    }
+
+    #[tokio::test]
+    async fn changing_either_file_invalidates_the_comparison() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let current = dir.join("old.mkv");
+        let peer = dir.join("other.mkv");
+        for changed in [&current, &peer] {
+            std::fs::write(&current, b"old").unwrap();
+            std::fs::write(&peer, b"peer").unwrap();
+            let conflict = Conflict {
+                reference: Reference {
+                    path: peer.clone(),
+                    identity: stamp(&peer).await.unwrap(),
+                    title: "Peer".into(),
+                    episode: 1,
+                },
+                identity: stamp(&current).await.unwrap(),
+                expected: 1455.0,
+            };
+            assert!(conflict.still_current(&current).await);
+            std::fs::write(changed, b"a different version").unwrap();
+            assert!(!conflict.still_current(&current).await);
+        }
+    }
+}

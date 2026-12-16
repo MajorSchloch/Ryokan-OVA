@@ -486,6 +486,7 @@ fn observation(
         subtitles_satisfied,
         audio_satisfied: true,
         present_target_audio: 0,
+        wrong_episode: false,
         duration_seconds: None,
     }
 }
