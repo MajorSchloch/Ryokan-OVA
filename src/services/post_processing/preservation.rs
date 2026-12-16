@@ -49,7 +49,7 @@ pub(super) async fn verify_independent(
     Ok(())
 }
 
-async fn stamp(path: &Path) -> Result<FileIdentity, String> {
+pub(super) async fn stamp(path: &Path) -> Result<FileIdentity, String> {
     let meta = tokio::fs::symlink_metadata(path)
         .await
         .map_err(|e| e.to_string())?;
@@ -225,7 +225,7 @@ async fn verify_pair(
     Ok(omitted)
 }
 
-fn tool(program: &str) -> Command {
+pub(super) fn tool(program: &str) -> Command {
     let mut cmd = Command::new(program);
     cmd.args([
         "-v",
@@ -247,6 +247,10 @@ fn tool(program: &str) -> Command {
 // Input seeking starts decoding at the preceding keyframe. One grayscale
 // thumbnail proves the decoder delivered a frame at each requested position.
 async fn decode_frame(path: &Path, seconds: f64) -> Result<(), String> {
+    thumbnail(path, seconds, "0:v:0").await.map(|_| ())
+}
+
+pub(super) async fn thumbnail(path: &Path, seconds: f64, stream: &str) -> Result<Vec<u8>, String> {
     let mut child = tool("ffmpeg")
         .args(["-nostdin", "-xerror", "-threads", "1", "-ss"])
         .arg(format!("{seconds:.6}"))
@@ -254,7 +258,7 @@ async fn decode_frame(path: &Path, seconds: f64) -> Result<(), String> {
         .arg(path)
         .args([
             "-map",
-            "0:v:0",
+            stream,
             "-frames:v",
             "1",
             "-filter_threads",
@@ -287,7 +291,7 @@ async fn decode_frame(path: &Path, seconds: f64) -> Result<(), String> {
     if size != 256 || !child.wait().await.is_ok_and(|s| s.success()) {
         return Err(format!("Library video could not play at {seconds:.1}s"));
     }
-    Ok(())
+    Ok(frame)
 }
 
 async fn inspect(path: &Path) -> Result<Inventory, String> {
@@ -331,7 +335,7 @@ async fn inspect(path: &Path) -> Result<Inventory, String> {
 
 // Both tools run at log level error. Even a successful exit can accompany
 // a corrupt packet report. Do not retain arbitrary subprocess diagnostics.
-async fn no_errors(pipe: Option<tokio::process::ChildStderr>) -> Result<(), String> {
+pub(super) async fn no_errors(pipe: Option<tokio::process::ChildStderr>) -> Result<(), String> {
     let n = pipe
         .ok_or("Missing media tool diagnostics")?
         .read(&mut [0; 1])

@@ -18,6 +18,7 @@ use crate::services::{logger, media, naming, nfo};
 
 mod artwork_copy;
 pub mod client_cleanup;
+pub(crate) mod content_guard;
 pub mod extras;
 pub mod failed_source_cleanup;
 pub(crate) mod failed_source_review;
@@ -2228,7 +2229,7 @@ async fn import_torrent(
     // those paths already log their own warning and aren't retryable
     // by re-running the file op.
     let mut failed_episodes: Vec<i32> = Vec::new();
-    let mut subtitle_holds: Vec<(i64, Vec<i32>, String)> = Vec::new();
+    let mut inspection_holds: Vec<(i64, Vec<i32>, String)> = Vec::new();
     let mut requirements_rejected_episode_count = 0_usize;
     let mut unverified_resolution_count = 0_usize;
     let mut retry_immediately = false;
@@ -2487,7 +2488,7 @@ async fn import_torrent(
                     specials_refused += 1;
                 }
                 Err(reason) if subtitle_guard::is_unlabelled_hold(&reason) => {
-                    subtitle_holds.push((target_series_id, Vec::new(), reason));
+                    inspection_holds.push((target_series_id, Vec::new(), reason));
                     specials_refused += 1;
                 }
                 Err(e) => {
@@ -2715,13 +2716,13 @@ async fn import_torrent(
         if library_folder.name != ctx.folder_name {
             library_folder.name.clone_from(&ctx.folder_name);
         }
-        let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> =
-            media::scan_series_folder_for_import(&cfg.media_root, library_folder)
-                .await?
-                .into_iter()
-                .filter(|file| file.episode_number <= ep_last && file.episode_last >= ep_num)
-                .map(|file| (series_root.join(&file.filename), file.span()))
-                .collect();
+        let disk_files =
+            media::scan_series_folder_for_import(&cfg.media_root, library_folder).await?;
+        let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> = disk_files
+            .iter()
+            .filter(|file| file.episode_number <= ep_last && file.episode_last >= ep_num)
+            .map(|file| (series_root.join(&file.filename), file.span()))
+            .collect();
         if uses_movie_name && existing_for_ep.len() > 1 {
             return Err("Import protection: more than one existing movie file needs review".into());
         }
@@ -3035,16 +3036,37 @@ async fn import_torrent(
                             .iter()
                             .all(|(_, span)| span.first == ep_num && span.last == ep_num)),
                 edition,
+                (ep_num == ep_last
+                    && ep_num > 0
+                    && !uses_movie_name
+                    && migration_replay.is_none()
+                    && reviewed_pack.is_none()
+                    && edition_review.is_none())
+                .then_some(content_guard::Slot {
+                    folder: &ctx.folder_name,
+                    files: &disk_files,
+                    episode: ep_num,
+                    allow_repair: (edition_scope || grouped_upgrade)
+                        && !manual_override
+                        && ctx.series.allow_upgrades,
+                }),
                 &mut rejected_identity,
             )
             .await
             {
                 Ok(()) => Ok(None),
-                Err(reason) if subtitle_guard::is_unlabelled_hold(&reason) => {
+                Err(reason)
+                    if subtitle_guard::is_unlabelled_hold(&reason)
+                        || reason.starts_with(content_guard::HOLD) =>
+                {
                     if edition_review.is_some() {
                         return Err(reason);
                     }
-                    subtitle_holds.push((target_series_id, resolved.episodes().collect(), reason));
+                    inspection_holds.push((
+                        target_series_id,
+                        resolved.episodes().collect(),
+                        reason,
+                    ));
                     continue;
                 }
                 Err(reason) => {
@@ -3953,24 +3975,30 @@ async fn import_torrent(
         }
     }
 
-    // An inconclusive subtitle check is a hold rather than a failed source.
+    // An inconclusive subtitle or content check is a hold rather than a failed source.
     // When other files landed, commit their partial coverage and leave the
     // held files in the client. Do not reserve their episode slots indefinitely.
     if imported_count == 0
         && protected_count == 0
         && specials_imported == 0
-        && let Some((_, _, reason)) = subtitle_holds.first()
+        && let Some((_, _, reason)) = inspection_holds.first()
     {
         return Err(reason.clone());
     }
     if retained_pack_videos > 0 && imported_count == 0 && protected_count == 0 {
         return Err("Import protection: could not place the selected season pack episode in the library; source retained for retry".into());
     }
-    for (series_id, episodes, reason) in subtitle_holds {
+    for (series_id, episodes, reason) in inspection_holds {
         let mut event = crate::models::library_activity::Event::new(
             format!(
-                "subtitle-hold:{}:{}:{series_id}:{episodes:?}",
-                grab.id, grab.grabbed_at
+                "{}-hold:{}:{}:{series_id}:{episodes:?}",
+                if reason.starts_with(content_guard::HOLD) {
+                    "content"
+                } else {
+                    "subtitle"
+                },
+                grab.id,
+                grab.grabbed_at
             ),
             "Held",
             Some(series_id),

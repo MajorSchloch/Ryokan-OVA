@@ -149,7 +149,10 @@ async fn check_identity(source: &Path, expected: &FileIdentity) -> Result<(), &'
     Ok(())
 }
 
-async fn extract_srt(source: &Path, index: u32) -> Result<String, &'static str> {
+pub(in crate::services::post_processing) async fn extract_srt(
+    source: &Path,
+    index: u32,
+) -> Result<String, &'static str> {
     let srt = extract_track(source, index, "srt", "srt", MAX_BYTES).await?;
     String::from_utf8(srt).map_err(|_| "the unlabelled subtitle output is not valid UTF-8")
 }
@@ -461,7 +464,7 @@ fn cue_text<'a>(lines: impl Iterator<Item = &'a str>) -> String {
     visible.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn timestamp_seconds(raw: &str) -> Option<f64> {
+pub(in crate::services::post_processing) fn timestamp_seconds(raw: &str) -> Option<f64> {
     let (hours, rest) = raw.split_once(':')?;
     let (minutes, seconds) = rest.split_once(':')?;
     let hours = hours.parse::<u32>().ok()?;

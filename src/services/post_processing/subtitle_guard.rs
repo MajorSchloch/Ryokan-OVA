@@ -15,7 +15,7 @@ use crate::services::recycle;
 
 use super::{do_file_op, extras};
 
-mod unlabelled;
+pub(super) mod unlabelled;
 
 /// A readable source that cannot meet the configured content rules gets this
 /// tag, including absent required language declarations. Probe, configuration,
@@ -371,7 +371,11 @@ impl RequiredSubtitleImport {
     /// On any commit failure restore original paths, including companion
     /// files which recycle may already have removed. Keep recovery copies
     /// on disk if even rollback is refused by the filesystem.
-    pub(crate) async fn rollback(&mut self, new_video_installed: bool) -> Result<(), String> {
+    async fn rollback(
+        &mut self,
+        new_video_installed: bool,
+        no_replace: bool,
+    ) -> Result<(), String> {
         let mut errors = Vec::new();
         for path in &self.installed {
             if let Err(e) = tokio::fs::remove_file(path).await
@@ -387,7 +391,14 @@ impl RequiredSubtitleImport {
             errors.push(format!("cannot remove replacement video: {e}"));
         }
         for (backup, original) in &self.backups {
-            if let Err(e) = do_file_op("hardlink", backup, original).await {
+            // An outside writer may have recreated the retired pathname.
+            // Never replace it with an older snapshot after a repair failed.
+            let restored = if no_replace {
+                tokio::fs::hard_link(backup, original).await
+            } else {
+                do_file_op("hardlink", backup, original).await
+            };
+            if let Err(e) = restored {
                 errors.push(format!("cannot restore {}: {e}", original.display()));
             }
         }
@@ -462,6 +473,7 @@ pub(crate) async fn import_required(
         videos_in_download,
         automatic,
         EditionReview::None,
+        None,
         &mut None,
     )
     .await
@@ -482,6 +494,7 @@ pub(super) async fn import_required_with_edition(
     videos_in_download: usize,
     automatic: bool,
     mut edition: EditionReview<'_>,
+    slot: Option<super::content_guard::Slot<'_>>,
     rejected_identity: &mut Option<FileIdentity>,
 ) -> Result<(), String> {
     let mut transaction = prepare(
@@ -496,7 +509,24 @@ pub(super) async fn import_required_with_edition(
     )
     .await?
     .ok_or_else(|| "Subtitle requirement: policy is disabled".to_string())?;
+    let mut repair = None;
     if automatic && cfg.media_requirements_enabled {
+        if let Some(slot) = &slot
+            && let Some(conflict) = slot
+                .inspect(
+                    db,
+                    cfg,
+                    source,
+                    &transaction.source_identity,
+                    transaction.observed_source.duration_seconds,
+                )
+                .await?
+        {
+            return Err(format!(
+                "{CONTENT_REJECTION_PREFIX}{}",
+                conflict.explanation()
+            ));
+        }
         let policy = crate::services::media_requirements::Policy::from_config(cfg);
         for old in old_videos {
             let info = media_info::inspect(db, old)
@@ -528,7 +558,26 @@ pub(super) async fn import_required_with_edition(
                     "Media requirement: {reason}; existing media was kept"
                 ));
             }
-            let comparison = if let EditionReview::PackMovie {
+            let comparison = if let Some(slot) = &slot
+                && slot.allow_repair
+                && old_videos.len() == 1
+                && !cfg.recycle_bin_path.trim().is_empty()
+                && let Some(conflict) = slot
+                    .inspect(db, cfg, old, &info.identity, before.duration_seconds)
+                    .await?
+            {
+                if !conflict.fits(after) {
+                    return Err(format!(
+                        "{}. The replacement runtime is inconsistent with this release. {}. Existing media was kept.",
+                        super::content_guard::HOLD,
+                        conflict.explanation()
+                    ));
+                }
+                // Permit equality only after the new file passed its normal minimum.
+                // Keep all resolution, cut and language downgrade checks.
+                repair = Some(conflict);
+                policy.validate_pack_replacement(&before, after)
+            } else if let EditionReview::PackMovie {
                 current_identity,
                 allow_equal,
             } = &edition
@@ -604,6 +653,19 @@ pub(super) async fn import_required_with_edition(
         retirements::Change::Upgrade(old_videos, dest),
     )
     .await;
+    // No original was retired yet. Never roll back over a concurrently
+    // replaced file merely because the proof expired while staging.
+    if let Some(conflict) = &repair
+        && (!conflict.still_current(&old_videos[0]).await
+            || (dest != old_videos[0]
+                && !matches!(tokio::fs::symlink_metadata(dest).await, Err(e) if e.kind()==std::io::ErrorKind::NotFound)))
+    {
+        let _ = tokio::fs::remove_file(&landing).await;
+        return Err(format!(
+            "{}. The content comparison changed. Existing media was kept.",
+            super::content_guard::HOLD
+        ));
+    }
     let outcome = async {
         for old in old_videos {
             let retired = recycle::recycle_with_reason(
@@ -613,17 +675,29 @@ pub(super) async fn import_required_with_edition(
                 Some(series_id),
                 series_title,
                 old,
-match &edition { EditionReview::Confirm(_) => "You selected another edition in Review.", EditionReview::PackMovie { .. } => "Retired for a movie replacement from a reviewed pack.", _ => "Retired for a replacement that passed the import checks." },
+                match &edition {
+                    _ if repair.is_some() => "Replaced a file whose audio, subtitles and video matched another series.",
+                    EditionReview::Confirm(_) => "You selected another edition in Review.",
+                    EditionReview::PackMovie { .. } => "Retired for a movie replacement from a reviewed pack.",
+                    _ => "Retired for a replacement that passed the import checks.",
+                },
             )
             .await
             .map_err(|e| format!("Subtitle requirement: could not retire existing media: {e}"))?;
+            if repair.is_some() && !matches!(retired, recycle::RecycleOutcome::Recycled{..}) {
+                return Err(format!("{}. The current file could not be moved to recovery.", super::content_guard::HOLD));
+            }
             if matches!(retired, recycle::RecycleOutcome::Missing) {
                 retirement = None;
             }
         }
-        if matches!(&edition, EditionReview::PackBackfill) {
+        if repair.is_some() || matches!(&edition, EditionReview::PackBackfill) {
             tokio::fs::hard_link(&landing, dest).await.map_err(|e| {
-                format!("Subtitle requirement: could not install the missing pack file: {e}")
+                if repair.is_some() {
+                    format!("{}. The replacement could not be installed safely: {e}", super::content_guard::HOLD)
+                } else {
+                    format!("Subtitle requirement: could not install the missing pack file: {e}")
+                }
             })?;
             if let Err(error) = tokio::fs::remove_file(&landing).await {
                 tracing::warn!(%error, path=%landing.display(), "Could not remove pack staging link");
@@ -637,7 +711,7 @@ match &edition { EditionReview::Confirm(_) => "You selected another edition in R
     }
     .await;
     if let Err(reason) = outcome {
-        let rollback = transaction.rollback(false).await;
+        let rollback = transaction.rollback(false, repair.is_some()).await;
         let _ = tokio::fs::remove_file(&landing).await;
         return Err(match rollback {
             Ok(()) => reason,
@@ -645,7 +719,7 @@ match &edition { EditionReview::Confirm(_) => "You selected another edition in R
         });
     }
     if let Err(reason) = transaction.commit_sidecars().await {
-        let rollback = transaction.rollback(true).await;
+        let rollback = transaction.rollback(true, repair.is_some()).await;
         return Err(match rollback {
             Ok(()) => reason,
             Err(recovery) => format!("{reason}; {recovery}"),
@@ -753,6 +827,7 @@ mod tests {
                 1,
                 true,
                 EditionReview::None,
+                None,
                 &mut failed_identity,
             )
             .await;
@@ -1238,7 +1313,7 @@ mod tests {
             .await
             .unwrap();
         assert!(transaction.commit_sidecars().await.is_err());
-        transaction.rollback(true).await.unwrap();
+        transaction.rollback(true, false).await.unwrap();
         assert_eq!(tokio::fs::read_to_string(&old).await.unwrap(), "old video");
         assert_eq!(
             tokio::fs::read_to_string(&old_sub).await.unwrap(),

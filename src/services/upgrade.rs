@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, metadata_cache, scheduled_tasks, series};
-use crate::services::media_requirements::{self, Observed, Policy as RequirementsPolicy};
+use crate::services::media_requirements::{Observed, Policy as RequirementsPolicy};
 use crate::services::source::{self, ClassificationResult, Resolution};
 use crate::services::{auto_search, logger, media};
 
@@ -373,8 +373,13 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         // disk presence directly rather than monitor state.
         let on_disk_eps: Vec<i32> = disk_files.iter().flat_map(|f| f.episodes()).collect();
 
-        let observed =
-            media_requirements::observe_files(&state.db, &cfg, &row.folder_name, &disk_files).await;
+        let observed = crate::services::post_processing::content_guard::observe_for_search(
+            &state.db,
+            &cfg,
+            &row.folder_name,
+            &disk_files,
+        )
+        .await;
         let upgrade_targets = if requirements.enabled {
             auto_search::build_requirements_upgrade_targets(
                 &disk_files,

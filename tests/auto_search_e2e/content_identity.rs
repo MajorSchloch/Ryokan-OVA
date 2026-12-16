@@ -1,0 +1,253 @@
+//! Wrong video with an eligible advertised episode, soundtrack and subtitles.
+use super::*;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn movie(path: &Path, seconds: i32, frequency: i32) {
+    let captions = path.with_extension("cues");
+    let mut cues = String::new();
+    for n in 0..30 {
+        let t = seconds * (n + 1) / 32;
+        let (m, s) = (t / 60, t % 60);
+        cues += &format!(
+            "{}\n00:{m:02}:{s:02},000 --> 00:{m:02}:{:02},900\nDistinct dialogue line {n} of the sample\n\n",
+            n + 1,
+            s
+        );
+    }
+    fs::write(&captions, cues).unwrap();
+    let status = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!(
+                "color=black:s=1920x1080:r=1:d={seconds},drawbox=w=960:h=1080:color=white:t=fill"
+            ),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency={frequency}:sample_rate=8000:duration={seconds}"),
+            "-f",
+            "srt",
+            "-i",
+        ])
+        .arg(&captions)
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "ass",
+            "-metadata:s:a:0",
+            "language=jpn",
+            "-metadata:s:s:0",
+            "language=eng",
+        ])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+async fn surroundings(state: &AppState, root: &Path, wrong: &Path) -> PathBuf {
+    sqlx::query("UPDATE series SET format='TV'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let peer = seed_series_with_cache(state, 99882, "Another Story").await;
+    sqlx::query("UPDATE series SET allow_upgrades=0 WHERE id=?")
+        .bind(peer)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE config SET recycle_bin_path=?,required_audio_languages='ja'")
+        .bind(root.join("recovery").to_str().unwrap())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let other = root.join("Another Story/Season 01");
+    fs::create_dir_all(&other).unwrap();
+    let reference = other.join("Another Story - S01E02 [1080p WEB].mkv");
+    movie(wrong, 180, 440);
+    fs::copy(wrong, &reference).unwrap();
+    ryokan::services::media_info::inspect(&state.db, &reference)
+        .await
+        .unwrap();
+    for (folder, seconds) in [("Another Story", 180.128), ("Research Show", 600.128)] {
+        for ep in [1, 4, 5, 6] {
+            let path = root.join(format!(
+                "{folder}/Season 01/{folder} - S01E{ep:02} [1080p WEB].mkv"
+            ));
+            fs::write(&path, b"neighbor").unwrap();
+            let stamp = ryokan::services::media_info::FileIdentity::from_metadata(
+                &path.metadata().unwrap(),
+            )
+            .unwrap();
+            ryokan::models::media_probe_cache::upsert_identified(
+                &state.db,
+                path.canonicalize().unwrap().to_str().unwrap(),
+                &stamp.cache_key(),
+                stamp.size as i64,
+                &serde_json::json!({"format":{"duration":seconds.to_string()},"streams":[
+                {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080},
+                {"index":1,"codec_type":"audio","codec_name":"aac","tags":{"language":"jpn"}},
+                {"index":2,"codec_type":"subtitle","codec_name":"ass","tags":{"language":"eng"}}]})
+                .to_string(),
+            )
+            .await;
+        }
+    }
+    reference
+}
+
+async fn server() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(research_results_page()))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    server
+}
+
+#[tokio::test]
+async fn cross_series_match_rejects_even_when_tracks_pass_and_retries_next_source() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let _gate = ENV_LOCK.lock().await;
+    let _server = server().await;
+    let (temp, state, client, grab, source) = prepared_rejected_import().await;
+    let reference = surroundings(&state, temp.path(), &source).await;
+    let size = source.metadata().unwrap().len() as i64;
+    {
+        let mut jobs = client.completed_for_import.lock().unwrap();
+        jobs[0].0.size = size;
+        jobs[0].1[0].size = size;
+    }
+    ryokan::services::post_processing::run_once(&state).await;
+    let calls = wait_for_add_calls(&client, 1).await;
+    let logs = dump_logs(&state.db).await;
+    assert!(logs.contains("video match Another Story E02"), "{logs}");
+    assert_eq!(calls.len(), 1, "{logs}");
+    assert_eq!(calls[0].1, RIGHT_HASH);
+    let status = ryokan::models::grabbed_torrents::get_by_id(&state.db, grab.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.state, "failed");
+    assert_eq!(fs::read(&source).unwrap(), fs::read(reference).unwrap());
+    assert_eq!(
+        fs::read(
+            temp.path()
+                .join("Research Show/Season 01/Research Show - S01E03 [720p WEB].mkv")
+        )
+        .unwrap(),
+        b"original video"
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn scheduled_scan_repairs_already_imported_duplicate_at_equal_quality() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let _gate = ENV_LOCK.lock().await;
+    let _server = server().await;
+    let (temp, state, client, grab, source) = prepared_rejected_import().await;
+    let reference = surroundings(&state, temp.path(), &source).await;
+    let root = temp.path().join("Research Show/Season 01");
+    let old = root.join("Research Show - S01E03 [1080p WEB].mkv");
+    fs::rename(root.join("Research Show - S01E03 [720p WEB].mkv"), &old).unwrap();
+    fs::copy(&source, &old).unwrap();
+    sqlx::query("UPDATE grabbed_torrents SET state='imported', imported_at=CURRENT_TIMESTAMP, verification='unverifiable' WHERE id=?").bind(grab.id).execute(&state.db).await.unwrap();
+    sqlx::query(
+        "UPDATE episode_quality_tags SET state='completed' WHERE series_id=? AND episode_number=3",
+    )
+    .bind(grab.series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let (mut job, mut list) = client.completed_for_import.lock().unwrap().pop().unwrap();
+    let summary = ryokan::services::upgrade::run_scheduled_once(&state)
+        .await
+        .unwrap();
+    let calls = client.add_calls();
+    assert_eq!(
+        calls.len(),
+        1,
+        "{} {}",
+        summary.detail,
+        dump_logs(&state.db).await
+    );
+    assert_eq!(calls[0].1, RIGHT_HASH);
+    let pending = ryokan::models::grabbed_torrents::get_all_pending(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].episode_numbers, vec![3]);
+    let replacement = source.with_file_name(&pending[0].torrent_name);
+    movie(&replacement, 600, 880);
+    job.hash = RIGHT_HASH.into();
+    job.name = pending[0].torrent_name.clone();
+    job.size = replacement.metadata().unwrap().len() as i64;
+    list[0].name = job.name.clone();
+    list[0].size = job.size;
+    *client.completed_for_import.lock().unwrap() = vec![(job, list)];
+    ryokan::services::post_processing::run_once(&state).await;
+    let imported = ryokan::models::grabbed_torrents::get_by_id(&state.db, pending[0].id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(imported.state, "imported", "{}", dump_logs(&state.db).await);
+    let found: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.path().extension().is_some_and(|ext| ext == "mkv")
+                && e.file_name().to_string_lossy().contains("E03")
+        })
+        .collect();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        fs::read(found[0].path()).unwrap(),
+        fs::read(replacement).unwrap()
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(reference).unwrap());
+    let mut retired = Vec::new();
+    for day in temp.path().join("recovery").read_dir().unwrap().flatten() {
+        for entry in day.path().read_dir().unwrap().flatten() {
+            for file in entry.path().read_dir().unwrap().flatten() {
+                if file.path().extension().is_some_and(|ext| ext == "mkv") {
+                    retired.push(fs::read(file.path()).unwrap());
+                }
+            }
+        }
+    }
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0], fs::read(&source).unwrap());
+    ryokan::services::upgrade::run_scheduled_once(&state)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.add_calls().len(),
+        1,
+        "a repaired slot must stop searching"
+    );
+    unset_nyaa_base();
+}

@@ -53,6 +53,7 @@ pub(crate) struct Status {
 
 #[derive(Clone, Copy)]
 pub(crate) enum ImportRejection {
+    WrongEpisode,
     Subtitles,
     DialogueAudio,
     TargetAudio,
@@ -69,19 +70,24 @@ impl ImportRejection {
             return None;
         }
         let reason = reason.strip_prefix("Media rejected: ").unwrap_or(reason);
-        Some(if reason == MINIMUM_SUBTITLE_REJECTION {
-            Self::Subtitles
-        } else if reason == TARGET_AUDIO_REJECTION {
-            Self::TargetAudio
-        } else if reason.contains("Required dialogue audio is missing (") {
-            Self::DialogueAudio
-        } else {
-            Self::MediaRequirements
-        })
+        Some(
+            if reason.starts_with(crate::services::post_processing::content_guard::MATCH) {
+                Self::WrongEpisode
+            } else if reason == MINIMUM_SUBTITLE_REJECTION {
+                Self::Subtitles
+            } else if reason == TARGET_AUDIO_REJECTION {
+                Self::TargetAudio
+            } else if reason.contains("Required dialogue audio is missing (") {
+                Self::DialogueAudio
+            } else {
+                Self::MediaRequirements
+            },
+        )
     }
 
     fn storage(self) -> &'static str {
         match self {
+            Self::WrongEpisode => "wrong_episode",
             Self::Subtitles => "subtitles",
             Self::DialogueAudio => "dialogue_audio",
             Self::TargetAudio => "target_audio",
@@ -108,6 +114,9 @@ impl Recorded {
     fn reason(&self) -> &'static str {
         if !self.imported {
             match self.import_rejection.as_deref() {
+                Some("wrong_episode") => {
+                    return "The video, audio and dialogue subtitles matched an episode from another series.";
+                }
                 Some("subtitles") => return "The replacement failed the selectable subtitle check.",
                 Some("dialogue_audio") => return "The replacement failed the dialogue audio check.",
                 Some("target_audio") => {

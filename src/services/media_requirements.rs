@@ -46,6 +46,10 @@ pub struct Observed {
     /// Present languages in the order of `Policy::target_audio_languages`.
     pub present_target_audio: u16,
     pub duration_seconds: Option<f64>,
+    /// Transient search eligibility only. The importer must independently
+    /// prove a mismatch before accepting an otherwise equal replacement.
+    #[serde(skip)]
+    pub(crate) wrong_episode: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -128,6 +132,7 @@ impl Policy {
             )
             .satisfied,
             present_target_audio: self.present_target_audio(info),
+            wrong_episode: false,
             duration_seconds: info.duration_seconds.filter(|d| d.is_finite() && *d > 0.0),
         }
     }
@@ -183,7 +188,8 @@ impl Policy {
     }
 
     pub fn target_met(&self, observed: &Observed) -> bool {
-        self.valid()
+        !observed.wrong_episode
+            && self.valid()
             && observed.audio_satisfied
             && self.target_audio_met(observed)
             && observed.resolution != Resolution::Unknown
@@ -382,7 +388,11 @@ impl Policy {
         let possible_audio_gain = (!self.required_audio_languages.is_empty()
             && !existing.audio_satisfied)
             || !self.target_audio_met(existing);
-        if resolution_gain || possible_subtitle_gain || possible_audio_gain {
+        if existing.wrong_episode
+            || resolution_gain
+            || possible_subtitle_gain
+            || possible_audio_gain
+        {
             Ok(UpgradeKind::Requirements)
         } else {
             Err(UpgradeRejection::RequirementsNoImprovement)
@@ -631,6 +641,7 @@ mod tests {
             subtitles_satisfied,
             audio_satisfied: true,
             present_target_audio: 0,
+            wrong_episode: false,
             duration_seconds: None,
         }
     }

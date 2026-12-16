@@ -4686,6 +4686,7 @@ mod episode_set_tests {
             subtitles_satisfied: false,
             audio_satisfied: true,
             present_target_audio: 0,
+            wrong_episode: false,
             duration_seconds: Some(1364.676),
         };
         let aliases = vec![
@@ -4805,6 +4806,7 @@ mod episode_set_tests {
             subtitles_satisfied: false,
             audio_satisfied: true,
             present_target_audio: 0,
+            wrong_episode: false,
             duration_seconds: None,
         };
         let judge = |result: &SearchResult| {
