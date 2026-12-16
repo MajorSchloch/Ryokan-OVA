@@ -64,8 +64,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # BuildKit's own registry mirrors only take effect after it starts.
+      # Use the same multi-platform buildx-stable-1 digest on either host.
+      - name: Select BuildKit image
+        id: builder
+        run: |
+          image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          if timeout 90s docker pull --quiet "mirror.gcr.io/$image"; then
+            echo "image=mirror.gcr.io/$image" >> "$GITHUB_OUTPUT"
+          else
+            echo "image=docker.io/$image" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ steps.builder.outputs.image }}
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Log in to GHCR
         if: env.PUSH_IMAGE == 'true'
@@ -219,9 +236,6 @@ jobs:
           pattern: digests-*
           merge-multiple: true
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
@@ -241,6 +255,8 @@ jobs:
             type=raw,value=ova,enable={{is_default_branch}}
             type=raw,value=latest,enable={{is_default_branch}}
 
+      # The runner’s Buildx CLI publishes these manifests directly.
+      # This job does not need to start a BuildKit container.
       - name: Create manifest list and push
         working-directory: ${{ runner.temp }}/digests
         run: |
