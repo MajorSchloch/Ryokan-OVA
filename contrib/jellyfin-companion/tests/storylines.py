@@ -118,7 +118,11 @@ def run(args, root, container, base):
     publish()
     write_media(root, container, [extra])
     app.run_task("RefreshLibrary")
-    wait_for(lambda: len(slots(child)) == 26 and len(shows()) == 2, 125)
+    # Jellyfin can show the new season during the cutover scan, while the
+    # rollback journal is still active. Restart only after Companion commits
+    # the addition and verifies playback records. Recovery is tested above.
+    wait_for(lambda: len(slots(child)) == 26 and len(shows()) == 2
+             and not (native / "preview/plan.json").exists(), 125)
     assert verify(26)[1].items() >= existing.items()
     docker("restart", container)
     app.base = fixture_url(container)
