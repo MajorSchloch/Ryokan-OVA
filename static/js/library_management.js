@@ -37,7 +37,7 @@
                 if (a.hasAttribute('data-franchise-review')) {
                     const destination = new URL(a.href);
                     destination.searchParams.set('return_to', location.pathname + location.search);
-                    a.href = destination.pathname + destination.search;
+                    a.href = destination.pathname + destination.search + destination.hash;
                     return;
                 }
                 const path = safePath(a.getAttribute('href'));

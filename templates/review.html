@@ -11,11 +11,42 @@
 {% include "partials/review/decision_progress.html" %}
 {% if pending_editions > 0 %}<p class="form-hint" role="status">Decisions in progress: {{ pending_editions }}. <a href="/review">Refresh queue</a></p>{% endif %}
 {% if partial_error %}<p class="alert alert-error" role="alert">Some cases could not be loaded. <a href="/review">Try again</a>.</p>{% endif %}
-{% if editions.is_empty() && misgrabs.is_empty() && !partial_error %}
+{% if companion.unavailable %}<p class="form-hint" role="status">Jellyfin decisions are unavailable. Ryokan will check again automatically.</p>{% endif %}
+{% if editions.is_empty() && misgrabs.is_empty() && companion.cases.is_empty() && !companion.unavailable && !partial_error %}
 <div class="rss-panel review-queue-empty">
     <p>No cases are waiting for your decision.</p>
     <p class="form-hint">See Wanted for missing episodes and upgrades Ryokan is checking.</p>
 </div>
+{% endif %}
+{% if !companion.cases.is_empty() %}
+<h3>Jellyfin playback history</h3>
+<ul class="wanted-rows review-queue" aria-label="Conflicting playback histories">
+    {% for case in companion.cases %}
+    <li class="wanted-row review-queue-case" id="companion-{{ case.id }}">
+        <div class="review-queue-info">
+            <h4>{{ case.title }} · Episode{% if case.end != case.episode %}s{% endif %} {{ case.episode }}{% if case.end != case.episode %}–{{ case.end }}{% endif %}</h4>
+            <p>Jellyfin has different watched or resume data for the current episode and an earlier copy in the replacement format.</p>
+            <p>Choose which history to use for {{ case.conflicts }} conflicting viewer record{% if case.conflicts != 1 %}s{% endif %}. Other progress and media files stay unchanged.</p>
+            <div class="wanted-actions review-case-actions">
+                <form method="post" action="/review/companion/{{ case.id }}"
+                      data-ryokan-confirm-title="Keep current playback history?"
+                      data-ryokan-confirm-body="Companion will keep the current {{ case.current_format|upper }} history wherever the two histories conflict."
+                      data-ryokan-confirm-yes="Keep current history">
+                    <input type="hidden" name="choice" value="current">
+                    <button class="btn btn-primary" type="submit">Keep current {{ case.current_format|upper }} history</button>
+                </form>
+                <form method="post" action="/review/companion/{{ case.id }}"
+                      data-ryokan-confirm-title="Use earlier playback history?"
+                      data-ryokan-confirm-body="Companion will use the earlier {{ case.replacement_format|upper }} history wherever the two histories conflict."
+                      data-ryokan-confirm-yes="Use earlier history">
+                    <input type="hidden" name="choice" value="returning">
+                    <button class="btn btn-secondary" type="submit">Use earlier {{ case.replacement_format|upper }} history</button>
+                </form>
+            </div>
+        </div>
+    </li>
+    {% endfor %}
+</ul>
 {% endif %}
 {% if !editions.is_empty() || !misgrabs.is_empty() %}
 <ul class="wanted-rows review-queue" aria-label="Cases awaiting your decision">

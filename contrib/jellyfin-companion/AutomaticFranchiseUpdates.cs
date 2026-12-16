@@ -25,6 +25,8 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
         }
 
         void PlaybackStopped(object? sender, EventArgs args) => changes.Writer.TryWrite(true);
+        void DecisionSubmitted() => changes.Writer.TryWrite(true);
+        migration.Health.DecisionSubmitted += DecisionSubmitted;
         sessions.PlaybackStopped += PlaybackStopped;
         tasks.TaskCompleted += ScanCompleted;
         try
@@ -58,6 +60,7 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
         finally
         {
             tasks.TaskCompleted -= ScanCompleted;
+            migration.Health.DecisionSubmitted -= DecisionSubmitted;
             sessions.PlaybackStopped -= PlaybackStopped;
         }
     }

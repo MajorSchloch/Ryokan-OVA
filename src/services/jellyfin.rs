@@ -1,11 +1,15 @@
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub(crate) mod decisions;
 
 #[derive(Clone)]
 pub struct JellyfinClient {
     base_url: String,
     api_key: String,
     http: Client,
+    decisions: Arc<decisions::Cache>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -49,6 +53,7 @@ impl JellyfinClient {
             base_url: normalize_base_url(url),
             api_key: api_key.trim().to_string(),
             http,
+            decisions: Arc::default(),
         }
     }
 

@@ -699,14 +699,14 @@ public sealed partial class NativeFranchiseMigration(
     }
 
     private void TransferProgress(IEnumerable<PlaybackRecord> records, CancellationToken cancellationToken,
-        IReadOnlyDictionary<(Guid Viewer, Guid Target), UpdateUserItemDataDto>? priorTransfer = null)
+        IReadOnlyDictionary<(Guid Viewer, Guid Target), UpdateUserItemDataDto>? priorTransfer = null, bool requireBaseline = false)
     {
         foreach (var record in records)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var (viewer, target) = PlaybackTarget(record);
             var existing = Capture(userData.GetUserData(viewer, target));
-            if (HasHistory(existing) && !EqualProgress(existing, record.Data)
+            if ((requireBaseline || (HasHistory(existing) && !EqualProgress(existing, record.Data)))
                 && !(priorTransfer?.TryGetValue((record.UserId, record.NativeId), out var baseline) == true && EqualProgress(existing, baseline)))
             {
                 throw new InvalidOperationException("A native item already has different playback progress.");

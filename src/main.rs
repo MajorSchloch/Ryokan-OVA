@@ -1437,6 +1437,10 @@ async fn main() {
         .route("/calendar", get(handlers::calendar::page))
         .route("/wanted", get(handlers::wanted::page))
         .route("/review", get(handlers::review::page))
+        .route(
+            "/review/companion/{id}",
+            post(handlers::review::choose_progress),
+        )
         .route("/review/misgrabs/{id}", get(handlers::review::misgrab))
         .route("/wanted/search-menu", get(handlers::wanted::search_menu))
         .route("/api/wanted/search", post(handlers::wanted::search))
@@ -1765,6 +1769,28 @@ async fn main() {
         &format!("Listening on {}", addr),
     )
     .await;
+
+    // Review and library pages read only this local snapshot. Release the
+    // configuration lock before contacting an optional Companion installation.
+    {
+        let jellyfin = state.jellyfin.clone();
+        let registry = state.tasks.clone();
+        tokio::spawn(async move {
+            supervise(&registry, "companion_decisions", move || {
+                let jellyfin = jellyfin.clone();
+                async move {
+                    loop {
+                        let client = jellyfin.read().await.clone();
+                        if let Some(client) = client {
+                            client.poll_companion_decisions().await;
+                        }
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                }
+            })
+            .await;
+        });
+    }
 
     // Background task: RSS auto-sync. Wrapped in `supervise` so a panic
     // inside sync_once is logged and the loop restarts rather than going
