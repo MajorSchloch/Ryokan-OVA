@@ -12,39 +12,59 @@ public sealed partial class NativeFranchiseMigration
 
     private readonly Dictionary<string, string> indexRequested = new(StringComparer.Ordinal);
 
+    internal SyncHealth Health { get; } = new();
+
     internal async Task UpdateAutomatic(CancellationToken token)
+    {
+        Health.Begin(Plugin.Instance.Configuration);
+        var pass = new SyncPass();
+        try
+        {
+            var result = await CheckAutomatic(pass, token).ConfigureAwait(false);
+            Health.Finish(pass, result);
+        }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            pass.Report("", "Library check", SyncProblem.Check);
+            Health.Finish(pass, SyncState.Failed);
+            throw;
+        }
+    }
+
+    private async Task<SyncState> CheckAutomatic(SyncPass pass, CancellationToken token)
     {
         if (!await operation.WaitAsync(0, token).ConfigureAwait(false))
         {
-            return;
+            return SyncState.Busy;
         }
         try
         {
             if (File.Exists(MaintenanceJournal))
             {
-                if (ScanRunning()) return;
+                if (ScanRunning()) return SyncState.Scanning;
                 await RecoverMaintenance(token).ConfigureAwait(false);
-                return;
+                return SyncState.Recovering;
             }
             if (File.Exists(StorylineJournal))
             {
-                if (tasks.ScheduledTasks.Any(t => t.ScheduledTask.Key == "RefreshLibrary" && t.State != TaskState.Idle)) return;
+                if (ScanRunning()) return SyncState.Scanning;
                 try
                 {
                     await RestoreStoryline().ConfigureAwait(false);
                 }
                 catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
                 {
+                    pass.Report("", "Storyline recovery", SyncProblem.Recovery);
                     RecordAutomaticHolds([$"Storyline recovery: {error.Message}"]);
                 }
-                return;
+                return SyncState.Recovering;
             }
             NativeWatchChange? pendingWatch = null;
             if (File.Exists(WatchChangePath))
             {
                 var working = FranchiseGuide.ReadJson<NativeWatchChange>(WatchChangePath, 16 * 1024 * 1024);
                 pendingWatch = working;
-                if (tasks.ScheduledTasks.Any(t => t.ScheduledTask.Key == "RefreshLibrary" && t.State != TaskState.Idle)) return;
+                if (ScanRunning()) return SyncState.Scanning;
                 if (DateTime.UtcNow >= watchRecovery.Retry)
                 {
                     try
@@ -61,12 +81,13 @@ public sealed partial class NativeFranchiseMigration
                     }
                 }
             }
-            if (!Plugin.Instance.Configuration.EnableAutomaticUpdates) return;
+            if (!Plugin.Instance.Configuration.EnableAutomaticUpdates) return SyncState.Disabled;
             var current = state.Registry();
+            pass.Registered = current.Groups.Length;
             if (!current.Groups.Any(group => group.Guide is not null)
                 && !(current.Groups.Length == 0 && File.Exists(CursorPath)))
             {
-                return; // The administrator has not enrolled a library in franchise grouping yet.
+                return SyncState.Setup; // The administrator has not enrolled a library in franchise grouping yet.
             }
             var (name, id, locations) = Library();
             if (File.Exists(NativeLibraryPlan.PlanPath))
@@ -74,25 +95,31 @@ public sealed partial class NativeFranchiseMigration
                 var pending = NativeLibraryPlan.Read();
                 if (!pending.Automatic)
                 {
-                    return; // A manually prepared preview belongs to its operator.
+                    return SyncState.Preview; // A manually prepared preview belongs to its operator.
                 }
                 if (File.Exists(NativeLibraryPlan.RollbackPath) || File.Exists(NativeLibraryPlan.ApplyingPath)
                     || pending.Id == current.Revision)
                 {
-                    await ActivateLibraryUnderLock(pending, token).ConfigureAwait(false);
-                    return;
+                    await ActivateLibraryUnderLock(pending, token, pass).ConfigureAwait(false);
+                    return SyncState.Recovering;
                 }
                 NativeLibraryPlan.Complete(); // An unstarted automatic preview must be rebuilt from current sources.
             }
-            if (Plugin.Instance.Configuration.PreviewFranchiseIds is not { Length: 0 }
-                || !locations.Contains(NativeLayoutState.LibraryPath, StringComparer.Ordinal)
-                || NativeLibraryPlan.FindSource(locations) is not { } root
-                || tasks.ScheduledTasks.Any(t => t.ScheduledTask.Key == "RefreshLibrary" && t.State != TaskState.Idle))
+            if (Plugin.Instance.Configuration.PreviewFranchiseIds is not { Length: 0 }) return SyncState.Preview;
+            if (!locations.Contains(NativeLayoutState.LibraryPath, StringComparer.Ordinal))
             {
-                return;
+                pass.Report("", name, SyncProblem.Library);
+                return SyncState.Unavailable;
             }
+            if (NativeLibraryPlan.FindSource(locations) is not { } root)
+            {
+                pass.Report("", name, SyncProblem.Catalog);
+                return SyncState.Unavailable;
+            }
+            if (ScanRunning()) return SyncState.Scanning;
 
             var catalog = FranchiseCatalog.Read(Path.Combine(root, FranchiseCatalog.FileName), current);
+            if (catalog.RetirementRevision is null or < 0) pass.Report("", name, SyncProblem.Export);
             var scope = Plugin.Instance.Configuration.AutomaticFranchiseIds.ToHashSet(StringComparer.Ordinal);
             var candidates = SourceSeries(id, root);
             var indexed = candidates.ToLookup(item => item.Path, StringComparer.Ordinal);
@@ -101,29 +128,38 @@ public sealed partial class NativeFranchiseMigration
             var ready = new List<string>();
             var needsScan = new Dictionary<string, string>(StringComparer.Ordinal);
             var held = new List<string>();
-            if (watchRecovery.Reason is { } reason) held.Add(reason);
-            if (pendingWatch is null && await MaintainSources(catalog, root, scope, indexed, held, token).ConfigureAwait(false))
+            if (watchRecovery.Reason is { } reason)
             {
-                RecordAutomaticHolds(held);
-                return;
+                held.Add(reason);
+                pass.Report("", "Watch order recovery", SyncProblem.Recovery);
             }
-            if (pendingWatch is null && await UpdateStorylines(catalog, root, scope, held, token).ConfigureAwait(false))
+            if (pendingWatch is null && await MaintainSources(catalog, root, scope, indexed, held, pass, token).ConfigureAwait(false))
             {
                 RecordAutomaticHolds(held);
-                return;
+                pass.Registered = state.Registry().Groups.Length;
+                return SyncState.Updating;
+            }
+            if (pendingWatch is null && await UpdateStorylines(catalog, root, scope, held, pass, token).ConfigureAwait(false))
+            {
+                RecordAutomaticHolds(held);
+                pass.Registered = state.Registry().Groups.Length;
+                return SyncState.Updating;
             }
             foreach (var guide in catalog.Franchises.Where(g => scope.Count == 0 || scope.Contains(g.FranchiseId)
                 || (g.ParentFranchiseId is { } parent && scope.Contains(parent))))
             {
                 token.ThrowIfCancellationRequested();
+                if (pass.DeferredMaintenance.Contains(guide.FranchiseId)) continue;
                 if (held.Any(issue => issue.StartsWith($"{guide.Title} ({guide.FranchiseId}): ", StringComparison.Ordinal))) continue;
                 try
                 {
                     var previous = NativeLibraryPlan.PreviousRegistration(guide, current, name);
                     if (pendingWatch is not null && previous?.Layout.SeriesPath == pendingWatch.SeriesPath) continue;
                     var availability = CheckAvailability(guide, previous, root, indexed, playing, out var inventory);
+                    if (availability == Availability.Playing) pass.Report(guide, SyncProblem.Playback);
                     if (availability == Availability.Indexing)
                     {
+                        pass.Report(guide, SyncProblem.Indexing);
                         if (indexRequested.GetValueOrDefault(guide.FranchiseId) != inventory)
                         {
                             needsScan.Add(guide.FranchiseId, inventory);
@@ -140,6 +176,8 @@ public sealed partial class NativeFranchiseMigration
                 }
                 catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
                 {
+                    pass.Report(guide, error is MappingConflict conflict ? conflict.Problem
+                        : error is InvalidOperationException ? SyncProblem.Source : SyncProblem.Storage);
                     held.Add($"{guide.Title} ({guide.FranchiseId}): {error.Message}");
                 }
             }
@@ -147,7 +185,7 @@ public sealed partial class NativeFranchiseMigration
             bool scanned = false;
             if (ready.Count > 0)
             {
-                var plan = NativeLibraryPlan.Build(name, root, catalog, current, ready.ToArray(), candidates, library, log, automatic: true);
+                var plan = NativeLibraryPlan.Build(name, root, catalog, current, ready.ToArray(), candidates, library, log, automatic: true, pass: pass);
                 held.AddRange(plan.Held);
                 if (plan.Changes.Length == 0)
                 {
@@ -155,7 +193,7 @@ public sealed partial class NativeFranchiseMigration
                 }
                 else
                 {
-                    await ActivateLibraryUnderLock(plan, token).ConfigureAwait(false);
+                    await ActivateLibraryUnderLock(plan, token, pass).ConfigureAwait(false);
                     scanned = plan.Changes.Any(change => change.Moves.Length > 0);
                     log.LogInformation("Automatic franchise update checked {Titles}",
                         string.Join(", ", plan.Changes.Select(change => change.Next.Layout.Title)));
@@ -172,8 +210,10 @@ public sealed partial class NativeFranchiseMigration
                     indexRequested[franchise] = inventory;
                 }
             }
-            if (pendingWatch is null) await UpdateWatchOrder(catalog, held, token).ConfigureAwait(false);
+            if (pendingWatch is null) await UpdateWatchOrder(catalog, held, pass, token).ConfigureAwait(false);
             RecordAutomaticHolds(held);
+            pass.Registered = state.Registry().Groups.Length;
+            return File.Exists(WatchChangePath) ? SyncState.Recovering : SyncState.Checked;
         }
         finally
         {
@@ -190,7 +230,7 @@ public sealed partial class NativeFranchiseMigration
         var seasons = (previous?.Layout.Seasons ?? []).ToLookup(season => season.AniListId);
         if (seasons.Any(group => group.Any(season => releases.GetValueOrDefault(group.Key) != season.SourceFolder)))
         {
-            throw new InvalidOperationException("The catalog changed an active release folder or identity.");
+            throw new MappingConflict("The catalog changed an active release folder or identity.");
         }
         var available = new List<int>();
         var newFiles = false;
@@ -225,7 +265,7 @@ public sealed partial class NativeFranchiseMigration
             var sources = indexed[folder].ToArray();
             if (sources.Length > 1)
             {
-                throw new InvalidOperationException("Jellyfin returned multiple original series for the same release folder.");
+                throw new MappingConflict("Jellyfin returned multiple original series for the same release folder.");
             }
             var indexedFiles = sources.Length == 0 ? [] : library.GetItemList(new InternalItemsQuery
                 {

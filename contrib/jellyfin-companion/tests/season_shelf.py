@@ -78,6 +78,7 @@ def run(args, root, container, base):
     automatic(True)
     app.run_task("RefreshLibrary")
     wait_for(lambda: len(seasons()) == 5 and len(app.items("Series")) == 1, 120)
+    wait_for(lambda: any(i["kind"] == "Export" and i["review"] for i in app.call("/RyokanCompanion/Health")["issues"]))
     # Older catalogs have no editorial order marker, even when they include releaseOrder.
     assert [row[0] for row in seasons()] == [*ids[:2], *ids[3:], ids[2]]
     guide["curatedReleaseOrder"] = True

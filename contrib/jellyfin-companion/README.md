@@ -49,6 +49,16 @@ Companion waits while someone plays the affected franchise and checks again when
 
 Automatic updates start after the first successful library activation. Set `EnableAutomaticUpdates` to `false` to pause them. For a limited rollout, set `AutomaticFranchiseIds` to the catalog IDs to update. An empty list covers the enrolled library. An outstanding manual preview or a nonempty `PreviewFranchiseIds` reserves the library for the operator.
 
+### Check synchronization
+
+In Companion 0.12.0, open **Dashboard → Plugins → Ryokan Companion → Settings** as a Jellyfin administrator. **Refresh status** reads the latest check without starting a scan. The page shows the registered group count, the last full check of the configured scope and the last verified replacement or removal. These results start fresh after a restart or a change to the update settings.
+
+- **Needs attention** gives you a next step for each conflict. For example, check the provider IDs and folders if a release appears to have changed identity. An older catalog that supports additions alone also appears here.
+- **Waiting to retry** covers playback, indexing and temporary failures. Companion checks again when playback stops, after a scan or every 15 minutes. A problem that repeats after at least one full retry interval moves to **Needs attention**. Playback waits always stay automatic.
+- An incomplete check keeps previous findings visible until a full check can confirm that they cleared. A paused or unavailable library has its own status.
+
+The report excludes viewer records, media paths and raw errors. The Jellyfin server log has technical details if you need them.
+
 ### Replacements and removals
 
 Use Companion 0.11.3 or later with a Ryokan build that exports `retirementRevision` and `retirements`. Allow a scan with all sources online after updating both applications. Companion records the verified episode IDs and starts tracking future changes. Older catalogs still support additions. Earlier missing files stay on hold.
@@ -141,6 +151,8 @@ python3 tests/season_posters.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompan
 The single-guide test accepts the 0.1.0 DLL with `--legacy` to rehearse removal of the old pilot collection. The library test uses 0.2.0 to verify the native pilot upgrade. It also replaces a scan during activation and cancels activation after Jellyfin removes the original items. Pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory for the desktop, mobile and TV-layout checks in Jellyfin Web. The TV check opens and closes **Watch order**, then presses Down to reach a visible Jellyfin card. The browser tests also open the named season and start playback from the saved resume position.
 
 Pass `--playwright` with the Playwright package directory to `tests/season_shelf.py` to test all three home rows in Jellyfin Web. The desktop test opens the movie from Next Up and resumes playback from Continue Watching. The narrow and TV layouts open the season from Recently Added.
+
+Pass the same option to `tests/maintenance.py` for desktop and phone checks of the administrator settings page, including a temporary outage, a mapping conflict and a failed status request. The maintenance test also verifies two viewers’ progress across a replacement, an episode removal and restoration, and full franchise re-enrollment.
 
 Pass `--catalog` with the published manifest to check that the plugin installer extracts the exact build.
 

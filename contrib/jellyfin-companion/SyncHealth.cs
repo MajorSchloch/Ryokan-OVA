@@ -1,0 +1,128 @@
+namespace Jellyfin.Plugin.RyokanCompanion;
+
+// Only fixed categories and catalog titles reach the dashboard. Exceptions may
+// contain private paths, viewer data or credentials and stay in the local log.
+internal enum SyncProblem
+{
+    Playback, Indexing, Storage, Source, Mapping, Special, Replacement, Storyline,
+    WatchOrder, Activation, Recovery, Catalog, Library, Export, Check
+}
+
+internal sealed class MappingConflict(string message, SyncProblem problem = SyncProblem.Mapping)
+    : InvalidOperationException(message)
+{
+    internal SyncProblem Problem => problem;
+}
+
+internal enum SyncState { Starting, Busy, Scanning, Recovering, Disabled, Setup, Preview, Unavailable, Updating, Checked, Failed }
+
+internal sealed record VerifiedChange(string Title, int Replaced, int Removed, DateTimeOffset At);
+
+internal sealed class SyncPass
+{
+    internal int? Registered { get; set; }
+    internal VerifiedChange? Change { get; set; }
+    internal readonly Dictionary<(string Id, SyncProblem Problem), string> Findings = new();
+    internal readonly HashSet<string> DeferredMaintenance = new(StringComparer.Ordinal);
+
+    internal void Report(FranchiseGuide guide, SyncProblem problem) => Report(guide.FranchiseId, guide.Title, problem);
+
+    internal void Report(string id, string title, SyncProblem problem) => Findings[(id, problem)] = title;
+}
+
+// The background worker is the sole publisher. Reading the dashboard never
+// acquires the migration semaphore or opens the library, journal or media.
+internal sealed class SyncHealth
+{
+    private sealed record Observation(string Title, DateTimeOffset Since, bool Review);
+    private readonly object gate = new();
+    private readonly Dictionary<(string Id, SyncProblem Problem), Observation> observations = new();
+    private DateTimeOffset? started, finished, lastFull;
+    private SyncState status = SyncState.Starting;
+    private int? registered;
+    private VerifiedChange? lastChange;
+    private string? scope;
+
+    private static string Scope(CompanionConfiguration config) =>
+        System.Text.Json.JsonSerializer.Serialize(new { config.LibraryName, config.AutomaticFranchiseIds,
+            config.PreviewFranchiseIds, config.NativeWatchOrderFranchiseIds, config.EnableAutomaticUpdates });
+
+    internal void Begin(CompanionConfiguration config)
+    {
+        lock (gate)
+        {
+            var next = Scope(config);
+            if (next != scope)
+            {
+                observations.Clear();
+                finished = lastFull = null;
+                registered = null;
+                lastChange = null;
+                status = SyncState.Starting;
+                scope = next;
+            }
+            started = DateTimeOffset.UtcNow;
+        }
+    }
+
+    internal void Finish(SyncPass pass, SyncState result)
+    {
+        lock (gate)
+        {
+            var now = DateTimeOffset.UtcNow;
+            started = null;
+            finished = now;
+            status = result;
+            registered = pass.Registered ?? registered;
+            lastChange = pass.Change ?? lastChange;
+            // A busy worker, an interrupted pass or a single maintenance operation
+            // cannot prove an earlier hold elsewhere in the library has cleared.
+            if (result == SyncState.Checked)
+            {
+                lastFull = now;
+                foreach (var key in observations.Keys.Except(pass.Findings.Keys).ToArray()) observations.Remove(key);
+            }
+            foreach (var (key, title) in pass.Findings)
+            {
+                var since = observations.GetValueOrDefault(key)?.Since ?? now;
+                bool review = key.Problem switch
+                {
+                    SyncProblem.Playback => false,
+                    SyncProblem.Mapping or SyncProblem.Special or SyncProblem.Replacement or SyncProblem.Library or SyncProblem.Export => true,
+                    _ => now - since >= AutomaticFranchiseUpdates.CatchUpInterval
+                };
+                observations[key] = new(title, since, review);
+            }
+        }
+    }
+
+    internal object Read(CompanionConfiguration config)
+    {
+        lock (gate)
+        {
+            var current = scope == Scope(config);
+            var now = DateTimeOffset.UtcNow;
+            var interval = AutomaticFranchiseUpdates.CatchUpInterval;
+            var mode = !config.EnableAutomaticUpdates ? SyncState.Disabled
+                : config.PreviewFranchiseIds is not { Length: 0 } ? SyncState.Preview
+                : current ? status : SyncState.Starting;
+            return new
+            {
+                library = config.LibraryName,
+                limited = config.AutomaticFranchiseIds is { Length: > 0 },
+                status = mode.ToString(),
+                running = current && started.HasValue,
+                stale = current && now - (started ?? finished) > interval * 2,
+                lastAttempt = current ? finished : null,
+                lastFullCheck = current ? lastFull : null,
+                intervalMinutes = (int)interval.TotalMinutes,
+                registered = current ? registered : null,
+                lastChange = current ? lastChange : null,
+                issues = observations.Where(_ => current).Select(pair => new
+                {
+                    pair.Value.Title, kind = pair.Key.Problem.ToString(), pair.Value.Since, pair.Value.Review
+                }).OrderByDescending(item => item.Review).ThenBy(item => item.Title).ToArray()
+            };
+        }
+    }
+}

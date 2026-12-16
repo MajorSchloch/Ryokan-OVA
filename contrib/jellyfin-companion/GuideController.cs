@@ -18,6 +18,17 @@ public sealed class GuideController(
 {
     private static readonly JsonSerializerOptions GuideJson = new(JsonSerializerDefaults.Web);
 
+    [Authorize, HttpGet("Health")]
+    public async Task<IActionResult> Health([FromServices] NativeFranchiseMigration migration)
+    {
+        var identity = await auth.GetAuthorizationInfo(HttpContext).ConfigureAwait(false);
+        if (!identity.IsAuthenticated || identity.IsApiKey || identity.UserId == Guid.Empty) return Unauthorized();
+        var user = users.GetUserById(identity.UserId);
+        if (user is null || user.HasPermission(PermissionKind.IsDisabled)
+            || !user.HasPermission(PermissionKind.IsAdministrator)) return Forbid();
+        return new JsonResult(migration.Health.Read(Plugin.Instance.Configuration), GuideJson);
+    }
+
     [Authorize, HttpGet("Guide/{itemId:guid}")]
     public Task<IActionResult> Guide(Guid itemId) => OpenGuide(itemId, play: false);
 

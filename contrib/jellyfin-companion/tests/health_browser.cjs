@@ -1,0 +1,62 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const fixture = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const { chromium } = require(fixture.playwright);
+const health = /\/RyokanCompanion\/Health(?:\?.*)?$/;
+
+async function check(browser, mode, width, height) {
+    const page = await browser.newPage({ viewport: { width, height } });
+    page.setDefaultTimeout(15000);
+    await page.goto(fixture.base + '/web/');
+    await page.locator('#txtManualName').fill(fixture.username);
+    await page.locator('#txtManualPassword').fill(fixture.password);
+    await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+    await page.waitForURL('**/home');
+
+    const settings = page.locator('#RyokanSettings');
+    const refresh = settings.locator('#ryokanRefresh');
+    const journey = settings.getByText('The Journey').first();
+    async function request(action, expected) {
+        const [response] = await Promise.all([page.waitForResponse(health), action()]);
+        assert.equal(response.request().method(), 'GET');
+        assert.equal(response.status(), expected);
+    }
+    async function issueVisible() {
+        await journey.waitFor({ state: 'attached' });
+        const collapsed = settings.locator('details:not([open])').filter({ hasText: 'The Journey' });
+        if (await collapsed.count()) await collapsed.first().locator('summary').first().click();
+        await journey.waitFor();
+        assert.ok(await settings.evaluate(el => el.scrollWidth <= el.clientWidth + 1), mode + ' overflow');
+    }
+
+    await request(() => page.goto(fixture.base + '/web/#/configurationpage?name=RyokanCompanion'), 200);
+    await settings.getByText('Ryokan Companion', { exact: true }).first().waitFor();
+    await issueVisible();
+    const section = fixture.review ? '#ryokanReview' : '#ryokanRetry';
+    assert.ok((await settings.locator(section).innerText()).includes('The Journey'));
+    if (fixture.review) assert.match(await settings.locator(section).innerText(), /Compare provider IDs/);
+    if (fixture.output) {
+        const prefix = fixture.review ? 'Review-' : 'Health-';
+        await page.screenshot({ path: path.join(fixture.output, prefix + mode + '.png') });
+    }
+
+    // Fail only the next status read, then recover with the real Jellyfin endpoint.
+    await page.route(health, route => route.fulfill({ status: 503 }), { times: 1 });
+    await request(() => refresh.press('Enter'), 503);
+    await settings.locator('#ryokanSummary').filter({ hasText: /could not|unable|unavailable|failed/i }).waitFor();
+    assert.equal(await journey.count(), 0, 'Do not display stale franchise data after a failed request');
+    await request(() => refresh.press('Space'), 200);
+    await issueVisible();
+    await page.close();
+}
+
+(async () => {
+    const browser = await chromium.launch();
+    try {
+        await check(browser, 'desktop', 1440, 960);
+        await check(browser, 'phone', 390, 844);
+        console.log('Checked Companion settings, keyboard refresh and error recovery on desktop and phone.');
+    } finally {
+        await browser.close();
+    }
+})().catch(error => { console.error(error); process.exitCode = 1; });

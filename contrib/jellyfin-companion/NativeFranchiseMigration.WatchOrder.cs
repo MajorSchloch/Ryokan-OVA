@@ -42,11 +42,12 @@ public sealed partial class NativeFranchiseMigration
             || NativeViewBuilder.IsBelow(item.Path, layout.SeriesPath)
             || layout.Seasons.Any(season => NativeViewBuilder.IsBelow(item.Path, season.SourceFolder))));
 
-    private async Task UpdateWatchOrder(FranchiseCatalog catalog, List<string> held, CancellationToken token)
+    private async Task UpdateWatchOrder(FranchiseCatalog catalog, List<string> held, SyncPass pass, CancellationToken token)
     {
         foreach (var group in state.Registry().Groups.Where(group => group.Guide is not null))
         {
             var guide = group.Guide!;
+            if (pass.DeferredMaintenance.Contains(guide.FranchiseId)) continue;
             var scope = Plugin.Instance.Configuration.AutomaticFranchiseIds;
             if (scope.Length != 0 && !scope.Contains(guide.FranchiseId, StringComparer.Ordinal)) continue;
             var enrolled = NativeWatchOrder.Enrolled(guide.FranchiseId);
@@ -66,10 +67,11 @@ public sealed partial class NativeFranchiseMigration
                 }
                 if (watchRetry.TryGetValue(guide.FranchiseId, out var hold) && DateTime.UtcNow < hold.Retry)
                 {
+                    pass.Report(guide, SyncProblem.WatchOrder);
                     held.Add(hold.Reason);
                     continue;
                 }
-                if (PlayingSeries(group.Layout)) continue;
+                if (PlayingSeries(group.Layout)) { pass.Report(guide, SyncProblem.Playback); continue; }
                 CheckWatchSources(group.Layout);
                 var series = FindGroup(group.Layout) ?? throw new InvalidOperationException("The native series is unavailable.");
                 VerifyNative(group.Layout);
@@ -104,6 +106,7 @@ public sealed partial class NativeFranchiseMigration
             }
             catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
             {
+                pass.Report(guide, SyncProblem.WatchOrder);
                 held.Add($"{guide.Title} (native TV): {error.Message}");
                 if (File.Exists(WatchChangePath)) break;
             }

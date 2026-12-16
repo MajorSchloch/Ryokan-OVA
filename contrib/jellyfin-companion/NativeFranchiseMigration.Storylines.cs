@@ -19,7 +19,7 @@ public sealed partial class NativeFranchiseMigration
     private static string SeasonFolder(NativeSeason season) => Path.GetDirectoryName(season.Videos[0].TargetPath)!;
 
     private async Task<bool> UpdateStorylines(FranchiseCatalog catalog, string root, HashSet<string> scope,
-        List<string> held, CancellationToken token)
+        List<string> held, SyncPass pass, CancellationToken token)
     {
         var registry = state.Registry();
         foreach (var child in catalog.Franchises.Where(g => g.ParentFranchiseId is not null))
@@ -34,9 +34,10 @@ public sealed partial class NativeFranchiseMigration
             var keep = before.Layout.Seasons.Except(moving).ToArray();
             try
             {
-                if (PlayingSeries(before.Layout)) continue;
+                if (PlayingSeries(before.Layout)) { pass.Report(child, SyncProblem.Playback); continue; }
                 if (storylineRetry.TryGetValue(child.FranchiseId, out var retry) && DateTime.UtcNow < retry.After)
                 {
+                    pass.Report(child, SyncProblem.Storyline);
                     held.Add(retry.Reason);
                     continue;
                 }
@@ -91,6 +92,7 @@ public sealed partial class NativeFranchiseMigration
             {
                 var reason = $"{child.Title}: {error.Message}";
                 storylineRetry[child.FranchiseId] = (DateTime.UtcNow + AutomaticFranchiseUpdates.CatchUpInterval, reason);
+                pass.Report(child, SyncProblem.Storyline);
                 held.Add(reason);
             }
         }

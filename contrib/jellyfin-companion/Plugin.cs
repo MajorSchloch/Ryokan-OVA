@@ -18,7 +18,7 @@ public sealed class CompanionConfiguration : BasePluginConfiguration
     public string[] NativeWatchOrderFranchiseIds { get; set; } = [];
 }
 
-public sealed class Plugin : BasePlugin<CompanionConfiguration>
+public sealed class Plugin : BasePlugin<CompanionConfiguration>, IHasWebPages
 {
     public Plugin(IApplicationPaths paths, IXmlSerializer serializer) : base(paths, serializer)
     {
@@ -32,6 +32,8 @@ public sealed class Plugin : BasePlugin<CompanionConfiguration>
     public override Guid Id => Guid.Parse("948884d3-3465-4b15-9b4a-3731b4d95cec");
     public override string Name => "Ryokan Companion";
     public override string Description => "Show native grouped anime series and watch guides in Jellyfin.";
+    public IEnumerable<PluginPageInfo> GetPages() =>
+        [new() { Name = "RyokanCompanion", DisplayName = Name, EmbeddedResourcePath = "Jellyfin.Plugin.RyokanCompanion.Web.settings.html" }];
 }
 
 public sealed class ServiceRegistrator : IPluginServiceRegistrator
