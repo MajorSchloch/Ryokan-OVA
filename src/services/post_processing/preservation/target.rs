@@ -208,10 +208,16 @@ fn compare_times(a: &[u64], b: &[u64]) -> Result<(), String> {
 }
 
 async fn decode(path: &Path, duration: f64) -> Result<Vec<u64>, String> {
+    // Two full sequential decodes share the comparison deadline. Bound
+    // frame parallelism so long HD episodes can finish on a multi-core
+    // host without letting FFmpeg allocate a thread per available CPU.
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get().min(3))
+        .to_string();
     let mut child = tool("ffprobe")
         .args([
             "-threads",
-            "1",
+            &threads,
             "-select_streams",
             "v:0",
             "-show_frames",
