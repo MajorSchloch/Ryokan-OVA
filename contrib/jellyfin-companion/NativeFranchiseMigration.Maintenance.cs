@@ -87,7 +87,7 @@ public sealed partial class NativeFranchiseMigration
     // Replayed events, downgraded catalogs and first contact during an outage
     // must never grant permission to retire a link.
     private async Task<bool> MaintainSources(FranchiseCatalog catalog, string root, HashSet<string> scope,
-        ILookup<string, Series> indexed, List<string> held, CancellationToken token)
+        ILookup<string, Series> indexed, List<string> held, SyncPass pass, CancellationToken token)
     {
         if (catalog.RetirementRevision is not long revision || revision < 0) return false;
         var events = catalog.Retirements ?? [];
@@ -111,7 +111,7 @@ public sealed partial class NativeFranchiseMigration
                     maintenanceRetries.Remove(layout.SeriesPath);
                 }
                 if (cursor?.Revision > revision)
-                    throw new InvalidOperationException("The retirement history went backwards. Verify the Ryokan database.");
+                    throw new MappingConflict("The retirement history went backwards. Verify the Ryokan database.");
                 var inventory = Inventory(layout);
                 var listed = catalog.Franchises.Any(g => g.FranchiseId == guide.FranchiseId);
                 if (cursor?.Revision == revision && cursor.Inventory == inventory && listed) continue;
@@ -135,15 +135,27 @@ public sealed partial class NativeFranchiseMigration
                     if (!listed) throw new InvalidOperationException("Missing source and guide without a matching Ryokan removal. Check the mount.");
                     continue;
                 }
-                if (PlayingSeries(layout)) continue;
+                if (PlayingSeries(layout))
+                {
+                    // Its old links are expected to be missing until playback stops.
+                    pass.DeferredMaintenance.Add(guide.FranchiseId);
+                    pass.Report(guide, SyncProblem.Playback);
+                    continue;
+                }
                 var change = PlanMaintenance(group, catalog, root, indexed, relevant, revision, cursor);
                 if (change is null) continue;
                 if (changed) NativeLayoutState.WriteJson(CursorPath, cursors);
                 await CommitMaintenance(change, catalog, token).ConfigureAwait(false);
+                var replacements = change.After.Layout.Seasons.SelectMany(s => s.Videos)
+                    .Count(v => change.Install.ContainsKey(v.TargetPath));
+                var removed = layout.Seasons.Sum(s => s.Videos.Length) - change.Stable.Count;
+                pass.Change = new(layout.Title, replacements, removed, DateTimeOffset.UtcNow);
                 return true; // Re-read the catalog, index and scope after our scan.
             }
             catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
             {
+                pass.Report(guide, error is MappingConflict conflict ? conflict.Problem
+                    : error is IOException or UnauthorizedAccessException ? SyncProblem.Storage : SyncProblem.Source);
                 held.Add($"{guide.Title} ({guide.FranchiseId}): {error.Message}");
                 if (File.Exists(MaintenanceJournal)) return true;
             }
@@ -170,7 +182,7 @@ public sealed partial class NativeFranchiseMigration
             var prior = guide.Releases.Single(r => r.AniListId == release.First().AniListId);
             if (prior.Alias != alias || prior.SourceProviderId is null || Path.Combine(root, alias) != folder
                 || release.Any(s => s.AniListId != prior.AniListId))
-                throw new InvalidOperationException("The registered source identity changed.");
+                throw new MappingConflict("The registered source identity changed.");
             var saved = release.SelectMany(s => s.Videos).ToArray();
             var files = Directory.Exists(folder) ? NativeViewBuilder.SourceVideos(folder) : [];
             if (files.Count == 0 && Exists(folder) && !Directory.Exists(folder))
@@ -180,7 +192,7 @@ public sealed partial class NativeFranchiseMigration
                 || r.SourceProviderId == prior.SourceProviderId).Select(r => (Guide: g, Release: r))).ToArray();
             if (claims.Any(c => c.Guide != published || c.Release.Alias != alias || c.Release.AniListId != prior.AniListId
                 || c.Release.SourceProviderId != prior.SourceProviderId) || claims.Length > 1)
-                throw new InvalidOperationException("Another release may own this alias or provider ID.");
+                throw new MappingConflict("Another release may own this alias or provider ID.");
             if (missing.Length == 0)
             {
                 next.AddRange(release);
@@ -201,7 +213,7 @@ public sealed partial class NativeFranchiseMigration
                 {
                     if (files.Contains(video.SourcePath)) { videos.Add(video); continue; }
                     if (season.IsSpecials || video.SpecialAniListId.HasValue || (before.Features ?? []).Any(f => f.EpisodePath == video.TargetPath))
-                        throw new InvalidOperationException("An attached special needs its own mapping check.");
+                        throw new MappingConflict("An attached special needs its own mapping check.", SyncProblem.Special);
                     var matches = evidence.Where(e => e.Paths.Any(p => Path.Combine(folder, p) == video.SourcePath)).ToArray();
                     if (matches.Length != 1 || Exists(video.SourcePath)
                         || new FileInfo(video.TargetPath).LinkTarget != video.SourcePath)
@@ -214,7 +226,7 @@ public sealed partial class NativeFranchiseMigration
                             || matches[0].ReplacementBytes != new FileInfo(path).Length)
                             throw new InvalidOperationException("The verified replacement file is unavailable or changed.");
                         if (Path.GetExtension(video.TargetPath) != Path.GetExtension(path))
-                            throw new InvalidOperationException("Changing the video extension may change the playback identity. Review the replacement.");
+                            throw new MappingConflict("Changing the video extension may change the playback identity. Review the replacement.", SyncProblem.Replacement);
                         var updated = VerifyReplacement(season, video, path, prior.SourceProviderId.Value, indexed);
                         videos.Add(updated);
                         install.Add(updated.TargetPath, path);
@@ -248,7 +260,7 @@ public sealed partial class NativeFranchiseMigration
         var retained = next.SelectMany(s => s.Videos).Select(v => v.TargetPath).ToHashSet();
         var stable = cursor.Episodes.Where(p => retained.Contains(p.Key)).ToDictionary(p => p.Key, p => p.Value);
         if (stable.Count != retained.Count || stable.Any(p => current.TryGetValue(p.Key, out var existing) && existing.Id != p.Value))
-            throw new InvalidOperationException("The identity of a retained native episode changed.");
+            throw new MappingConflict("The identity of a retained native episode changed.");
         return new SourceChange(Guid.NewGuid(), state.Registry().Revision, before, after, root, revision,
             retire.ToArray(), install, stable, pendingImports);
     }
@@ -309,7 +321,7 @@ public sealed partial class NativeFranchiseMigration
                 if (item.ParentId != season.SourceSeasonId || item.IndexNumber is not int start || start <= 0
                     || (item.IndexNumberEnd ?? start) < start
                     || spans.Any(s => s.Start <= (item.IndexNumberEnd ?? start) && s.End >= start))
-                    throw new InvalidOperationException("A concurrent import may overlap a registered episode.");
+                    throw new MappingConflict("A concurrent import may overlap a registered episode.");
                 spans.Add((start, item.IndexNumberEnd ?? start));
             }
             pending.Add(group.Key, extras);
@@ -344,7 +356,7 @@ public sealed partial class NativeFranchiseMigration
             var release = after.Guide!.Releases.SingleOrDefault(r => r.AniListId == season.AniListId);
             var prior = before.Guide!.Releases.Single(r => r.AniListId == season.AniListId);
             if (release is null || release.Alias != prior.Alias || release.SourceProviderId != prior.SourceProviderId)
-                throw new InvalidOperationException("The remaining release changed its provider or folder.");
+                throw new MappingConflict("The remaining release changed its provider or folder.");
         }
     }
 
@@ -449,7 +461,7 @@ public sealed partial class NativeFranchiseMigration
             var feature = change.After.Features?.SingleOrDefault(f => f.EpisodePath == video.TargetPath);
             if (feature is null ? item.Path != video.TargetPath || item is not Episode
                 : item.Path != feature.ExtraPath || item is not Video { ExtraType: not null })
-                throw new InvalidOperationException("The saved native identity points to a different item.");
+                throw new MappingConflict("The saved native identity points to a different item.");
             items.Add(item);
         }
         foreach (var viewer in users.GetUsers())

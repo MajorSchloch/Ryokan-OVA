@@ -51,7 +51,7 @@ internal sealed record NativeLibraryPlan(
 
     internal static NativeLibraryPlan Build(
         string name, string sourceRoot, FranchiseCatalog catalog, NativeRegistry active, string[] configuredIds,
-        IReadOnlyList<Series> sources, ILibraryManager library, ILogger log, FranchiseChange[]? retry = null, bool automatic = false)
+        IReadOnlyList<Series> sources, ILibraryManager library, ILogger log, FranchiseChange[]? retry = null, bool automatic = false, SyncPass? pass = null)
     {
         if (File.Exists(ApplyingPath) || File.Exists(RollbackPath))
         {
@@ -76,6 +76,7 @@ internal sealed record NativeLibraryPlan(
         {
             foreach (var id in retryLayouts.Keys.Where(id => !known.Contains(id)))
             {
+                pass?.Report(id, retryLayouts[id].Title, SyncProblem.Activation);
                 held.Add($"{retryLayouts[id].Title}: The franchise is missing from the current Ryokan catalog.");
             }
         }
@@ -96,7 +97,7 @@ internal sealed record NativeLibraryPlan(
                 {
                     if (guide.Releases.Any(release => release.Alias is not null && sharedAliases.Contains(release.Alias)))
                     {
-                        throw new InvalidOperationException("An original release alias appears more than once.");
+                        throw new MappingConflict("An original release alias appears more than once.");
                     }
                     var previous = PreviousRegistration(guide, active, name);
                     var target = previous?.Layout.SeriesPath ??
@@ -125,6 +126,7 @@ internal sealed record NativeLibraryPlan(
                 catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException or ArgumentException)
                 {
                     RemoveStage(stage);
+                    pass?.Report(guide, error is MappingConflict conflict ? conflict.Problem : SyncProblem.Activation);
                     held.Add($"{guide.Title}: {error.Message}");
                     if (!automatic)
                     {
@@ -165,7 +167,7 @@ internal sealed record NativeLibraryPlan(
         if (matches.Length > 1 || matches.Any(group => group.Layout.LibraryName != name
             || group.Layout.Seasons.Any(season => !ids.Contains(season.AniListId))))
         {
-            throw new InvalidOperationException("The catalog changes an active franchise boundary.");
+            throw new MappingConflict("The catalog changes an active franchise boundary.");
         }
         return matches.SingleOrDefault();
     }

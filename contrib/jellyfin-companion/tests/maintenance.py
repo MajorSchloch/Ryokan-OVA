@@ -1,18 +1,44 @@
 """Verify receipt-backed native updates against an isolated Jellyfin with generated media."""
 import json
 import os
+import subprocess
 import uuid
 from urllib.request import Request, urlopen
 
 from library import ACTIVATE, PREPARE, group, release
-from verify import ASSEMBLY, GUID, Jellyfin, main, wait_for, write_media
+from verify import ASSEMBLY, GUID, ROOT, Jellyfin, main, wait_for, write_media
 
 
 def run(args, root, container, base):
     app = Jellyfin(base)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
-    first = app.setup("FixtureAdmin", uuid.uuid4().hex)
-    second = app.call("/Users/New", "POST", {"Name": "Viewer", "Password": uuid.uuid4().hex})["Id"]
+    password, secret = uuid.uuid4().hex, uuid.uuid4().hex
+    first = app.setup("FixtureAdmin", password)
+    second = app.call("/Users/New", "POST", {"Name": "Viewer", "Password": secret})["Id"]
+    endpoint = "/RyokanCompanion/Health"
+    app.call(endpoint, token="", expected=401)
+    viewer = Jellyfin(base, "ViewerFixture").call("/Users/AuthenticateByName", "POST", {"Username": "Viewer", "Pw": secret})
+    app.call(endpoint, token=viewer["AccessToken"], expected=403)
+    pages = app.call("/web/ConfigurationPages")
+    assert any(page["Name"] == "RyokanCompanion" and uuid.UUID(page["PluginId"]) == uuid.UUID(GUID) for page in pages)
+
+    def health():
+        report = app.call(endpoint)
+        assert all(text not in json.dumps(report) for text in ("/media/", "/config/", first, second, "PlaybackPositionTicks"))
+        return report
+
+    def complete():
+        report = health()
+        return (report["status"] == "Checked" and not report["running"] and report["lastFullCheck"]
+                and not report["issues"] and report)
+
+    def check_browser(review):
+        if args.playwright:
+            subprocess.run(["node", str(ROOT / "tests/health_browser.cjs")], check=True, text=True, input=json.dumps({
+                "base": base, "username": "FixtureAdmin", "password": password, "review": review,
+                "playwright": str(args.playwright.resolve()), "output": str(args.output.resolve()) if args.output else None,
+            }))
+
     story = release(930001, "River Crossing")
     sequel = release(930002, "Return Journey", "tv", "sequel", story["aniListId"])
     bonus = release(930003, "Bridge Crossing", "ova", "side-story", story["aniListId"])
@@ -46,6 +72,16 @@ def run(args, root, container, base):
         data = app.call(f"/UserItems/{item}/UserData?userId={viewer}")
         return {k: data.get(k) for k in ("Played", "PlaybackPositionTicks", "PlayCount", "LastPlayedDate", "IsFavorite")}
 
+    def save_progress(item, watched_by, resumed_by, seconds):
+        ticks = seconds * 10_000_000
+        app.call(f"/UserPlayedItems/{item}?userId={watched_by}", "POST")
+        app.call(f"/UserItems/{item}/UserData?userId={resumed_by}", "POST",
+                 {"PlaybackPositionTicks": ticks, "IsFavorite": True})
+        saved = {user: progress(user, item) for user in (first, second)}
+        assert saved[watched_by]["Played"] and not saved[resumed_by]["Played"]
+        assert saved[resumed_by]["PlaybackPositionTicks"] == ticks and saved[resumed_by]["IsFavorite"]
+        return saved
+
     def slots():
         episodes = app.items("Episode", ParentId=series)
         result = {(item["ParentIndexNumber"], item["IndexNumber"]): item["Id"] for item in episodes}
@@ -62,6 +98,7 @@ def run(args, root, container, base):
 
     publish(0)
     automatic(False)
+    assert health()["status"] == "Disabled"
     app.call("/Library/VirtualFolders?name=Anime&collectionType=tvshows&paths=/media&refreshLibrary=false", "POST",
              {"LibraryOptions": {"EnableRealtimeMonitor": False, "EnableAutomaticSeriesGrouping": False,
               "TypeOptions": [{"Type": k, "MetadataFetchers": [], "ImageFetchers": []}
@@ -74,13 +111,10 @@ def run(args, root, container, base):
     ids = slots()
     assert ids.keys() == {(1, 1), (1, 2), (2, 1), (3, 1)}
     resumed = ids[1, 2]
-    app.call(f"/UserPlayedItems/{resumed}?userId={first}", "POST")
-    app.call(f"/UserItems/{resumed}/UserData?userId={second}", "POST",
-             {"PlaybackPositionTicks": 370000000, "IsFavorite": True})
-    saved = [progress(user, resumed) for user in (first, second)]
-    assert saved[0]["Played"] and saved[1]["PlaybackPositionTicks"] == 370000000 and saved[1]["IsFavorite"]
+    saved = {resumed: save_progress(resumed, first, second, 37)}
     automatic(True)
     scan(lambda: (native / "maintenance-cursors.json").exists() and settled())
+    assert wait_for(complete)["registered"] == 1
     baseline = registry.read_bytes()
     layout = json.loads(baseline)["groups"][0]["layout"]
     generated = root / layout["seriesPath"].lstrip("/")
@@ -90,16 +124,38 @@ def run(args, root, container, base):
     def verified(expected):
         return (settled() and slots() == expected and [s["Id"] for s in app.items("Series")] == [series]
                 and len(app.items("Episode")) == len(expected)
-                and [progress(user, resumed) for user in (first, second)] == saved)
+                and all(progress(user, item) == snapshot for item in expected.values() if item in saved
+                        for user, snapshot in saved[item].items()))
 
     # A missing mount cannot retire a release, even if its entire folder is gone.
     offline = root / "offline"
     source.rename(offline)
     scan(lambda: json.loads(review.read_text()))
     assert registry.read_bytes() == baseline and one.is_symlink() and two.is_symlink()
+    wait_for(lambda: any(i["title"] == "The Journey" and i["kind"] == "Storage" and not i["review"]
+                         for i in health()["issues"]))
+    check_browser(review=False)
     offline.rename(source)
     scan(lambda: verified(ids))
+    wait_for(complete)
     print("A temporary source outage preserved both links, episode IDs and viewer data.", flush=True)
+
+    story["alias"] = "Changed folder"
+    publish(0)
+    scan(lambda: any(i["kind"] == "Mapping" and i["review"] for i in health()["issues"]))
+    assert registry.read_bytes() == baseline
+    check_browser(review=True)
+    story["alias"] = source.name
+    publish(0)
+    scan(lambda: verified(ids) and complete())
+    # Bad catalog data must not replace the previous successful check with a clean result.
+    before_error = complete()["lastFullCheck"]
+    catalog.write_text("{")
+    scan(lambda: health()["status"] == "Failed")
+    assert health()["lastFullCheck"] == before_error and registry.read_bytes() == baseline
+    publish(0)
+    scan(lambda: verified(ids) and complete())
+    print("Verified administrator access, automatic waits, identity conflicts and recovery.", flush=True)
 
     # A plausible filename alone and evidence for another provider are insufficient.
     new = original.with_name("River Crossing Restored S01E02.mp4")
@@ -115,10 +171,18 @@ def run(args, root, container, base):
     # A distinct new episode should still join through the ordinary append pass.
     third = episode.with_name(episode.name.replace("E01", "E03"))
     os.link(episode, third)
+    session = {"ItemId": ids[2, 1], "PlaySessionId": uuid.uuid4().hex, "PositionTicks": 0}
+    app.call("/Sessions/Playing", "POST", session, 204)
     publish(2, upgrade)
-    scan(lambda: (1, 3) in slots() and verified({**ids, (1, 3): slots()[1, 3]})
-         and os.readlink(two) == "/media/" + new.relative_to(media).as_posix())
+    scan(lambda: [(i["kind"], i["review"]) for i in health()["issues"]] == [("Playback", False)])
+    assert registry.read_bytes() == baseline and json.loads(review.read_text()) == []
+    print("Playback deferred the source change without a conflicting review case.", flush=True)
+    app.call("/Sessions/Playing/Stopped", "POST", session, 204)
+    wait_for(lambda: (1, 3) in slots() and verified({**ids, (1, 3): slots()[1, 3]})
+             and os.readlink(two) == "/media/" + new.relative_to(media).as_posix(), 120)
     ids[1, 3] = slots()[1, 3]
+    changed = wait_for(complete)["lastChange"]
+    assert changed["replaced"] == 1 and changed["removed"] == 0
     playback = [json.loads(path.read_text()) for path in (native / "playback").glob("*.json")]
     assert any(record["NativeId"].replace("-", "") == resumed and record["Data"]["PlaybackPositionTicks"] == 370000000
                for batch in playback for record in batch)
@@ -129,6 +193,8 @@ def run(args, root, container, base):
         assert stream.status == 206 and b"ftyp" in stream.read(32)
     print("Verified a renamed replacement, subtitle link, playback and two viewers' progress.", flush=True)
 
+    # Reverse the viewers for E01 so swapping the two episodes' history also fails.
+    saved[ids[1, 1]] = save_progress(ids[1, 1], second, first, 63)
     retired = dict(id=3, sourceProviderId=story["sourceProviderId"], alias=story["alias"],
                    paths=[episode.relative_to(source).as_posix()])
     removed = root / episode.name
@@ -139,6 +205,8 @@ def run(args, root, container, base):
          and verified({key: value for key, value in ids.items() if key != (1, 1)}))
     assert not os.path.lexists(one) and not os.path.lexists(one.with_suffix(".en.srt"))
     assert not one.with_suffix(".nfo").exists() and two.is_symlink()
+    changed = wait_for(complete)["lastChange"]
+    assert changed["removed"] == 1 and changed["replaced"] == 0
 
     # An obsolete receipt must never remove a restored episode on a later outage.
     removed.rename(episode)
@@ -152,12 +220,12 @@ def run(args, root, container, base):
     removed.rename(episode)
     publish(3)
     scan(lambda: verified(ids))
-    print("Verified selective retirement, re-addition and rejection of the stale receipt.", flush=True)
+    print("Verified selective retirement, both viewers' progress after re-addition and stale receipt rejection.", flush=True)
 
     # The release is no longer in the guide, but its final receipt still identifies it.
     folder = media / bonus["alias"]
     movie, = (folder / "Season 01").glob("*.mp4")
-    app.call(f"/UserPlayedItems/{ids[3, 1]}?userId={first}", "POST")
+    save_progress(ids[3, 1], first, second, 51)
     parts.remove(bonus)
     folder.rename(offline)
     publish(4, dict(id=4, sourceProviderId=bonus["sourceProviderId"], alias=bonus["alias"],
@@ -188,7 +256,12 @@ def run(args, root, container, base):
     write_media(root, container, [movie])
     publish(5)
     scan(lambda: (4, 1) in slots() and verified({**retained, (4, 1): slots()[4, 1]}))
-    assert slots()[4, 1] not in ids.values() and not progress(first, slots()[4, 1])["Played"]
+    movie_id = slots()[4, 1]
+    assert movie_id not in ids.values()
+    for user in (first, second):
+        data = progress(user, movie_id)
+        assert not data["Played"] and not data["IsFavorite"] and data["PlaybackPositionTicks"] == 0
+    saved[movie_id] = save_progress(movie_id, first, second, 91)
     print("Verified singleton imports and reserved slots for retired releases.", flush=True)
 
     # Losing the entire catalog alone must not tear down the registration.
@@ -212,8 +285,8 @@ def run(args, root, container, base):
     (root / "retained-movie").rename(directory)
     parts.extend([story, movie])
     publish(7)
-    scan(lambda: generated.exists() and verified({**retained, (4, 1): slots().get((4, 1))}))
-    print("Verified a missing catalog entry, complete retirement and automatic re-enrollment.", flush=True)
+    scan(lambda: generated.exists() and verified({**retained, (4, 1): movie_id}))
+    print("Verified complete retirement and automatic re-enrollment with the same IDs and viewer data.", flush=True)
 
 
 if __name__ == "__main__":

@@ -155,10 +155,10 @@ public sealed partial class NativeFranchiseMigration(
         }).OfType<Series>().Where(item => NativeViewBuilder.IsBelow(item.Path, source)).ToArray();
 
     private NativeLibraryPlan BuildLibraryPreview(string name, Guid id, string source, string[] configuredIds,
-        FranchiseChange[]? retry = null, bool automatic = false)
+        FranchiseChange[]? retry = null, bool automatic = false, SyncPass? pass = null)
     {
         var catalog = FranchiseCatalog.Read(Path.Combine(source, FranchiseCatalog.FileName), state.Registry());
-        return NativeLibraryPlan.Build(name, source, catalog, state.Registry(), configuredIds, SourceSeries(id, source), library, log, retry, automatic);
+        return NativeLibraryPlan.Build(name, source, catalog, state.Registry(), configuredIds, SourceSeries(id, source), library, log, retry, automatic, pass);
     }
 
     public async Task ActivateLibrary(CancellationToken cancellationToken)
@@ -175,7 +175,7 @@ public sealed partial class NativeFranchiseMigration(
         }
     }
 
-    private async Task ActivateLibraryUnderLock(NativeLibraryPlan plan, CancellationToken cancellationToken)
+    private async Task ActivateLibraryUnderLock(NativeLibraryPlan plan, CancellationToken cancellationToken, SyncPass? pass = null)
     {
         var (name, id, locations) = Library();
         if (plan.LibraryName != name || !locations.Contains(plan.SourceRoot, StringComparer.Ordinal))
@@ -234,7 +234,7 @@ public sealed partial class NativeFranchiseMigration(
             throw new InvalidOperationException("The Anime library changed before the franchise retry.");
         }
 
-        var retry = BuildLibraryPreview(name, id, plan.SourceRoot, plan.PreviewFranchiseIds ?? [], deferred, plan.Automatic);
+        var retry = BuildLibraryPreview(name, id, plan.SourceRoot, plan.PreviewFranchiseIds ?? [], deferred, plan.Automatic, pass);
         log.LogInformation("Prepared a fresh preview for {Count} changed native franchises", retry.Changes.Length);
         foreach (var reason in retry.Held)
         {
@@ -243,6 +243,7 @@ public sealed partial class NativeFranchiseMigration(
         var stillChanging = await ApplyLibraryPlan(retry, updatedLibrary.Locations, cancellationToken).ConfigureAwait(false);
         foreach (var change in stillChanging)
         {
+            pass?.Report(change.Next.Layout.FranchiseId, change.Next.Layout.Title, SyncProblem.Indexing);
             log.LogWarning("Held native franchise {FranchiseId} because more videos appeared during its retry. Prepare a fresh preview.",
                 change.Next.Layout.FranchiseId);
         }

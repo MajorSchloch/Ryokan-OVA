@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Ryokan Companion</title></head><body>
+<div id="RyokanSettings" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-button">
+    <style>
+        #RyokanSettings .content-primary { max-width: 46em; overflow-wrap: anywhere; }
+        #RyokanSettings .ry-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5em; }
+        #RyokanSettings .ry-head h2 { margin:.5em 0; }
+        #RyokanSettings button { margin:0; text-transform:none; min-height:2.75em; }
+        #RyokanSettings .ry-state { margin:1.2em 0; padding:1em 1.2em; border-inline-start:.26em solid var(--mark,currentColor); background:rgba(127,127,127,.11); }
+        #RyokanSettings .ry-state[data-tone="clear"] { --mark:#40b88b; }
+        #RyokanSettings .ry-state[data-tone="wait"] { --mark:#00a4dc; }
+        #RyokanSettings .ry-state[data-tone="review"] { --mark:#e9a43c; }
+        #RyokanSettings #ryokanSummary { font-size:1.18em; font-weight:600; }
+        #RyokanSettings p { margin:.35em 0 0; line-height:1.5; }
+        #RyokanSettings p:empty { display:none; }
+        #RyokanSettings .ry-muted { font-size:.94em; opacity:.82; }
+        #RyokanSettings h3, #RyokanSettings summary { font-weight:600; font-size:1.08em; margin:1.15em 0 .25em; }
+        #RyokanSettings summary { cursor:pointer; padding:.65em 0; }
+        #RyokanSettings ul { margin:0; padding:0; list-style:none; }
+        #RyokanSettings li { padding:.9em 0; border-top:1px solid rgba(127,127,127,.35); }
+        #RyokanSettings button:focus-visible, #RyokanSettings summary:focus-visible { outline:2px solid currentColor; outline-offset:3px; }
+        #RyokanSettings #ryokanFacts { margin-top:1.2em; }
+    </style>
+    <div data-role="content"><div class="content-primary">
+        <div class="ry-head">
+            <h2>Ryokan Companion</h2>
+            <button type="button" is="emby-button" class="raised" id="ryokanRefresh">Refresh status</button>
+        </div>
+        <div class="ry-state" role="status" aria-live="polite">
+            <div id="ryokanSummary">Loading sync status…</div>
+            <p id="ryokanHint"></p>
+        </div>
+        <div id="ryokanReview"></div>
+        <div id="ryokanRetry"></div>
+        <div id="ryokanFacts" class="ry-muted"></div>
+    </div></div>
+    <script>
+    (function () {
+        const page = document.querySelector('#RyokanSettings');
+        const field = id => page.querySelector('#ryokan' + id);
+        const refresh = field('Refresh');
+        let generation = 0;
+        const time = value => new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+        const count = (n, name) => n + ' ' + name + (n === 1 ? '' : 's');
+        const problems = {
+            Playback: ['Waiting for playback to finish.', ''],
+            Indexing: ['Jellyfin is still indexing the release.', 'Check the episode list in Jellyfin and scan the library if files are missing.'],
+            Storage: ['The source folder or a linked file is unavailable.', 'Check that Jellyfin can read the original media and subtitles, then scan the library.'],
+            Source: ['A source change could not be verified.', 'Compare the files with Ryokan’s import and removal history. Check the original links before changing the group.'],
+            Mapping: ['The release or episode identity conflicts with the saved group.', 'Compare provider IDs, episode numbers and release folders in Ryokan and Jellyfin.'],
+            Special: ['An attached special changed.', 'Verify the special’s parent release and episode number in Ryokan.'],
+            Replacement: ['The replacement has a different file extension.', 'Check the episode and its playback history before changing its Jellyfin path.'],
+            Storyline: ['Companion could not separate a storyline.', 'Check for overlapping releases or attached specials in the two storylines.'],
+            WatchOrder: ['The native watch order could not be verified.', 'Check the main route for missing episodes and confirm which bonuses are optional.'],
+            Activation: ['The group could not be updated safely.', 'Check the Jellyfin log for the affected release and verify its original episode list.'],
+            Recovery: ['An interrupted update needs to finish.', 'Check the Jellyfin log for recovery errors before starting a new preview.'],
+            Catalog: ['The Ryokan catalog is unavailable.', 'Check the shared library folder and Ryokan’s catalog export.'],
+            Library: ['The grouped library location is missing.', 'Check the library folders in Jellyfin and restore the Companion location.'],
+            Export: ['The catalog supports additions only.', 'Update Ryokan and refresh its catalog so Companion can verify replacements and removals.'],
+            Check: ['Companion could not finish the check.', 'Open Jellyfin’s server log and look for the latest automatic franchise update error.']
+        };
+        function add(parent, tag, text, cls) {
+            const node = document.createElement(tag);
+            node.textContent = text;
+            if (cls) node.className = cls;
+            parent.append(node);
+            return node;
+        }
+        function headline(title, hint, tone) {
+            field('Summary').textContent = title;
+            field('Hint').textContent = hint;
+            field('Summary').parentNode.dataset.tone = tone;
+        }
+        function clear() {
+            for (const id of ['Review','Retry','Facts']) field(id).replaceChildren();
+        }
+        function render(data) {
+            const review = data.issues.filter(row => row.review);
+            const waiting = data.issues.filter(row => !row.review);
+            const expanded = field('Retry').querySelector('details')?.open;
+            clear();
+            const timing = 'Checks run after library scans and every ' + data.intervalMinutes + ' minutes.';
+            const states = {
+                Starting: ['Waiting for the first check', 'Companion checks the library after startup or a settings change.'],
+                Setup: ['Grouping is not active', 'Use Scheduled Tasks to prepare and review the Ryokan library groups before activation.'],
+                Disabled: ['Automatic updates are off', 'Enable automatic updates in the Companion configuration to resume syncing.'],
+                Preview: ['Manual preview', 'Automatic updates are paused. Review the prepared groups and check the preview scope.'],
+                Scanning: ['Waiting for the library scan', 'Companion checks again after the scan finishes.'],
+                Busy: ['Another library task is running', timing],
+                Recovering: ['Finishing an interrupted update', 'Companion will recheck the library automatically.'],
+                Updating: ['Updating library groups', 'The next check will verify the remaining groups.'],
+                Failed: ['The last check failed', 'Companion will retry automatically.'],
+                Unavailable: ['Library unavailable', 'Companion will retry automatically.']
+            };
+            if (data.stale) headline('Sync status is out of date', 'Check Jellyfin’s server log. The last results are shown below.', 'review');
+            else if (data.running) headline('Checking the library…', 'Showing the last results while the check runs.', 'wait');
+            else if (states[data.status]) headline(...states[data.status], review.length ? 'review' : 'wait');
+            else if (data.status !== 'Checked') headline('Sync status unavailable', 'Refresh status to try again.', 'review');
+            else if (review.length) headline(count(review.length, 'issue') + (review.length === 1 ? ' needs' : ' need') + ' attention', 'Other verified groups can still update automatically.', 'review');
+            else if (waiting.length) headline('No action needed', waiting.every(row => row.kind === 'Playback')
+                ? 'Companion will check again when playback stops.' : timing, 'wait');
+            else headline('No issues found', timing, 'clear');
+
+            if (review.length) {
+                add(field('Review'), 'h3', 'Needs attention');
+                list(field('Review'), review);
+            }
+            if (waiting.length) {
+                const details = add(field('Retry'), 'details', '');
+                details.open = expanded ?? !review.length;
+                add(details, 'summary', 'Waiting to retry (' + waiting.length + ')');
+                list(details, waiting);
+            }
+            function list(parent, rows) {
+                const ul = add(parent, 'ul', '');
+                for (const row of rows) {
+                    const li = add(ul, 'li', '');
+                    const [reason, action] = problems[row.kind] || problems.Check;
+                    add(li, 'strong', row.title);
+                    add(li, 'p', reason);
+                    if (row.review) add(li, 'p', action);
+                    add(li, 'p', 'First seen ' + time(row.since), 'ry-muted');
+                }
+            }
+            const facts = field('Facts');
+            add(facts, 'p', [data.library, data.registered == null ? '' : count(data.registered, 'registered group'),
+                data.limited ? 'Selected groups only' : ''].filter(Boolean).join(' · '));
+            if (data.lastFullCheck) add(facts, 'p', 'Last full check · ' + time(data.lastFullCheck));
+            if (data.lastAttempt && data.lastAttempt !== data.lastFullCheck) add(facts, 'p', 'Last attempt · ' + time(data.lastAttempt));
+            const change = data.lastChange;
+            if (change) {
+                const changes = [change.replaced && count(change.replaced, 'replacement'), change.removed && count(change.removed, 'removal')].filter(Boolean);
+                add(facts, 'p', ['Last verified change', change.title, changes.join(', '), time(change.at)].join(' · '));
+            }
+        }
+        async function load() {
+            const request = ++generation;
+            const client = ApiClient, user = client.getCurrentUserId(), token = client.accessToken();
+            const valid = () => request === generation && client === ApiClient && user === client.getCurrentUserId() && token === client.accessToken();
+            refresh.disabled = true;
+            try {
+                const data = await client.ajax({ type:'GET', url:client.getUrl('RyokanCompanion/Health'), dataType:'json', cache:false });
+                if (valid()) render(data);
+            } catch {
+                if (valid()) {
+                    clear();
+                    headline('Could not load sync status', 'Check your administrator session and refresh status.', 'review');
+                }
+            } finally {
+                if (request === generation) {
+                    if (!valid()) {
+                        clear();
+                        headline('Session changed', 'Refresh status with an administrator account.', 'wait');
+                    }
+                    refresh.disabled = false;
+                }
+            }
+        }
+        page.addEventListener('pageshow', load);
+        page.addEventListener('pagehide', () => { generation++; clear(); headline('Loading sync status…', '', 'wait'); });
+        refresh.onclick = load;
+    })();
+    </script>
+</div></body></html>
