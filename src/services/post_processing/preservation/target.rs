@@ -140,15 +140,57 @@ pub(super) fn check_target(
     Ok(())
 }
 
+// Permit a second video proof only for the decimal / rational film-rate
+// pair. Capture this before prepare() normalizes the source header.
+pub(super) fn film_rates(old: &Inventory, new: &Inventory) -> bool {
+    new.video[RATE] == "24000/1001" && close_rate(old.video[RATE].as_str(), Some("2997/125"))
+}
+
 pub(super) async fn compare_frames(
     source: &Path,
     library: &Path,
     old_duration: f64,
     new_duration: f64,
-) -> Result<(), String> {
+    film: bool,
+) -> Result<Option<&'static str>, String> {
     let original = decode(source, old_duration).await?;
     let replacement = decode(library, new_duration).await?;
-    compare_times(&original, &replacement)
+    match compare_times(&original, &replacement) {
+        Ok(()) => Ok(None),
+        Err(_) if film && film_clocks(&original, &replacement) => {
+            Ok(Some("verified 23.976 and 24000/1001 frame clocks"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// Matroska timestamps in microseconds. Require a single constant rounding
+// phase over the complete file, including the end, for each clock. Decimal
+// 23.976 is exactly 2997/125. A 2 ms pairwise tolerance alone could accept
+// an interior edit or a discontinuity on both sides.
+fn film_clocks(a: &[u64], b: &[u64]) -> bool {
+    fn on_clock(times: &[u64], num: i128, den: i128) -> bool {
+        let (mut lo, mut hi) = (0, 0);
+        for (i, &t) in times.iter().enumerate() {
+            if t % 1000 != 0 {
+                return false;
+            }
+            let delta = i128::from(t) * num - i as i128 * den * 1_000_000;
+            lo = lo.min(delta);
+            hi = hi.max(delta);
+            if delta.abs() > 510 * num || hi - lo > 1000 * num {
+                return false;
+            }
+        }
+        true
+    }
+    a.len() >= 2
+        && a.len() == b.len()
+        && a[0] == 0
+        && b[0] == 0
+        && a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 2_000)
+        && on_clock(a, 2997, 125)
+        && on_clock(b, 24000, 1001)
 }
 
 fn compare_times(a: &[u64], b: &[u64]) -> Result<(), String> {
@@ -273,4 +315,38 @@ mod tests {
         }
         assert!(parse_times(clip, 22.0).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn film_clock_proof_needs_the_entire_progressive_cadence() {
+    fn frames(n: u64, d: u64) -> Vec<u64> {
+        (0..34_500)
+            .map(|i| (i * 1000 * d + n / 2) / n * 1000)
+            .collect()
+    }
+    // Allow a constant sub-tick phase slightly above half a millisecond.
+    let input: Vec<u64> = (0..34_500)
+        .map(|i| (i * 125_000 + 1515) / 2997 * 1000)
+        .collect();
+    let output = frames(24000, 1001);
+    assert!(compare_times(&input, &output).is_err());
+    assert!(film_clocks(&input, &output));
+    assert!(!film_clocks(&output, &input));
+    assert!(!film_clocks(&input, &output[1..]));
+    assert!(!film_clocks(&frames(24, 1), &output));
+    for n in [0, 110, 20000, input.len() - 1] {
+        let mut a = input.clone();
+        let mut b = output.clone();
+        a[n] += 2000;
+        b[n] += 2000;
+        assert!(!film_clocks(&a, &output));
+        assert!(!film_clocks(&input, &b));
+        assert!(!film_clocks(&a, &b));
+    }
+    let mut drift = output.clone();
+    for x in &mut drift[1..18000] {
+        *x += 1000;
+    }
+    assert!(!film_clocks(&input, &drift));
 }

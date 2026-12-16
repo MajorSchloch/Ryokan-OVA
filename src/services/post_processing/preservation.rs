@@ -134,7 +134,8 @@ async fn verify_pair(
     let mut old = inspect(source).await?;
     let new = inspect(library).await?;
     let require_same_video = matches!(comparison, Comparison::Independent);
-    let mut additional_checks = false;
+    let film = target::film_rates(&old, &new);
+    let mut target_changes = None;
     let mut promoted = None;
     match comparison {
         Comparison::Historical(holds) => old.compare_historical(&new, holds)?,
@@ -145,7 +146,7 @@ async fn verify_pair(
                 policy,
                 selected.ok_or("Missing Tdarr selection")?,
             )?;
-            additional_checks = !changes.is_empty();
+            target_changes = Some(changes);
             old.compare_shape(&new)?;
         }
         _ => old.compare_shape(&new)?,
@@ -160,7 +161,7 @@ async fn verify_pair(
     }
     // Reject known mismatches before scanning either complete file.
     match_tracks(&old.tracks, &new.tracks, None, policy, selected)?;
-    if additional_checks {
+    if target_changes.as_ref().is_some_and(|c| !c.is_empty()) {
         target::embedded_target(library, &before.1, policy, promoted).await?;
     }
     for seconds in [
@@ -187,19 +188,37 @@ async fn verify_pair(
     if require_same_video && source_hashes.pop() != library_hashes.pop() {
         return Err("The replacement has different video packets or timing".into());
     }
-    let omitted = match_tracks(
-        &old.tracks,
-        &new.tracks,
-        Some((&source_hashes, &library_hashes)),
-        policy,
-        selected,
-    )?;
-    if additional_checks {
-        if omitted.len() + new.tracks.len() != old.tracks.len() {
-            return Err("The replacement has unexpected audio or subtitle tracks".into());
+    let hashes = Some((source_hashes.as_slice(), library_hashes.as_slice()));
+    let matched = match_tracks(&old.tracks, &new.tracks, hashes, policy, selected);
+    // Retry only a mapped target comparison. Never feed an exception to
+    // independent comparisons or the ordinary cleanup worker.
+    let omitted = if let Some(changes) = target_changes {
+        let omitted = match matched {
+            Ok(omitted) => omitted,
+            Err(_) => {
+                let omitted =
+                    match_tracks_inner(&old.tracks, &new.tracks, hashes, policy, selected, true)?;
+                if changes.is_empty() {
+                    target::embedded_target(library, &before.1, policy, promoted).await?;
+                }
+                changes.push("verified AAC sample clock");
+                omitted
+            }
+        };
+        if !changes.is_empty() {
+            if omitted.len() + new.tracks.len() != old.tracks.len() {
+                return Err("The replacement has unexpected audio or subtitle tracks".into());
+            }
+            if let Some(proof) =
+                target::compare_frames(source, library, old.duration, new.duration, film).await?
+            {
+                changes.push(proof);
+            }
         }
-        target::compare_frames(source, library, old.duration, new.duration).await?;
-    }
+        omitted
+    } else {
+        matched?
+    };
     if before != (stamp(source).await?, stamp(library).await?) {
         return Err("A media file changed during the preservation check".into());
     }
@@ -360,8 +379,6 @@ fn extra(s: &Value) -> Result<Option<&str>, String> {
 // prove the complete two-byte MPEG-4 AudioSpecificConfig using the digest
 // we already collected. Never infer the profile from rate or channels.
 fn aac_lc_rate(stream: &Value, private: Option<&str>) -> Option<u32> {
-    use sha2::{Digest, Sha256};
-
     let digest = private?;
     if stream["codec_type"] != "audio"
         || stream["codec_name"] != "aac"
@@ -376,6 +393,11 @@ fn aac_lc_rate(stream: &Value, private: Option<&str>) -> Option<u32> {
     if stream["channels"] != 2 || stream.get("channel_layout").is_some_and(|v| v != "stereo") {
         return None;
     }
+    stereo_clock(rate, digest)
+}
+
+fn stereo_clock(rate: u32, digest: &str) -> Option<u32> {
+    use sha2::{Digest, Sha256};
     // Object type 2 (LC), frequency index 4 or 3, channel configuration 2,
     // 1024-sample frames, no core dependency and no extension flag.
     let config: [u8; 2] = match rate {
@@ -396,6 +418,7 @@ struct Track {
     label: String,
     properties: Value,
     aac_lc_rate: Option<u32>,
+    sample_clock: Option<u32>,
 }
 
 struct Inventory {
@@ -485,6 +508,12 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
                     s["sample_rate"],
                     s["bits_per_raw_sample"]
                 ]);
+                let aac_lc_rate = aac_lc_rate(s, codec_private);
+                let sample_clock = aac_lc_rate
+                    .filter(|_| {
+                        s["channels"] == 2 && s.get("channel_layout").is_none_or(|v| v == "stereo")
+                    })
+                    .and_then(|rate| stereo_clock(rate, codec_private?));
                 tracks.push(Track {
                     index,
                     kind: kind.to_owned(),
@@ -493,7 +522,8 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
                     default,
                     label: format!("{lang} {kind} {title}").trim_end().to_owned(),
                     properties,
-                    aac_lc_rate: aac_lc_rate(s, codec_private),
+                    aac_lc_rate,
+                    sample_clock,
                 });
             }
             "attachment" => {
@@ -790,6 +820,17 @@ fn match_tracks(
     policy: &Policy,
     selected: Option<&BTreeSet<u64>>,
 ) -> Result<Vec<String>, String> {
+    match_tracks_inner(old, new, hashes, policy, selected, false)
+}
+
+fn match_tracks_inner(
+    old: &[Track],
+    new: &[Track],
+    hashes: Option<(&[PacketProof], &[PacketProof])>,
+    policy: &Policy,
+    selected: Option<&BTreeSet<u64>>,
+    sample_clock: bool,
+) -> Result<Vec<String>, String> {
     let mut used = vec![false; new.len()];
     let mut omitted = Vec::new();
     let mut omitted_kinds = BTreeSet::new();
@@ -818,7 +859,11 @@ fn match_tracks(
                         track
                             .aac_lc_rate
                             .filter(|_| track.aac_lc_rate == other.aac_lc_rate),
-                    )
+                    ) || (sample_clock
+                        && selected.is_some_and(|ids| ids.contains(&track.index))
+                        && track.sample_clock.is_some_and(|rate| {
+                            other.sample_clock == Some(rate) && a[i].matches_clock(&b[j], rate)
+                        }))
                 })
         });
         if let Some(j) = found {
