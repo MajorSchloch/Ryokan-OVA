@@ -212,7 +212,10 @@ pub(crate) async fn retry_policy(
     let protocol = cooldowns.protocols.remove(&sid);
     // The existing RSS queue-revision path still owns pending jobs. The
     // episode's hourly rate limit applies even to a revised source.
-    if last.is_some_and(|(_, state, ..)| state == "pending") {
+    if last
+        .as_ref()
+        .is_some_and(|(_, state, ..)| state == "pending")
+    {
         cooldowns.releases.remove(&sid);
     }
     let needs_trial = cooldowns.needs_trial(sid, ep, now)? || retry_partial_import;
@@ -220,6 +223,7 @@ pub(crate) async fn retry_policy(
         return Err(RETRY_DISABLED.into());
     }
     Ok(RetryPolicy {
+        latest_grab_id: last.map(|row| row.0),
         single_file_trial: needs_trial,
         protocol,
     })
@@ -227,6 +231,7 @@ pub(crate) async fn retry_policy(
 
 #[derive(Default)]
 pub(crate) struct RetryPolicy {
+    pub latest_grab_id: Option<i64>,
     pub single_file_trial: bool,
     pub protocol: Option<retry::ProtocolCooldown>,
 }

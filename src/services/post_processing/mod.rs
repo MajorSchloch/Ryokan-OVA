@@ -4821,7 +4821,7 @@ pub async fn run_once(state: &AppState) {
     // grabs of one series failing in the same tick (a dropped mount)
     // get one search, not one per grab.
     let mut researched: HashSet<i64> = HashSet::new();
-    let mut requirements_researched: HashSet<(i64, i32)> = HashSet::new();
+    let mut episode_researches: HashSet<(i64, i32)> = HashSet::new();
     for stored_grab in &pending {
         let mut effective_grab;
         let grab = match grabbed_torrents::get_migration_replay(&state.db, stored_grab.id).await {
@@ -4964,7 +4964,13 @@ pub async fn run_once(state: &AppState) {
                     grab_client_id,
                     torrent,
                 );
-            reconcile_client_removal(state, grab, torrent, duplicate).await;
+            if reconcile_client_removal(state, grab, torrent, duplicate).await
+                && let [episode] = grab.episode_numbers.as_slice()
+                && !episode_researches.contains(&(grab.series_id, *episode))
+                && crate::services::redownload::after_nzbget_duplicate(state, grab).await
+            {
+                episode_researches.insert((grab.series_id, *episode));
+            }
             continue;
         }
 
@@ -5325,10 +5331,10 @@ pub async fn run_once(state: &AppState) {
                     .is_ok_and(|changed| changed)
                     && retry_immediately
                     && let Some(ep) = grab.episode_numbers.first()
-                    && !requirements_researched.contains(&(grab.series_id, *ep))
+                    && !episode_researches.contains(&(grab.series_id, *ep))
                     && crate::services::redownload::after_requirements_rejected(state, grab).await
                 {
-                    requirements_researched.insert((grab.series_id, *ep));
+                    episode_researches.insert((grab.series_id, *ep));
                 }
             }
             Ok(ImportOutcome::AllFailed {
@@ -5594,14 +5600,16 @@ fn is_skipped_nzbget_fetch(client: &dyn DownloadClient, item: &DownloadItem) -> 
         && item.state == "WARNING/SKIPPED"
 }
 
+/// True only for the poll that committed an owned NZBGet COPY. The
+/// bookkeeping-only path never initiates a replacement.
 async fn reconcile_client_removal(
     state: &AppState,
     grab: &grabbed_torrents::GrabbedTorrent,
     item: &DownloadItem,
     duplicate: bool,
-) {
+) -> bool {
     if !grab.hash.eq_ignore_ascii_case(&item.hash) {
-        return;
+        return false;
     }
     let result = if duplicate {
         grabbed_torrents::record_nzbget_duplicate(&state.db, grab).await
@@ -5618,11 +5626,13 @@ async fn reconcile_client_removal(
                 "NZBGet discarded a duplicate submission",
                 &format!("series_id={}, grab_id={}", grab.series_id, grab.id),
             )
-            .await
+            .await;
+            true
         }
-        Ok(false) => (),
+        Ok(false) => false,
         Err(error) => {
-            tracing::warn!(grab_id = grab.id, %error, "could not reconcile cancelled grab")
+            tracing::warn!(grab_id = grab.id, %error, "could not reconcile cancelled grab");
+            false
         }
     }
 }
