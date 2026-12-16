@@ -747,6 +747,18 @@ async fn check_skipped_fetch_polled_after_retry(import_enabled: bool) {
 
 #[tokio::test]
 async fn scheduled_upgrade_retries_a_different_source_after_confirmed_copy() {
+    retry_after_copy(true).await;
+}
+
+#[tokio::test]
+async fn episode_auto_search_retries_a_different_source_after_confirmed_copy() {
+    retry_after_copy(false).await;
+}
+
+async fn retry_after_copy(scheduled: bool) {
+    // run_once uses a process-wide try_lock, including the final overlap check.
+    static UPGRADE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = UPGRADE.lock().await;
     let f = fixture(false).await;
     f.daemon
         .lock()
@@ -754,13 +766,16 @@ async fn scheduled_upgrade_retries_a_different_source_after_confirmed_copy() {
         .finish(&f.hash, "NZB", "DELETED/COPY");
     tick(&f.app).await;
 
-    // Reproduce a cancellation saved by a release that did not retain COPY.
-    sqlx::query("UPDATE grabbed_torrents SET failure_reason='' WHERE hash=? AND state='removed'")
+    if scheduled {
+        // Reproduce a cancellation saved by a release that did not retain COPY.
+        sqlx::query(
+            "UPDATE grabbed_torrents SET failure_reason='' WHERE hash=? AND state='removed'",
+        )
         .bind(&f.hash)
         .execute(&f.app.db)
         .await
         .unwrap();
-
+    }
     let old = f
         .tmp
         .path()
@@ -848,10 +863,22 @@ async fn scheduled_upgrade_retries_a_different_source_after_confirmed_copy() {
         .mount(&f._server)
         .await;
 
-    let run = ryokan::services::upgrade::run_once(&f.app).await.unwrap();
-    assert_eq!(run.episodes_checked, 1);
-    assert_eq!(run.episodes_with_duplicate_skips, 1);
-    assert_eq!(run.upgrades_submitted, 1);
+    if scheduled {
+        let run = ryokan::services::upgrade::run_once(&f.app).await.unwrap();
+        assert_eq!(run.episodes_checked, 1);
+        assert_eq!(run.episodes_with_duplicate_skips, 1);
+        assert_eq!(run.upgrades_submitted, 1);
+    } else {
+        use ryokan::handlers::library::search::{AutoSearchQuery, auto_search_episode};
+        let Json(report) = auto_search_episode(
+            State(f.app.clone()),
+            axum::extract::Path((sid, 7)),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.grabbed.len(), 1);
+    }
     assert!(!grabbed_torrents::is_blocklisted_release(&f.app.db, sid, &f.hash, TITLE).await);
     let pending = grabbed_torrents::get_all_pending(&f.app.db).await.unwrap();
     let [grab] = pending.as_slice() else {

@@ -167,21 +167,6 @@ pub async fn run_auto_search_targets(
     .await
 }
 
-fn trial_source(
-    result: &crate::services::nyaa::SearchResult,
-) -> crate::models::grabbed_torrents::source_replay::SourceRef<'_> {
-    crate::models::grabbed_torrents::source_replay::SourceRef {
-        url: if !result.magnet.is_empty() {
-            &result.magnet
-        } else {
-            &result.torrent
-        },
-        guid: &result.source_guid,
-        indexer_id: result.indexer_id,
-        ..Default::default()
-    }
-}
-
 fn can_retry_one_episode(result: &crate::services::nyaa::SearchResult, episode: i32) -> bool {
     !crate::services::upgrade::release_covers_multiple(result)
         && result.replay_episodes.is_none()
@@ -312,7 +297,7 @@ pub(crate) struct UpgradeContext {
         std::collections::HashMap<i32, crate::services::source::ClassificationResult>,
     pub quality_tags: std::collections::HashMap<i32, episode_tags::EpisodeQualityTag>,
     pub disk_files: Vec<media::EpisodeFile>,
-    pub observed: std::collections::HashMap<i32, crate::services::media_requirements::Observed>,
+    pub observed: crate::services::post_processing::content_guard::SearchObservations,
     pub requirements_loaded: bool,
 }
 
@@ -662,7 +647,9 @@ async fn run_auto_search_targets_with_upgrades(
     let total_targets = targets.len();
     let retry_series =
         series_id.filter(|_| upgrades.recent_demand.is_some() || upgrades.automatic_retry);
-    let duplicate_sources = if let Some(sid) = retry_series {
+    // The episode button uses automatic selection too. An exact NZBGet
+    // COPY is ineligible regardless of which automatic search came first.
+    let duplicate_sources = if let Some(sid) = series_id {
         crate::services::upgrade::nzbget_duplicates::Duplicates::recorded(state, Some(sid))
             .await
             .map_err(|reason| (axum::http::StatusCode::SERVICE_UNAVAILABLE, reason))?
@@ -738,6 +725,7 @@ async fn run_auto_search_targets_with_upgrades(
             let target_blocked = tracked.as_ref().is_none_or(|row| !row.allow_upgrades)
                 || upgrades
                     .observed
+                    .files
                     .get(&target_episode)
                     .is_none_or(|file| requirements.target_met(file))
                 || upgrades
@@ -864,7 +852,11 @@ async fn run_auto_search_targets_with_upgrades(
         let eligible =
             |result: &crate::services::nyaa::SearchResult,
              incoming: &crate::services::source::ClassificationResult| {
-                if !transport_ok(result) {
+                if !transport_ok(result)
+                    || upgrades
+                        .observed
+                        .is_installed_special(target_episode, result)
+                {
                     return false;
                 }
                 if (retry_series.is_some() || upgrades.added_release.is_some())
@@ -872,14 +864,14 @@ async fn run_auto_search_targets_with_upgrades(
                 {
                     return false;
                 }
-                if retry_series
+                if series_id
                     .is_some_and(|sid| duplicate_sources.contains(sid, target_episode, result))
                 {
                     return false;
                 }
                 if let Some(sources) = &trial_sources
                     && sources
-                        .check(&result.info_hash, &result.title, trial_source(result))
+                        .check(&result.info_hash, &result.title, result.into())
                         .is_err()
                 {
                     return false;
@@ -909,7 +901,7 @@ async fn run_auto_search_targets_with_upgrades(
                 };
                 crate::services::upgrade::judge_release_with_requirements(
                     &requirements,
-                    upgrades.observed.get(&target_episode),
+                    upgrades.observed.files.get(&target_episode),
                     &upgrade_policy,
                     &cfs,
                     existing,
@@ -1194,7 +1186,7 @@ async fn run_auto_search_targets_with_upgrades(
                 if let Some(existing) = upgrades.classifications.get(&target_episode) {
                     match crate::services::upgrade::judge_release_with_requirements(
                         &requirements,
-                        upgrades.observed.get(&target_episode),
+                        upgrades.observed.files.get(&target_episode),
                         &upgrade_policy,
                         &cfs,
                         existing,
@@ -1313,7 +1305,9 @@ async fn run_auto_search_targets_with_upgrades(
                         skipped.push(format!("{label}: {reason}"));
                         continue;
                     }
-                } else if (!is_upgrade || used_batch_fallback)
+                } else if (!is_upgrade
+                    || used_batch_fallback
+                    || upgrades.observed.needs_repair(target_episode))
                     && let Some(sid) = series_id
                 {
                     if let Some((id, provider_id)) = upgrades.added_release {
@@ -1543,7 +1537,7 @@ async fn run_auto_search_targets_with_upgrades(
                             let source =
                                 crate::models::grabbed_torrents::source_replay::SourceRef {
                                     url: &url,
-                                    ..trial_source(&result)
+                                    ..(&result).into()
                                 };
                             if let Err(reason) = TrialSources::reserve(
                                 &state.db,
@@ -2281,7 +2275,7 @@ async fn search_series(
         )
         .await
     } else {
-        std::collections::HashMap::new()
+        Default::default()
     };
     let upgrade_targets = if requirements.enabled {
         auto_search::build_requirements_upgrade_targets(
@@ -2289,7 +2283,7 @@ async fn search_series(
             upgrade_candidates,
             &quality_tags,
             &requirements,
-            &observed,
+            &observed.files,
         )
     } else {
         auto_search::build_upgrade_targets(

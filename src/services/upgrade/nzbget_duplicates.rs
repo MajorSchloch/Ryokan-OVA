@@ -12,12 +12,9 @@ use crate::services::{logger, nyaa::SearchResult};
 struct Source {
     series_id: i64,
     episode_numbers: String,
-    indexer_id: i64,
     client_id: i64,
-    indexer_kind: String,
-    indexer_url: String,
-    source_identity: Option<String>,
-    source_url: String,
+    #[sqlx(flatten)]
+    listing: source_replay::IndexedSource,
 }
 
 #[derive(Default)]
@@ -39,7 +36,7 @@ impl Duplicates {
         let sources = sqlx::query_as::<_, Source>(
             "SELECT g.series_id, g.episode_numbers, g.indexer_id, g.download_client_id AS client_id,
                     i.kind AS indexer_kind, i.url AS indexer_url, g.source_identity,
-                    COALESCE(g.source_url,'') AS source_url
+                    g.source_url
              FROM grabbed_torrents g
              JOIN indexers i ON i.id=g.indexer_id AND i.enabled=1
              JOIN download_clients dc ON dc.id=g.download_client_id AND dc.enabled=1
@@ -61,15 +58,18 @@ impl Duplicates {
             let Ok([episode]) = serde_json::from_str::<[i32; 1]>(&source.episode_numbers) else {
                 continue;
             };
-            let route = if let Some(route) = indexer_routes.get(&source.indexer_id) {
+            let Some(indexer_id) = source.listing.indexer_id else {
+                continue;
+            };
+            let route = if let Some(route) = indexer_routes.get(&indexer_id) {
                 *route
             } else {
                 let route = state
-                    .client_for_indexer_with_id(Some(source.indexer_id))
+                    .client_for_indexer_with_id(Some(indexer_id))
                     .await
                     .filter(|(client, _)| client.sonarr_impl_name() == "Nzbget")
                     .map(|(_, id)| id);
-                indexer_routes.insert(source.indexer_id, route);
+                indexer_routes.insert(indexer_id, route);
                 route
             };
             if route == Some(source.client_id) {
@@ -83,20 +83,7 @@ impl Duplicates {
     }
 
     pub(crate) fn contains(&self, series_id: i64, episode: i32, result: &SearchResult) -> bool {
-        self.contains_source(
-            series_id,
-            episode,
-            source_replay::SourceRef {
-                indexer_id: result.indexer_id,
-                guid: &result.source_guid,
-                url: if result.magnet.is_empty() {
-                    &result.torrent
-                } else {
-                    &result.magnet
-                },
-                ..Default::default()
-            },
-        )
+        self.contains_source(series_id, episode, result.into())
     }
 
     pub(crate) fn contains_source(
@@ -107,29 +94,11 @@ impl Duplicates {
     ) -> bool {
         self.by_episode
             .get(&(series_id, episode))
-            .is_some_and(|sources| sources.iter().any(|source| source.matches(candidate)))
-    }
-}
-
-impl Source {
-    fn matches(&self, candidate: source_replay::SourceRef<'_>) -> bool {
-        if candidate.indexer_id != Some(self.indexer_id) {
-            return false;
-        }
-
-        if let Some(identity) = &self.source_identity
-            && !candidate.guid.trim().is_empty()
-        {
-            return source_replay::indexer_identity(
-                self.indexer_id,
-                &self.indexer_kind,
-                &self.indexer_url,
-                candidate.guid,
-            )
-            .is_ok_and(|key| key.as_ref() == Some(identity));
-        }
-
-        !candidate.url.is_empty() && candidate.url == self.source_url
+            .is_some_and(|sources| {
+                sources
+                    .iter()
+                    .any(|source| source.listing.matches(candidate))
+            })
     }
 }
 
