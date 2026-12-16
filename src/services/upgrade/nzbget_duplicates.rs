@@ -10,6 +10,9 @@ use crate::services::{logger, nyaa::SearchResult};
 
 #[derive(sqlx::FromRow)]
 struct Source {
+    grab_id: i64,
+    recent: bool,
+    retryable: bool,
     series_id: i64,
     episode_numbers: String,
     client_id: i64,
@@ -34,7 +37,12 @@ impl Duplicates {
     /// Read exact duplicate decisions without polling the download client.
     pub(crate) async fn recorded(state: &AppState, series_id: Option<i64>) -> Result<Self, String> {
         let sources = sqlx::query_as::<_, Source>(
-            "SELECT g.series_id, g.episode_numbers, g.indexer_id, g.download_client_id AS client_id,
+            "SELECT g.id AS grab_id, g.series_id, g.episode_numbers, g.indexer_id, g.download_client_id AS client_id,
+                    unixepoch(g.grabbed_at) >= unixepoch('now','-1 hour') AS recent,
+                    (g.replacement_episode IS NULL AND g.reviewed_at IS NULL
+                     AND unixepoch(g.grabbed_at)>=i.updated_at
+                     AND COALESCE(g.verification,'')!='misgrab'
+                     AND length(trim(COALESCE(g.source_url,'')))>0) AS retryable,
                     i.kind AS indexer_kind, i.url AS indexer_url, g.source_identity,
                     g.source_url
              FROM grabbed_torrents g
@@ -80,6 +88,28 @@ impl Duplicates {
             }
         }
         Ok(out)
+    }
+
+    /// A discard isn't a bad release. Only pace immediate retries of this
+    /// slot, leaving ordinary download budgets and scheduled searches alone.
+    pub(crate) fn check_retry(
+        &self,
+        series_id: i64,
+        episode: i32,
+        grab_id: i64,
+    ) -> Result<(), &'static str> {
+        let sources = self
+            .by_episode
+            .get(&(series_id, episode))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if !sources.iter().any(|s| s.grab_id == grab_id && s.retryable) {
+            return Err("The discarded source cannot be safely excluded or needs review");
+        }
+        if sources.iter().filter(|s| s.recent).count() >= 3 {
+            return Err("Three duplicates in one hour. Waiting for the next scheduled check");
+        }
+        Ok(())
     }
 
     pub(crate) fn contains(&self, series_id: i64, episode: i32, result: &SearchResult) -> bool {

@@ -9,6 +9,9 @@
 //! configured media minimum can try another release, under the same
 //! setting and an episode-level failure budget. The misgrab sweep has its own gate.
 //!
+//! NZBGet COPY is a discard. Its committed receipt excludes just that
+//! listing and can start a bounded retry for one still-wanted episode.
+//!
 //! The failed row is already the blocklist entry, so the search cannot
 //! pick the same release again; [`LOOP_BREAKER`] keeps a series whose
 //! every grab fails in the client from searching forever.
@@ -20,6 +23,47 @@ use crate::models::{
     monitoring, series,
 };
 use crate::services::{auto_search, logger, media};
+
+mod duplicate;
+pub(crate) use duplicate::CopyRetry;
+
+pub(crate) enum Retry {
+    Failure,
+    Duplicate(Box<CopyRetry>),
+}
+
+pub(crate) async fn after_nzbget_duplicate(state: &AppState, grab: &GrabbedTorrent) -> bool {
+    let [episode] = grab.episode_numbers.as_slice() else {
+        return false;
+    };
+    if grab.is_batch || *episode <= 0 {
+        return false;
+    }
+    let retry = match CopyRetry::capture(state, grab.id, grab.series_id, *episode).await {
+        Ok(retry) => retry,
+        Err(reason) => {
+            logger::info(
+                &state.db,
+                LogCategory::AutoSearch,
+                "NZBGet duplicate retry held",
+                &format!(
+                    "series_id={}, episode={}, grab_id={}, reason={reason}",
+                    grab.series_id, episode, grab.id
+                ),
+            )
+            .await;
+            return false;
+        }
+    };
+    search_replacement_with_retry(
+        state,
+        grab,
+        "an NZBGet duplicate",
+        Some(Retry::Duplicate(Box::new(retry))),
+    )
+    .await;
+    true
+}
 
 /// Failed grabs within [`WINDOW_HOURS`] before pacing starts. General failures
 /// count per series and verified media failures count per episode.
@@ -170,7 +214,7 @@ async fn after_failure(state: &AppState, grab: &GrabbedTorrent, why: &str) -> bo
         .unwrap_or(true);
     match decide(enabled, if on_hold { LOOP_BREAKER } else { 0 }) {
         Ok(()) => {
-            search_replacement_with_retry(state, grab, why, true).await;
+            search_replacement_with_retry(state, grab, why, Some(Retry::Failure)).await;
             true
         }
         Err(Skip::Disabled) => {
@@ -275,14 +319,14 @@ pub async fn remove_failed_from_client(state: &AppState, grab: &GrabbedTorrent) 
 /// monitored episode, Sonarr's season search included). Shared with the
 /// misgrab sweep, which gates it on its own counter.
 pub async fn search_replacement(state: &AppState, grab: &GrabbedTorrent, why: &str) {
-    search_replacement_with_retry(state, grab, why, false).await;
+    search_replacement_with_retry(state, grab, why, None).await;
 }
 
 async fn search_replacement_with_retry(
     state: &AppState,
     grab: &GrabbedTorrent,
     why: &str,
-    automatic_retry: bool,
+    retry: Option<Retry>,
 ) {
     let Some(series_row) = series::get_by_id(&state.db, grab.series_id)
         .await
@@ -315,8 +359,8 @@ async fn search_replacement_with_retry(
                     Ok(Some(cached)) => auto_search::SearchTarget::for_episode(&cached.detail, ep),
                     _ => auto_search::SearchTarget::Episode(ep),
                 };
-                if automatic_retry {
-                    run_failed_download_search(&state, series_id, target).await
+                if let Some(retry) = retry {
+                    run_failed_download_search(&state, series_id, target, retry).await
                 } else {
                     run_auto_search_targets(&state, series_id, vec![target], false, Some(series_id))
                         .await
@@ -327,7 +371,7 @@ async fn search_replacement_with_retry(
                 state.clone(),
                 series_id,
                 AutoSearchQuery::default(),
-                automatic_retry,
+                retry.is_some(),
             )
             .await
             .map(|json| json.0.grabbed.len()),

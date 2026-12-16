@@ -151,8 +151,8 @@ async fn configure(db: &SqlitePool, server: &str, mount: &Path, media: &Path, re
 
 // Cargo runs these fixtures in one process. Serialize only the calls that
 // share the production try_lock, so each fixture gets its requested tick.
+static TICKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn tick(app: &AppState) {
-    static TICKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = TICKS.lock().await;
     post_processing::run_once(app).await;
 }
@@ -746,16 +746,94 @@ async fn check_skipped_fetch_polled_after_retry(import_enabled: bool) {
 }
 
 #[tokio::test]
+async fn copy_retry_honors_user_intent_ownership_and_the_episode_limit() {
+    // All of these would be monitored, aired, single-episode retries except
+    // for the protection under test. The original indexer mock expects
+    // exactly one request (the initial grab), so even a new search is wrong.
+    for (change, expected) in [
+        ("UPDATE config SET auto_redownload_failed=0", "disabled"),
+        ("UPDATE series SET monitor_mode='none'", "unmonitored"),
+        ("UPDATE series SET status='NOT_YET_RELEASED'", "not aired"),
+        ("UPDATE grabbed_torrents SET replacement_episode=7", "cannot be safely excluded"),
+        ("UPDATE grabbed_torrents SET source_url='',source_identity=NULL", "cannot be safely excluded"),
+        ("UPDATE indexers SET updated_at=unixepoch()+60", "cannot be safely excluded"),
+        ("UPDATE grabbed_torrents SET is_batch=1", ""),
+        ("UPDATE config SET post_processing_enabled=0", ""),
+        ("UPDATE episode_quality_tags SET manual_override=1", "protects"),
+        ("INSERT INTO pending_grabs(preview_id, series_id, created_at, heartbeat_at)
+           SELECT 'choosing', id, unixepoch(), unixepoch() FROM series", "protects"),
+        ("INSERT INTO grabbed_torrents (series_id,hash,episode_numbers,grabbed_at)
+           SELECT id,'other','[7]',datetime('now','-2 minutes') FROM series", "protects"),
+        ("INSERT INTO grabbed_torrents
+             (series_id,hash,episode_numbers,grabbed_at,state,failure_reason,indexer_id,download_client_id,source_url)
+          SELECT series_id,hash||suffix,episode_numbers,grabbed_at,'removed','nzbget_duplicate_copy',indexer_id,download_client_id,source_url
+          FROM grabbed_torrents CROSS JOIN (SELECT 'a' AS suffix UNION ALL SELECT 'b')", "Three duplicates"),
+    ] {
+        let f = fixture(false).await;
+        sqlx::query("UPDATE config SET auto_redownload_failed=1, nyaa_enabled=0")
+            .execute(&f.app.db).await.unwrap();
+        let sid: i64 = sqlx::query_scalar(
+            "UPDATE series SET status='FINISHED', monitor_mode='all', episodes=12, format='TV' RETURNING id",
+        ).fetch_one(&f.app.db).await.unwrap();
+        ryokan::models::monitoring::set_episode_monitored(&f.app.db, sid, 7, true).await.unwrap();
+        sqlx::query(change).execute(&f.app.db).await.unwrap();
+        if expected == "Three duplicates" {
+            // The currently pending job is the latest attempt.
+            sqlx::query("UPDATE grabbed_torrents SET grabbed_at=datetime('now','-1 minute')
+                         WHERE state='removed'").execute(&f.app.db).await.unwrap();
+            sqlx::query("UPDATE download_clients SET updated_at=unixepoch()-120")
+                .execute(&f.app.db).await.unwrap();
+        }
+        f.daemon.lock().unwrap().finish(&f.hash, "NZB", "DELETED/COPY");
+        tick(&f.app).await;
+        let held: Option<String> = sqlx::query_scalar(
+            "SELECT detail FROM logs WHERE message='NZBGet duplicate retry held'",
+        ).fetch_optional(&f.app.db).await.unwrap();
+        if expected.is_empty() {
+            assert!(held.is_none(), "{change}");
+        } else {
+            assert!(held.as_deref().is_some_and(|s| s.contains(expected)), "{change}: {held:?}");
+        }
+        assert_eq!(f.daemon.lock().unwrap().adds,1);
+        assert!(!grabbed_torrents::is_blocklisted_release(&f.app.db, sid, &f.hash, TITLE).await);
+    }
+}
+
+#[tokio::test]
 async fn scheduled_upgrade_retries_a_different_source_after_confirmed_copy() {
-    retry_after_copy(true).await;
+    retry_after_copy(Trigger::Schedule).await;
 }
 
 #[tokio::test]
 async fn episode_auto_search_retries_a_different_source_after_confirmed_copy() {
-    retry_after_copy(false).await;
+    retry_after_copy(Trigger::Button).await;
 }
 
-async fn retry_after_copy(scheduled: bool) {
+#[tokio::test]
+async fn confirmed_copy_automatically_retries_only_the_upgrade_without_a_scan() {
+    retry_after_copy(Trigger::Upgrade).await;
+}
+
+#[tokio::test]
+async fn confirmed_copy_automatically_retries_a_monitored_missing_episode_without_a_folder() {
+    retry_after_copy(Trigger::Missing).await;
+}
+
+#[tokio::test]
+async fn copy_retry_aborts_when_the_incumbent_changes_during_search() {
+    retry_after_copy(Trigger::Changed).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Trigger {
+    Schedule,
+    Button,
+    Upgrade,
+    Missing,
+    Changed,
+}
+
+async fn retry_after_copy(trigger: Trigger) {
     // run_once uses a process-wide try_lock, including the final overlap check.
     static UPGRADE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = UPGRADE.lock().await;
@@ -764,9 +842,12 @@ async fn retry_after_copy(scheduled: bool) {
         .lock()
         .unwrap()
         .finish(&f.hash, "NZB", "DELETED/COPY");
-    tick(&f.app).await;
+    let immediate = !matches!(trigger, Trigger::Schedule | Trigger::Button);
+    if !immediate {
+        tick(&f.app).await;
+    }
 
-    if scheduled {
+    if trigger == Trigger::Schedule {
         // Reproduce a cancellation saved by a release that did not retain COPY.
         sqlx::query(
             "UPDATE grabbed_torrents SET failure_reason='' WHERE hash=? AND state='removed'",
@@ -782,9 +863,11 @@ async fn retry_after_copy(scheduled: bool) {
         .canonicalize()
         .unwrap()
         .join("library/Space Brothers/Season 01/Space Brothers - S01E07.mkv");
-    fs::create_dir_all(old.parent().unwrap()).unwrap();
-    fs::write(&old, b"existing episode").unwrap();
-    seed_upgrade_probe(&f.app.db, &old, 1280, 720).await;
+    if trigger != Trigger::Missing {
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, b"existing episode").unwrap();
+        seed_upgrade_probe(&f.app.db, &old, 1280, 720).await;
+    }
     sqlx::query(
         "UPDATE config SET post_processing_mode='hardlink', nyaa_enabled=0,
         media_requirements_enabled=1, minimum_resolution='720', target_resolution='1080',
@@ -850,9 +933,15 @@ async fn retry_after_copy(scheduled: bool) {
          </channel></rss>"
     );
     f._server.reset().await;
+    let incumbent = old.clone();
     Mock::given(method("GET"))
         .and(query_param("t", "tvsearch"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(rss))
+        .respond_with(move |_: &Request| {
+            if trigger == Trigger::Changed {
+                fs::write(&incumbent, b"new file arrived during search").unwrap();
+            }
+            ResponseTemplate::new(200).set_body_string(rss.clone())
+        })
         .mount(&f._server)
         .await;
     let daemon = f.daemon.clone();
@@ -863,7 +952,51 @@ async fn retry_after_copy(scheduled: bool) {
         .mount(&f._server)
         .await;
 
-    if scheduled {
+    if immediate {
+        sqlx::query("UPDATE config SET auto_redownload_failed=1")
+            .execute(&f.app.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE series SET status='FINISHED', monitor_mode='all' WHERE id=?")
+            .bind(sid)
+            .execute(&f.app.db)
+            .await
+            .unwrap();
+        ryokan::models::monitoring::set_episode_monitored(&f.app.db, sid, 7, true)
+            .await
+            .unwrap();
+        // No button or scheduled search. Polling the same history twice must
+        // only trigger one detached retry, after the first commit.
+        // Serialize the detached dispatch too when cargo test shares a process.
+        let _ticks = TICKS.lock().await;
+        post_processing::run_once(&f.app).await;
+        post_processing::run_once(&f.app).await;
+        let done = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM logs WHERE message LIKE 'Re-search after %')",
+            )
+            .fetch_one(&f.app.db)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(done.is_ok(), "no automatic search after the duplicate");
+        if trigger == Trigger::Changed {
+            assert_eq!(fs::read(&old).unwrap(), b"new file arrived during search");
+            assert!(
+                grabbed_torrents::get_all_pending(&f.app.db)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(f.daemon.lock().unwrap().adds, 1);
+            return;
+        }
+        assert_eq!(f.daemon.lock().unwrap().adds, 2);
+    } else if trigger == Trigger::Schedule {
         let run = ryokan::services::upgrade::run_once(&f.app).await.unwrap();
         assert_eq!(run.episodes_checked, 1);
         assert_eq!(run.episodes_with_duplicate_skips, 1);
@@ -890,7 +1023,11 @@ async fn retry_after_copy(scheduled: bool) {
 
     let during_download = ryokan::services::upgrade::run_once(&f.app).await.unwrap();
     assert_eq!(during_download.upgrades_submitted, 0);
-    assert_eq!(fs::read(&old).unwrap(), b"existing episode");
+    if trigger == Trigger::Missing {
+        assert!(!old.exists());
+    } else {
+        assert_eq!(fs::read(&old).unwrap(), b"existing episode");
+    }
 
     let source = f
         .tmp

@@ -213,6 +213,7 @@ pub(crate) async fn run_failed_download_search(
     state: &AppState,
     sid: i64,
     target: auto_search::SearchTarget,
+    retry: crate::services::redownload::Retry,
 ) -> Result<auto_search::AutoSearchReport, (axum::http::StatusCode, String)> {
     run_auto_search_targets_with_upgrades(
         state,
@@ -223,6 +224,10 @@ pub(crate) async fn run_failed_download_search(
         Some(sid),
         UpgradeContext {
             automatic_retry: true,
+            duplicate: match retry {
+                crate::services::redownload::Retry::Failure => None,
+                crate::services::redownload::Retry::Duplicate(copy) => Some(copy),
+            },
             ..Default::default()
         },
     )
@@ -292,6 +297,7 @@ pub(crate) struct UpgradeContext {
     check_finished_pack: bool,
     added_release: Option<(i64, i64)>,
     pub automatic_retry: bool,
+    duplicate: Option<Box<crate::services::redownload::CopyRetry>>,
     /// The existing classification per upgrade-target episode.
     pub classifications:
         std::collections::HashMap<i32, crate::services::source::ClassificationResult>,
@@ -785,6 +791,12 @@ async fn run_auto_search_targets_with_upgrades(
         }
         let label = auto_search::target_label(&target);
         let is_upgrade = upgrades.classifications.contains_key(&target_episode);
+        if let Some(copy) = &upgrades.duplicate
+            && !copy.matches(detail.id, target_episode, is_upgrade, &requirements)
+        {
+            skipped.push(format!("{label}: duplicate retry target changed"));
+            continue;
+        }
         use crate::services::recent_episodes::{RetryPolicy, TrialSources, retry_policy};
         let retry = if let Some(sid) = retry_series {
             match retry_policy(&state.db, &cfg, sid, target_episode).await {
@@ -1267,6 +1279,12 @@ async fn run_auto_search_targets_with_upgrades(
                     .lock()
                     .await;
                 let _config = crate::handlers::settings::CONFIG_WRITE_LOCK.lock().await;
+                if let Some(copy) = &upgrades.duplicate
+                    && let Err(reason) = copy.recheck(state).await
+                {
+                    skipped.push(format!("{label}: {reason}"));
+                    continue;
+                }
                 let receive_only = is_backfill
                     && mirror.is_none()
                     && demand.is_some()
@@ -1348,7 +1366,8 @@ async fn run_auto_search_targets_with_upgrades(
                         }
                     }
                 }
-                if demand.is_some()
+                let check_route = demand.is_some() || upgrades.duplicate.is_some();
+                if check_route
                     && let Some(id) = result.indexer_id
                     && !state
                         .indexers
@@ -1360,7 +1379,9 @@ async fn run_auto_search_targets_with_upgrades(
                     skipped.push(format!("{label}: search source was disabled or removed"));
                     continue;
                 }
-                let routed = if (upgrades.recent_demand.is_some() || used_batch_fallback)
+                let routed = if (upgrades.recent_demand.is_some()
+                    || used_batch_fallback
+                    || upgrades.duplicate.is_some())
                     && result.indexer_id.is_none()
                 {
                     state
@@ -1390,13 +1411,14 @@ async fn run_auto_search_targets_with_upgrades(
                     skipped.push(format!("{label}: the torrent download route changed"));
                     continue;
                 }
-                if demand.is_some() {
+                if check_route {
                     let protocol = match result.indexer_id {
                         None => "torrent".to_string(),
                         Some(id) => crate::models::indexers::get_by_id(&state.db, id)
                             .await
                             .ok()
                             .flatten()
+                            .filter(|i| i.enabled)
                             .map(|i| {
                                 if i.kind == "newznab" {
                                     "usenet"
@@ -2349,6 +2371,7 @@ async fn search_series(
         check_finished_pack: false,
         added_release: expected,
         automatic_retry,
+        duplicate: None,
         classifications: upgrade_targets
             .into_iter()
             .filter_map(|(t, classification)| match t {

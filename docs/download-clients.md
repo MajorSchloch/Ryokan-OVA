@@ -114,6 +114,10 @@ Pick the tab for your client. Each one covers preparation steps inside the clien
 
     Select NZBGet on a **Newznab** indexer to route its NZBs there. You can keep SABnzbd as the Usenet default. Ryokan checks the category and its own job key before it acts. The client’s **Remove completed downloads** and **Remove failed downloads** switches control automatic removal.
 
+    If NZBGet reports `DELETED/COPY`, **Search again after a failed download** lets Ryokan skip that listing and immediately look for another source for the same episode. Automatic importing must be on. A missing episode must be monitored and aired. An existing file must still need an upgrade or repair, with upgrades enabled. Manual cancellations, explicit replacements and multi-episode jobs never start this retry.
+
+    After three duplicate submissions for the same episode in an hour, Ryokan leaves further attempts to scheduled checks. Duplicates do not count as failed downloads. Ryokan leaves the original job and files alone.
+
     The client uses HTTP Basic authentication and JSON-RPC. [Official NZBGet API reference](https://nzbget.com/documentation/api/)
 
 ## Accepted-only seeding
