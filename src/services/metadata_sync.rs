@@ -261,6 +261,7 @@ async fn build_episode_cache(
     entry_id: i64,
     detail: &anilist::AnimeDetail,
     force_kitsu_fallback: bool,
+    recent: &[i32],
 ) -> Result<Vec<local_metadata::CachedEpisodeMetadata>, String> {
     // Use the effective count so airing series (episodes=null on AniList)
     // still get an episode cache built from `nextAiringEpisode - 1`. Without
@@ -272,7 +273,7 @@ async fn build_episode_cache(
     let should_fetch_jikan = episodic_format || ep_count > 1;
 
     let jikan_titles = if should_fetch_jikan && detail.id_mal.is_some() {
-        jikan::fetch_episode_titles_for_entry(db, entry_id, detail).await
+        jikan::fetch_episode_titles_with_airings(db, entry_id, detail, recent).await
     } else {
         jikan::EpisodeTitleSet {
             episodes: HashMap::new(),
@@ -283,16 +284,17 @@ async fn build_episode_cache(
     if let Some(error) = jikan_titles.mapping_error {
         return Err(error);
     }
-    let mut jikan_eps = jikan_titles.episodes;
+    let jikan_eps = jikan_titles.episodes;
 
+    // The recent-airing window only shortens the MAL cache lifetime.
+    // Even a finished series can have every row but lack a usable title.
     let should_try_kitsu = jikan_titles.allow_kitsu_fallback
         && ep_count > 1
         && (force_kitsu_fallback
             || episode_needs_kitsu_backfill(ep_count, |ep_num| {
                 jikan_eps
                     .get(&ep_num)
-                    .map(|info| !info.title.trim().is_empty())
-                    .unwrap_or(false)
+                    .is_some_and(|info| jikan::has_episode_title(ep_num, &info.title))
             }));
 
     let kitsu_eps = if should_try_kitsu {
@@ -343,64 +345,35 @@ async fn build_episode_cache(
             String::new()
         };
 
-        let local = if force_kitsu_fallback {
-            kitsu_eps
-                .get(&ep_num)
-                .map(|kitsu| {
-                    (
-                        if !kitsu.title.trim().is_empty() {
-                            kitsu.title.clone()
-                        } else {
-                            fallback_title.clone()
-                        },
-                        kitsu.aired.clone(),
-                        "kitsu".to_string(),
-                    )
-                })
-                .or_else(|| {
-                    jikan_eps.get(&ep_num).map(|j| {
-                        (
-                            if !j.title.trim().is_empty() {
-                                j.title.clone()
-                            } else {
-                                fallback_title.clone()
-                            },
-                            j.aired.clone(),
-                            "jikan".to_string(),
-                        )
-                    })
-                })
+        // A placeholder from the preferred source must not hide a real
+        // title from the other verified source. Keep the existing provider
+        // order for dates so title updates never change the airing policy.
+        let mal = jikan_eps
+            .get(&ep_num)
+            .map(|e| (&e.title, &e.aired, "jikan"));
+        let kitsu = kitsu_eps
+            .get(&ep_num)
+            .map(|e| (&e.title, &e.aired, "kitsu"));
+        let sources = if force_kitsu_fallback {
+            [kitsu, mal]
         } else {
-            jikan_eps
-                .remove(&ep_num)
-                .map(|j| {
-                    (
-                        if !j.title.trim().is_empty() {
-                            j.title
-                        } else {
-                            fallback_title.clone()
-                        },
-                        j.aired,
-                        "jikan".to_string(),
-                    )
-                })
-                .or_else(|| {
-                    kitsu_eps.get(&ep_num).map(|kitsu| {
-                        (
-                            if !kitsu.title.trim().is_empty() {
-                                kitsu.title.clone()
-                            } else {
-                                fallback_title.clone()
-                            },
-                            kitsu.aired.clone(),
-                            "kitsu".to_string(),
-                        )
-                    })
-                })
+            [mal, kitsu]
         };
-
-        let (title, aired, source) =
-            local.unwrap_or((fallback_title.clone(), String::new(), "series".to_string()));
+        let preferred = sources.into_iter().flatten().next();
+        let best = sources
+            .into_iter()
+            .flatten()
+            .find(|(title, _, _)| jikan::has_episode_title(ep_num, title))
+            .or(preferred);
+        let title = best
+            .map(|(title, _, _)| title)
+            .filter(|title| !title.trim().is_empty())
+            .cloned()
+            .unwrap_or(fallback_title);
+        let source = best.map_or("series", |(_, _, source)| source).to_string();
+        let aired = preferred
+            .map(|(_, date, _)| date.clone())
+            .unwrap_or_default();
         merged.push(local_metadata::CachedEpisodeMetadata {
             episode_number: ep_num,
             title: title.clone(),
@@ -425,7 +398,8 @@ async fn cache_provider_detail(
         return Ok(());
     }
 
-    let episodes = build_episode_cache(db, cache_provider_id, detail, force_kitsu_fallback).await?;
+    let episodes =
+        build_episode_cache(db, cache_provider_id, detail, force_kitsu_fallback, &[]).await?;
     write_provider_detail(db, cache_provider_id, detail, &episodes).await
 }
 
@@ -709,6 +683,7 @@ async fn refresh_series_metadata_inner(
     tracked: &series::Series,
     force_mal_fallback: bool,
     allow_degraded_cache_rebuild: bool,
+    recent: &[i32],
 ) -> Result<RefreshedMetadata, String> {
     let lock_slot = tracked.id.rem_euclid(SERIES_REFRESH_LOCKS.len() as i64) as usize;
     let _series_refresh = SERIES_REFRESH_LOCKS[lock_slot].lock().await;
@@ -753,24 +728,40 @@ async fn refresh_series_metadata_inner(
 
     // A mapping hold keeps the complete snapshot and its proof freshness.
     // Only the display fields from an exact provider lookup can be updated.
-    let merged =
-        match build_episode_cache(db, tracked.anilist_id, &detail, force_kitsu_fallback).await {
-            Ok(merged) => merged,
-            Err(reason) if exact_entry => {
-                if !metadata_cache::save_mapping_hold(db, tracked.id, &detail, &reason)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    return Err("Release identity changed during metadata refresh".into());
-                }
-                artwork::cache_series_detail_artwork(db, tracked.id, &detail).await;
-                return Ok(RefreshedMetadata {
-                    detail,
-                    mapping_hold: Some(reason),
-                });
+    let recent = if exact_entry
+        && !matches!(
+            detail.status.as_str(),
+            "NOT_YET_RELEASED" | "NOT_YET_AIRED" | "UNRELEASED" | "UPCOMING"
+        ) {
+        recent
+    } else {
+        &[]
+    };
+    let merged = match build_episode_cache(
+        db,
+        tracked.anilist_id,
+        &detail,
+        force_kitsu_fallback,
+        recent,
+    )
+    .await
+    {
+        Ok(merged) => merged,
+        Err(reason) if exact_entry => {
+            if !metadata_cache::save_mapping_hold(db, tracked.id, &detail, &reason)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Err("Release identity changed during metadata refresh".into());
             }
-            Err(reason) => return Err(reason),
-        };
+            artwork::cache_series_detail_artwork(db, tracked.id, &detail).await;
+            return Ok(RefreshedMetadata {
+                detail,
+                mapping_hold: Some(reason),
+            });
+        }
+        Err(reason) => return Err(reason),
+    };
 
     // Strict: only replace the row's `anilist_id` column when we got
     // the canonical AL detail back. MAL fallbacks (negative `detail.id`)
@@ -952,7 +943,8 @@ pub async fn refresh_series_metadata(
     tracked: &series::Series,
     force_mal_fallback: bool,
 ) -> Result<anilist::AnimeDetail, String> {
-    let refreshed = refresh_series_metadata_inner(db, tracked, force_mal_fallback, false).await?;
+    let refreshed =
+        refresh_series_metadata_inner(db, tracked, force_mal_fallback, false, &[]).await?;
     if let Some(reason) = refreshed.mapping_hold {
         return Err(reason);
     }
@@ -1022,6 +1014,27 @@ async fn record_refresh(
             .await;
         }
     }
+}
+
+/// Only recent broadcasts merit an extra title check during the usual
+/// seven-day provider TTL. A calendar timestamp outranks a date-only value.
+async fn recent_airings(db: &SqlitePool) -> Result<HashMap<i64, Vec<i32>>, sqlx::Error> {
+    let episodes: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT series_id, episode FROM episode_airings
+         WHERE airing_at BETWEEN unixepoch('now','-14 days') AND unixepoch('now')
+         UNION ALL
+         SELECT e.series_id, e.episode_number FROM series_episode_metadata e
+         WHERE unixepoch(substr(e.aired,1,10)) BETWEEN unixepoch('now','-14 days') AND unixepoch('now')
+           AND NOT EXISTS (SELECT 1 FROM episode_airings a
+                           WHERE a.series_id=e.series_id AND a.episode=e.episode_number)",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut by_series = HashMap::<_, Vec<_>>::new();
+    for (series_id, episode) in episodes {
+        by_series.entry(series_id).or_default().push(episode);
+    }
+    Ok(by_series)
 }
 
 /// Shared sweep driver for the manual rebuild and the periodic refresh.
@@ -1105,6 +1118,14 @@ async fn run_metadata_sweep(
         .map(|c| c.force_mal_fallback)
         .unwrap_or(false);
 
+    let recent = if rebuild_artifacts {
+        HashMap::new() // A full rebuild already bypasses the provider cache.
+    } else {
+        recent_airings(db).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not check for recently aired episodes");
+            HashMap::new()
+        })
+    };
     let mut report = MetadataSweepReport::default();
     let mut deferred: Vec<series::Series> = Vec::new();
 
@@ -1126,8 +1147,17 @@ async fn run_metadata_sweep(
             continue;
         }
 
-        match refresh_series_metadata_inner(db, &tracked, force_mal_fallback, rebuild_artifacts)
-            .await
+        match refresh_series_metadata_inner(
+            db,
+            &tracked,
+            force_mal_fallback,
+            rebuild_artifacts,
+            recent
+                .get(&tracked.id)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        )
+        .await
         {
             Ok(outcome) => {
                 record_refresh(db, &tracked, outcome, rebuild_artifacts, &mut report).await
@@ -1201,8 +1231,17 @@ async fn run_metadata_sweep(
         let to_retry = std::mem::take(&mut deferred);
         let total = to_retry.len();
         for (idx, tracked) in to_retry.into_iter().enumerate() {
-            match refresh_series_metadata_inner(db, &tracked, force_mal_fallback, rebuild_artifacts)
-                .await
+            match refresh_series_metadata_inner(
+                db,
+                &tracked,
+                force_mal_fallback,
+                rebuild_artifacts,
+                recent
+                    .get(&tracked.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            )
+            .await
             {
                 Ok(outcome) => {
                     record_refresh(db, &tracked, outcome, rebuild_artifacts, &mut report).await
@@ -1260,6 +1299,7 @@ async fn run_metadata_sweep(
         .await;
     }
 
+    crate::services::nfo::catch_up_episode_titles(db).await;
     Ok(report)
 }
 

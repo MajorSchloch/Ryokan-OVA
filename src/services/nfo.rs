@@ -3,6 +3,24 @@ use std::path::Path;
 use crate::models::series::Series;
 use crate::services::anilist::AnimeDetail;
 
+mod episode_titles;
+pub(crate) use episode_titles::write_import_episode_nfo;
+
+fn publishes_jellyfin_view() -> bool {
+    super::paths::env_nonblank("RYOKAN_JELLYFIN_VIEW_ROOT").is_some()
+        && super::paths::env_nonblank("RYOKAN_JELLYFIN_VIEW_SOURCE").is_some()
+}
+
+/// A metadata refresh can learn titles days after the video was imported.
+/// Only update libraries that publish Ryokan's Jellyfin view.
+pub async fn catch_up_episode_titles(db: &sqlx::SqlitePool) {
+    if publishes_jellyfin_view()
+        && let Err(error) = episode_titles::backfill(db).await
+    {
+        tracing::warn!(%error, "Could not finish episode title updates. The next metadata refresh will retry.");
+    }
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")

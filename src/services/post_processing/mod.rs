@@ -3501,7 +3501,9 @@ async fn import_torrent(
                         tracing::warn!(path=%dest_nfo.display(), %error, "Movie imported but its Jellyfin episode NFO could not be written");
                     }
                 } else {
-                    let _ = nfo::write_multi_episode_nfo(
+                    let _ = nfo::write_import_episode_nfo(
+                        &state.db,
+                        &ctx.series,
                         &dest_nfo,
                         &ctx.series_title,
                         season,

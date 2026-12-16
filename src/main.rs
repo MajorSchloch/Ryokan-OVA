@@ -1961,7 +1961,16 @@ async fn main() {
                             period,
                         )
                         .await;
-                        tokio::time::sleep(delay).await;
+                        // Use the existing cache after an update without moving
+                        // the scheduled sweep or fetching the whole library.
+                        let due = tokio::time::Instant::now() + delay;
+                        if delay > Duration::from_secs(300) {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            if let Ok(_guard) = services::metadata_sync::METADATA_SWEEP_LOCK.try_lock() {
+                                services::nfo::catch_up_episode_titles(&db).await;
+                            }
+                        }
+                        tokio::time::sleep_until(due).await;
                         loop {
                             let _ = models::scheduled_tasks::mark_started(
                                 &db,
