@@ -910,7 +910,9 @@ pub async fn run_import(
                     tracing::warn!(path=%dest.display(), %error, "Movie imported but its Jellyfin episode NFO could not be written");
                 }
             } else {
-                let _ = nfo::write_multi_episode_nfo(
+                let _ = nfo::write_import_episode_nfo(
+                    &state.db,
+                    &t.row,
                     &dest.with_extension("nfo"),
                     &series_title,
                     1,

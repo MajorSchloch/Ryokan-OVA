@@ -49,6 +49,12 @@ Companion waits while someone plays the affected franchise and checks again when
 
 Automatic updates start after the first successful library activation. Set `EnableAutomaticUpdates` to `false` to pause them. For a limited rollout, set `AutomaticFranchiseIds` to the catalog IDs to update. An empty list covers the enrolled library. An outstanding manual preview or a nonempty `PreviewFranchiseIds` reserves the library for the operator.
 
+### Late episode titles
+
+With Companion 0.14.0 and the matching Ryokan update, leave automatic updates enabled. Ryokan checks cached titles at startup and after its regular 12-hour metadata refresh. Episodes aired in the past 14 days with missing titles can get another provider check after 12 hours. Older episodes catch up as provider data becomes available.
+
+Ryokan updates its own unedited `Episode N` metadata files in libraries configured for the Jellyfin view. Companion applies each verified name to the existing Jellyfin episode on its next check. This works for standalone and grouped releases without replacing artwork or video, and preserves watched status and resume points. A restricted franchise list limits this to the enrolled groups in that list. Companion leaves locked names, existing descriptive titles, movies, specials, multi-episode files and uncertain episode mappings alone.
+
 ### Check synchronization
 
 In Companion 0.12.0, open **Dashboard → Plugins → Ryokan Companion → Settings** as a Jellyfin administrator. **Refresh status** reads the latest check without starting a scan. The page shows the registered group count, the last full check of the configured scope and the last verified replacement or removal. These results start fresh after a restart or a change to the update settings.

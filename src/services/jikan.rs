@@ -106,6 +106,19 @@ pub struct EpisodeInfo {
     pub aired: String,
 }
 
+/// A provider may number a slot differently from the library. "Episode 13"
+/// is still a placeholder when mapped to episode 1 of the following cour.
+pub(crate) fn has_episode_title(episode: i32, title: &str) -> bool {
+    static PLACEHOLDER: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(
+            r"(?i)^(?:[-–—?]+|tba|tbd|to be announced|to be determined|(?:episode|ep\.?|e)?\s*#?\s*[0-9]+)$",
+        )
+        .unwrap()
+    });
+    let title = title.trim();
+    episode > 0 && !title.is_empty() && !PLACEHOLDER.is_match(title)
+}
+
 fn is_rate_limited(status: reqwest::StatusCode, body: &str) -> bool {
     status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || body.to_ascii_lowercase().contains("too many requests")
@@ -184,9 +197,7 @@ struct JikanResponse {
 
 #[derive(Deserialize)]
 struct JikanEpisode {
-    #[allow(dead_code)]
     mal_id: i32,
-    #[serde(alias = "episode_id")]
     episode_id: Option<i32>,
     title: Option<String>,
     aired: Option<String>,
@@ -862,6 +873,17 @@ pub async fn fetch_episode_titles_for_entry(
     entry_id: i64,
     detail: &AnimeDetail,
 ) -> EpisodeTitleSet {
+    fetch_episode_titles_with_airings(db, entry_id, detail, &[]).await
+}
+
+/// Only a scheduled sweep supplies recently aired episodes. The calendar
+/// uses library numbering, so translate through the verified plan first.
+pub(crate) async fn fetch_episode_titles_with_airings(
+    db: &SqlitePool,
+    entry_id: i64,
+    detail: &AnimeDetail,
+    recent: &[i32],
+) -> EpisodeTitleSet {
     let plan = match crate::services::anibridge::mal_episode_plan(entry_id, detail.id_mal).await {
         Ok(plan) => plan,
         Err(reason) => {
@@ -931,7 +953,13 @@ pub async fn fetch_episode_titles_for_entry(
             } else {
                 0
             };
-            let mut raw = fetch_episode_titles_with_minimum(db, source.mal_id, target).await;
+            let source_recent: Vec<_> = recent
+                .iter()
+                .filter_map(|episode| slots.get(episode))
+                .filter_map(|&(mid, n)| (mid == source.mal_id).then_some(n))
+                .collect();
+            let mut raw =
+                fetch_episode_titles_with_minimum(db, source.mal_id, target, &source_recent).await;
             // MAL often has no episode list for a one-episode special. Its
             // own detail is a valid title for that one episode, but only after
             // the provider confirms it is a single-episode entry.
@@ -967,7 +995,8 @@ pub async fn fetch_episode_titles_for_entry(
         };
     }
     let episodes = if let Some(mal_id) = detail.id_mal {
-        fetch_episode_titles_with_minimum(db, mal_id, detail.effective_episode_count()).await
+        fetch_episode_titles_with_minimum(db, mal_id, detail.effective_episode_count(), recent)
+            .await
     } else {
         HashMap::new()
     };
@@ -1004,6 +1033,7 @@ async fn fetch_episode_titles_with_minimum(
     db: &SqlitePool,
     mal_id: i64,
     effective_target: i32,
+    recent: &[i32],
 ) -> HashMap<i32, EpisodeInfo> {
     // MAL lags AniList by a few episodes for long-running series (One Piece
     // is the canonical case — AniList's airing schedule is always ahead of
@@ -1020,13 +1050,28 @@ async fn fetch_episode_titles_with_minimum(
     const JIKAN_LAG_TOLERANCE: i32 = 2;
 
     let cached = get_cached_episodes(db, mal_id).await.ok().flatten();
-    if let Some(cached) = &cached {
-        let cached_count = cached.len() as i32;
-        if effective_target <= 0
-            || cached.is_empty()
-            || cached_count + JIKAN_LAG_TOLERANCE >= effective_target
-        {
-            return cached.clone();
+    let mut early_retry = false;
+    if let Some(list) = &cached
+        && (effective_target <= 0
+            || list.is_empty()
+            || list.len() as i32 + JIKAN_LAG_TOLERANCE >= effective_target)
+    {
+        // A short list can be valid at import but lack yesterday's episode.
+        // Only retry a recent gap, at most once per 12-hour refresh interval.
+        let missing = recent.iter().any(|&n| {
+            n > 0
+                && n <= effective_target
+                && list.get(&n).is_none_or(|e| !has_episode_title(n, &e.title))
+        });
+        early_retry = missing && sqlx::query_scalar::<_, bool>(
+            "SELECT max(cached_at) <= datetime('now','-12 hours') FROM episode_cache WHERE mal_id=?",
+        )
+        .bind(mal_id)
+        .fetch_one(db)
+        .await
+        .unwrap_or(false);
+        if !early_retry {
+            return list.clone();
         }
     }
 
@@ -1035,13 +1080,32 @@ async fn fetch_episode_titles_with_minimum(
     // A failed fetch leaves the cache alone (a short list stays a short
     // list, a miss stays a miss) and serves whatever was cached, so the
     // next tick asks again instead of reading a 7-day sentinel (#235).
-    let fresh = match fetch_from_jikan(mal_id).await {
+    let mut fresh = match fetch_from_jikan(mal_id).await {
         Ok(fresh) => fresh,
         Err(err) => {
             log_episode_fetch_failure(db, mal_id, &err).await;
             return cached.unwrap_or_default();
         }
     };
+    // A transiently empty/partial answer to an early retry must not erase
+    // known titles from this same source while their cache is still valid.
+    if early_retry && let Some(previous) = cached {
+        for (number, info) in previous {
+            fresh
+                .entry(number)
+                .and_modify(|new| {
+                    if !has_episode_title(number, &new.title)
+                        && has_episode_title(number, &info.title)
+                    {
+                        new.title.clone_from(&info.title);
+                    }
+                    if new.aired.is_empty() {
+                        new.aired.clone_from(&info.aired);
+                    }
+                })
+                .or_insert(info);
+        }
+    }
     let _ = cache_episodes(db, mal_id, &fresh).await;
     // Provider caches contain that provider's episodes only. A sequel is
     // not evidence for the missing tail of this entry.
@@ -1198,13 +1262,20 @@ async fn fetch_from_jikan(mal_id: i64) -> Result<HashMap<i32, EpisodeInfo>, Stri
             }
         };
 
-        for (idx, ep) in body.data.iter().enumerate() {
+        for ep in &body.data {
             let aired = ep.aired.as_deref().unwrap_or("").to_string();
             // `get`, not `[..10]`: a byte 10 inside a multi-byte character
             // (provider data) used to panic the episode fetch.
             let aired_short = aired.get(..10).unwrap_or(&aired).to_string();
 
-            let number = ep.episode_id.unwrap_or((page - 1) * 100 + idx as i32 + 1);
+            // The episodes endpoint's mal_id is the episode number.
+            // A sparse response must never shift a title to a different slot.
+            let number = ep.episode_id.unwrap_or(ep.mal_id);
+            if number <= 0 || episodes.contains_key(&number) {
+                return Err(format!(
+                    "Invalid or duplicate episode number {number} for MAL {mal_id}"
+                ));
+            }
             let title = ep.title.clone().unwrap_or_default();
 
             episodes.insert(
@@ -1224,10 +1295,7 @@ async fn fetch_from_jikan(mal_id: i64) -> Result<HashMap<i32, EpisodeInfo>, Stri
         if body.data.len() < 100 {
             break;
         }
-        // The loop otherwise ends only on a short page, and episode
-        // numbers are derived from `page`, so an API that ignores
-        // `?page=` repeated page 1 forever: an endless loop holding the
-        // metadata sweep's lock. 50 pages is 5,000 episodes.
+        // Bound the loop even if the provider keeps serving full pages.
         if page >= MAX_EPISODE_PAGES {
             tracing::warn!(
                 target: "ryokan::jikan",
@@ -1337,6 +1405,33 @@ fn format_ten_point_score(score: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholder_titles_do_not_override_named_episodes() {
+        for title in [
+            "",
+            "  ",
+            "episode 007",
+            "Episode 13",
+            "EP. 1",
+            "e09",
+            "1",
+            "TBA",
+            "TBD",
+            "-",
+            "???",
+        ] {
+            assert!(!has_episode_title(1, title), "{title}");
+        }
+        for title in [
+            "Chapter One",
+            "Episode 1 – Prologue",
+            "Episode X",
+            "99 Reasons",
+        ] {
+            assert!(has_episode_title(1, title), "{title}");
+        }
+    }
 
     // ─── parse_jikan_error ────────────────────────────────────────
 

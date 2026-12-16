@@ -1143,6 +1143,106 @@ fn jikan_three_episodes() -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn scheduled_titles_retry_recent_gaps_without_refetching_on_page_views() {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+    ryokan::services::anibridge::seed_mapping_data_for_tests(&json!({})).await;
+    let mock = MockServer::start().await;
+    let mut detail = tv_media_detail_response_with_format(930, 931, "TV", 12);
+    detail["data"]["Media"]["status"] = json!("RELEASING");
+    detail["data"]["Media"]["coverImage"] = json!({});
+    detail["data"]["Media"]["bannerImage"] = json!(null);
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/anime/931/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"mal_id": 11, "title": "The Arrival"}]
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data":[{"id":"1","type":"mappings"}],
+            "included":[{"id":"932","type":"anime","attributes":{"canonicalTitle":"Same Show"}}]
+        })))
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+    let id = seed_minimal_series_tv(&db, 930).await;
+    for n in 1..=10 {
+        sqlx::query("INSERT INTO episode_cache(mal_id,episode_number,title,cached_at) VALUES (931,?,'Original',datetime('now','-6 days'))")
+            .bind(n).execute(&db).await.unwrap();
+    }
+    sqlx::query(
+        "UPDATE episode_cache SET title='Episode 7', aired='2024-01-01' WHERE episode_number=7",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO kitsu_episode_cache(kitsu_id,episode_number,title,aired) VALUES (932,7,'Named by Kitsu','-')")
+        .execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO episode_airings(series_id,episode,airing_at) VALUES (?1,7,unixepoch('now','-20 days')), (?1,10,unixepoch('now','-5 days')), (?1,11,unixepoch('now','+1 day')), (?1,12,unixepoch('now','+8 days'))")
+        .bind(id).execute(&db).await.unwrap();
+
+    // A named recent episode, an old placeholder and future slots are all ineligible.
+    metadata_sync::refresh_all_series_metadata(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE episode_airings SET airing_at=unixepoch('now','-1 day') WHERE episode=11")
+        .execute(&db)
+        .await
+        .unwrap();
+    let tracked = series::get_by_id(&db, id).await.unwrap().unwrap();
+    metadata_sync::refresh_series_metadata(&db, &tracked, false)
+        .await
+        .unwrap();
+    let before = local_metadata::get_episode_map_for_series(&db, id)
+        .await
+        .unwrap();
+    assert_eq!(before[&7].title, "Named by Kitsu");
+    assert_eq!(before[&7].aired, "2024-01-01");
+    assert!(before[&11].title.is_empty());
+
+    metadata_sync::refresh_all_series_metadata(&db)
+        .await
+        .unwrap();
+    let after = local_metadata::get_episode_map_for_series(&db, id)
+        .await
+        .unwrap();
+    assert_eq!(after[&1].title, "Original");
+    assert_eq!(after[&7].aired, "2024-01-01");
+    assert_eq!(after[&10].title, "Original");
+    assert_eq!(after[&11].title, "The Arrival");
+    assert!(after[&12].title.is_empty());
+    // Another unresolved airing cannot trigger a second request from a fresh cache.
+    sqlx::query("UPDATE episode_airings SET airing_at=unixepoch('now','-1 hour') WHERE episode=12")
+        .execute(&db)
+        .await
+        .unwrap();
+    metadata_sync::refresh_all_series_metadata(&db)
+        .await
+        .unwrap();
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+}
+
+#[tokio::test]
 async fn manual_rebuild_drops_the_jikan_negative_cache_and_refetches_titles() {
     // #235: a sentinel left by an empty Tenrai answer survived every
     // manual rebuild for its 7-day TTL, so "Rebuild metadata cache"
@@ -1290,6 +1390,7 @@ async fn refresh_with_a_jikan_sentinel_takes_kitsu_titles_by_mal_id_not_by_title
             ],
             "links": {}
         })))
+        .expect(1)
         .mount(&mock)
         .await;
     Mock::given(method("GET"))
@@ -1348,6 +1449,34 @@ async fn refresh_with_a_jikan_sentinel_takes_kitsu_titles_by_mal_id_not_by_title
         "{}",
         kitsu_lines[0].2
     );
+
+    // MAL now lists all three episodes, but one title is still generic.
+    // This finished show is outside the early retry window. Reuse its
+    // mapped Kitsu cache without fetching either provider's episodes again.
+    sqlx::query("DELETE FROM episode_cache WHERE mal_id=77777")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO episode_cache(mal_id,episode_number,title,aired,cached_at) VALUES
+            (77777,1,'Pilot','2024-01-01',datetime('now','-2 days')),
+            (77777,2,'Episode 2','2024-01-09',datetime('now','-2 days')),
+            (77777,3,'Finale','2024-01-15',datetime('now','-2 days'))",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    metadata_sync::refresh_all_series_metadata(&db)
+        .await
+        .unwrap();
+    let merged = local_metadata::get_episode_map_for_series(&db, series_id)
+        .await
+        .unwrap();
+    assert_eq!(merged[&1].title, "Pilot");
+    assert_eq!(merged[&2].title, "Kitsu Two");
+    assert_eq!(merged[&2].source, "kitsu");
+    assert_eq!(merged[&2].aired, "2024-01-09");
+    assert_eq!(merged[&3].title, "Finale");
 
     unsafe {
         std::env::remove_var("RYOKAN_ANILIST_API_BASE");
