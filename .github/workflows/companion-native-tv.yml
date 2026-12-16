@@ -27,10 +27,20 @@ jobs:
           dotnet-version: '10.0.x'
       - run: dotnet restore --locked-mode
       - run: dotnet build -c Release --no-restore
+      # Use the same digest on either registry. If the mirror misses,
+      # the fixtures will pull the original image as usual.
+      - name: Preload the pinned Jellyfin image
+        run: |
+          image=$(PYTHONPATH=tests python3 -c 'from verify import IMAGE; print(IMAGE)')
+          if timeout 120s docker pull --quiet "mirror.gcr.io/$image"; then
+            echo "RYOKAN_TEST_JELLYFIN_MIRROR=1" >> "$GITHUB_ENV"
+          fi
       - run: python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
       - run: python3 tests/native_routes.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
       - run: python3 tests/single_release.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
       - run: python3 tests/episode_titles.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+      - run: dotnet build -c Release tests/scan-gate/ScanGate.csproj
+      - run: python3 tests/handoff.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll --scan-gate tests/scan-gate/bin/Release/net10.0/ScanGate.dll
       - run: python3 tests/maintenance.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
       - run: python3 tests/reconcile.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
       - run: python3 tests/storylines.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll

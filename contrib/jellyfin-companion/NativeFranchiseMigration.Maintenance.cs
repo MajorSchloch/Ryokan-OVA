@@ -116,8 +116,7 @@ public sealed partial class NativeFranchiseMigration
         var cursors = Cursors();
         var changed = false;
         var registry = state.Registry();
-        var receipts = events.Where(r => r is not null && ValidReceipt(r, revision))
-            .GroupBy(r => r.Id).Where(g => g.Count() == 1).Select(g => g.First()).ToLookup(r => r.Alias, StringComparer.Ordinal);
+        var receipts = Receipts(events, revision);
         foreach (var group in registry.Groups)
         {
             token.ThrowIfCancellationRequested();
@@ -150,8 +149,7 @@ public sealed partial class NativeFranchiseMigration
                     if (!listed) throw new InvalidOperationException("The registered source and guide are unavailable. Check the mount.");
                     continue;
                 }
-                var relevant = layout.Seasons.Select(s => Path.GetFileName(s.SourceFolder)).Distinct()
-                    .SelectMany(alias => receipts[alias]).Where(r => r.Id > cursor.Revision).ToArray();
+                var relevant = RelevantReceipts(layout, receipts, cursor);
                 if (relevant.Length == 0)
                 {
                     if (!listed) throw new InvalidOperationException("Missing source and guide without a matching Ryokan removal. Check the mount.");
@@ -204,8 +202,19 @@ public sealed partial class NativeFranchiseMigration
         return false;
     }
 
+    private static ILookup<string, Retirement> Receipts(Retirement[] events, long revision) =>
+        events.Where(r => r is not null).GroupBy(r => r.Id)
+            .Where(g => g.Count() == 1 && ValidReceipt(g.First(), revision))
+            .Select(g => g.First()).ToLookup(r => r.Alias, StringComparer.Ordinal);
+
+    private static Retirement[] RelevantReceipts(NativeLayout layout, ILookup<string, Retirement> receipts, SourceCursor cursor) =>
+        layout.Seasons.Select(s => Path.GetFileName(s.SourceFolder)).Distinct()
+            .SelectMany(alias => receipts[alias]).Where(r => r.Id > cursor.Revision).ToArray();
+
+    // A null index is the early, links-only pass. It cannot authorize removals,
+    // slot changes, new imports, or a commit to the registered library.
     private SourceChange? PlanMaintenance(NativeRegistration before, FranchiseCatalog catalog, string root,
-        ILookup<string, Series> indexed, Retirement[] receipts, long revision, SourceCursor cursor)
+        ILookup<string, Series>? indexed, Retirement[] receipts, long revision, SourceCursor cursor)
     {
         var layout = before.Layout;
         var guide = before.Guide!;
@@ -214,7 +223,7 @@ public sealed partial class NativeFranchiseMigration
         var retire = new HashSet<string>(StringComparer.Ordinal);
         var install = new Dictionary<string, string>(StringComparer.Ordinal);
         var targets = new Dictionary<string, TargetChange>(StringComparer.Ordinal);
-        var native = FindGroup(layout);
+        var native = indexed is null ? null : FindGroup(layout);
         var current = native is null ? [] : RegularEpisodes(native);
         foreach (var release in layout.Seasons.GroupBy(s => s.SourceFolder))
         {
@@ -255,19 +264,25 @@ public sealed partial class NativeFranchiseMigration
                     if (files.Contains(video.SourcePath)) { videos.Add(video); continue; }
                     if (season.IsSpecials || video.SpecialAniListId.HasValue || (before.Features ?? []).Any(f => f.EpisodePath == video.TargetPath))
                         throw new MappingConflict("An attached special needs its own mapping check.", SyncProblem.Special);
-                    var matches = evidence.Where(e => e.Paths.Any(p => Path.Combine(folder, p) == video.SourcePath)).ToArray();
-                    if (matches.Length != 1 || Exists(video.SourcePath)
-                        || new FileInfo(video.TargetPath).LinkTarget != video.SourcePath)
-                        throw new InvalidOperationException("A missing video needs one matching retirement receipt and its original link.");
+                    var matches = receipts.Where(e => e.Alias == alias && e.Paths.Any(p => Path.Combine(folder, p) == video.SourcePath)).ToArray();
+                    if (matches.Length != 1 || matches[0].SourceProviderId != prior.SourceProviderId || Exists(video.SourcePath))
+                        throw new MappingConflict("A missing video needs one matching retirement receipt.");
                     var replacement = matches[0].Replacement;
+                    if (indexed is null && replacement is null) return null;
                     if (replacement is not null)
                     {
                         var path = Path.Combine(folder, replacement);
+                        if (receipts.Count(r => r.Alias == alias && r.Replacement == replacement) != 1
+                            || saved.Any(v => v.SourcePath == path))
+                            throw new MappingConflict("Multiple episodes claim the replacement video.");
                         if (!files.Contains(path) || !cursor.Episodes.ContainsKey(video.TargetPath)
                             || matches[0].ReplacementBytes != new FileInfo(path).Length)
                             throw new InvalidOperationException("The verified replacement file is unavailable or changed.");
-                        var updated = VerifyReplacement(season, video, path, prior.SourceProviderId.Value, indexed);
                         var target = Path.ChangeExtension(video.TargetPath, Path.GetExtension(path));
+                        if (indexed is null && (target != video.TargetPath || !CanProtect(season, video, path,
+                                prior.SourceProviderId.Value, cursor.Episodes[video.TargetPath]))) return null;
+                        var updated = indexed is null ? video with { SourcePath = path }
+                            : VerifyReplacement(season, video, path, prior.SourceProviderId.Value, indexed);
                         if (target != video.TargetPath)
                         {
                             targets.Add(target, new(video.TargetPath, cursor.Episodes[video.TargetPath], matches[0].Id));
@@ -281,7 +296,7 @@ public sealed partial class NativeFranchiseMigration
                                 throw new IOException("Ambiguous external track for the replacement.");
                         }
                     }
-                    RetireVideo(video, replacement is null, retire);
+                    RetireVideo(video, replacement is null, retire, install);
                 }
                 if (videos.Count != 0)
                     next.Add(season with { Videos = videos.ToArray() });
@@ -300,8 +315,8 @@ public sealed partial class NativeFranchiseMigration
             retire.Add(layout.SeriesPath);
         }
         var after = before with { Layout = layout with { Seasons = next.ToArray() }, Guide = published ?? guide };
-        var pendingImports = PendingImports(before, after, indexed);
-        CheckNewInventory(before, after, pendingImports);
+        var pendingImports = indexed is null ? new Dictionary<string, string[]>() : PendingImports(before, after, indexed);
+        if (indexed is not null) CheckNewInventory(before, after, pendingImports);
         var retained = next.SelectMany(s => s.Videos).Select(v => v.TargetPath).ToHashSet();
         var stable = cursor.Episodes.Where(p => retained.Contains(p.Key)).ToDictionary(p => p.Key, p => p.Value);
         foreach (var (target, old) in targets)
@@ -328,11 +343,14 @@ public sealed partial class NativeFranchiseMigration
         if (!NativeViewBuilder.HasProvider(series!, provider)
             || episode.ParentId != season.SourceSeasonId || episode.IndexNumber != video.Number
             || (episode.IndexNumberEnd ?? episode.IndexNumber) != (video.End ?? video.Number))
-            throw new InvalidOperationException("Jellyfin must index the replacement under the same provider, season and episode range.");
+            throw new MappingConflict("Jellyfin must index the replacement under the same provider, season and episode range.");
+        if (!CheckEpisodeEvidence(path, video, provider, indexed: true))
+            throw new MappingConflict("The Ryokan episode metadata conflicts with the replacement.");
         return video with { SourceId = episode.Id, SourcePath = path };
     }
 
-    private static void RetireVideo(NativeVideo video, bool deleting, HashSet<string> retire)
+    private static void RetireVideo(NativeVideo video, bool deleting, HashSet<string> retire,
+        Dictionary<string, string> install)
     {
         retire.Add(video.TargetPath);
         var stem = Path.GetFileNameWithoutExtension(video.TargetPath);
@@ -343,7 +361,9 @@ public sealed partial class NativeFranchiseMigration
             var name = Path.GetFileName(file);
             if (!name.StartsWith(stem + ".", StringComparison.Ordinal)
                 || !NativeViewBuilder.CompanionExtensions.Contains(Path.GetExtension(name))) continue;
-            if (new FileInfo(file).LinkTarget != Path.ChangeExtension(video.SourcePath, name[stem.Length..]))
+            var actual = new FileInfo(file).LinkTarget;
+            if (actual != Path.ChangeExtension(video.SourcePath, name[stem.Length..])
+                && !(install.TryGetValue(file, out var replacement) && actual == replacement))
                 throw new IOException("A companion track is no longer linked to the registered video.");
             retire.Add(file);
         }
@@ -447,7 +467,9 @@ public sealed partial class NativeFranchiseMigration
         var layout = change.Before.Layout;
         foreach (var video in layout.Seasons.SelectMany(s => s.Videos))
         {
-            if (new FileInfo(video.TargetPath).LinkTarget != video.SourcePath)
+            var actual = new FileInfo(video.TargetPath).LinkTarget;
+            if (actual != video.SourcePath
+                && !(change.Install.TryGetValue(video.TargetPath, out var replacement) && actual == replacement))
                 throw new IOException("The registered video link changed.");
         }
         foreach (var path in change.Install.Keys)
@@ -462,11 +484,11 @@ public sealed partial class NativeFranchiseMigration
         }
     }
 
-    private void RecheckIntent(SourceChange change, FranchiseCatalog expected)
+    private void RecheckIntent(SourceChange change, FranchiseCatalog expected, bool linksOnly = false)
     {
         var config = Plugin.Instance.Configuration;
         var (name, _, locations) = Library();
-        if (ScanRunning() || PlayingSeries(change.Before.Layout) || name != change.Before.Layout.LibraryName
+        if ((!linksOnly && ScanRunning()) || PlayingSeries(change.Before.Layout) || name != change.Before.Layout.LibraryName
             || !config.EnableAutomaticUpdates || config.PreviewFranchiseIds.Length != 0
             || !InScope(change.Before.Guide!, config.AutomaticFranchiseIds.ToHashSet(StringComparer.Ordinal))
             || NativeLibraryPlan.FindSource(locations) != change.Root
@@ -558,8 +580,14 @@ public sealed partial class NativeFranchiseMigration
         NativeLayoutState.WriteJson(MaintenanceJournal, change);
         try
         {
-            foreach (var path in change.Retire) MoveFile(path, ArchivedPath(change, path), Directory.Exists(path));
-            foreach (var (target, source) in change.Install) File.CreateSymbolicLink(target, source);
+            // Same-path links may already have been switched before the scan.
+            // Never unlink them or roll them back to a missing source.
+            SwapRetainedLinks(change);
+            foreach (var path in change.Retire.Where(p => !change.Install.ContainsKey(p)))
+                MoveFile(path, ArchivedPath(change, path), Directory.Exists(path));
+            foreach (var (target, source) in change.Install)
+                if (!change.Retire.Contains(target))
+                    File.CreateSymbolicLink(target, source);
             CheckInstalledLinks(change);
             state.SaveRegistry(next);
             // Jellyfin skips a completely empty library root as possibly offline.

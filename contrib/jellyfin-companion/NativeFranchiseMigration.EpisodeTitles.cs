@@ -132,6 +132,11 @@ public sealed partial class NativeFranchiseMigration
     private static string? PublishedTitle(string path, int number, Func<int, bool> matches)
     {
         if (!File.Exists(path) || ReadTitleFile(Path.ChangeExtension(path, ".nfo")) is not { } text) return null;
+        return PublishedTitleFromText(text, number, matches);
+    }
+
+    private static string? PublishedTitleFromText(string text, int number, Func<int, bool> matches)
+    {
         using var lines = new StringReader(text);
         if (lines.ReadLine() is not "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
             || lines.ReadLine()?.Split(' ') is not ["<!--", "Ryokan", "episode", "title", var provider, var slot, "-->"]

@@ -15,6 +15,8 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "jellyfin/jellyfin:12.4@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771"
+if os.environ.get("RYOKAN_TEST_JELLYFIN_MIRROR") == "1":
+    IMAGE = "mirror.gcr.io/" + IMAGE
 ASSEMBLY = "Jellyfin.Plugin.RyokanCompanion"
 GUID = "948884d3-3465-4b15-9b4a-3731b4d95cec"
 
@@ -330,6 +332,7 @@ def main(check_fixture=verify, install_current=False):
     parser.add_argument("--catalog", help="Install through Jellyfin and compare with the local DLL")
     parser.add_argument("--legacy", type=Path, help="Test the upgrade from a 0.1 collection")
     parser.add_argument("--watchguard", type=Path)
+    parser.add_argument("--scan-gate", type=Path, help="Disposable server scan barrier for handoff tests")
     parser.add_argument("--playwright", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -340,7 +343,8 @@ def main(check_fixture=verify, install_current=False):
         root = Path(temporary).resolve()
         for folder in ("config/plugins", "cache", "media"):
             (root / folder).mkdir(parents=True, exist_ok=True)
-        for plugin_name, dll in (("WatchGuard", args.watchguard), ("RyokanCompanion", args.dll if install_current else args.legacy)):
+        for plugin_name, dll in (("WatchGuard", args.watchguard), ("RyokanScanGate", args.scan_gate),
+                                 ("RyokanCompanion", args.dll if install_current else args.legacy)):
             if dll:
                 plugin = root / "config/plugins" / plugin_name
                 plugin.mkdir()
