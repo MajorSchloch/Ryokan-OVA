@@ -330,6 +330,7 @@ def main(check_fixture=verify, install_current=False):
     parser.add_argument("--catalog", help="Install through Jellyfin and compare with the local DLL")
     parser.add_argument("--legacy", type=Path, help="Test the upgrade from a 0.1 collection")
     parser.add_argument("--watchguard", type=Path)
+    parser.add_argument("--scan-gate", type=Path, help="Disposable server scan barrier for handoff tests")
     parser.add_argument("--playwright", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -340,7 +341,8 @@ def main(check_fixture=verify, install_current=False):
         root = Path(temporary).resolve()
         for folder in ("config/plugins", "cache", "media"):
             (root / folder).mkdir(parents=True, exist_ok=True)
-        for plugin_name, dll in (("WatchGuard", args.watchguard), ("RyokanCompanion", args.dll if install_current else args.legacy)):
+        for plugin_name, dll in (("WatchGuard", args.watchguard), ("RyokanScanGate", args.scan_gate),
+                                 ("RyokanCompanion", args.dll if install_current else args.legacy)):
             if dll:
                 plugin = root / "config/plugins" / plugin_name
                 plugin.mkdir()
