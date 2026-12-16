@@ -59,6 +59,21 @@ impl ImportedCopy {
 }
 
 impl Receipt {
+    pub(super) fn single_import(
+        &self,
+        grabbed_at: &str,
+        source: &Path,
+        library: &Path,
+    ) -> Option<(&str, &str)> {
+        let [file] = self.files.as_slice() else {
+            return None;
+        };
+        (self.grabbed_at == grabbed_at
+            && file.paths.source == source
+            && file.paths.library == library)
+            .then_some((&file.source_identity, &file.library_identity))
+    }
+
     pub(super) fn new(
         grab: &grabbed_torrents::GrabbedTorrent,
         source_root: &str,

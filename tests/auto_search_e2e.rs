@@ -248,6 +248,53 @@ async fn reviewed_source_passes_disagreeing_title_season_and_special_heuristics(
 }
 
 #[tokio::test]
+async fn automatic_search_skips_a_numbered_special_and_uses_the_regular_episode() {
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let special = nyaa_row(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        99005,
+        "[Group] Night Patrol S01E02 The Final Journey Special 2 (1080p) [WEB].mkv",
+        "2.0 GiB",
+        300,
+    );
+    let regular_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let regular = nyaa_row(
+        regular_hash,
+        99006,
+        "[Group] Night Patrol S01E02 (720p) [WEB].mkv",
+        "0.5 GiB",
+        20,
+    );
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(nyaa_results_page(&(special + &regular))),
+        )
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    let mut detail = detail_for(99105, "Night Patrol");
+    detail.format = "ONA".into();
+    let accepted = ryokan::services::auto_search::find_best_for_target(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Episode(2),
+        false,
+        false,
+        &[],
+        &state.indexers,
+    )
+    .await;
+    unset_nyaa_base();
+    let accepted = accepted.expect("the regular episode is eligible");
+    assert_eq!(accepted.info_hash, regular_hash);
+    assert_eq!(accepted.release_mapping.unwrap().episodes(), vec![2]);
+}
+
+#[tokio::test]
 async fn automatic_numbering_is_chosen_before_the_wanted_slot_and_checks_curated_results() {
     let _gate = ENV_LOCK.lock().await;
     let server = MockServer::start().await;

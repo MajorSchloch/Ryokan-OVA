@@ -399,6 +399,73 @@ async fn rss_sync_grabs_the_same_items_when_nothing_is_blocklisted() {
 }
 
 #[tokio::test]
+async fn automatic_rss_skips_a_numbered_special_before_ranking_the_episode() {
+    let special = "[Preferred] Blocklist Feed Show S01E03 Special 2 (1080p) [WEB].mkv";
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/feed"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(feed_with_magnets(&[
+                (special, HASH_BLOCKED),
+                (CLEAN_TITLE, CLEAN_HASH),
+            ])),
+        )
+        .mount(&mock)
+        .await;
+    let db = in_memory_pool().await;
+    let media = tempfile::tempdir().unwrap();
+    ryokan::models::config::save_config(
+        &db,
+        &ryokan::models::config::Config {
+            rss_enabled: false,
+            preferred_groups: "Preferred,Group".into(),
+            media_root: media.path().to_string_lossy().into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let sid = seed_monitored_series(&db).await;
+    sqlx::query("UPDATE series SET format='TV' WHERE id=?")
+        .bind(sid)
+        .execute(&db)
+        .await
+        .unwrap();
+    direct_rss_feeds::insert(
+        &db,
+        DirectRssFeedForm {
+            name: "Regular episodes",
+            url: &format!("{}/feed", mock.uri()),
+            enabled: true,
+            download_client_id: None,
+            request_timeout_secs: None,
+        },
+    )
+    .await
+    .unwrap();
+    let client = Arc::new(RecordingClient {
+        add_calls: Mutex::new(Vec::new()),
+    });
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+    let summary = sync_once(&state, "auto").await.unwrap();
+    let decisions = rss::recent_decisions(&db, 10).await.unwrap();
+    assert!(
+        decisions.iter().any(|d| d.title == special
+            && d.decision == "rejected"
+            && d.reason.contains("numbered special")),
+        "{decisions:#?}"
+    );
+    assert_eq!(summary.grabbed, 1, "{decisions:#?}");
+    assert_eq!(
+        client.add_calls(),
+        vec![(
+            format!("magnet:?xt=urn:btih:{CLEAN_HASH}"),
+            CLEAN_HASH.into()
+        )]
+    );
+}
+
+#[tokio::test]
 async fn automatic_rss_grabs_next_eligible_release_when_top_ranked_one_is_blocklisted() {
     const PREFERRED_TITLE: &str = "[Preferred] Blocklist Feed Show - 04 (1080p) [WEB].mkv";
     const FALLBACK_TITLE: &str = "[Fallback] Blocklist Feed Show - 04 (1080p) [WEB].mkv";

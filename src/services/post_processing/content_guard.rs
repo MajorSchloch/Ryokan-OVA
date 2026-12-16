@@ -1,6 +1,5 @@
-//! An anomalously short episode justifies a comparison, never a rejection.
-//! Only a full cross-series match can reopen a completed slot. Nothing here
-//! identifies new media from a filename or grants permission to delete it.
+//! Runtime anomalies trigger additional checks. Reopening a slot requires
+//! either a cross-series content match or proof of a mislabeled special.
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -18,6 +17,7 @@ use crate::services::{
 };
 
 mod evidence;
+mod special;
 
 pub(super) const HOLD: &str = "Import protection: Episode identity check incomplete";
 pub(crate) const MATCH: &str = "Audio, dialogue subtitles and video match";
@@ -265,28 +265,45 @@ async fn compare(
 }
 
 pub(super) struct Conflict {
-    reference: Reference,
+    reference: Option<Reference>,
     identity: FileIdentity,
     expected: f64,
 }
 
 impl Conflict {
     pub(super) fn explanation(&self) -> String {
-        format!(
-            "{MATCH} {} E{:02} in another series",
-            self.reference.title, self.reference.episode
-        )
+        match &self.reference {
+            Some(peer) => format!("{MATCH} {} E{:02} in another series", peer.title, peer.episode),
+            None => "The recorded import is a numbered special with video over twice the regular episode length".into(),
+        }
     }
 
-    pub(super) fn fits(&self, replacement: &Observed) -> bool {
-        replacement
-            .duration_seconds
-            .is_some_and(|s| near(s, self.expected))
+    pub(super) fn is_special(&self) -> bool {
+        self.reference.is_none()
+    }
+
+    pub(super) fn recovery_reason(&self) -> &'static str {
+        if self.is_special() {
+            "Replaced a numbered special imported as a regular episode. The source receipt and video length confirmed the conflict."
+        } else {
+            "Replaced a file whose audio, subtitles and video matched another series."
+        }
+    }
+
+    pub(super) async fn fits(&self, path: &Path, replacement: &Observed) -> bool {
+        let Some(duration) = replacement.duration_seconds else {
+            return false;
+        };
+        near(duration, self.expected)
+            && (!self.is_special() || special::has_picture(path, duration).await)
     }
 
     pub(super) async fn still_current(&self, incumbent: &Path) -> bool {
         checked(incumbent).await.as_ref() == Some(&self.identity)
-            && self.reference.still_current().await
+            && match &self.reference {
+                Some(peer) => peer.still_current().await,
+                None => true,
+            }
     }
 }
 
@@ -311,6 +328,23 @@ impl Slot<'_> {
         let Some(expected) = self.baseline(db, &root).await else {
             return Ok(None);
         };
+        if self.allow_repair && special::abnormally_long(duration, expected) {
+            // Only the installed slot can use the previous import's history.
+            let mut owners = self.files.iter().filter(|f| f.holds(self.episode));
+            if let Some(owner) = owners.next()
+                && regular(owner)
+                && owners.next().is_none()
+                && root.join(self.folder).join(&owner.filename) == path
+                && special::confirmed(db, self, path, identity, duration).await?
+            {
+                return Ok(Some(Conflict {
+                    reference: None,
+                    identity: identity.clone(),
+                    expected,
+                }));
+            }
+            return Ok(None);
+        }
         if !suspicious(duration, expected) {
             return Ok(None);
         }
@@ -322,7 +356,7 @@ impl Slot<'_> {
         .map_err(|_| format!("{HOLD}. The comparison timed out."))?
         .map_err(|why| format!("{HOLD}. {why}"))?;
         Ok(reference.map(|reference| Conflict {
-            reference,
+            reference: Some(reference),
             identity: identity.clone(),
             expected,
         }))
@@ -358,7 +392,7 @@ pub(crate) async fn observe_for_search(
         };
         if !value
             .duration_seconds
-            .is_some_and(|d| suspicious(d, normal))
+            .is_some_and(|d| suspicious(d, normal) || special::abnormally_long(d, normal))
         {
             continue;
         }
@@ -414,12 +448,12 @@ mod tests {
             std::fs::write(&current, b"old").unwrap();
             std::fs::write(&peer, b"peer").unwrap();
             let conflict = Conflict {
-                reference: Reference {
+                reference: Some(Reference {
                     path: peer.clone(),
                     identity: stamp(&peer).await.unwrap(),
                     title: "Peer".into(),
                     episode: 1,
-                },
+                }),
                 identity: stamp(&current).await.unwrap(),
                 expected: 1455.0,
             };

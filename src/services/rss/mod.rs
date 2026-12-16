@@ -1243,9 +1243,14 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         let selected_meta = all_meta
             .iter()
             .find(|meta| meta.series.id == found.series.id);
-        if let Some(bound) = selected_meta.and_then(|meta| meta.premiere_bound)
-            && let Err(reason) = bound.check(item.published_at)
-        {
+        let source_checks = crate::services::release_numbering::SourceIdentityChecks {
+            premiere_bound: selected_meta.and_then(|meta| meta.premiere_bound),
+            regular_episodes: crate::services::release_numbering::regular_episode_format(
+                &found.series.format,
+                found.series.episodes,
+            ),
+        };
+        if let Err(reason) = source_checks.check(&item.title, item.is_batch, item.published_at) {
             skipped += 1;
             let _ = rss::record_decision(
                 &state.db,

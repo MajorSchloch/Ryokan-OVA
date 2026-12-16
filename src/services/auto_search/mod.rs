@@ -14,6 +14,7 @@ use crate::services::{
     media,
     nyaa::{self, SearchOptions, SearchResult},
     quality,
+    release_numbering::SourceIdentityChecks,
 };
 
 // ── Pre-compiled regexes for parse_release_numbers ─────────────────────────
@@ -910,6 +911,8 @@ async fn collect_scored_batches_for_target_filtered(
     let mut seen = HashSet::new();
     let mut candidates: Vec<SearchResult> = Vec::new();
 
+    let source_checks = require_verbatim.then(|| SourceIdentityChecks::from_detail(detail));
+
     // Seed with SeaDex-curated candidates fetched directly from their
     // view URLs. See `find_all_for_target` for the rationale — the
     // text-query sweep can't find batches whose titles don't carry
@@ -918,10 +921,8 @@ async fn collect_scored_batches_for_target_filtered(
         if require_verbatim && !availability.allows_result(&result) {
             continue;
         }
-        if require_verbatim
-            && let Some(bound) =
-                crate::services::release_numbering::PremiereBound::from_detail(detail)
-            && let Err(reason) = bound.check(result.published_at)
+        if let Some(checks) = source_checks
+            && let Err(reason) = checks.check_result(&result)
         {
             logger::warn(
                 db,
@@ -969,9 +970,7 @@ async fn collect_scored_batches_for_target_filtered(
         provider_numbering: None,
         allow_single_episode_pack,
         automatic_sources: &automatic_sources,
-        premiere_bound: require_verbatim
-            .then(|| crate::services::release_numbering::PremiereBound::from_detail(detail))
-            .flatten(),
+        source_checks,
         numbering_target: target,
         availability: require_verbatim.then_some(&availability),
         db,
@@ -1360,6 +1359,8 @@ async fn collect_scored_for_target_filtered(
     let mut candidates: Vec<SearchResult> = Vec::new();
     let automatic_sources = crate::services::source_numbering::loader::Resolver::default();
 
+    let source_checks = SourceIdentityChecks::from_detail(detail);
+
     // Seed with SeaDex-curated candidates fetched directly from their
     // view URLs — this is how the smol Kizumonogatari pack (titled
     // `[smol] Monogatari (Season 9) ...`) gets into the pool for a
@@ -1378,9 +1379,7 @@ async fn collect_scored_for_target_filtered(
         if !availability.allows_result(&result) {
             continue;
         }
-        if let Some(bound) = crate::services::release_numbering::PremiereBound::from_detail(detail)
-            && let Err(reason) = bound.check(result.published_at)
-        {
+        if let Err(reason) = source_checks.check_result(&result) {
             logger::warn(
                 db,
                 LogCategory::Grab,
@@ -1495,7 +1494,7 @@ async fn collect_scored_for_target_filtered(
         provider_numbering: provider_numbering.as_ref(),
         allow_single_episode_pack: false,
         automatic_sources: &automatic_sources,
-        premiere_bound: crate::services::release_numbering::PremiereBound::from_detail(detail),
+        source_checks: Some(source_checks),
         numbering_target: target,
         availability: Some(&availability),
         db,
@@ -1886,8 +1885,8 @@ impl AutoQueryCtx<'_> {
     }
 
     async fn resolve_source(&self, result: &mut SearchResult) -> Result<bool, String> {
-        if let Some(bound) = self.premiere_bound {
-            bound.check(result.published_at)?;
+        if let Some(checks) = self.source_checks {
+            checks.check_result(result)?;
         }
         if crate::services::release_numbering::apply_reviewed_source(
             self.db,
@@ -1962,7 +1961,7 @@ struct AutoQueryCtx<'a> {
     provider_numbering: Option<&'a crate::services::release_numbering::ProviderNumbering>,
     allow_single_episode_pack: bool,
     automatic_sources: &'a crate::services::source_numbering::loader::Resolver,
-    premiere_bound: Option<crate::services::release_numbering::PremiereBound>,
+    source_checks: Option<SourceIdentityChecks>,
     numbering_target: &'a SearchTarget,
     availability: Option<&'a crate::services::release_availability::Policy>,
     minimum_resolution: Option<Resolution>,

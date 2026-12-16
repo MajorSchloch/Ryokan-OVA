@@ -541,23 +541,6 @@ pub(super) async fn import_required_with_edition(
             {
                 return Err("The files changed. Return to the episode before replacing it.".into());
             }
-            if let EditionReview::Capture(hold) = &mut edition
-                && let Some(conflict) =
-                    crate::services::media_requirements::edition_conflict(&before, after)
-                && policy
-                    .validate_replacement_with_edition(&before, after, true)
-                    .is_ok()
-            {
-                let reason = conflict.reason();
-                **hold = Some(EditionEvidence {
-                    reason: reason.clone(),
-                    source_identity: transaction.source_identity.cache_key(),
-                    current_identity: info.identity.cache_key(),
-                });
-                return Err(format!(
-                    "Media requirement: {reason}; existing media was kept"
-                ));
-            }
             let comparison = if let Some(slot) = &slot
                 && slot.allow_repair
                 && old_videos.len() == 1
@@ -566,17 +549,20 @@ pub(super) async fn import_required_with_edition(
                     .inspect(db, cfg, old, &info.identity, before.duration_seconds)
                     .await?
             {
-                if !conflict.fits(after) {
+                if !conflict.fits(source, after).await {
                     return Err(format!(
                         "{}. The replacement runtime is inconsistent with this release. {}. Existing media was kept.",
                         super::content_guard::HOLD,
                         conflict.explanation()
                     ));
                 }
-                // Permit equality only after the new file passed its normal minimum.
-                // Keep all resolution, cut and language downgrade checks.
+                let validation = if conflict.is_special() {
+                    policy.validate_special_repair(&before, after)
+                } else {
+                    policy.validate_pack_replacement(&before, after)
+                };
                 repair = Some(conflict);
-                policy.validate_pack_replacement(&before, after)
+                validation
             } else if let EditionReview::PackMovie {
                 current_identity,
                 allow_equal,
@@ -591,6 +577,23 @@ pub(super) async fn import_required_with_edition(
                     policy.validate_replacement(&before, after)
                 }
             } else {
+                if let EditionReview::Capture(hold) = &mut edition
+                    && let Some(conflict) =
+                        crate::services::media_requirements::edition_conflict(&before, after)
+                    && policy
+                        .validate_replacement_with_edition(&before, after, true)
+                        .is_ok()
+                {
+                    let reason = conflict.reason();
+                    **hold = Some(EditionEvidence {
+                        reason: reason.clone(),
+                        source_identity: transaction.source_identity.cache_key(),
+                        current_identity: info.identity.cache_key(),
+                    });
+                    return Err(format!(
+                        "Media requirement: {reason}; existing media was kept"
+                    ));
+                }
                 policy.validate_replacement_with_edition(&before, after, reviewed)
             };
             comparison.map_err(|reason| {
@@ -675,12 +678,13 @@ pub(super) async fn import_required_with_edition(
                 Some(series_id),
                 series_title,
                 old,
-                match &edition {
-                    _ if repair.is_some() => "Replaced a file whose audio, subtitles and video matched another series.",
+                if let Some(conflict) = &repair {
+                    conflict.recovery_reason()
+                } else { match &edition {
                     EditionReview::Confirm(_) => "You selected another edition in Review.",
                     EditionReview::PackMovie { .. } => "Retired for a movie replacement from a reviewed pack.",
                     _ => "Retired for a replacement that passed the import checks.",
-                },
+                } },
             )
             .await
             .map_err(|e| format!("Subtitle requirement: could not retire existing media: {e}"))?;

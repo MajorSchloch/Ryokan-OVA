@@ -302,15 +302,21 @@ async fn delete_episode_file_owned(
         None => return json_err(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "No config"),
     };
 
-    let files = media::scan_series_folder(&cfg.media_root, &tracked).await;
-    // `holds`: a multi-episode file (issue #246) is the file for every
-    // episode in its span, and deleting it clears all of them.
-    // The own-season file first, so a merged folder's `S02E05` is not
-    // taken for episode 5 while `S01E05` is on disk.
-    let target = files
-        .iter()
-        .find(|f| f.holds(episode_number) && f.is_own_season())
-        .or_else(|| files.iter().find(|f| f.holds(episode_number)));
+    // A partial scan cannot establish that the file is unique. The checked
+    // scan prefers Ryokan's own season. Keep the merged-folder fallback
+    // only when there is no own-season file for the requested episode.
+    let scan = media::scan_series_folder_for_import(&cfg.media_root, (&tracked).into()).await;
+    let files = match scan {
+        Ok(files) if files.iter().any(|f| f.holds(episode_number)) => files,
+        Ok(_) => media::scan_series_folder(&cfg.media_root, &tracked).await,
+        Err(_) => {
+            return json_err(
+                axum::http::StatusCode::CONFLICT,
+                "Could not check the whole release folder. Check library access before deleting.",
+            );
+        }
+    };
+    let target = files.iter().find(|f| f.holds(episode_number));
 
     match target {
         None => json_err(
@@ -318,6 +324,22 @@ async fn delete_episode_file_owned(
             "Episode file not found on disk",
         ),
         Some(file) => {
+            // Deleting a combined file clears every covered tag. Check the
+            // entire span, even when the requested episode itself is unique.
+            if let Some(ep) = file.episodes().find(|&ep| {
+                files
+                    .iter()
+                    .filter(|other| other.holds(ep))
+                    .nth(1)
+                    .is_some()
+            }) {
+                return json_err(
+                    axum::http::StatusCode::CONFLICT,
+                    &format!(
+                        "Multiple library files cover E{ep:02}. Resolve the overlap before deleting."
+                    ),
+                );
+            }
             let series_dir = std::path::Path::new(&cfg.media_root).join(&tracked.folder_name);
             let full_path = series_dir.join(&file.filename);
 

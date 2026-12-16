@@ -122,6 +122,52 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn delete_holds_duplicate_slots_across_the_whole_file_span() {
+    let f = Fixture::new().await;
+    let other = f.video.with_file_name("Show - E07 - 3 on Three.mkv");
+    std::fs::write(&other, b"other edition").unwrap();
+    let state = build_test_app_state(f.db.clone(), None);
+
+    // E06 itself is unique, but deleting E06-E07 would also clear E07.
+    for ep in [6, 7] {
+        let response =
+            episodes::delete_episode_file(State(state.clone()), HxRequest(true), Path((1519, ep)))
+                .await;
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let trigger = response.headers()["HX-Trigger"].to_str().unwrap();
+        assert!(trigger.contains("Multiple library files cover E07"));
+    }
+
+    f.assert_library_bytes();
+    assert_eq!(std::fs::read(&other).unwrap(), b"other edition");
+    assert!(bin::list_entries(&f.bin).await.unwrap().is_empty());
+    let tags = episode_tags::get_for_series(&f.db, f.series_id)
+        .await
+        .unwrap();
+    assert_eq!(tags[&6].state, "completed");
+    assert_eq!(tags[&7].state, "completed");
+    let state: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+        .bind(f.grab_id)
+        .fetch_one(&f.db)
+        .await
+        .unwrap();
+    assert_eq!(state, "imported");
+}
+
+#[tokio::test]
+async fn delete_keeps_the_other_season_when_episode_numbers_repeat() {
+    let f = Fixture::new().await;
+    let other = f.video.with_file_name("Show - S02E06.mkv");
+    std::fs::write(&other, b"next season").unwrap();
+    let state = build_test_app_state(f.db.clone(), None);
+    let response =
+        episodes::delete_episode_file(State(state), HxRequest(false), Path((1519, 6))).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert!(!f.video.exists());
+    assert_eq!(std::fs::read(&other).unwrap(), b"next season");
+}
+
+#[tokio::test]
 async fn delete_finishes_catalog_and_client_cleanup_after_request_disconnect() {
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

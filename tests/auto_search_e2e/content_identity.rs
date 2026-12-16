@@ -164,6 +164,15 @@ async fn cross_series_match_rejects_even_when_tracks_pass_and_retries_next_sourc
 
 #[tokio::test]
 async fn scheduled_scan_repairs_already_imported_duplicate_at_equal_quality() {
+    scheduled_repair(false).await
+}
+
+#[tokio::test]
+async fn scheduled_scan_recovers_a_numbered_special_at_equal_quality() {
+    scheduled_repair(true).await
+}
+
+async fn scheduled_repair(special: bool) {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         return;
     }
@@ -174,7 +183,29 @@ async fn scheduled_scan_repairs_already_imported_duplicate_at_equal_quality() {
     let root = temp.path().join("Research Show/Season 01");
     let old = root.join("Research Show - S01E03 [1080p WEB].mkv");
     fs::rename(root.join("Research Show - S01E03 [720p WEB].mkv"), &old).unwrap();
+    if special {
+        movie(&source, 1800, 440);
+        fs::copy(&source, &reference).unwrap();
+    }
     fs::copy(&source, &old).unwrap();
+    if special {
+        let listing = "Research Show S01E03 Special 3 [1080p WEB]";
+        let downloaded = source.with_file_name(format!("{listing}.mkv"));
+        let identity = |p: &Path| {
+            ryokan::services::media_info::FileIdentity::from_metadata(&p.metadata().unwrap())
+                .unwrap()
+                .cache_key()
+        };
+        let receipt = serde_json::json!({"grabbed_at":grab.grabbed_at,"source_root":source.parent().unwrap(),
+            "files":[{"paths":{"source":downloaded,"library":old.canonicalize().unwrap()},
+                "source_identity":identity(&source),"library_identity":identity(&old)}]});
+        sqlx::query("UPDATE grabbed_torrents SET torrent_name=?,imported_source_paths=?,nzbget_cleanup_receipt=?,imported_episode_coverage=json_object(CAST(series_id AS TEXT),json_array(3)) WHERE id=?")
+            .bind(listing).bind(serde_json::json!([downloaded]).to_string()).bind(receipt.to_string()).bind(grab.id)
+            .execute(&state.db).await.unwrap();
+        sqlx::query("UPDATE episode_grab_history SET file_name=?,state='completed',release_title=? WHERE series_id=? AND episode_number=3")
+            .bind(old.file_name().unwrap().to_str().unwrap()).bind(listing).bind(grab.series_id)
+            .execute(&state.db).await.unwrap();
+    }
     sqlx::query("UPDATE grabbed_torrents SET state='imported', imported_at=CURRENT_TIMESTAMP, verification='unverifiable' WHERE id=?").bind(grab.id).execute(&state.db).await.unwrap();
     sqlx::query(
         "UPDATE episode_quality_tags SET state='completed' WHERE series_id=? AND episode_number=3",
@@ -250,4 +281,35 @@ async fn scheduled_scan_repairs_already_imported_duplicate_at_equal_quality() {
         "a repaired slot must stop searching"
     );
     unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn conflicting_numbered_special_in_download_filename_keeps_installed_file() {
+    let _gate = ENV_LOCK.lock().await;
+    let (temp, state, client, grab, source) = prepared_rejected_import().await;
+    sqlx::query("UPDATE series SET format='TV'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let filename = "Research Show S01E03 Special 3 [1080p WEB].mkv";
+    let conflicting = source.with_file_name(filename);
+    fs::rename(&source, &conflicting).unwrap();
+    client.completed_for_import.lock().unwrap()[0].1[0].name = filename.into();
+    ryokan::services::post_processing::run_once(&state).await;
+    let logs = dump_logs(&state.db).await;
+    assert!(logs.contains("conflicts with a numbered special"), "{logs}");
+    assert!(conflicting.exists());
+    assert_eq!(
+        fs::read(
+            temp.path()
+                .join("Research Show/Season 01/Research Show - S01E03 [720p WEB].mkv")
+        )
+        .unwrap(),
+        b"original video"
+    );
+    let status = ryokan::models::grabbed_torrents::get_by_id(&state.db, grab.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(status.state, "imported");
 }

@@ -981,3 +981,18 @@ async fn a_nyaa_push_follows_the_built_in_nyaa_client() {
             .unwrap();
     assert_eq!(client_id, Some(2), "the client pinned for Nyaa");
 }
+
+#[tokio::test]
+async fn numbered_special_cannot_fill_regular_episode_on_push() {
+    let fixture = requirements_fixture().await;
+    sqlx::query("UPDATE series SET format='TV'")
+        .execute(&fixture.db)
+        .await
+        .unwrap();
+    assert_no_requirement_add(
+        &fixture,
+        "Test Show S01E03 Special 3 [1080p WEB]",
+        "numbered special",
+    )
+    .await;
+}

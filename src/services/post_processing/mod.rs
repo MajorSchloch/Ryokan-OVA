@@ -2587,6 +2587,26 @@ async fn import_torrent(
             .await;
             continue;
         }
+        if migration_replay.is_none()
+            && reviewed_pack.is_none()
+            && edition_review.is_none()
+            && crate::services::release_numbering::regular_episode_format(
+                &ctx.series.format,
+                ctx.series.episodes,
+            )
+            && (crate::services::release_numbering::conflicting_numbered_special(filename_only)
+                || (!grab.is_batch
+                    && crate::services::release_numbering::conflicting_numbered_special(
+                        &grab.torrent_name,
+                    )))
+        {
+            inspection_holds.push((
+                target_series_id,
+                resolved.episodes().collect(),
+                format!("{}. The regular episode label conflicts with a numbered special in the source.",content_guard::HOLD),
+            ));
+            continue;
+        }
 
         let title_for = |ep: i32| -> String {
             ctx.ep_meta
@@ -2725,6 +2745,25 @@ async fn import_torrent(
             .collect();
         if uses_movie_name && existing_for_ep.len() > 1 {
             return Err("Import protection: more than one existing movie file needs review".into());
+        }
+        // A combined upgrade may replace disjoint singles. Two files for
+        // the same episode have ambiguous ownership and must both survive.
+        if let Some(ep) = resolved.episodes().find(|&ep| {
+            existing_for_ep
+                .iter()
+                .filter(|(_, span)| span.episodes().contains(&ep))
+                .nth(1)
+                .is_some()
+        }) {
+            let reason = format!(
+                "{}. Multiple library files cover E{ep:02}. Resolve the overlap before importing.",
+                content_guard::HOLD
+            );
+            if edition_review.is_some() {
+                return Err(reason);
+            }
+            inspection_holds.push((target_series_id, resolved.episodes().collect(), reason));
+            continue;
         }
         let edition_scope = exact_single
             && target_series_id == grab.series_id

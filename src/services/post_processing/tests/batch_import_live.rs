@@ -2359,6 +2359,54 @@ async fn seed_imported_e05(db: &sqlx::SqlitePool, media: &Path, series_id: i64) 
 }
 
 #[tokio::test]
+async fn live_upgrade_holds_duplicate_installed_episodes_with_numeric_titles() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (root, downloads, media) = temp_dirs("upgrade-duplicate-slots");
+    let db = in_memory_pool().await;
+    seed_config(&db, &media).await;
+    let series_id = seed_series(&db, 9007, "Show").await;
+    let (dest, old_grab_id) = seed_imported_e05(&db, &media, series_id).await;
+    let first = dest.with_file_name("Show - E05 - 0 + 2 = 1 [720p WEB-DL].mkv");
+    let second = dest.with_file_name("Show - E05 - 0+2=1 [1080p WEB-DL].mkv");
+    std::fs::rename(&dest, &first).unwrap();
+    std::fs::write(&second, b"other edition").unwrap();
+
+    let name = "Show - 05v2 (1080p).mkv";
+    std::fs::write(downloads.join(name), b"new bytes").unwrap();
+    let hash = "livehash-upgrade-duplicate";
+    let grab_id =
+        grabbed_torrents::record_grab(&db, hash, "Show - 05v2 (1080p)", series_id, &[5], false)
+            .await
+            .unwrap()
+            .unwrap();
+    let client = Arc::new(BatchClient::new(
+        complete_torrent(hash, &downloads),
+        vec![complete_file(name)],
+    ));
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+    post_processing::run_once(&state).await;
+
+    assert_eq!(grab_state(&db, grab_id).await, "pending");
+    let reason: String =
+        sqlx::query_scalar("SELECT import_wait FROM grabbed_torrents WHERE id = ?")
+            .bind(grab_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(
+        reason.contains("Multiple library files cover E05"),
+        "{reason}"
+    );
+    assert_eq!(grab_state(&db, old_grab_id).await, "imported");
+    assert_eq!(client.deleted.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&first).unwrap(), b"old bytes");
+    assert_eq!(std::fs::read(&second).unwrap(), b"other edition");
+    assert_eq!(std::fs::read(downloads.join(name)).unwrap(), b"new bytes");
+    assert!(!dest.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn live_upgrade_keeps_old_file_when_placement_fails() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (root, downloads, media) = temp_dirs("upgrade-fail");
