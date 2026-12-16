@@ -11,10 +11,12 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 // The old registration is the authority for every path we may move. A catalog
 // receipt only proves why an already registered source went away.
 internal sealed record SourceCursor(long Revision, string Inventory, Dictionary<string, Guid> Episodes,
-    Dictionary<int, int>? RetiredSlots = null);
+    Dictionary<int, int>? RetiredSlots = null, Dictionary<Guid, Dictionary<Guid, string>>? Departed = null);
+internal sealed record TargetChange(string PreviousPath, Guid PreviousId, long Receipt);
 internal sealed record SourceChange(Guid Id, Guid PreviousRevision, NativeRegistration Before,
     NativeRegistration After, string Root, long Revision, string[] Retire, Dictionary<string, string> Install,
-    Dictionary<string, Guid> Stable, Dictionary<string, string[]> PendingImports);
+    Dictionary<string, Guid> Stable, Dictionary<string, string[]> PendingImports,
+    Dictionary<string, TargetChange>? ChangedTargets = null);
 
 public sealed partial class NativeFranchiseMigration
 {
@@ -52,9 +54,9 @@ public sealed partial class NativeFranchiseMigration
                 var cursor = cursors.GetValueOrDefault(layout.SeriesPath);
                 if (cursor?.Revision > revision || layout.Seasons.GroupBy(s => s.SourceFolder)
                     .Any(g => !NativeViewBuilder.StillCoversSource(g.Key, g))) continue;
-                cursors[layout.SeriesPath] = Baseline(layout, revision) with { RetiredSlots = cursor?.RetiredSlots };
+                cursors[layout.SeriesPath] = Baseline(layout, revision) with { RetiredSlots = cursor?.RetiredSlots, Departed = cursor?.Departed };
             }
-            NativeLayoutState.WriteJson(CursorPath, cursors);
+            WriteCursors(cursors);
         }
         catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException or JsonException)
         {
@@ -62,8 +64,22 @@ public sealed partial class NativeFranchiseMigration
         }
     }
 
+    private const int CursorLimit = 32 * 1024 * 1024;
     private static Dictionary<string, SourceCursor> Cursors() => File.Exists(CursorPath)
-        ? FranchiseGuide.ReadJson<Dictionary<string, SourceCursor>>(CursorPath, 4 * 1024 * 1024) : [];
+        ? FranchiseGuide.ReadJson<Dictionary<string, SourceCursor>>(CursorPath, CursorLimit) : [];
+
+    private static void WriteCursors(Dictionary<string, SourceCursor> cursors, string? stage = null)
+    {
+        // Historical fingerprints are optional. If they grow too large, a
+        // returning format may need review, but active IDs must remain readable.
+        if (JsonSerializer.SerializeToUtf8Bytes(cursors, FranchiseGuide.JsonOptions).Length > CursorLimit)
+        {
+            cursors = cursors.ToDictionary(p => p.Key, p => p.Value with { Departed = null });
+            if (JsonSerializer.SerializeToUtf8Bytes(cursors, FranchiseGuide.JsonOptions).Length > CursorLimit)
+                throw new IOException("The registered playback inventory exceeds the supported size.");
+        }
+        NativeLayoutState.WriteJson(stage ?? CursorPath, cursors);
+    }
 
     // Jellyfin ties user data to the item path. A different release must never
     // reuse a retired slot, even if the whole franchise left and later returned.
@@ -86,8 +102,14 @@ public sealed partial class NativeFranchiseMigration
     // Establish a baseline only while the whole registration is present.
     // Replayed events, downgraded catalogs and first contact during an outage
     // must never grant permission to retire a link.
+    private sealed class AwaitingReplacementIndex(string path) : InvalidOperationException
+    {
+        internal string Path { get; } = path;
+    }
+
     private async Task<bool> MaintainSources(FranchiseCatalog catalog, string root, HashSet<string> scope,
-        ILookup<string, Series> indexed, List<string> held, SyncPass pass, CancellationToken token)
+        ILookup<string, Series> indexed, List<string> held, Dictionary<string, string> needsScan,
+        SyncPass pass, CancellationToken token)
     {
         if (catalog.RetirementRevision is not long revision || revision < 0) return false;
         var events = catalog.Retirements ?? [];
@@ -119,7 +141,7 @@ public sealed partial class NativeFranchiseMigration
                 {
                     if (cursor?.Revision == revision && cursor.Inventory == inventory) continue;
                     cursors[layout.SeriesPath] = cursor?.Inventory == inventory
-                        ? cursor with { Revision = revision } : Baseline(layout, revision) with { RetiredSlots = cursor?.RetiredSlots };
+                        ? cursor with { Revision = revision } : Baseline(layout, revision) with { RetiredSlots = cursor?.RetiredSlots, Departed = cursor?.Departed };
                     changed = true;
                     continue;
                 }
@@ -144,13 +166,31 @@ public sealed partial class NativeFranchiseMigration
                 }
                 var change = PlanMaintenance(group, catalog, root, indexed, relevant, revision, cursor);
                 if (change is null) continue;
-                if (changed) NativeLayoutState.WriteJson(CursorPath, cursors);
-                await CommitMaintenance(change, catalog, token).ConfigureAwait(false);
+                var playback = PlanPlayback(change, cursor, pass);
+                if (playback is null)
+                {
+                    pass.DeferredMaintenance.Add(guide.FranchiseId);
+                    pass.Report(guide, SyncProblem.Progress);
+                    held.Add($"{guide.Title} ({guide.FranchiseId}): Choose the conflicting playback history in Ryokan Review.");
+                    continue;
+                }
+                if (changed) WriteCursors(cursors);
+                await CommitMaintenance(change, catalog, playback, token).ConfigureAwait(false);
                 var replacements = change.After.Layout.Seasons.SelectMany(s => s.Videos)
                     .Count(v => change.Install.ContainsKey(v.TargetPath));
                 var removed = layout.Seasons.Sum(s => s.Videos.Length) - change.Stable.Count;
                 pass.Change = new(layout.Title, replacements, removed, DateTimeOffset.UtcNow);
                 return true; // Re-read the catalog, index and scope after our scan.
+            }
+            catch (AwaitingReplacementIndex waiting)
+            {
+                // A verified receipt can arrive before Jellyfin indexes its file.
+                // Share the ordinary scan budget, even across repeated retries.
+                var inventory = $"replacement:{revision}:{waiting.Path}";
+                if (indexRequested.GetValueOrDefault(guide.FranchiseId) != inventory)
+                    needsScan[guide.FranchiseId] = inventory;
+                pass.DeferredMaintenance.Add(guide.FranchiseId);
+                pass.Report(guide, SyncProblem.Indexing);
             }
             catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
             {
@@ -160,7 +200,7 @@ public sealed partial class NativeFranchiseMigration
                 if (File.Exists(MaintenanceJournal)) return true;
             }
         }
-        if (changed) NativeLayoutState.WriteJson(CursorPath, cursors);
+        if (changed) WriteCursors(cursors);
         return false;
     }
 
@@ -173,6 +213,7 @@ public sealed partial class NativeFranchiseMigration
         var next = new List<NativeSeason>();
         var retire = new HashSet<string>(StringComparer.Ordinal);
         var install = new Dictionary<string, string>(StringComparer.Ordinal);
+        var targets = new Dictionary<string, TargetChange>(StringComparer.Ordinal);
         var native = FindGroup(layout);
         var current = native is null ? [] : RegularEpisodes(native);
         foreach (var release in layout.Seasons.GroupBy(s => s.SourceFolder))
@@ -225,9 +266,13 @@ public sealed partial class NativeFranchiseMigration
                         if (!files.Contains(path) || !cursor.Episodes.ContainsKey(video.TargetPath)
                             || matches[0].ReplacementBytes != new FileInfo(path).Length)
                             throw new InvalidOperationException("The verified replacement file is unavailable or changed.");
-                        if (Path.GetExtension(video.TargetPath) != Path.GetExtension(path))
-                            throw new MappingConflict("Changing the video extension may change the playback identity. Review the replacement.", SyncProblem.Replacement);
                         var updated = VerifyReplacement(season, video, path, prior.SourceProviderId.Value, indexed);
+                        var target = Path.ChangeExtension(video.TargetPath, Path.GetExtension(path));
+                        if (target != video.TargetPath)
+                        {
+                            targets.Add(target, new(video.TargetPath, cursor.Episodes[video.TargetPath], matches[0].Id));
+                            updated = updated with { TargetPath = target };
+                        }
                         videos.Add(updated);
                         install.Add(updated.TargetPath, path);
                         foreach (var link in NativeViewBuilder.Companions(path, SeasonFolder(season), Path.GetFileNameWithoutExtension(video.TargetPath)))
@@ -259,10 +304,19 @@ public sealed partial class NativeFranchiseMigration
         CheckNewInventory(before, after, pendingImports);
         var retained = next.SelectMany(s => s.Videos).Select(v => v.TargetPath).ToHashSet();
         var stable = cursor.Episodes.Where(p => retained.Contains(p.Key)).ToDictionary(p => p.Key, p => p.Value);
-        if (stable.Count != retained.Count || stable.Any(p => current.TryGetValue(p.Key, out var existing) && existing.Id != p.Value))
+        foreach (var (target, old) in targets)
+        {
+            var id = library.GetNewItemId(target, typeof(Episode));
+            if (id == Guid.Empty || cursor.Episodes.ContainsValue(id) || Exists(target)
+                || (current.TryGetValue(old.PreviousPath, out var item) && item.Id != old.PreviousId))
+                throw new MappingConflict("A replacement would reuse an active item or change an unexpected identity.");
+            stable.Add(target, id);
+        }
+        if (stable.Count != retained.Count || stable.Values.Distinct().Count() != stable.Count
+            || stable.Any(p => current.TryGetValue(p.Key, out var existing) && existing.Id != p.Value))
             throw new MappingConflict("The identity of a retained native episode changed.");
         return new SourceChange(Guid.NewGuid(), state.Registry().Revision, before, after, root, revision,
-            retire.ToArray(), install, stable, pendingImports);
+            retire.ToArray(), install, stable, pendingImports, targets);
     }
 
     private NativeVideo VerifyReplacement(NativeSeason season, NativeVideo video, string path, int provider,
@@ -270,7 +324,8 @@ public sealed partial class NativeFranchiseMigration
     {
         var series = indexed[season.SourceFolder].SingleOrDefault();
         var episode = series is null ? null : RegularEpisodes(series).Values.SingleOrDefault(e => e.Path == path);
-        if (episode is null || !NativeViewBuilder.HasProvider(series!, provider)
+        if (episode is null) throw new AwaitingReplacementIndex(path);
+        if (!NativeViewBuilder.HasProvider(series!, provider)
             || episode.ParentId != season.SourceSeasonId || episode.IndexNumber != video.Number
             || (episode.IndexNumberEnd ?? episode.IndexNumber) != (video.End ?? video.Number))
             throw new InvalidOperationException("Jellyfin must index the replacement under the same provider, season and episode range.");
@@ -463,6 +518,17 @@ public sealed partial class NativeFranchiseMigration
                 : item.Path != feature.ExtraPath || item is not Video { ExtraType: not null })
                 throw new MappingConflict("The saved native identity points to a different item.");
             items.Add(item);
+            if (change.ChangedTargets?.TryGetValue(video.TargetPath, out var old) == true)
+            {
+                var previous = library.GetItemById(old.PreviousId) ?? new Episode
+                {
+                    Id = old.PreviousId, SeriesId = series?.Id ?? Guid.Empty, Path = old.PreviousPath,
+                    IndexNumber = video.Number, IndexNumberEnd = video.End, ParentIndexNumber = season.Number
+                };
+                if (previous is not Episode || previous.Path != old.PreviousPath)
+                    throw new MappingConflict("The previous playback item no longer identifies this episode.");
+                items.Add(previous);
+            }
         }
         foreach (var viewer in users.GetUsers())
         {
@@ -479,14 +545,13 @@ public sealed partial class NativeFranchiseMigration
         return records.ToArray();
     }
 
-    private async Task CommitMaintenance(SourceChange change, FranchiseCatalog catalog, CancellationToken token)
+    private async Task CommitMaintenance(SourceChange change, FranchiseCatalog catalog, PlaybackPlan playback, CancellationToken token)
     {
         var previous = state.Registry();
         var groups = previous.Groups.Where(g => g.Layout.SeriesPath != change.Before.Layout.SeriesPath);
         if (change.After.Layout.Seasons.Length > 0) groups = groups.Append(change.After);
         var next = new NativeRegistry(change.Id, groups.ToArray());
-        var records = MaintenanceSnapshot(change);
-        SaveReceipt(records, PlaybackPath(change.Id));
+        SaveReceipt(playback.Before, PlaybackPath(change.Id));
         RecheckIntent(change, catalog);
         CheckLinks(change);
         token.ThrowIfCancellationRequested();
@@ -522,13 +587,15 @@ public sealed partial class NativeFranchiseMigration
                 if (HasOriginalReleases(layout, covered) || change.Stable.Any(p => items.GetValueOrDefault(p.Key)?.Id != p.Value))
                     throw new InvalidOperationException("Jellyfin changed a retained identity or kept a duplicate release.");
             }
-            VerifyProgress(records);
             var cursors = Cursors();
             var reserved = cursors[layout.SeriesPath].RetiredSlots ?? [];
             foreach (var season in change.Before.Layout.Seasons.Where(s => layout.Seasons.All(t => t.Number != s.Number)))
                 reserved[season.Number] = season.AniListId;
-            cursors[layout.SeriesPath] = new SourceCursor(change.Revision, Inventory(layout), change.Stable, reserved);
-            NativeLayoutState.WriteJson(CursorPath, cursors);
+            cursors[layout.SeriesPath] = new SourceCursor(change.Revision, Inventory(layout), change.Stable, reserved, playback.Departed);
+            var stage = CursorPath + ".next";
+            WriteCursors(cursors, stage);
+            ApplyPlayback(change, playback, token);
+            File.Move(stage, CursorPath, true);
             File.Delete(MaintenanceJournal);
             log.LogInformation("Verified source changes for {Title} with {Count} retained episodes", layout.Title, items.Values.OfType<Episode>().Count());
         }
@@ -558,6 +625,7 @@ public sealed partial class NativeFranchiseMigration
         }
         if (PlayingSeries(change.Before.Layout) || ScanRunning()) return;
         CheckDestinations(change);
+        RecoverPlayback(change);
         foreach (var (target, source) in change.Install)
             if ((!change.Retire.Contains(target) || Exists(ArchivedPath(change, target)))
                 && new FileInfo(target).LinkTarget == source) File.Delete(target);

@@ -28,6 +28,7 @@ public sealed partial class NativeFranchiseMigration
             if (scope.Count > 0 && !scope.Contains(parentId)) continue;
             var before = registry.Groups.SingleOrDefault(g => g.Layout.FranchiseId == parentId);
             if (before?.Guide is null) continue;
+            if (pass.DeferredMaintenance.Contains(before.Guide.FranchiseId)) continue;
             var members = child.Releases.Select(r => r.AniListId).ToHashSet();
             var moving = before.Layout.Seasons.Where(s => members.Contains(s.AniListId)).ToArray();
             if (moving.Length == 0) continue;

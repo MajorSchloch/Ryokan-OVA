@@ -13,6 +13,7 @@ use crate::{
     AppState,
     handlers::library::reconcile::populate_series_cover_urls,
     models::{config, edition_review, grabbed_torrents},
+    services::jellyfin::decisions::{self, Choice, Outcome},
 };
 
 #[derive(serde::Deserialize)]
@@ -39,6 +40,7 @@ struct Queue {
     title_language: String,
     editions: Vec<edition_review::Summary>,
     misgrabs: Vec<grabbed_torrents::MisgrabEntry>,
+    companion: decisions::Snapshot,
     feedback: Feedback,
     partial_error: bool,
     pending_editions: usize,
@@ -111,11 +113,12 @@ pub async fn page(
     Query(feedback): Query<Feedback>,
 ) -> Response {
     let title_language = title_language(&state).await;
-    let (editions, misgrabs) = tokio::join!(
+    let (editions, misgrabs, companion) = tokio::join!(
         edition_review::summaries(&state.db),
         grabbed_torrents::list_held_misgrabs(&state.db, &title_language, None),
+        decisions::open(&state),
     );
-    let partial_error = editions.is_err() || misgrabs.is_err();
+    let partial_error = editions.is_err() || misgrabs.is_err() || companion.is_err();
     let mut editions = editions.unwrap_or_default();
     editions.retain(|case| {
         !state
@@ -144,11 +147,53 @@ pub async fn page(
         title_language,
         editions,
         misgrabs,
+        companion: companion.unwrap_or_default(),
         feedback: feedback.for_response(&headers),
         partial_error,
         pending_editions,
         job,
     })
+}
+
+#[derive(serde::Deserialize)]
+pub struct ProgressChoice {
+    choice: Choice,
+}
+
+pub async fn choose_progress(
+    State(state): State<AppState>,
+    axum_htmx::HxRequest(boosted): axum_htmx::HxRequest,
+    Path(id): Path<String>,
+    axum::Form(form): axum::Form<ProgressChoice>,
+) -> Response {
+    // A disconnect after posting the decision must not leave the old choice
+    // visible once Companion has accepted it.
+    let outcome = tokio::spawn(async move {
+        let Some(client) = state.jellyfin.read().await.clone() else {
+            return Outcome::Stale;
+        };
+        client.choose_progress(&state.db, &id, form.choice).await
+    })
+    .await
+    .unwrap_or(Outcome::Unavailable);
+    let (key, text) = match outcome {
+        Outcome::Accepted => (
+            "message",
+            "Companion will recheck the episode and apply your choice automatically.",
+        ),
+        Outcome::Stale => (
+            "error",
+            "This Jellyfin decision is no longer available. Ryokan will check again automatically.",
+        ),
+        Outcome::Unavailable => (
+            "error",
+            "Ryokan could not confirm your choice with Jellyfin. Check the queue again in a minute.",
+        ),
+    };
+    crate::handlers::responses::htmx_aware_redirect(
+        boosted,
+        &format!("/review?{key}={}", urlencoding::encode(text)),
+    )
 }
 
 pub async fn misgrab(

@@ -133,7 +133,7 @@ public sealed partial class NativeFranchiseMigration
                 held.Add(reason);
                 pass.Report("", "Watch order recovery", SyncProblem.Recovery);
             }
-            if (pendingWatch is null && await MaintainSources(catalog, root, scope, indexed, held, pass, token).ConfigureAwait(false))
+            if (pendingWatch is null && await MaintainSources(catalog, root, scope, indexed, held, needsScan, pass, token).ConfigureAwait(false))
             {
                 RecordAutomaticHolds(held);
                 pass.Registered = state.Registry().Groups.Length;

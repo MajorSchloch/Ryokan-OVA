@@ -4,7 +4,7 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 // contain private paths, viewer data or credentials and stay in the local log.
 internal enum SyncProblem
 {
-    Playback, Indexing, Storage, Source, Mapping, Special, Replacement, Storyline,
+    Playback, Indexing, Storage, Source, Mapping, Special, Progress, Storyline,
     WatchOrder, Activation, Recovery, Catalog, Library, Export, Check
 }
 
@@ -24,6 +24,7 @@ internal sealed class SyncPass
     internal VerifiedChange? Change { get; set; }
     internal readonly Dictionary<(string Id, SyncProblem Problem), string> Findings = new();
     internal readonly HashSet<string> DeferredMaintenance = new(StringComparer.Ordinal);
+    internal readonly List<ProgressDecision> Decisions = [];
 
     internal void Report(FranchiseGuide guide, SyncProblem problem) => Report(guide.FranchiseId, guide.Title, problem);
 
@@ -43,7 +44,7 @@ internal sealed class SyncHealth
     private VerifiedChange? lastChange;
     private string? scope;
 
-    private static string Scope(CompanionConfiguration config) =>
+    internal static string Scope(CompanionConfiguration config) =>
         System.Text.Json.JsonSerializer.Serialize(new { config.LibraryName, config.AutomaticFranchiseIds,
             config.PreviewFranchiseIds, config.NativeWatchOrderFranchiseIds, config.EnableAutomaticUpdates });
 
@@ -60,6 +61,7 @@ internal sealed class SyncHealth
                 lastChange = null;
                 status = SyncState.Starting;
                 scope = next;
+                decisions = [];
             }
             started = DateTimeOffset.UtcNow;
         }
@@ -79,6 +81,7 @@ internal sealed class SyncHealth
             // cannot prove an earlier hold elsewhere in the library has cleared.
             if (result == SyncState.Checked)
             {
+                decisions = pass.Decisions.ToArray();
                 lastFull = now;
                 foreach (var key in observations.Keys.Except(pass.Findings.Keys).ToArray()) observations.Remove(key);
             }
@@ -88,12 +91,58 @@ internal sealed class SyncHealth
                 bool review = key.Problem switch
                 {
                     SyncProblem.Playback => false,
-                    SyncProblem.Mapping or SyncProblem.Special or SyncProblem.Replacement or SyncProblem.Library or SyncProblem.Export => true,
+                    SyncProblem.Mapping or SyncProblem.Special or SyncProblem.Progress or SyncProblem.Library or SyncProblem.Export => true,
                     _ => now - since >= AutomaticFranchiseUpdates.CatchUpInterval
                 };
                 observations[key] = new(title, since, review);
             }
         }
+    }
+
+    private static string AnswersPath => Path.Combine(NativeLayoutState.Folder, "playback-choices.json");
+    private Dictionary<string, string>? answers;
+    private ProgressDecision[] decisions = [];
+    internal event Action? DecisionSubmitted;
+
+    internal string? Answer(string id)
+    {
+        lock (gate)
+        {
+            answers ??= File.Exists(AnswersPath)
+                ? FranchiseGuide.ReadJson<Dictionary<string, string>>(AnswersPath, 4 * 1024 * 1024) : [];
+            return answers.GetValueOrDefault(id);
+        }
+    }
+
+    internal ProgressDecision[] Decisions(CompanionConfiguration config)
+    {
+        lock (gate)
+        {
+            if (scope != Scope(config) || !config.EnableAutomaticUpdates || config.PreviewFranchiseIds.Length != 0
+                || status != SyncState.Checked || DateTimeOffset.UtcNow - lastFull > AutomaticFranchiseUpdates.CatchUpInterval * 2)
+                return [];
+            return decisions.Where(d => Answer(d.Id) is null).ToArray();
+        }
+    }
+
+    // Store only the choice and its exact evidence fingerprint. The worker
+    // must rebuild that same fingerprint before the choice can affect anything.
+    internal bool Submit(CompanionConfiguration config, string id, string choice)
+    {
+        lock (gate)
+        {
+            if (started.HasValue || choice is not ("current" or "returning")
+                || !Decisions(config).Any(d => d.Id == id)) return false;
+            // A complete pass can still defer this group for playback, indexing
+            // or an unavailable mount. Retain the answer until its exact inputs
+            // can be rechecked. A new receipt or history has a different key.
+            var next = answers!.TakeLast(4095).ToDictionary();
+            next[id] = choice;
+            NativeLayoutState.WriteJson(AnswersPath, next);
+            answers = next;
+        }
+        DecisionSubmitted?.Invoke();
+        return true;
     }
 
     internal object Read(CompanionConfiguration config)

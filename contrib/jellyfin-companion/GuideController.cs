@@ -29,6 +29,24 @@ public sealed class GuideController(
         return new JsonResult(migration.Health.Read(Plugin.Instance.Configuration), GuideJson);
     }
 
+    // Separate from the administrator dashboard. Only the server integration
+    // can exchange these constrained cases, never a Jellyfin viewer session.
+    [Authorize, HttpGet("Decisions")]
+    public async Task<IActionResult> Decisions([FromServices] NativeFranchiseMigration migration)
+    {
+        var identity = await auth.GetAuthorizationInfo(HttpContext).ConfigureAwait(false);
+        if (!identity.IsAuthenticated || !identity.IsApiKey) return Forbid();
+        return new JsonResult(migration.Health.Decisions(Plugin.Instance.Configuration), GuideJson);
+    }
+
+    [Authorize, HttpPost("Decisions/{id}/{choice}")]
+    public async Task<IActionResult> Decide(string id, string choice, [FromServices] NativeFranchiseMigration migration)
+    {
+        var identity = await auth.GetAuthorizationInfo(HttpContext).ConfigureAwait(false);
+        if (!identity.IsAuthenticated || !identity.IsApiKey) return Forbid();
+        return migration.Health.Submit(Plugin.Instance.Configuration, id, choice) ? NoContent() : Conflict();
+    }
+
     [Authorize, HttpGet("Guide/{itemId:guid}")]
     public Task<IActionResult> Guide(Guid itemId) => OpenGuide(itemId, play: false);
 

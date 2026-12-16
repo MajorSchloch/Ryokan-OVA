@@ -45,7 +45,7 @@ The first batch may take time because Jellyfin processes the media at its new pa
 
 Companion updates an enrolled Anime library after ordinary Jellyfin scans, at startup, and every 15 minutes. Ryokan requests an ordinary scan after an import. Companion checks the source files even when the franchise catalog is identical. A new episode, release, or attached special can join its franchise automatically. New franchises use the same eligibility checks as a manual preview.
 
-Companion waits while someone plays the affected franchise and checks again when playback stops. An update keeps the item IDs of previously grouped episodes. If the source and Jellyfin index disagree, Companion can request a scan. Repeated checks of the same incomplete inventory share that request. Uncertain mappings appear in the Jellyfin log and in the plugin’s `native-franchise/automatic-review.json`. Companion keeps the registration if a source disappears without a confirmed Ryokan change. Jellyfin may temporarily hide an unavailable episode until storage comes back and it scans again.
+Companion waits while someone plays the affected franchise and checks again when playback stops. Adding episodes keeps the item IDs of previously grouped episodes. If the source and Jellyfin index disagree, Companion can request a scan. Repeated checks of the same incomplete inventory share that request. Uncertain mappings appear in the Jellyfin log and in the plugin’s `native-franchise/automatic-review.json`. Companion keeps the registration if a source disappears without a confirmed Ryokan change. Jellyfin may temporarily hide an unavailable episode until storage comes back and it scans again.
 
 Automatic updates start after the first successful library activation. Set `EnableAutomaticUpdates` to `false` to pause them. For a limited rollout, set `AutomaticFranchiseIds` to the catalog IDs to update. An empty list covers the enrolled library. An outstanding manual preview or a nonempty `PreviewFranchiseIds` reserves the library for the operator.
 
@@ -63,9 +63,19 @@ The report excludes viewer records, media paths and raw errors. The Jellyfin ser
 
 Use Companion 0.11.3 or later with a Ryokan build that exports `retirementRevision` and `retirements`. Allow a scan with all sources online after updating both applications. Companion records the verified episode IDs and starts tracking future changes. Older catalogs still support additions. Earlier missing files stay on hold.
 
-- **Upgrades** keep the same native episode path. Companion switches the video and external track links after checking the release, season, episode range, file extension and replacement size. It checks the item IDs and each viewer's playback data after the scan.
+- **Upgrades** keep the native episode path when the video extension stays the same. Companion checks Ryokan’s replacement record, provider, season, episode range and file size before updating the video and external track links. Starting with 0.13.0, a change such as MP4 to MKV can use a new Jellyfin item ID. Companion verifies the new ID and each viewer’s playback data after the scan. Direct links to the old ID can change.
 - **Removals** require a matching record of a successful removal in Ryokan. Removing a library entry while keeping its files leaves the native registration alone. A later release cannot take a retired release’s season number. A group that shrinks to one release keeps receiving episodes.
-- **Holds** include ambiguous replacements, changed video extensions, attached specials and incomplete source inventories. Check the original files and the next scan before intervening. Ryokan retains up to 256 recent change records and exports the newest verified records that fit the catalog. A restore or path reuse invalidates the corresponding evidence.
+- **Holds** include ambiguous replacements, attached specials and incomplete source inventories. Companion keeps checking automatically. Ryokan retains up to 256 recent change records and exports the newest verified records that fit the catalog. A restore or path reuse invalidates the corresponding evidence.
+
+### Playback decisions in Ryokan
+
+With Companion 0.13.0 and Ryokan’s Jellyfin connection configured, Ryokan checks for playback decisions once a minute using the existing server API key. Both components need the update. The **Review queue** and library badge show decisions for tracked releases. Indexing, playback, missing storage and unverifiable identities stay in Companion diagnostics. A playback choice can never authorize a different episode or bypass a missing replacement record.
+
+When a previous format returns, Companion checks whether its old progress has changed since the last switch. It carries forward the current progress if the old copy is unchanged. It can also combine compatible records, retaining favourites, the higher play count and the latest play date.
+
+If two histories disagree about watched status or resume position and neither can be identified as stale, choose **Keep current history** or **Use earlier history** in Ryokan. The choice applies only to conflicting viewer records for that episode or episode range. The worker verifies the exact change and both histories again before applying the answer. Changed evidence invalidates the choice. Neither option removes media files.
+
+Only the Jellyfin server API key can exchange decisions. The queue receives the release, episode range, formats, conflict count and an opaque identifier. Individual viewer records stay in Jellyfin.
 
 Companion only archives generated links and metadata under `native-franchise/maintenance-history`. It never moves the source media. It finishes or reverses interrupted view changes before applying another update. Back up the plugin data directory with the Jellyfin library so the registration, saved IDs and recovery records stay together.
 

@@ -8,6 +8,10 @@ use crate::{
 use axum::http::header;
 use axum_htmx::HxRequest;
 use sqlx::SqlitePool;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{header as auth_header, method, path},
+};
 
 fn no_feedback() -> Query<Feedback> {
     Query(Feedback {
@@ -15,6 +19,156 @@ fn no_feedback() -> Query<Feedback> {
         error: None,
         job: None,
     })
+}
+
+fn playback_case(id: &str, provider: i32) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "sourceProviderId": provider, "title": "The Journey <script>",
+        "episode": 4, "end": 5, "conflicts": 2, "currentFormat": "mp4", "replacementFormat": "mkv"
+    })
+}
+
+async fn companion_fixture(
+    server: &MockServer,
+) -> (AppState, crate::services::jellyfin::JellyfinClient, i64) {
+    let db = in_memory_pool().await;
+    let owner = seed_series(&db, -345, "The Journey").await;
+    let state = build_test_app_state(db, None);
+    let client = crate::services::jellyfin::JellyfinClient::new(&server.uri(), "test-key");
+    *state.jellyfin.write().await = Some(client.clone());
+    (state, client, owner)
+}
+
+fn decisions_get() -> wiremock::MockBuilder {
+    Mock::given(method("GET"))
+        .and(path("/RyokanCompanion/Decisions"))
+        .and(auth_header(
+            "authorization",
+            "MediaBrowser Token=\"test-key\"",
+        ))
+}
+
+async fn post_progress(state: &AppState, id: &str, choice: Choice) -> Response {
+    choose_progress(
+        State(state.clone()),
+        HxRequest(true),
+        Path(id.into()),
+        axum::Form(ProgressChoice { choice }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn companion_review_links_only_conflicting_tracked_episodes_without_live_page_requests() {
+    let server = MockServer::start().await;
+    let (state, client, owner) = companion_fixture(&server).await;
+    let id = "A".repeat(64);
+    let foreign = "B".repeat(64);
+    decisions_get()
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json([playback_case(&id, -345), playback_case(&foreign, 345)]),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/RyokanCompanion/Decisions/{id}/returning")))
+        .and(auth_header(
+            "authorization",
+            "MediaBrowser Token=\"test-key\"",
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    client.poll_companion_decisions().await;
+    let body = html(page(State(state.clone()), HeaderMap::new(), no_feedback()).await).await;
+    assert!(body.contains("Keep current MP4 history"));
+    assert!(body.contains("Use earlier MKV history"));
+    assert!(body.contains("Episodes 4–5") && body.contains("2 conflicting viewer records"));
+    assert!(!body.contains("No cases") && !body.contains("The Journey <script>"));
+    assert!(!body.contains(&foreign));
+    let cases = count::actionable_cases(&state).await.unwrap();
+    assert_eq!(cases[&owner][0].href, format!("/review#companion-{id}"));
+    assert_eq!(count::pending_count(&state).await, Some(1));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    for unknown in [&foreign, &"C".repeat(64)] {
+        let response = post_progress(&state, unknown, Choice::Current).await;
+        assert!(
+            response.headers()["hx-redirect"]
+                .to_str()
+                .unwrap()
+                .starts_with("/review?error=")
+        );
+    }
+    let response = post_progress(&state, &id, Choice::Returning).await;
+    assert!(
+        response.headers()["hx-redirect"]
+            .to_str()
+            .unwrap()
+            .starts_with("/review?message=")
+    );
+    assert_eq!(count::pending_count(&state).await, Some(0));
+    post_progress(&state, &id, Choice::Current).await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].body.is_empty());
+}
+
+#[tokio::test]
+async fn companion_unconfirmed_choice_stays_visible_but_stale_choice_closes() {
+    let server = MockServer::start().await;
+    let (state, client, _) = companion_fixture(&server).await;
+    let id = "D".repeat(64);
+    decisions_get()
+        .respond_with(ResponseTemplate::new(200).set_body_json([playback_case(&id, -345)]))
+        .mount(&server)
+        .await;
+    client.poll_companion_decisions().await;
+    for (status, count) in [(503, 1), (409, 0)] {
+        Mock::given(method("POST"))
+            .and(path(format!("/RyokanCompanion/Decisions/{id}/current")))
+            .respond_with(ResponseTemplate::new(status).set_body_string("private details"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let response = post_progress(&state, &id, Choice::Current).await;
+        let redirect = response.headers()["hx-redirect"].to_str().unwrap();
+        assert!(redirect.starts_with("/review?error=") && !redirect.contains("private"));
+        assert_eq!(count::pending_count(&state).await, Some(count));
+    }
+}
+
+#[tokio::test]
+async fn companion_unavailable_or_invalid_snapshot_never_creates_a_manual_case() {
+    let server = MockServer::start().await;
+    let (state, client, _) = companion_fixture(&server).await;
+    let row = playback_case(&"D".repeat(64), -345);
+    for (status, rows, unavailable) in [
+        (404, vec![], false),
+        (200, vec![row.clone(), row.clone()], true),
+        (200, vec![playback_case("../invalid", -345)], true),
+        (200, vec![serde_json::json!({"kind": "Playback"})], true),
+        (200, vec![], false),
+    ] {
+        decisions_get()
+            .respond_with(ResponseTemplate::new(status).set_body_json(rows))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        client.poll_companion_decisions().await;
+        let body = html(page(State(state.clone()), HeaderMap::new(), no_feedback()).await).await;
+        assert_eq!(
+            body.contains("Jellyfin decisions are unavailable"),
+            unavailable
+        );
+        assert_eq!(body.contains("No cases are waiting"), !unavailable);
+        assert_eq!(count::pending_count(&state).await, Some(0));
+    }
 }
 
 async fn html(response: Response) -> String {
