@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.14.1.0",
+        "changelog": "Protects verified grouped episodes during scans by switching existing links when a replacement is published. Conflicting mappings stay on hold. Keep automatic updates enabled.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.14.1/Jellyfin.Plugin.RyokanCompanion-v0.14.1.zip",
+        "checksum": "59bb7e39c3314c2d3a3d771d62c1f7b5",
+        "timestamp": "2026-12-16T21:50:29Z"
+      },
+      {
         "version": "0.14.0.0",
         "changelog": "Fills missing episode names when a provider publishes them after import. Applies verified titles to existing standalone and grouped episodes while preserving viewer progress and custom names. Update Ryokan too and keep automatic updates enabled.",
         "targetAbi": "12.4.0.0",
