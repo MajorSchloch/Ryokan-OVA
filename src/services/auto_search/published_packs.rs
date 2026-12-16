@@ -123,7 +123,12 @@ fn complete_coverage(
         let path = Path::new(name);
         let filename = path.file_name()?.to_str()?;
         let lower = filename.to_ascii_lowercase();
-        if !main_video_file(path, media::is_tv_format(&detail.format)) {
+        if !main_video_file(path, media::is_tv_format(&detail.format))
+            || (crate::services::release_numbering::regular_episode_format(
+                &detail.format,
+                detail.episodes,
+            ) && crate::services::release_numbering::conflicting_numbered_special(filename))
+        {
             continue;
         }
         let span = media::parse_episode_span(&lower)?;
@@ -413,6 +418,11 @@ mod tests {
         );
         for invalid in [
             valid[..2].to_vec(),
+            [
+                valid[..2].to_vec(),
+                vec!["Quiet Horizon S01E03 Special 3.mkv".into()],
+            ]
+            .concat(),
             [valid.clone(), vec![valid[0].clone()]].concat(),
             [valid.clone(), vec!["Different Show - 01.mkv".into()]].concat(),
             [valid.clone(), vec!["unverifiable.mkv".into()]].concat(),
@@ -429,6 +439,7 @@ mod tests {
             valid,
             vec![
                 "Quiet Horizon - NCOP 1.mkv".into(),
+                "Quiet Horizon S01E03 Special 3.mkv".into(),
                 "Specials/Quiet Horizon - OVA 01.mkv".into(),
                 "cover.jpg".into(),
             ],

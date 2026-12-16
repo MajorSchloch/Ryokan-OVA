@@ -397,7 +397,11 @@ pub(crate) fn file_episodes_for_series(
         return Some(Vec::new());
     }
     let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
-    if media::is_non_episodic_file(&base) || (tv_series && media::is_special_release(&base)) {
+    if media::is_non_episodic_file(&base)
+        || (tv_series
+            && (media::is_special_release(&base)
+                || crate::services::release_numbering::conflicting_numbered_special(&base)))
+    {
         return Some(Vec::new());
     }
     let span = crate::services::media::parse_episode_span(&base)?;
@@ -592,6 +596,7 @@ mod tests {
             ("Show - NCOP1.mkv", true),
             ("Show - NCED1.mkv", true),
             ("Show - OVA.mkv", true),
+            ("Show S01E03 Special 3.mkv", true),
             ("Show - NCOP1.mkv", false),
         ] {
             assert!(

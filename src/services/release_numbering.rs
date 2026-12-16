@@ -40,6 +40,74 @@ static SOURCE_SXXEXX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bs(\d{1,2})e\d{1,4}(?:v\d+)?(?:(?:-e|-|e)\d{1,4}(?:v\d+)?)*\b").unwrap()
 });
 
+static NUMBERED_SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:specials?|sp|ova|oad)[.\s-]*#?\s*\d{1,3}(?:v\d+)?\b").unwrap()
+});
+
+pub(crate) fn regular_episode_format(format: &str, episodes: Option<i32>) -> bool {
+    media::is_tv_format(format)
+        || (format.trim().eq_ignore_ascii_case("ONA") && episodes != Some(1))
+}
+
+/// A regular episode token wins in the general parser. Check the remaining
+/// text for a second, incompatible identity even when both numbers agree.
+/// A title like "Special 7: Night Patrol S01E02" has no such suffix.
+pub(crate) fn conflicting_numbered_special(title: &str) -> bool {
+    let normalized = title
+        .contains(['_', '[', '('])
+        .then(|| title.replace(['_', '[', '('], " "));
+    let title = normalized.as_deref().unwrap_or(title);
+    let Some(episode) = SOURCE_EPISODE.captures(title) else {
+        return false;
+    };
+    let payload = episode.name("payload").unwrap();
+    let number = episode.name("number").unwrap();
+    // An episode range and its extras can coexist in a pack.
+    !title[number.end()..payload.end()].contains(['-', '~', 'e', 'E'])
+        && NUMBERED_SPECIAL.is_match(&title[payload.end()..])
+}
+
+/// Contradictory release labels and publication dates must be checked
+/// before ranking, including on sources that bypass alias matching.
+#[derive(Clone, Copy)]
+pub(crate) struct SourceIdentityChecks {
+    pub(crate) regular_episodes: bool,
+    pub(crate) premiere_bound: Option<PremiereBound>,
+}
+
+impl SourceIdentityChecks {
+    pub(crate) fn from_detail(detail: &crate::services::anilist::AnimeDetail) -> Self {
+        Self {
+            regular_episodes: regular_episode_format(&detail.format, detail.episodes),
+            premiere_bound: PremiereBound::from_detail(detail),
+        }
+    }
+
+    pub(crate) fn check(
+        self,
+        title: &str,
+        is_batch: bool,
+        published_at: Option<i64>,
+    ) -> Result<(), String> {
+        if let Some(bound) = self.premiere_bound {
+            bound.check(published_at)?;
+        }
+        if self.regular_episodes && !is_batch && conflicting_numbered_special(title) {
+            return Err(
+                "Episode mapping: regular episode conflicts with a numbered special".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_result(
+        self,
+        result: &crate::services::nyaa::SearchResult,
+    ) -> Result<(), String> {
+        self.check(&result.title, result.is_batch, result.published_at)
+    }
+}
+
 struct SourceHeading {
     name_prefix: String,
     raw_name_prefix: String,
@@ -1386,6 +1454,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
     let mut accepted = Vec::new();
     let automatic_sources = crate::services::source_numbering::loader::Resolver::default();
     let provider = ProviderNumbering::load(db, detail, target).await;
+    let checks = SourceIdentityChecks::from_detail(detail);
     for mut candidate in candidates {
         let deferred = upgrade_proofs.is_some()
             && candidate
@@ -1397,9 +1466,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 .match_provenance
                 .as_ref()
                 .is_some_and(|p| p.phase == auto_search::MatchPhase::Franchise);
-        if let Some(bound) = PremiereBound::from_detail(detail)
-            && let Err(reason) = bound.check(candidate.published_at)
-        {
+        if let Err(reason) = checks.check_result(&candidate) {
             crate::services::logger::warn(
                 db,
                 crate::models::log::LogCategory::Grab,
@@ -2017,6 +2084,56 @@ mod tests {
                 context.choose("Show - 06", false).unwrap().episodes(),
                 vec![6]
             );
+        }
+    }
+
+    #[test]
+    fn numbered_special_must_follow_a_single_episode_to_conflict() {
+        for title in [
+            "Night Patrol S04E02 The Final Journey Special 2 (1080p)",
+            "Night.Patrol.S04E02.Special.01.1080p.WEB.mkv",
+            "Night_Patrol_S04E02_[OVA_02].mkv",
+            "Night Patrol - 03 - OAD #4",
+            "Night Patrol Episode 12 SP01v2",
+        ] {
+            assert!(conflicting_numbered_special(title), "{title}");
+        }
+        for title in [
+            "Special 7: Night Patrol S01E01",
+            "Night Patrol Special Season 2 - 01",
+            "Night Patrol S04E02 - Special Training",
+            "Night Patrol S04E02 Special 1080p",
+            "Night Patrol S04E02 Special 720p",
+            "Night Patrol S04E01-12 + OVA 01",
+            "Night Patrol OVA 02",
+        ] {
+            assert!(!conflicting_numbered_special(title), "{title}");
+        }
+    }
+
+    #[test]
+    fn numbered_special_gate_distinguishes_regular_targets_and_mixed_packs() {
+        let title = "Night Patrol S01E02 Special 2";
+        for (format, episodes, regular) in [
+            ("TV", Some(12), true),
+            ("TV_SHORT", None, true),
+            ("ONA", Some(8), true),
+            ("ONA", Some(1), false),
+            ("OVA", Some(4), false),
+            ("SPECIAL", Some(3), false),
+            ("MOVIE", Some(1), false),
+        ] {
+            let checks = SourceIdentityChecks {
+                regular_episodes: regular_episode_format(format, episodes),
+                premiere_bound: None,
+            };
+            assert_eq!(
+                checks.check(title, false, None).is_err(),
+                regular,
+                "{format}"
+            );
+            assert!(checks.check(title, true, None).is_ok());
+            assert!(checks.check("Night Patrol S01E02", false, None).is_ok());
         }
     }
 

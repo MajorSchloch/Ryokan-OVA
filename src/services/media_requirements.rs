@@ -423,6 +423,16 @@ impl Policy {
         self.compare_replacement(old, new, false, true)
     }
 
+    // A proven special has no meaningful cut-length comparison with the
+    // requested regular episode. Resolution and language protections still apply.
+    pub(crate) fn validate_special_repair(
+        &self,
+        old: &Observed,
+        new: &Observed,
+    ) -> Result<(), String> {
+        self.compare_replacement(old, new, true, true)
+    }
+
     fn compare_replacement(
         &self,
         old: &Observed,

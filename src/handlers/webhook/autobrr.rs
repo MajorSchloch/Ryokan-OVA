@@ -74,6 +74,14 @@ async fn requirements_gate(
     episodes: &[i32],
     title: &str,
 ) -> Result<(), String> {
+    crate::services::release_numbering::SourceIdentityChecks {
+        regular_episodes: crate::services::release_numbering::regular_episode_format(
+            &tracked.format,
+            tracked.episodes,
+        ),
+        premiere_bound: None,
+    }
+    .check(title, episodes.len() > 1, None)?;
     if !cfg.media_requirements_enabled {
         return Ok(());
     }
