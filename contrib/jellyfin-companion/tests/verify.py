@@ -15,6 +15,8 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "jellyfin/jellyfin:12.4@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771"
+if os.environ.get("RYOKAN_TEST_JELLYFIN_MIRROR") == "1":
+    IMAGE = "mirror.gcr.io/" + IMAGE
 ASSEMBLY = "Jellyfin.Plugin.RyokanCompanion"
 GUID = "948884d3-3465-4b15-9b4a-3731b4d95cec"
 
