@@ -1,7 +1,7 @@
 /* pages/index.css — auto-split from style.css. */
 
 /* ── Library header: two rows split by role ─────────────────────────
-   Row 1 (identity + primary): title + collection counts | search |
+   Row 1 (identity + primary): title | search |
    + Add Series. Row 2 (scope + presentation): custom-list chips |
    sort key + direction | Select. Each row has exactly one flexible
    element (row 1: the search input shrinks; row 2: the chip strip
@@ -26,21 +26,18 @@
     white-space: nowrap;
 }
 
-.library-count {
+.library-totals {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    margin: 10px 0;
     color: var(--text-dim);
     font-size: 13px;
-    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
 }
 
-/* Squeeze band between the mobile stack (<=640, where the title gets
-   a full-width row and the count fits fine) and ~760px: the count is
-   the one element in row 1 with no graceful shrink story (truncating
-   "1 airing" mid-word reads as a bug), and it's ambient info — so it
-   yields first. Everything else in the row has a shrink/wrap plan. */
-@media (min-width: 641px) and (max-width: 760px) {
-    .library-count {
-        display: none;
-    }
+.library-totals span {
+    white-space: nowrap;
 }
 
 .library-search-form {

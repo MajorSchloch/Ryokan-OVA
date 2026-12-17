@@ -20,6 +20,7 @@ struct Table {
     page: &'static str,
     title_language: String,
     rows: Vec<Entry>,
+    totals: super::summary::LibraryTotals,
     pending_review_count: Option<usize>,
 }
 
@@ -75,6 +76,7 @@ async fn load(db: &SqlitePool) -> Result<Table, sqlx::Error> {
     )?;
     let cfg = cfg.unwrap_or_default();
     let progress = super::availability::load(db, &cfg.media_root, &library).await?;
+    let totals = super::summary::LibraryTotals::from_library(&library, &progress);
     let aliases = super::summary::titles(db, &library).await?;
     let provider_ids = library
         .iter()
@@ -166,6 +168,7 @@ async fn load(db: &SqlitePool) -> Result<Table, sqlx::Error> {
         page: "library",
         title_language: cfg.title_language,
         rows,
+        totals,
         pending_review_count: None,
     })
 }

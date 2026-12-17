@@ -67,6 +67,10 @@ async fn counts_local_slots_and_only_confirmed_airings_for_each_part() {
         .await
         .unwrap();
     let table = load(&db).await.unwrap();
+    let html = table.render().unwrap();
+    assert!(html.contains("2 releases</span>"));
+    assert!(html.contains("24 episodes on disk"));
+    assert!(html.contains("10 media files"));
     let [follow, first, second] = table.rows.as_slice() else {
         panic!("expected three entries")
     };
@@ -103,15 +107,55 @@ async fn unreadable_root_and_sparse_air_dates_stay_unknown() {
     .execute(&db)
     .await
     .unwrap();
-    let rows = load(&db).await.unwrap().rows;
+    let table = load(&db).await.unwrap();
+    let html = table.render().unwrap();
+    assert!(html.contains("Media totals unavailable"));
+    assert!(!html.contains("0 media files"));
+    let rows = table.rows;
     assert!(rows.iter().all(|r| r.disk.is_none() && r.missing.is_none()));
     fs::create_dir(root).unwrap();
-    let rows = load(&db).await.unwrap().rows;
+    let table = load(&db).await.unwrap();
+    assert!(table.render().unwrap().contains("0 media files"));
+    let rows = table.rows;
     assert_eq!((rows[0].disk, rows[0].missing), (Some(0), Some(1)));
     assert_eq!(
         (rows[1].disk, rows[1].missing, rows[1].total),
         (Some(0), None, None)
     );
+}
+
+#[tokio::test]
+async fn totals_count_shared_paths_once_and_label_incomplete_scans() {
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture(root.path()).await;
+    let first = seed_series(&db, 101, "First").await;
+    let second = seed_series(&db, 102, "Second").await;
+    let dir = root.path().join("First");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("First E01-E02.mkv"), [0; 1024]).unwrap();
+    sqlx::query("UPDATE series SET monitor_mode='none'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let library = series::get_all(&db).await.unwrap();
+    let mut progress =
+        super::super::availability::load(&db, root.path().to_str().unwrap(), &library)
+            .await
+            .unwrap();
+    // Two release summaries reference exactly the same range file.
+    progress.insert(second, progress[&first].clone());
+    let mut table = load(&db).await.unwrap();
+    let totals = super::super::summary::LibraryTotals::from_library;
+    table.totals = totals(&library, &progress);
+    let html = table.render().unwrap();
+    assert!(html.contains("4 episodes on disk"));
+    assert!(html.contains("1 media file</span>"));
+    assert!(html.contains("1.0 KiB logical size"));
+    progress.get_mut(&second).unwrap().files.complete_scan = false;
+    table.totals = totals(&library, &progress);
+    let html = table.render().unwrap();
+    assert!(html.contains("Partial scan (1 of 2 releases)"));
+    assert!(html.contains("2 episodes on disk"));
 }
 
 #[tokio::test]
