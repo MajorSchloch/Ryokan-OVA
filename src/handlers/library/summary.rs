@@ -9,6 +9,54 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Collection totals before search, list and status filters. Episode numbers
+/// are local to a release, while canonical paths can overlap across releases.
+pub(super) struct LibraryTotals {
+    pub franchises: Option<usize>,
+    pub releases: usize,
+    pub airing: usize,
+    pub scanned: usize,
+    pub episodes: usize,
+    pub files: usize,
+    pub size: String,
+}
+
+impl LibraryTotals {
+    pub fn from_library(
+        library: &[series::Series],
+        progress: &HashMap<i64, super::CardProgress>,
+    ) -> Self {
+        let mut paths = HashMap::new();
+        let mut scanned = 0;
+        let mut episodes = 0;
+        for release in library {
+            let Some(files) = progress.get(&release.id).map(|p| &p.files) else {
+                continue;
+            };
+            if !files.complete_scan {
+                continue;
+            }
+            scanned += 1;
+            episodes += files.episodes;
+            for (path, &bytes) in &files.paths {
+                paths.entry(path).or_insert(bytes);
+            }
+        }
+        Self {
+            franchises: None,
+            releases: library.len(),
+            airing: library
+                .iter()
+                .filter(|s| matches!(s.status.as_str(), "RELEASING" | "CURRENTLY_AIRING"))
+                .count(),
+            scanned,
+            episodes,
+            files: paths.len(),
+            size: crate::services::recycle::human_bytes(paths.values().sum()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, utoipa::ToSchema)]
 pub struct FileGate {
     pub state: &'static str,

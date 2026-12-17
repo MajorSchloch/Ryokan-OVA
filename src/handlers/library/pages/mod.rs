@@ -129,14 +129,24 @@ pub async fn index(
         .map(|a| a.score_format)
         .unwrap_or_default();
 
-    // Whole-library counts for the identity row, captured BEFORE any
-    // filter mutates `library` — "31 series · 2 airing" describes the
-    // collection; the chips carry the per-scope counts.
-    let total_count = library.len();
-    let airing_count = library
-        .iter()
-        .filter(|s| matches!(s.status.as_str(), "RELEASING" | "CURRENTLY_AIRING"))
-        .count();
+    // One read-only projection supplies every release and franchise card.
+    // Monitoring and exact air-date sets decide which gaps are actionable.
+    let media_root = cfg
+        .as_ref()
+        .map(|c| c.media_root.clone())
+        .unwrap_or_default();
+    let mut progress = match super::availability::load(&state.db, &media_root, &library).await {
+        Ok(progress) => progress,
+        Err(error) => {
+            tracing::error!("Cannot read library availability: {error}");
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not read library availability. Try again.",
+            )
+                .into_response();
+        }
+    };
+    let mut totals = super::summary::LibraryTotals::from_library(&library, &progress);
 
     // #62 — populate the scope-chip row + apply the active
     // filter. Names+counts are alphabetized; empty result means no
@@ -290,23 +300,6 @@ pub async fn index(
         _ => ("recent", true),
     };
 
-    // One read-only projection supplies every release and franchise card.
-    // Monitoring and exact air-date sets decide which gaps are actionable.
-    let media_root = cfg
-        .as_ref()
-        .map(|c| c.media_root.clone())
-        .unwrap_or_default();
-    let mut progress = match super::availability::load(&state.db, &media_root, &library).await {
-        Ok(progress) => progress,
-        Err(error) => {
-            tracing::error!("Cannot read library availability: {error}");
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not read library availability. Try again.",
-            )
-                .into_response();
-        }
-    };
     let cards: Vec<_> = library
         .into_iter()
         .map(|s| {
@@ -320,8 +313,8 @@ pub async fn index(
         })
         .collect();
 
-    let (franchise_count, franchise_cards) = if individual {
-        (0, Vec::new())
+    let franchise_cards = if individual {
+        Vec::new()
     } else {
         match super::navigation::cards(
             &state.db,
@@ -333,7 +326,10 @@ pub async fn index(
         )
         .await
         {
-            Ok(result) => result,
+            Ok((count, cards)) => {
+                totals.franchises = Some(count);
+                cards
+            }
             Err(error) => {
                 tracing::error!("Cannot load franchise posters: {error}");
                 return (
@@ -387,7 +383,7 @@ pub async fn index(
         cards,
         franchise_cards,
         individual,
-        franchise_count,
+        totals,
         visible_franchise_count,
         hidden_release_ids,
         visible_release_count,
@@ -405,8 +401,6 @@ pub async fn index(
         sort_value,
         sort_key: sort_key.to_string(),
         sort_desc,
-        total_count,
-        airing_count,
     };
     let mut response = (
         super::view_cookie(if individual {

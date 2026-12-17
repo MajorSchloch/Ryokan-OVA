@@ -1,0 +1,14 @@
+<div class="library-totals" role="group" aria-label="Library totals">
+    <span>{% if let Some(count) = totals.franchises %}{{ count }} franchise{% if *count != 1 %}s{% endif %} &middot; {% endif %}{{ totals.releases }} release{% if totals.releases != 1 %}s{% endif %}</span>
+    {% if totals.airing > 0 %}<span>{{ totals.airing }} airing</span>{% endif %}
+    {% if totals.scanned < totals.releases %}
+    <span>Partial scan ({{ totals.scanned }} of {{ totals.releases }} releases)</span>
+    {% endif %}
+    {% if totals.scanned > 0 || totals.releases == 0 %}
+    <span>{{ totals.episodes }} episode{% if totals.episodes != 1 %}s{% endif %} on disk</span>
+    <span>{{ totals.files }} media file{% if totals.files != 1 %}s{% endif %}</span>
+    <span title="Each library path counts once, including files with several episodes.">{{ totals.size }} logical size</span>
+    {% else %}
+    <span>Media totals unavailable</span>
+    {% endif %}
+</div>

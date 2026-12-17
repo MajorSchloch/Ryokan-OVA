@@ -97,7 +97,7 @@ struct IndexTemplate {
     provider_ratings: std::collections::HashMap<i64, i32>,
     franchise_cards: Vec<navigation::FranchiseCard>,
     individual: bool,
-    franchise_count: usize,
+    totals: summary::LibraryTotals,
     visible_franchise_count: usize,
     hidden_release_ids: std::collections::HashSet<i64>,
     visible_release_count: usize,
@@ -136,14 +136,6 @@ struct IndexTemplate {
     /// key+direction pair recomposes to the canonical value in
     /// static/js/index.js (librarySortNavigate).
     sort_desc: bool,
-    /// Whole-library size, computed before any filter is applied —
-    /// the identity row describes the collection, not the current
-    /// view (chips carry the per-scope counts).
-    total_count: usize,
-    /// How many of those are currently airing (AL `RELEASING` /
-    /// MAL `CURRENTLY_AIRING`). Renders as "· N airing" next to the
-    /// total; hidden at zero.
-    airing_count: usize,
     /// Recycle bin configured (#123): switches the bulk-delete modal's
     /// "cannot be undone" copy to "moves to the recycle bin".
     recycle_enabled: bool,

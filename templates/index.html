@@ -13,15 +13,13 @@
    modals below stay put. #}
 <div id="library-page">
 <div class="page-header library-header">
-    {# ── Row 1: identity + primary. Title with ambient collection
-       counts on the left; search (the highest-frequency control) and
+    {# ── Row 1: identity + primary. Title on the left; search (the highest-frequency control) and
        the page's one primary action on the right. Each row has ONE
        flexible element (here: the search input) so resizing never
        wraps controls into ambiguous positions. #}
     <div class="library-identity-row">
         <div class="library-title-group">
             <h2>Anime Library</h2>
-            <span class="library-count">{% if individual %}{{ total_count }} releases{% else %}{{ franchise_count }} franchise{% if franchise_count != 1 %}s{% endif %} &middot; {{ total_count }} releases{% endif %}{% if airing_count > 0 %} &middot; {{ airing_count }} airing{% endif %}</span>
         </div>
         {# Search form: the server GET is the no-JS fallback; with JS,
            liveLibrarySearch filters the rendered grid client-side and
@@ -48,6 +46,7 @@
         </form>
         <a class="btn btn-primary library-add-btn" href="/discover">Add anime</a>
     </div>
+    {% include "partials/library/totals.html" %}
     {# ── Row 2: scope + presentation. Custom-list chips make the
        active scope visible at a glance (the old closed dropdown hid
        the one piece of state that changes what the whole grid means)
@@ -59,7 +58,7 @@
     <div class="library-scope-row">
         {% if !list_counts.is_empty() %}
         <nav class="library-chips" aria-label="Filter by custom list">
-            <a class="library-chip{% if custom_list_filter.is_empty() %} active{% endif %}" href="/?individual={% if individual %}1{% else %}0{% endif %}{% if sort_value.as_str() != "recent" %}&amp;sort={{ sort_value }}{% endif %}">All <span class="library-chip-count">{{ total_count }}</span></a>
+            <a class="library-chip{% if custom_list_filter.is_empty() %} active{% endif %}" href="/?individual={% if individual %}1{% else %}0{% endif %}{% if sort_value.as_str() != "recent" %}&amp;sort={{ sort_value }}{% endif %}">All <span class="library-chip-count">{{ totals.releases }}</span></a>
             {% for (name, count) in list_counts %}
             <a class="library-chip{% if name.as_str() == custom_list_filter.as_str() %} active{% endif %}" href="/?individual={% if individual %}1{% else %}0{% endif %}&amp;list={{ name|urlencode }}{% if sort_value.as_str() != "recent" %}&amp;sort={{ sort_value }}{% endif %}">{{ name }} <span class="library-chip-count">{{ count }}</span></a>
             {% endfor %}

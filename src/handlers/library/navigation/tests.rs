@@ -595,6 +595,16 @@ async fn index_html_search(
     cookie: Option<&str>,
     search: &str,
 ) -> String {
+    filtered_index_html(db, individual, cookie, search, None).await
+}
+
+async fn filtered_index_html(
+    db: &SqlitePool,
+    individual: Option<&str>,
+    cookie: Option<&str>,
+    search: &str,
+    list: Option<&str>,
+) -> String {
     let mut headers = axum::http::HeaderMap::new();
     if let Some(cookie) = cookie {
         headers.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
@@ -604,6 +614,7 @@ async fn index_html_search(
         axum::extract::Query(super::super::pages::LibraryIndexQuery {
             individual: individual.map(str::to_owned),
             search: (!search.is_empty()).then(|| search.to_owned()),
+            list: list.map(str::to_owned),
             ..Default::default()
         }),
         headers,
@@ -615,6 +626,42 @@ async fn index_html_search(
         .await
         .unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn library_totals_stay_global_when_a_list_limits_visible_releases() {
+    let db = in_memory_pool().await;
+    let root = tempfile::tempdir().unwrap();
+    crate::models::config::save_config(
+        &db,
+        &crate::models::config::Config {
+            media_root: root.path().display().to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let first = seed_series(&db, 101, "First").await;
+    seed_series(&db, 102, "Second").await;
+    crate::models::series_custom_lists::replace_for_series(
+        &db,
+        first,
+        "anilist",
+        &["Favorites".into()],
+    )
+    .await
+    .unwrap();
+    for title in ["First", "Second"] {
+        let dir = root.path().join(title);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("E01.mkv"), [0; 1024]).unwrap();
+    }
+    let html = filtered_index_html(&db, Some("1"), None, "", Some("Favorites")).await;
+    assert!(html.contains("1 of 1 releases"));
+    assert!(html.contains("2 releases</span>"));
+    assert!(html.contains("2 episodes on disk"));
+    assert!(html.contains("2 media files"));
+    assert!(html.contains("2.0 KiB logical size"));
 }
 
 #[tokio::test]
