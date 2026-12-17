@@ -198,9 +198,10 @@ pub async fn fetch_torrent_info_hash(url: &str) -> Option<String> {
 /// webseed-dependent sources need review rather than a lossy conversion.
 pub(crate) async fn public_source_magnet(url: &str) -> Result<(String, String), SourceCheckError> {
     let response = HTTP_CLIENT.get(url).send().await.map_err(|error| {
-        let reason = if error.is_timeout() {
-            "Torrent metadata request timed out"
-        } else if error.is_connect() {
+        if error.is_timeout() && !error.is_connect() {
+            return SourceCheckError::Timeout;
+        }
+        let reason = if error.is_connect() {
             "Could not connect to the torrent metadata endpoint"
         } else {
             "Torrent metadata request failed"

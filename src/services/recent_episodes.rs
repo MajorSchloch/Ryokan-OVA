@@ -32,6 +32,40 @@ static RUN_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::defau
 #[derive(Default)]
 pub struct SearchTurn(usize);
 
+/// One checked scan per release for Wanted and recovery. A completed tag is
+/// historical evidence if a complete scan now shows a file loss. Keep it as
+/// a fallback on incomplete scans, which never authorize automatic searches.
+pub(crate) struct Inventory {
+    pub files: HashMap<i64, Vec<media::EpisodeFile>>,
+    pub tags: Vec<(i64, i32, String)>,
+}
+
+pub(crate) async fn inventory(
+    db: &SqlitePool,
+    root: &str,
+    folders: Vec<(i64, media::LibraryFolder)>,
+) -> Result<Inventory, sqlx::Error> {
+    let ids: HashSet<_> = folders.iter().map(|(id, _)| *id).collect();
+    let scope = serde_json::json!(ids).to_string();
+    let (files, tags, pending) = tokio::join!(
+        media::library_files(root.to_owned(), folders),
+        sqlx::query_as::<_, (i64, i32, String)>(
+            "SELECT series_id,episode_number,state FROM episode_quality_tags
+             WHERE state IN ('grabbed','completed') AND series_id IN (SELECT value FROM json_each(?))",
+        ).bind(scope).fetch_all(db),
+        crate::models::grabbed_torrents::pending_library_slots(db),
+    );
+    let mut tags = tags?;
+    tags.retain(|(id, _, state)| state == "grabbed" || !files.contains_key(id));
+    tags.extend(
+        pending?
+            .into_iter()
+            .filter(|(id, ..)| ids.contains(id))
+            .map(|(id, ep, _)| (id, ep, "grabbed".to_owned())),
+    );
+    Ok(Inventory { files, tags })
+}
+
 // The same airing evidence is used during discovery and immediately before
 // dispatch. Calendar timestamps win over date-only metadata. A finished series
 // establishes that its declared episodes aired even without individual dates;
@@ -709,14 +743,6 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
         .await
         .map_err(|e| e.to_string())?;
     let now = chrono::Utc::now().timestamp();
-    let candidate_count = candidates.len();
-    candidates.retain(|target| {
-        checks
-            .get(&(target.series_id, target.episode))
-            .and_then(|check| check.retry_at(target.airing_at))
-            .is_none_or(|at| at <= now)
-    });
-    let deferred = candidate_count - candidates.len();
     let cooldowns = retry::failure_cooldowns(&state.db, &series_ids, now)
         .await
         .map_err(|e| e.to_string())?;
@@ -729,11 +755,40 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
     let releases = series::get_by_anilist_ids(&state.db, &provider_ids)
         .await
         .map_err(|e| e.to_string())?;
-    let slots = media::library_slots(
-        cfg.media_root.clone(),
-        releases.values().map(media::LibraryFolder::from).collect(),
+    let inventory = inventory(
+        &state.db,
+        &cfg.media_root,
+        releases.values().map(|s| (s.id, s.into())).collect(),
     )
-    .await;
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut occupied: HashSet<_> = inventory.tags.into_iter().map(|(s, e, _)| (s, e)).collect();
+    for (&sid, files) in &inventory.files {
+        occupied.extend(media::episode_slots(files).into_iter().map(|ep| (sid, ep)));
+    }
+    // Count only current gaps, including when every slot is in backoff.
+    // The final demand check still re-reads disk and ownership at dispatch.
+    let mut deferred = 0;
+    let mut incomplete = HashSet::new();
+    candidates.retain(|t| {
+        if !inventory.files.contains_key(&t.series_id) {
+            incomplete.insert(t.series_id);
+            return false;
+        }
+        let key = (t.series_id, t.episode);
+        if occupied.contains(&key) {
+            return false;
+        }
+        if checks
+            .get(&key)
+            .and_then(|check| check.retry_at(t.airing_at))
+            .is_some_and(|at| at > now)
+        {
+            deferred += 1;
+            return false;
+        }
+        true
+    });
     let recent_cutoff = now - i64::from(cfg.recent_episode_search_days.clamp(1, 30)) * 86400;
     let (mut recent, mut older): (VecDeque<_>, VecDeque<_>) = candidates
         .into_iter()
@@ -751,11 +806,7 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
         && (checked == 0 || Instant::now() < deadline)
         && let Some(t) = next_target(&mut recent, &mut older, turn.0)
     {
-        if cooldown_series.contains(&t.series_id)
-            || slots
-                .get(&t.folder_name)
-                .is_some_and(|have| have.contains(&t.episode))
-        {
+        if cooldown_series.contains(&t.series_id) {
             continue;
         }
         if has_pending(&state.db, t.series_id, t.episode).await? {
@@ -872,6 +923,12 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
     let mut summary = format!(
         "Checked {checked} missing episodes: {queued} queued, {held} held, {errors} errors. Queued releases still require verified import."
     );
+    if !incomplete.is_empty() {
+        summary.push_str(&format!(
+            " Incomplete library scans for {} release(s).",
+            incomplete.len()
+        ));
+    }
     if deferred > 0 {
         let noun = if deferred == 1 { "episode" } else { "episodes" };
         summary.push_str(&format!(

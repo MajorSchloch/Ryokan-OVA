@@ -882,6 +882,13 @@ async fn run_auto_search_targets_with_upgrades(
                     return false;
                 }
                 if let Some(sources) = &trial_sources
+                    // A public proxy may only reveal the torrent identity
+                    // after the read-only request. RankedSources checks it
+                    // before selection and reserve checks again at dispatch.
+                    && !(result.info_hash.is_empty()
+                        && availability.result_protocol(result) == crate::services::release_availability::Protocol::Torrent
+                        && result.indexer_id.is_some()
+                        && !result.is_batch)
                     && sources
                         .check(&result.info_hash, &result.title, result.into())
                         .is_err()
@@ -997,7 +1004,7 @@ async fn run_auto_search_targets_with_upgrades(
         let mut backfill_episodes = choices.backfill_episodes.clone();
         let mut best_pick = choices.packs.next();
         let prefer_metainfo = |result: &crate::services::nyaa::SearchResult| {
-            !in_recovery
+            retry_series.is_none()
                 && !result.info_hash.is_empty()
                 && !result
                     .release_mapping
@@ -1006,6 +1013,7 @@ async fn run_auto_search_targets_with_upgrades(
                 && auto_search::has_selective_discriminator(&detail)
         };
         let mut verified_url = None;
+        let mut resolved_at_retry = false;
         let mut source_hold = None;
         if best_pick.is_none() {
             if choices.ranked.is_none() {
@@ -1026,12 +1034,19 @@ async fn run_auto_search_targets_with_upgrades(
             }
             if let Some(ranked) = &mut choices.ranked {
                 let selection = ranked
-                    .next(&state.db, &availability, &prefer_metainfo)
+                    .next(
+                        &state.db,
+                        &availability,
+                        &prefer_metainfo,
+                        retry.latest_grab_id.is_some(),
+                        trial_sources.as_ref(),
+                    )
                     .await
                     .map_err(|e| (axum::http::StatusCode::SERVICE_UNAVAILABLE, e))?;
                 best_pick = selection.candidate;
                 source_hold = selection.hold;
                 verified_url = selection.verified_url;
+                resolved_at_retry = selection.resolved_at_retry;
             }
         }
         let mut mirror = None;
@@ -1137,6 +1152,7 @@ async fn run_auto_search_targets_with_upgrades(
                 {
                     best_pick = Some(pack);
                     verified_url = None;
+                    resolved_at_retry = false;
                     used_batch_fallback = true;
                 }
             }
@@ -1512,6 +1528,21 @@ async fn run_auto_search_targets_with_upgrades(
                     skipped.push(format!("{label}: the original pack is blocked"));
                     continue;
                 }
+                // Another release may have reserved this previously anonymous
+                // source during discovery. Recheck under the dispatch locks.
+                if resolved_at_retry
+                    && auto_search::verified_source::has_source_history(
+                        &state.db,
+                        &result.info_hash,
+                    )
+                    .await
+                    .map_err(|e| (axum::http::StatusCode::SERVICE_UNAVAILABLE, e))?
+                {
+                    skipped.push(format!(
+                        "{label}: the torrent is now reserved by another selection"
+                    ));
+                    continue;
+                }
                 if let Some(sid) =
                     retry_series.or_else(|| series_id.filter(|_| is_backfill && demand.is_some()))
                 {
@@ -1667,7 +1698,7 @@ async fn run_auto_search_targets_with_upgrades(
                             .await
                             .map(|(outcome, hash)| {
                                 occupied_source = (exact_episode_source
-                                || upgrades.recent_demand.is_some()
+                                || retry_series.is_some()
                                 || upgrades.added_release.is_some())
                                 && outcome
                                     == crate::services::download_client::AddOutcome::AlreadyPresent;
@@ -1675,7 +1706,10 @@ async fn run_auto_search_targets_with_upgrades(
                             })
                     };
                 if occupied_source {
-                    if demand.is_some() || upgrades.added_release.is_some() {
+                    if demand.is_some()
+                        || upgrades.added_release.is_some()
+                        || upgrades.automatic_retry
+                    {
                         choices.occupied.push(result.info_hash.clone());
                         logger::info(
                             &state.db,

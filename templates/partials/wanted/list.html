@@ -1,5 +1,6 @@
 {# Wanted list partial. Returned on its own for the tab swap
    (HX-Request without hx-boost) and embedded by wanted.html. #}
+{% if inventory_incomplete %}<p role="alert" class="form-hint">Ryokan could not check the whole library. Unchecked releases are omitted until the next successful scan.</p>{% endif %}
 {% if recovery_unavailable %}<p class="form-hint">Automatic check details are unavailable.</p>{% endif %}
 {% if transfers.unavailable %}<p class="form-hint">Active download details are unavailable.</p>{% endif %}
 {% if !transfers.rows.is_empty() %}
@@ -22,7 +23,9 @@
 {% endif %}
 {% if rows.is_empty() %}
 <div class="wanted-empty">
-    {% if library_is_empty %}
+    {% if inventory_incomplete %}
+    <p>Refresh to check again.</p>
+    {% else if library_is_empty %}
     <p>You don't have any series in your library yet.</p>
     <p><a class="link-accent" href="/">Go to the library</a> to add some.</p>
     {% else if tab == "cutoff" %}

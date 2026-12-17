@@ -87,7 +87,8 @@ pub async fn prune_older_than(db: &SqlitePool, older_than_unix: i64) -> Result<u
     Ok(result.rows_affected())
 }
 
-/// Whether each episode with a cached timestamp has aired. A missing key
+/// A calendar timestamp takes precedence over date-only metadata, even
+/// when only a few episode numbers have been cached. A missing key
 /// leaves the caller's fallback in effect. The search menu can scope this
 /// query to one series, while the library can load all timestamps once.
 pub(crate) async fn aired_by_episode(
@@ -99,6 +100,17 @@ pub(crate) async fn aired_by_episode(
     );
     if let Some(series_id) = series_id {
         query.push(" WHERE series_id = ").push_bind(series_id);
+    }
+    query.push(
+        " UNION ALL SELECT m.series_id, m.episode_number,
+           unixepoch(substr(m.aired,1,10)) <= unixepoch('now')
+         FROM series_episode_metadata m
+         WHERE unixepoch(substr(m.aired,1,10)) IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM episode_airings a
+               WHERE a.series_id=m.series_id AND a.episode=m.episode_number)",
+    );
+    if let Some(series_id) = series_id {
+        query.push(" AND m.series_id = ").push_bind(series_id);
     }
     let rows = query
         .build_query_as::<(i64, i32, bool)>()

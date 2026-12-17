@@ -2,7 +2,8 @@
 //! the whole library, with "search selected" / "search all".
 //!
 //! **Missing** is every aired, monitored episode of a monitored series
-//! with no file on disk, completed tag, or active download. **Cutoff
+//! with no file on disk or active download. A complete library scan
+//! supersedes historical completion tags. **Cutoff
 //! unmet** is every file on disk below the quality cutoff for a series
 //! that allows upgrades, the exact list the daily upgrade sweep would
 //! target (`auto_search::build_upgrade_targets`). Both are computed on
@@ -201,15 +202,13 @@ fn attach_upgrade_outcomes(
 /// Missing rows from the library-wide inputs. Pure, so the rule is
 /// testable without a database: a series is included when its monitor
 /// mode is not `none`; an episode when it is monitored, has aired
-/// (exact timestamp when present, else the historic aired count or
+/// (calendar time, episode date, then the historic aired count or
 /// episode total), is not on disk (season 1 or unseasoned files
 /// only, the library card rule), is not a completed tag row, and is
 /// not a `grabbed` tag row (downloading). Titles follow
 /// `title_language` like every other page.
 ///
-/// `aired` is a count of aired episode rows, read as the highest aired
-/// number: the two agree for the contiguous 1..N numbering AniList
-/// hands out, which is what the library cards assume too.
+/// Episode-specific dates override estimates from the aired count.
 pub fn build_missing_rows(
     library: &[series::Series],
     disk: &HashMap<i64, Vec<media::EpisodeFile>>,
@@ -230,7 +229,12 @@ pub fn build_missing_rows(
     }
     let mut rows = Vec::new();
     for s in library {
-        if s.monitor_mode == "none" {
+        if s.monitor_mode == "none"
+            || matches!(
+                s.status.as_str(),
+                "NOT_YET_RELEASED" | "NOT_YET_AIRED" | "UNRELEASED" | "UPCOMING"
+            )
+        {
             continue;
         }
         // Includes confirmed calendar slots for all-mode releases whose
@@ -240,8 +244,8 @@ pub fn build_missing_rows(
         };
         let total = i64::from(s.episodes.unwrap_or(0));
         let bound = match aired.get(&s.id) {
+            _ if matches!(s.status.as_str(), "FINISHED" | "FINISHED_AIRING") && total > 0 => total,
             Some(&n) if n > 0 => n,
-            _ if s.status == "NOT_YET_RELEASED" => 0,
             _ => total,
         };
         let mut have: HashSet<i32> = HashSet::new();
@@ -491,94 +495,91 @@ fn tab_name(tab: Option<&str>) -> String {
     }
 }
 
-/// The rows for one tab over the given series (the whole library for
-/// the page, one series for the search menu): scan their folders, then
-/// apply the tab's rule.
+#[derive(Default)]
+struct WantedRows {
+    rows: Vec<WantedRow>,
+    incomplete: bool,
+}
+
+/// Both the tab and the single-release menu use the same inventory. Scope
+/// the menu's metadata queries and disk reads to just the selected release.
 async fn rows_for(
     state: &AppState,
     cfg: &config::Config,
     library: &[series::Series],
     tab: &str,
-) -> Vec<WantedRow> {
+) -> Result<WantedRows, sqlx::Error> {
     let folders: Vec<(i64, media::LibraryFolder)> = library
         .iter()
         .filter(|s| !s.folder_name.is_empty())
         .map(|s| (s.id, s.into()))
         .collect();
-    let disk = media::scan_series_folders_batch(&cfg.media_root, folders).await;
-    if tab == "cutoff" {
-        let tags = episode_tags::get_for_all_series(&state.db)
-            .await
-            .unwrap_or_default();
-        effective_cutoff_rows(state, cfg, library, &disk, &tags).await
-    } else {
-        let (aired, precise_airings, tag_rows, monitored) = tokio::join!(
-            local_metadata::aired_episode_counts(&state.db),
-            episode_airings::aired_by_episode(&state.db, None),
-            episode_tags::active_states_all_series(&state.db),
-            monitoring::get_monitored_all_series(&state.db),
-        );
-        build_missing_rows(
-            library,
-            &disk,
-            &tag_rows.unwrap_or_default(),
-            &aired.unwrap_or_default(),
-            &precise_airings.unwrap_or_default(),
-            &monitored.unwrap_or_default(),
-            &cfg.title_language,
-        )
-    }
-}
-
-/// `rows_for` for one series, from per-series queries: the search menu
-/// opens per modal and must not scan the whole library each time.
-async fn rows_for_series(
-    state: &AppState,
-    cfg: &config::Config,
-    series: &series::Series,
-    tab: &str,
-) -> Vec<WantedRow> {
-    let library = std::slice::from_ref(series);
-    let folders: Vec<(i64, media::LibraryFolder)> = if series.folder_name.is_empty() {
-        Vec::new()
-    } else {
-        vec![(series.id, series.into())]
+    let db = &state.db;
+    let single = match library {
+        [s] => Some(s.id),
+        _ => None,
     };
-    let disk = media::scan_series_folders_batch(&cfg.media_root, folders).await;
-    let tags = episode_tags::get_for_series(&state.db, series.id)
-        .await
-        .unwrap_or_default();
     if tab == "cutoff" {
-        let tags_by_series = HashMap::from([(series.id, tags)]);
-        effective_cutoff_rows(state, cfg, library, &disk, &tags_by_series).await
-    } else {
-        let (aired, precise_airings, monitored_eps) = tokio::join!(
-            local_metadata::aired_episode_count(&state.db, series.id),
-            episode_airings::aired_by_episode(&state.db, Some(series.id)),
-            monitoring::get_monitored_episode_numbers(&state.db, series.id),
-        );
-        let aired = HashMap::from([(series.id, aired.unwrap_or(0))]);
-        let tag_rows: Vec<(i64, i32, String)> = tags
-            .values()
-            .filter(|t| t.state == "completed" || t.state == "grabbed")
-            .map(|t| (series.id, t.episode_number, t.state.clone()))
-            .collect();
-        let monitored_eps = monitored_eps.unwrap_or_default();
-        let monitored: HashMap<i64, HashSet<i32>> = if monitored_eps.is_empty() {
-            HashMap::new()
-        } else {
-            HashMap::from([(series.id, monitored_eps.into_iter().collect())])
+        let disk = media::scan_series_folders_batch(&cfg.media_root, folders).await;
+        let tags = match single {
+            Some(id) => HashMap::from([(id, episode_tags::get_for_series(db, id).await?)]),
+            None => episode_tags::get_for_all_series(db).await?,
         };
-        build_missing_rows(
+        return Ok(WantedRows {
+            rows: effective_cutoff_rows(state, cfg, library, &disk, &tags).await,
+            incomplete: false,
+        });
+    }
+    let (aired, dates, inventory, mut monitored) = tokio::try_join!(
+        async {
+            match single {
+                Some(id) => Ok(HashMap::from([(
+                    id,
+                    local_metadata::aired_episode_count(db, id).await?,
+                )])),
+                None => local_metadata::aired_episode_counts(db).await,
+            }
+        },
+        episode_airings::aired_by_episode(db, single),
+        recent_episodes::inventory(db, &cfg.media_root, folders),
+        async {
+            match single {
+                Some(id) => Ok(HashMap::from([(
+                    id,
+                    monitoring::get_monitored_episode_numbers(db, id)
+                        .await?
+                        .into_iter()
+                        .collect(),
+                )])),
+                None => monitoring::get_monitored_all_series(db).await,
+            }
+        },
+    )?;
+    // Without a configured library the catalog still works from tags. Once
+    // configured, unreadable folders must never look like verified gaps.
+    let mut incomplete = false;
+    if !cfg.media_root.is_empty() {
+        for s in library {
+            if s.monitor_mode != "none"
+                && !inventory.files.contains_key(&s.id)
+                && monitored.remove(&s.id).is_some_and(|eps| !eps.is_empty())
+            {
+                incomplete = true;
+            }
+        }
+    }
+    Ok(WantedRows {
+        rows: build_missing_rows(
             library,
-            &disk,
-            &tag_rows,
+            &inventory.files,
+            &inventory.tags,
             &aired,
-            &precise_airings.unwrap_or_default(),
+            &dates,
             &monitored,
             &cfg.title_language,
-        )
-    }
+        ),
+        incomplete,
+    })
 }
 
 #[derive(Deserialize)]
@@ -640,7 +641,16 @@ pub async fn search_menu(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "Series not found".to_string()))?;
-    let rows = rows_for_series(&state, &cfg, &series, &tab).await;
+    let Ok(WantedRows {
+        rows,
+        incomplete: false,
+    }) = rows_for(&state, &cfg, std::slice::from_ref(&series), &tab).await
+    else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Could not check the library. Try again after the next scan.".to_owned(),
+        ));
+    };
     let Some(row) = rows.into_iter().next() else {
         return Err((
             StatusCode::NOT_FOUND,
@@ -682,6 +692,7 @@ struct WantedPageTemplate {
     /// batch grabs: `never` skips the file picker, as on the series page.
     grab_preview_mode: String,
     requirements_enabled: bool,
+    inventory_incomplete: bool,
     recovery_unavailable: bool,
     transfers: Transfers,
 }
@@ -693,6 +704,7 @@ struct WantedListPartial {
     rows: Vec<WantedRow>,
     library_is_empty: bool,
     requirements_enabled: bool,
+    inventory_incomplete: bool,
     recovery_unavailable: bool,
     transfers: Transfers,
 }
@@ -711,12 +723,25 @@ pub async fn page(
         .ok()
         .flatten()
         .unwrap_or_default();
-    let library = series::get_all(&state.db).await.unwrap_or_default();
+    let library = series::get_all(&state.db).await;
+    let load_failed = library.is_err();
+    let library = library.unwrap_or_default();
     let library_is_empty = library.is_empty();
-    let (mut rows, transfers) = tokio::join!(
+    let (result, transfers) = tokio::join!(
         rows_for(&state, &cfg, &library, &tab),
         transfers::load(&state.db, &cfg, &library)
     );
+    let WantedRows {
+        mut rows,
+        incomplete,
+    } = result.unwrap_or_else(|error| {
+        tracing::warn!(%error, "Could not load Wanted inventory");
+        WantedRows {
+            incomplete: true,
+            ..Default::default()
+        }
+    });
+    let inventory_incomplete = incomplete || load_failed;
     let mut recovery_unavailable = false;
     if !rows.is_empty() {
         let series_ids: Vec<_> = rows.iter().map(|row| row.series_id).collect();
@@ -744,6 +769,7 @@ pub async fn page(
             rows,
             library_is_empty,
             requirements_enabled: cfg.media_requirements_enabled,
+            inventory_incomplete,
             recovery_unavailable,
             transfers,
         };
@@ -757,6 +783,7 @@ pub async fn page(
         library_is_empty,
         grab_preview_mode: cfg.grab_preview_mode.clone(),
         requirements_enabled: cfg.media_requirements_enabled,
+        inventory_incomplete,
         recovery_unavailable,
         transfers,
     };
@@ -1141,6 +1168,7 @@ mod tests {
                 rows,
                 library_is_empty: false,
                 requirements_enabled: true,
+                inventory_incomplete: false,
                 recovery_unavailable: false,
                 transfers: Transfers::default(),
             }
@@ -1269,6 +1297,7 @@ mod tests {
             rows,
             library_is_empty: false,
             requirements_enabled: false,
+            inventory_incomplete: false,
             recovery_unavailable: false,
             transfers: Transfers::default(),
         }
@@ -1395,14 +1424,23 @@ mod tests {
         let state = build_test_app_state(db, None);
         let release = series::get_by_id(&state.db, id).await.unwrap().unwrap();
         let cfg = config::Config::default();
-        for rows in [
-            rows_for(&state, &cfg, std::slice::from_ref(&release), "missing").await,
-            rows_for_series(&state, &cfg, &release, "missing").await,
-        ] {
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].slots.len(), 1);
-            assert_eq!(rows[0].slots[0].episode, 1);
-        }
+        let result = rows_for(&state, &cfg, std::slice::from_ref(&release), "missing")
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].slots.len(), 1);
+        assert_eq!(result.rows[0].slots[0].episode, 1);
+        let menu = search_menu(
+            State(state),
+            Query(SearchMenuQuery {
+                series_id: id,
+                tab: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(menu.contains("data-episode=\"1\""));
     }
 
     #[tokio::test]
