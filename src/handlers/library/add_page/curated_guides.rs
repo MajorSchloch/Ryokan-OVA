@@ -267,14 +267,23 @@ static DARKER: CuratedGuide = CuratedGuide {
 pub(in crate::handlers::library) fn for_entries(
     entries: &[Entry],
 ) -> Option<&'static CuratedGuide> {
-    let contains = |id| entries.iter().any(|entry| entry.provider_id == id);
+    let mut guides = matching(entries);
+    let guide = guides.next()?;
+    guides.next().is_none().then_some(guide)
+}
+
+/// Even ambiguous or incomplete editorial matches rule out inferred playback.
+pub(in crate::handlers::library) fn matching(
+    entries: &[Entry],
+) -> impl Iterator<Item = &'static CuratedGuide> + '_ {
+    let contains = move |id| entries.iter().any(|entry| entry.provider_id == id);
     let monogatari = if contains(BAKEMONOGATARI) && verified_route(entries, &MONOGATARI.first_watch)
     {
         &MONOGATARI
     } else {
         &MONOGATARI_OPENING
     };
-    let mut guides = [
+    [
         (UNLIMITED_BLADE_WORKS, &FATE),
         (BAKEMONOGATARI, monogatari),
         (DARKER_THAN_BLACK, &DARKER),
@@ -282,9 +291,7 @@ pub(in crate::handlers::library) fn for_entries(
         (EVANGELION_TV, &EVANGELION),
     ]
     .into_iter()
-    .filter(|(id, _)| contains(*id));
-    let (_, guide) = guides.next()?;
-    guides.next().is_none().then_some(guide)
+    .filter_map(move |(id, guide)| contains(id).then_some(guide))
 }
 
 /// A franchise label can be known before every recommended release is cached.

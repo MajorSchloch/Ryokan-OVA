@@ -187,16 +187,20 @@ pub(super) fn recommended_start(entries: &[Entry], timeline: Timeline) -> Option
 }
 
 fn confirmed_sequence(entries: &[Entry], sections: &[Storyline], focus: i64) -> Option<Vec<i64>> {
-    groups::watch_sequence(entries).or_else(|| {
-        sections
-            .iter()
-            .find(|section| {
-                section.kind.can_select()
-                    && section.releases.len() > 1
-                    && section.releases.contains(&focus)
-            })
-            .map(|section| section.releases.clone())
-    })
+    let sequence = groups::watch_sequence(entries);
+    // Focusing a different adaptation should show that branch's next step.
+    if sequence.as_ref().is_some_and(|ids| ids.contains(&focus)) {
+        return sequence;
+    }
+    sections
+        .iter()
+        .find(|section| {
+            section.kind.can_select()
+                && section.releases.len() > 1
+                && section.releases.contains(&focus)
+        })
+        .map(|section| section.releases.clone())
+        .or(sequence)
 }
 
 fn graph_edges(sections: &[Storyline], edges: &[TimelineEdge]) -> Vec<GraphEdge> {
