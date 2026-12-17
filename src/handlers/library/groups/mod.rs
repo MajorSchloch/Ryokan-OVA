@@ -4,6 +4,7 @@ pub(crate) mod companion;
 pub mod follow;
 pub(super) mod playback_storylines;
 pub mod preview;
+mod sequence;
 pub(super) mod storylines;
 
 #[derive(Default)]
@@ -153,6 +154,7 @@ pub(super) struct Entry {
     pub(super) files: String,
     pub(super) watch_predecessors: Vec<i64>,
     links: Vec<RelationLabel>,
+    sequence: Option<sequence::Evidence>,
 }
 
 struct RelationLabel {
@@ -166,6 +168,10 @@ struct RelationLabel {
 /// Use a single unambiguous chain supported by explicit prequel and sequel edges.
 /// Releases outside that chain have no known watch position.
 pub(super) fn watch_sequence(entries: &[Entry]) -> Option<Vec<i64>> {
+    catalog_sequence(entries).or_else(|| sequence::saved(entries, &storylines::sections(entries)))
+}
+
+fn catalog_sequence(entries: &[Entry]) -> Option<Vec<i64>> {
     let members: HashSet<_> = entries.iter().map(|entry| entry.provider_id).collect();
     let mut successors = HashMap::new();
     let mut preceded = HashSet::new();
@@ -594,6 +600,8 @@ async fn catalog(db: &SqlitePool, lang: &str) -> Result<Catalog, sqlx::Error> {
             continue;
         }
         catalog.remember_detail(&detail, lang);
+        // Keep the original directions before synthesizing inverse labels for browsing.
+        catalog.entries.get_mut(&id).unwrap().sequence = sequence::Evidence::from_detail(&detail);
         if !detail.relations.is_empty() {
             authoritative.insert(detail.id);
             for rel in &detail.relations {
@@ -753,6 +761,7 @@ async fn load_catalog(
         e.mal_id = s.mal_id.or(e.mal_id);
         e.series_id = Some(s.id);
         e.library_provider_id = Some(s.anilist_id);
+        e.sequence = e.sequence.take().filter(|proof| proof.matches(&s));
         e.folder_name = s.folder_name;
         let title = pick_title(
             &cfg.title_language,

@@ -1,5 +1,5 @@
 //! Project the library's existing franchise boundaries and storylines for Jellyfin.
-use super::{Entry, Group, storylines, watch_sequence};
+use super::{Entry, Group, catalog_sequence, sequence, storylines};
 use crate::handlers::library::add_page::curated_guides;
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -174,6 +174,7 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
 
     let mut route = Vec::new();
     let route_label;
+    let mut saved_sequence = false;
     let mut route_note = None;
     let mut optional_branches = Vec::new();
     if let Some(curated) = curated {
@@ -197,7 +198,12 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
                 releases: optional,
             });
         }
-    } else if let Some(sequence) = watch_sequence(&entries).filter(|ids| ids.contains(&owner_id)) {
+    } else if let Some(sequence) = catalog_sequence(&entries).filter(|ids| ids.contains(&owner_id))
+    {
+        route_label = Some("Watch sequence");
+        route.extend(sequence.iter().map(|id| by_id[id].clone()));
+    } else if let Some(sequence) = sequence::saved(&entries, &storylines) {
+        saved_sequence = true;
         route_label = Some("Watch sequence");
         route.extend(sequence.iter().map(|id| by_id[id].clone()));
     } else {
@@ -260,7 +266,13 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
             .filter_map(|step| by_id.get(&step.id).copied())
     });
     let release_order = editorial_order
-        .chain(&route)
+        // The saved sequence replaces an owner-only route. Keep its existing
+        // shelf projection even when the owner is a later release.
+        .chain(
+            route
+                .iter()
+                .filter(|r| !saved_sequence || r.ani_list_id == owner_id),
+        )
         .chain(sections.iter().flat_map(|section| &section.releases))
         .chain(&releases)
         .map(|r| r.ani_list_id)
