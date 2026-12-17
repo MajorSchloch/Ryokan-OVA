@@ -2787,17 +2787,16 @@ async fn select_bucket_sources(
                     source_dedup_key(&item.source),
                     url,
                     &candidate.exact_hash,
+                    false,
                 )
                 .await
             {
-                Ok(url) => {
+                Ok((url, _)) => {
                     choices[i] = BucketSource::Selected(Some(url));
                     break;
                 }
                 Err(SourceCheckError::Unavailable(reason)) => return Err(reason),
-                Err(SourceCheckError::Candidate(reason) | SourceCheckError::Indexer(reason)) => {
-                    choices[i] = BucketSource::Held(reason);
-                }
+                Err(error) => choices[i] = BucketSource::Held(error.to_string()),
             }
         }
     }

@@ -1525,8 +1525,15 @@ async fn collect_scored_for_target_filtered(
         indexers,
     };
 
+    // A known dead end must not suppress a search under another alias.
+    // Keep the final blocklist check for releases discovered in later phases.
+    let blocklist = crate::models::grabbed_torrents::blocklist_snapshot(db, detail.id).await;
+    let allowed = |c: &SearchResult| {
+        !blocklist.rejects_source(&c.info_hash, &c.title, availability.result_protocol(c))
+    };
     // Phase 1: standard queries (primary aliases + episode variants).
     run_queries(&queries, ctx, &mut seen, &mut candidates).await;
+    candidates.retain(allowed);
 
     // A legacy-shaped result may still fail the final numbering gate.
     // Search the provider coordinate unless it already yielded a candidate.
@@ -1540,6 +1547,7 @@ async fn collect_scored_for_target_filtered(
     {
         let provider_queries = append_custom_tokens(provider.queries(), &series_ctx.custom_tokens);
         run_queries(&provider_queries, ctx, &mut seen, &mut candidates).await;
+        candidates.retain(allowed);
     }
 
     // Phase 1.5: if no candidates, try extended aliases (synonyms +
@@ -1780,7 +1788,7 @@ async fn collect_scored_for_target_filtered(
         ) {
             c.score = final_score;
             crate::services::language_preferences::apply_audio_hint(config, &mut c);
-            classified.insert((c.info_hash.clone(), c.title.clone()), classification);
+            classified.insert(listing_key(&c), classification);
             scored.push(c);
         }
     }
@@ -1790,12 +1798,9 @@ async fn collect_scored_for_target_filtered(
     // by hash (any series) or by exact title (this series). One read per
     // search; the interactive picker deliberately skips this so its
     // "previously blocklisted, unblock and continue" flow keeps working.
-    let blocklist = crate::models::grabbed_torrents::blocklist_snapshot(db, detail.id).await;
     if !blocklist.is_empty() {
         let before = scored.len();
-        scored.retain(|c| {
-            !blocklist.rejects_source(&c.info_hash, &c.title, availability.result_protocol(c))
-        });
+        scored.retain(allowed);
         if scored.len() != before {
             tracing::debug!(
                 "blocklist: dropped {} candidate(s) for anilist_id={}",
@@ -1818,11 +1823,25 @@ async fn collect_scored_for_target_filtered(
     if let Some(eligible) = eligible {
         scored.retain(|candidate| {
             classified
-                .get(&(candidate.info_hash.clone(), candidate.title.clone()))
+                .get(&listing_key(candidate))
                 .is_some_and(|classification| eligible(candidate, classification))
         });
     }
     (scored, fuzzy_rejected.into_inner().unwrap_or_default())
+}
+
+// Separate indexer listings can share an exact display title. The GUID is
+// for deduplication only, never evidence of a torrent's content identity.
+fn listing_key(result: &SearchResult) -> String {
+    if !result.info_hash.is_empty() {
+        return result.info_hash.clone();
+    }
+    let id = result.indexer_id;
+    if result.source_guid.is_empty() {
+        format!("title:{id:?}:{}", result.title.to_lowercase())
+    } else {
+        format!("guid:{id:?}:{}", result.source_guid)
+    }
 }
 
 /// Shared context for `run_queries` — everything that stays constant
@@ -2325,11 +2344,7 @@ async fn run_queries(
         }
     }
 
-    // Indexer results go through the same dedup + match gate as
-    // Nyaa results so downstream scoring is uniform. The dedup
-    // key (info_hash | title) catches the case of an indexer
-    // surfacing a release Nyaa already returned via Prowlarr's
-    // Nyaa indexer — no double-counting.
+    // Known hashes still deduplicate across direct and indexed results.
     for mut result in indexer_releases.into_iter().map(|r| r.into_search_result()) {
         if ctx
             .availability
@@ -2337,11 +2352,7 @@ async fn run_queries(
         {
             continue;
         }
-        let dedupe_key = if !result.info_hash.is_empty() {
-            result.info_hash.clone()
-        } else {
-            result.title.to_lowercase()
-        };
+        let dedupe_key = listing_key(&result);
         if seen.contains(&dedupe_key) || rejected_here.contains(&dedupe_key) {
             continue;
         }

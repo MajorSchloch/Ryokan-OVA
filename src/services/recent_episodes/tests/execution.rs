@@ -638,6 +638,226 @@ async fn a_repeat_hold_waits_without_spending_a_slot_and_revisits_when_due() {
     assert_eq!(client.adds.load(Ordering::SeqCst), 1);
 }
 
+async fn wanted(state: &AppState) -> String {
+    use axum::extract::{Query, State};
+    use axum_htmx::{HxBoosted, HxRequest};
+    crate::handlers::wanted::page(
+        State(state.clone()),
+        HxRequest(true),
+        HxBoosted(false),
+        Query(Default::default()),
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn backoff_counts_only_current_gaps_and_an_import_ends_the_old_streak() {
+    let (state, client, root) = state(0).await;
+    let db = &state.db;
+    let sid = series::get_by_anilist_id(db, 101)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    *state.indexers.write().await = Arc::new(Vec::new());
+    for _ in 0..2 {
+        assert!(run_once(&state).await.unwrap().contains("1 held"));
+    }
+    let deferred = run_once(&state).await.unwrap();
+    assert!(
+        deferred.contains("1 episode in retry backoff"),
+        "{deferred}"
+    );
+    let html = wanted(&state).await;
+    assert!(
+        html.contains(">E07</span>") && html.contains("Retry after"),
+        "{html}"
+    );
+    let grab =
+        crate::test_support::seed_grabbed_torrent(db, sid, &"a".repeat(40), "Pack", &[1]).await;
+    sqlx::query(
+        "INSERT INTO grabbed_torrent_series(grab_id,series_id,episode_numbers) VALUES(?,?,'[7]')",
+    )
+    .bind(grab)
+    .bind(sid)
+    .execute(db)
+    .await
+    .unwrap();
+    assert!(!wanted(&state).await.contains(">E07</span>"));
+    assert!(!run_once(&state).await.unwrap().contains("retry backoff"));
+    sqlx::query("DELETE FROM grabbed_torrent_series WHERE grab_id=?")
+        .bind(grab)
+        .execute(db)
+        .await
+        .unwrap();
+    let folder = root.path().join("Test");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("Test Series - S01E06-E07.mkv");
+    sqlx::query(
+        "INSERT INTO episode_quality_tags(series_id,episode_number,state) VALUES(?,7,'completed')",
+    )
+    .bind(sid)
+    .execute(db)
+    .await
+    .unwrap();
+    std::fs::write(&file, b"fixture").unwrap();
+    let present = run_once(&state).await.unwrap();
+    assert!(!present.contains("retry backoff"), "{present}");
+    assert!(!wanted(&state).await.contains(">E07</span>"));
+    let mut event = library_activity::Event::new(
+        "import:range",
+        "Imported",
+        Some(sid),
+        "Test Series",
+        "Accepted",
+    );
+    event.provider_id = Some(101);
+    event.detail = serde_json::json!({"episodes":[6,7]}).to_string();
+    library_activity::try_append(db, event).await.unwrap();
+    std::fs::remove_file(file).unwrap();
+    let cfg = config::get_config(db).await.unwrap().unwrap();
+    let status = retry_statuses(db, &cfg, &[sid]).await.unwrap();
+    assert_eq!(status[&(sid, 7)].timing, RetryTiming::NextPass);
+    assert!(status[&(sid, 7)].reason.is_empty());
+    let html = wanted(&state).await;
+    assert!(
+        html.contains(">E07</span>") && !html.contains("Retry after"),
+        "{html}"
+    );
+    let lost = run_once(&state).await.unwrap();
+    assert!(lost.contains("1 held"), "{lost}");
+    assert_eq!(
+        retry_statuses(db, &cfg, &[sid]).await.unwrap()[&(sid, 7)].timing,
+        RetryTiming::NextPass
+    );
+    assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn incomplete_scan_neither_claims_success_nor_reports_a_gap() {
+    let (state, client, root) = state(0).await;
+    std::fs::write(root.path().join("Test"), b"not a directory").unwrap();
+    let html = wanted(&state).await;
+    assert!(html.contains("could not check the whole library"), "{html}");
+    assert!(!html.contains("Nothing is missing") && !html.contains(">E07</span>"));
+    let summary = run_once(&state).await.unwrap();
+    assert!(
+        summary.contains("Incomplete library scans for 1"),
+        "{summary}"
+    );
+    assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn wanted_and_recovery_include_a_sparse_date_only_episode() {
+    let (state, _, _root) = state(0).await;
+    sqlx::query(
+        "INSERT INTO series_episode_metadata(series_id,episode_number,aired)
+                 SELECT series_id,episode,date('now','-1 day') FROM episode_airings",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM episode_airings")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let html = wanted(&state).await;
+    assert!(html.contains(">E07</span>"), "{html}");
+    assert!(run_once(&state).await.unwrap().contains("1 queued"));
+    assert!(!wanted(&state).await.contains(">E07</span>"));
+}
+
+#[tokio::test]
+async fn episode_eleven_retries_distinct_listings_without_reusing_a_rejected_hash() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let (state, client, _root) = state(0).await;
+    let db = &state.db;
+    let sid = series::get_by_anilist_id(db, 101)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    seed_verified_rejections(db, sid).await;
+    age_verified_rejections(db, sid).await;
+    sqlx::query("UPDATE grabbed_torrents SET episode_numbers='[11]'")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE episode_airings SET episode=11")
+        .execute(db)
+        .await
+        .unwrap();
+    crate::models::monitoring::set_episode_monitored(db, sid, 11, true)
+        .await
+        .unwrap();
+    let blocked = "c".repeat(40);
+    sqlx::query("INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control,blocked_at) VALUES(1,?,'retired','rejected','fixture','retired',CURRENT_TIMESTAMP)")
+        .bind(&blocked).execute(db).await.unwrap();
+    let fallback = "b".repeat(40);
+    let failed = format!("{:040x}", 1);
+    let reserved = "d".repeat(40);
+    assert!(
+        pending_grabs::reserve(
+            db,
+            "other-preview",
+            &reserved,
+            "qbittorrent",
+            None,
+            None,
+            "{}",
+            Some(1),
+            false
+        )
+        .await
+        .unwrap()
+    );
+    let mut releases = vec![];
+    for (route, hash, seeds) in [
+        ("retired", &blocked, 100),
+        ("renamed", &failed, 80),
+        ("preview", &reserved, 60),
+        ("other", &fallback, 40),
+    ] {
+        Mock::given(path(format!("/{route}")))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("magnet:?xt=urn:btih:{hash}").as_str()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        releases.push(
+            serde_json::from_value(serde_json::json!({
+                "indexer_id":91,"indexer_priority":1,"indexer_name":"Fixture",
+                "title":"[SubsPlease] Test Series - 11 [1080p WEB-DL]",
+                "guid":route,"link":format!("{}/{route}",server.uri()),"magnet":"",
+                "publish_date":0,"size_bytes":500000000,"seeders":seeds,"leechers":0,
+                "info_hash":"","categories":[5070]
+            }))
+            .unwrap(),
+        );
+    }
+    *state.indexers.write().await = Arc::new(vec![Arc::new(Source {
+        db: db.clone(),
+        sid,
+        mode: 0,
+        releases: Some(releases),
+        changed: AtomicBool::new(false),
+    })]);
+    let summary = run_once(&state).await.unwrap();
+    assert!(summary.contains("1 queued"), "{summary}");
+    let jobs = grabbed_torrents::get_all_pending(db).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].episode_numbers, [11]);
+    assert_eq!(jobs[0].hash, fallback);
+    assert_eq!(client.adds.load(Ordering::SeqCst), 1);
+    let attempts:Vec<String>=sqlx::query_scalar("SELECT json_extract(detail,'$.key') FROM library_activity WHERE action='Automatic source retry attempted'").fetch_all(db).await.unwrap();
+    assert_eq!(attempts, [fallback]);
+}
+
 #[tokio::test]
 async fn standalone_metadata_cannot_redirect_missing_episode_demand_to_another_slot() {
     let (state, client, _root) = state(0).await;

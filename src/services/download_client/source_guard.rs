@@ -19,12 +19,14 @@ pub(crate) struct SourceGuard {
 pub(crate) enum SourceCheckError {
     Candidate(String),
     Indexer(String),
+    Timeout,
     Unavailable(String),
 }
 
 impl std::fmt::Display for SourceCheckError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Timeout => f.write_str("Torrent metadata request timed out"),
             Self::Candidate(reason) | Self::Indexer(reason) | Self::Unavailable(reason) => {
                 f.write_str(reason)
             }
@@ -32,30 +34,74 @@ impl std::fmt::Display for SourceCheckError {
     }
 }
 
+type Endpoint = (&'static str, Option<i64>, String);
+
 /// An unavailable HTTP endpoint can be skipped for this search or feed poll.
 /// Other endpoints and usable magnets from the same indexer remain eligible.
 #[derive(Default)]
 pub(crate) struct SourceChecks {
-    unavailable: std::collections::HashMap<(&'static str, Option<i64>, String), String>,
+    timed_out: Option<std::collections::HashMap<Endpoint, String>>,
+    unavailable: std::collections::HashMap<Endpoint, String>,
 }
 
 impl SourceChecks {
+    /// A slow listing need not mean the whole indexer is down. Ranked searches
+    /// can try a distinct alternative. RSS keeps its one-timeout limit.
+    pub(crate) fn ranked() -> Self {
+        Self {
+            timed_out: Some(Default::default()),
+            ..Self::default()
+        }
+    }
+
+    fn timeout(&mut self, key: Endpoint, url: &str) {
+        if let Some(first) = &mut self.timed_out
+            && first.insert(key.clone(), url.to_owned()).is_none()
+        {
+            return;
+        }
+        self.unavailable
+            .insert(key, SourceCheckError::Timeout.to_string());
+    }
+
+    fn check_endpoint(&self, key: &Endpoint, url: &str) -> Result<(), SourceCheckError> {
+        if let Some(reason) = self.unavailable.get(key) {
+            return Err(SourceCheckError::Indexer(reason.clone()));
+        }
+        if self
+            .timed_out
+            .as_ref()
+            .and_then(|first| first.get(key))
+            .is_some_and(|first| first == url)
+        {
+            return Err(SourceCheckError::Timeout);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn prepare(
         &mut self,
         db: &SqlitePool,
         source: (&'static str, Option<i64>),
         url: &str,
         claimed: &str,
-    ) -> Result<String, SourceCheckError> {
+        require_identity: bool,
+    ) -> Result<(String, String), SourceCheckError> {
         let endpoint = reqwest::Url::parse(url)
             .ok()
             .filter(|u| matches!(u.scheme(), "http" | "https"))
             .map(|u| (source.0, source.1, u.origin().ascii_serialization()));
-        if let Some(reason) = endpoint.as_ref().and_then(|key| self.unavailable.get(key)) {
-            return Err(SourceCheckError::Indexer(reason.clone()));
+        if let Some(key) = &endpoint {
+            self.check_endpoint(key, url)?;
         }
-        match checked_source(db, url, claimed).await {
-            Ok((_guard, resolved, _)) => Ok(resolved),
+        match checked_source(db, url, claimed, require_identity).await {
+            Ok((_guard, resolved, hash)) => Ok((resolved, hash)),
+            Err(SourceCheckError::Timeout) => {
+                if let Some(key) = endpoint {
+                    self.timeout(key, url);
+                }
+                Err(SourceCheckError::Timeout)
+            }
             Err(SourceCheckError::Indexer(reason)) => {
                 if let Some(key) = endpoint {
                     self.unavailable.insert(key, reason.clone());
@@ -71,6 +117,7 @@ async fn checked_source(
     db: &SqlitePool,
     url: &str,
     claimed: &str,
+    require_identity: bool,
 ) -> Result<(RwLockReadGuard<'static, ()>, String, String), SourceCheckError> {
     check_release_url(url)
         .map_err(|_| SourceCheckError::Candidate("Missing or invalid torrent link".into()))?;
@@ -83,7 +130,7 @@ async fn checked_source(
     .map_err(|e| SourceCheckError::Unavailable(format!("Source exclusion check unavailable: {e}")))?;
     // With no durable exclusions, preserve native HTTP compatibility. The
     // shared lock prevents a block from appearing during this native call.
-    if !has_blocks && !url.to_ascii_lowercase().starts_with("magnet:") {
+    if !require_identity && !has_blocks && !url.to_ascii_lowercase().starts_with("magnet:") {
         return Ok((guard, url.to_owned(), claimed.to_owned()));
     }
     let (actual, url) = if url.to_ascii_lowercase().starts_with("magnet:") {
@@ -155,7 +202,7 @@ impl DownloadClient for SourceGuard {
         self.inner.test().await
     }
     async fn add_torrent(&self, url: &str, hash: &str) -> Result<AddOutcome, String> {
-        let (_guard, url, hash) = checked_source(&self.db, url, hash)
+        let (_guard, url, hash) = checked_source(&self.db, url, hash, false)
             .await
             .map_err(|e| e.to_string())?;
         self.allow_regular_add(&hash).await?;
@@ -166,7 +213,7 @@ impl DownloadClient for SourceGuard {
         url: &str,
         hash: &str,
     ) -> Result<(AddOutcome, String), String> {
-        let (_guard, url, hash) = checked_source(&self.db, url, hash)
+        let (_guard, url, hash) = checked_source(&self.db, url, hash, false)
             .await
             .map_err(|e| e.to_string())?;
         self.allow_regular_add(&hash).await?;
@@ -176,7 +223,7 @@ impl DownloadClient for SourceGuard {
         }
     }
     async fn add_torrent_paused(&self, url: &str, hash: &str) -> Result<AddOutcome, String> {
-        let (_guard, url, hash) = checked_source(&self.db, url, hash)
+        let (_guard, url, hash) = checked_source(&self.db, url, hash, false)
             .await
             .map_err(|e| e.to_string())?;
         self.allow_regular_add(&hash).await?;
@@ -251,7 +298,7 @@ impl DownloadClient for SourceGuard {
         hash: &str,
         filter: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<SelectiveOutcome, String> {
-        let (_guard, url, hash) = checked_source(&self.db, url, hash)
+        let (_guard, url, hash) = checked_source(&self.db, url, hash, false)
             .await
             .map_err(|e| e.to_string())?;
         self.allow_regular_add(&hash).await?;
@@ -320,4 +367,19 @@ impl DownloadClient for SourceGuard {
     fn protocol(&self) -> &'static str {
         self.inner.protocol()
     }
+}
+
+#[test]
+fn ranked_search_can_try_a_different_link_after_a_single_timeout() {
+    let endpoint = ("indexer", Some(1), "https://example.invalid".to_owned());
+    let mut ranked = SourceChecks::ranked();
+    ranked.timeout(endpoint.clone(), "/first");
+    assert!(ranked.check_endpoint(&endpoint, "/first").is_err());
+    assert!(ranked.check_endpoint(&endpoint, "/second").is_ok());
+    ranked.timeout(endpoint.clone(), "/second");
+    assert!(ranked.check_endpoint(&endpoint, "/third").is_err());
+
+    let mut poll = SourceChecks::default();
+    poll.timeout(endpoint.clone(), "/first");
+    assert!(poll.check_endpoint(&endpoint, "/second").is_err());
 }

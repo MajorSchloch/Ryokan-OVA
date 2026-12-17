@@ -84,7 +84,13 @@ pub(super) async fn history(
                     THEN json_extract(a.detail, '$.airing_at') END AS started_airing_at,
                f.reason AS finished_reason, f.detail AS finished_detail
         FROM latest l JOIN library_activity a ON a.id=l.id
-        LEFT JOIN library_activity f ON f.id=l.finished_id",
+        LEFT JOIN library_activity f ON f.id=l.finished_id
+        WHERE NOT EXISTS (
+            SELECT 1 FROM library_activity i
+            JOIN json_each(CASE WHEN json_valid(i.detail) THEN i.detail END, '$.episodes') e
+            WHERE i.series_id=a.series_id AND i.provider_id=a.provider_id AND i.id>l.id
+              AND i.action IN ('Imported','Upgraded') AND e.type='integer' AND e.value=l.episode
+        )",
     )
     .bind(scope)
     .bind(STARTED)
