@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.14.2.0",
+        "changelog": "Corrects verified TV franchise names inherited from prequel movies. Preserves custom titles, media paths and watch order. Update Ryokan too and keep Companion automatic updates enabled.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.14.2/Jellyfin.Plugin.RyokanCompanion-v0.14.2.zip",
+        "checksum": "01d100588e66e325176a1937e68ffb1f",
+        "timestamp": "2026-12-18T19:07:42Z"
+      },
+      {
         "version": "0.14.1.0",
         "changelog": "Protects verified grouped episodes during scans by switching existing links when a replacement is published. Conflicting mappings stay on hold. Keep automatic updates enabled.",
         "targetAbi": "12.4.0.0",
