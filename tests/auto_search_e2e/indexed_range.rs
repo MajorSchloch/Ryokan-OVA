@@ -47,13 +47,20 @@ async fn indexed_range_checks_the_manifest_and_imports_only_the_requested_episod
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
-    for (complete, audio, subtitles, height, accepted) in [
-        (false, "jpn", "eng", 1080, false),
-        (true, "jpn", "eng", 1080, true),
-        (true, "eng", "eng", 1080, false),
-        (true, "jpn", "fre", 1080, false),
-        (true, "jpn", "eng", 480, false),
+    for (bracketed, complete, audio, subtitles, height, accepted) in [
+        (false, true, "jpn", "eng", 1080, true),
+        (true, false, "jpn", "eng", 1080, false),
+        (true, true, "jpn", "eng", 1080, true),
+        (true, true, "eng", "eng", 1080, false),
+        (true, true, "jpn", "fre", 1080, false),
+        (true, true, "jpn", "eng", 480, false),
     ] {
+        let mut source = source.clone();
+        if bracketed {
+            source.files = (1..=11)
+                .map(|n| format!("[Group] {title} [WEB-DL 1080p]/Quiet_Horizon_[{n:02}].mkv"))
+                .collect();
+        }
         let (temp, state, sid, client) = fixture(&source, id, &[11], &[11]).await;
         *client.proof_origin.lock().unwrap() = ProofOrigin::AutomaticEntryPack;
         sqlx::query("INSERT INTO indexers(id,name,kind,url,is_private_tracker) VALUES(195,'Fixture','torznab',?,1)")

@@ -111,6 +111,54 @@ pub struct ReviewPreview {
     pub files: Vec<ReviewFile>,
     domain: SourceDomain,
     published_files: Vec<String>,
+    #[serde(skip)]
+    parsing: FileParsing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileParsing {
+    Standard,
+    UniqueReceipt,
+    NativeRange,
+}
+
+impl FileParsing {
+    fn for_proof(evidence: Option<&ProofProvenance>) -> Self {
+        match evidence {
+            Some(ProofProvenance::NativeEntryPack { .. }) => Self::NativeRange,
+            Some(ProofProvenance::AutomaticUnique { .. }) => Self::UniqueReceipt,
+            _ => Self::Standard,
+        }
+    }
+
+    // Only a stopped, range-bound manifest can supply context for a bare
+    // bracket number. Keep the original paths in fingerprints and priorities.
+    fn bracket_path(self, path: &str, domain: &SourceDomain) -> Option<String> {
+        if self != Self::NativeRange {
+            return None;
+        }
+        let basename = Path::new(path).file_name()?.to_str()?;
+        let (stem, extension) = basename.rsplit_once('.')?;
+        let (prefix, number) = stem.strip_suffix(']')?.rsplit_once('[')?;
+        let title = prefix.strip_suffix(['_', ' '])?;
+        if title.is_empty()
+            || title.contains(['[', ']', '(', ')', '{', '}'])
+            || !(1..=3).contains(&number.len())
+            || !number.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let heading = title.replace('_', " ");
+        if !domain
+            .root_aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(&heading))
+        {
+            return None;
+        }
+        let parent = path.strip_suffix(basename)?;
+        Some(format!("{parent}{heading} - {number}.{extension}"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,7 +353,7 @@ pub fn prepare_review(
         published_files,
         target_anilist_id,
         None,
-        false,
+        FileParsing::Standard,
     )
 }
 
@@ -321,7 +369,7 @@ fn prepare_unique_review(
         published_files,
         target_anilist_id,
         None,
-        true,
+        FileParsing::UniqueReceipt,
     )
 }
 
@@ -331,7 +379,7 @@ fn prepare_review_inner(
     published_files: &[String],
     target_anilist_id: i64,
     named: Option<&NamedPackEvidence>,
-    automatic_unique: bool,
+    parsing: FileParsing,
 ) -> Result<ReviewPreview, String> {
     domain.validate()?;
     let info_hash = normalized_hash(info_hash)?;
@@ -366,7 +414,7 @@ fn prepare_review_inner(
     };
     let files = published_files
         .iter()
-        .map(|name| review_file(&domain, name, target_anilist_id, named, automatic_unique))
+        .map(|name| review_file(&domain, name, target_anilist_id, named, parsing))
         .collect();
     Ok(ReviewPreview {
         info_hash,
@@ -378,6 +426,7 @@ fn prepare_review_inner(
         files,
         domain,
         published_files,
+        parsing,
     })
 }
 
@@ -608,7 +657,7 @@ fn review_file(
     name: &str,
     target: i64,
     named: Option<&NamedPackEvidence>,
-    automatic_unique: bool,
+    parsing: FileParsing,
 ) -> ReviewFile {
     let mut row = ReviewFile {
         name: name.into(),
@@ -624,7 +673,9 @@ fn review_file(
         if !post_processing::is_video_file(name) {
             return Err(fail("not an importable video"));
         }
-        let basename = Path::new(name)
+        let numbered = parsing.bracket_path(name, domain);
+        let parsed = numbered.as_deref().unwrap_or(name);
+        let basename = Path::new(parsed)
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| fail("invalid source filename"))?;
@@ -635,12 +686,12 @@ fn review_file(
         if let Some(evidence) = named {
             named_pack::verify_filename(domain, name, span, season, evidence)?;
         } else {
-            let title_check = if automatic_unique {
+            let title_check = if parsing == FileParsing::UniqueReceipt {
                 SourceTitleCheck::ValidateUniqueReceipt
             } else {
                 SourceTitleCheck::Legacy
             };
-            validate_source_file_identity(domain, name, span, season, title_check)?;
+            validate_source_file_identity(domain, parsed, span, season, title_check)?;
         }
         let mapped = episode_mapping::resolve_file(&domain.rules, span.first, span.last)
             .map_err(|error| error.to_string())?;
@@ -694,7 +745,9 @@ impl ReviewPreview {
                 .iter()
                 .find(|file| file.name == *name && file.eligible)
                 .ok_or_else(|| fail("a selected file has no verified mapping to this entry"))?;
-            let basename = Path::new(name)
+            let numbered = self.parsing.bracket_path(name, &self.domain);
+            let parsed = numbered.as_deref().unwrap_or(name);
+            let basename = Path::new(parsed)
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| fail("invalid source filename"))?;
@@ -798,7 +851,14 @@ impl BoundSourceProof {
         evidence: ProofProvenance,
     ) -> Result<Self, String> {
         let owner = domain.root_anilist_id;
-        let preview = prepare_review(domain, info_hash, published_files, owner)?;
+        let preview = prepare_review_inner(
+            domain,
+            info_hash,
+            published_files,
+            owner,
+            None,
+            FileParsing::for_proof(Some(&evidence)),
+        )?;
         let selected: Vec<_> = preview
             .files
             .iter()
@@ -920,7 +980,7 @@ impl BoundSourceProof {
             &self.published_files,
             self.target_anilist_id,
             named,
-            origin == ProofOrigin::AutomaticUnique,
+            FileParsing::for_proof(self.provenance.as_ref()),
         )?;
         if let Some(evidence) = named {
             named_pack::complete_selection(&preview, evidence)?;
@@ -953,6 +1013,7 @@ impl BoundSourceProof {
                 ));
             }
             let mut episodes = BTreeSet::new();
+            let mut bracketed = None;
             let native_range = match self.provenance {
                 Some(ProofProvenance::NativeEntryPack { first, last, .. }) => {
                     if !crate::services::release_numbering::valid_pack_bounds(first, last, count) {
@@ -976,7 +1037,18 @@ impl BoundSourceProof {
                     return Err(fail("entry-pack proof has conflicting episode files"));
                 }
                 if native_range.is_some() {
-                    let basename = Path::new(&file.name)
+                    let numbered = preview.parsing.bracket_path(&file.name, &self.domain);
+                    let parsed = numbered.as_deref().unwrap_or(&file.name);
+                    // A terminal [05] is evidence only when every main file
+                    // follows that convention. A stray bracket could be a tag
+                    // contradicting an otherwise valid dash or SxxExx number.
+                    let uses_brackets = numbered.is_some();
+                    if *bracketed.get_or_insert(uses_brackets) != uses_brackets {
+                        return Err(fail(
+                            "entry pack mixes bracket and ordinary episode numbers",
+                        ));
+                    }
+                    let basename = Path::new(parsed)
                         .file_name()
                         .and_then(|n| n.to_str())
                         .ok_or_else(|| fail("invalid entry pack filename"))?;
@@ -984,7 +1056,7 @@ impl BoundSourceProof {
                         crate::services::release_numbering::validated_source_file_span(basename)?;
                     validate_source_file_identity(
                         &self.domain,
-                        &file.name,
+                        parsed,
                         span,
                         season,
                         SourceTitleCheck::ResolveUnique,
@@ -1103,13 +1175,24 @@ impl BoundSourceProof {
         Ok(indices)
     }
 
+    /// A parsing aid for import preflight, never a filesystem or client path.
+    /// The caller has already checked the complete manifest and priorities.
+    pub(crate) fn bracketed_import_path(&self, filename: &str) -> Option<String> {
+        if !self.selected_files.iter().any(|file| file.name == filename) {
+            return None;
+        }
+        FileParsing::for_proof(self.provenance.as_ref()).bracket_path(filename, &self.domain)
+    }
+
     pub fn resolve_file(&self, filename: &str) -> Result<MappedFile, String> {
         let selected = self
             .selected_files
             .iter()
             .find(|file| file.name == filename)
             .ok_or_else(|| fail("file has no saved source assignment"))?;
-        let basename = Path::new(filename)
+        let numbered = self.bracketed_import_path(filename);
+        let parsed = numbered.as_deref().unwrap_or(filename);
+        let basename = Path::new(parsed)
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| fail("invalid source filename"))?;

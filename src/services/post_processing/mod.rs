@@ -1942,6 +1942,15 @@ async fn import_torrent(
             .map(|(&index, file)| (index, (file.series_id, file.episode_offset)))
             .collect();
     }
+    // The full client manifest was checked above. A proven bracketed slot
+    // needs the same interpretation in both preflight parsers. Keep the
+    // exact client path for proof lookup, disk access and import records.
+    let bracketed_import_path = |name: &str| {
+        release_mapping
+            .as_ref()
+            .and_then(|mapping| mapping.bound_source())
+            .and_then(|proof| proof.bracketed_import_path(name))
+    };
     if let Some(mapping) = &release_mapping {
         if mapping.requires_single_video() && video_files.len() != 1 {
             return Err(
@@ -1962,7 +1971,8 @@ async fn import_torrent(
         }
         let mut actual_episodes = HashSet::new();
         for (index, file) in &video_files {
-            let basename = Path::new(&file.name)
+            let numbered = bracketed_import_path(&file.name);
+            let basename = Path::new(numbered.as_deref().unwrap_or(&file.name))
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&file.name);
@@ -2067,7 +2077,7 @@ async fn import_torrent(
                 target_series_id,
                 route.map(|(_, offset)| offset),
                 cumulative_prior_episodes,
-                file.name.clone(),
+                bracketed_import_path(&file.name).unwrap_or_else(|| file.name.clone()),
             ));
         }
         let plan =

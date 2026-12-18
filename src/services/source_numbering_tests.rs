@@ -83,6 +83,58 @@ fn native_range_binds_only_one_file_and_requires_every_advertised_slot() {
     assert!(bind(&files, 7).is_err());
 }
 
+#[test]
+fn native_range_binds_terminal_bracket_numbers_only_in_a_complete_named_manifest() {
+    let owner = 9000001;
+    let title = "Quiet Horizon";
+    let domain = domain(owner, title, 12, vec![entry(owner, title, 12)]);
+    let hash = "bbc19f4ddcce0fdd8f33c9da7953bca301a83f8c";
+    let folder = "[Group] Quiet Horizon [WEB-DL 1080p]";
+    let files: Vec<_> = (1..=11)
+        .map(|n| format!("{folder}/Quiet_Horizon_[{n:02}].mkv"))
+        .collect();
+    let bind = |files: &[String]| {
+        BoundSourceProof::for_native_range(domain.clone(), hash, files, 11, (1, 11))
+    };
+    let proof = bind(&files).unwrap();
+    assert_eq!(proof.selected_indices(&files).unwrap(), [10]);
+    assert_eq!(proof.resolve_file(&files[10]).unwrap().first, 11);
+    assert!(proof.resolve_file(&files[0]).is_err());
+    assert!(proof.bracketed_import_path(&files[0]).is_none());
+    let mut renamed = files.clone();
+    renamed[10] = format!("{folder}/Quiet Horizon - 11.mkv");
+    assert!(proof.selected_indices(&renamed).is_err());
+    let mut full = files.clone();
+    full.push(format!("{folder}/Quiet_Horizon_[12].mkv"));
+    assert!(
+        BoundSourceProof::for_entry_pack(
+            domain.clone(),
+            hash,
+            &full,
+            "https://nyaa.si/view/1428088",
+            11
+        )
+        .is_err()
+    );
+    assert!(bind(&files[1..]).is_err());
+    for bad in [
+        "Quiet_Horizon_[06].mkv",
+        "Quiet_Horizon_[05]_[01].mkv",
+        "Quiet_Horizon_S02E05_[05].mkv",
+        "Quiet_Horizon_[OVA]_[05].mkv",
+        "Quiet_Horizon_[00000005].mkv",
+        "Quiet_Horizon_[05]_v2.mkv",
+        "Quiet Horizon - 05 [09].mkv",
+        "Quiet Horizon - 05.mkv",
+        "Other_Title_[05].mkv",
+        "[05].mkv",
+    ] {
+        let mut invalid = files.clone();
+        invalid[4] = format!("{folder}/{bad}");
+        assert!(bind(&invalid).is_err(), "{bad}");
+    }
+}
+
 fn entry(id: i64, title: &str, count: i32) -> DomainEntry {
     DomainEntry {
         anilist_id: id,

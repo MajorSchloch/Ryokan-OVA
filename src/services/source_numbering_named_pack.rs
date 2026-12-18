@@ -289,7 +289,7 @@ pub(super) async fn prove(
         &publication.files,
         detail.id,
         Some(&evidence),
-        false,
+        FileParsing::Standard,
     )?;
     let names = complete_selection(&preview, &evidence)?;
     let mut proof = preview.confirm(&names)?;
