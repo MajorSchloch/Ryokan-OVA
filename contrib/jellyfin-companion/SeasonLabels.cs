@@ -71,7 +71,8 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
             {
                 if (!NativeViewBuilder.IsBelow(series.Path, NativeLayoutState.LibraryPath)
                     || groups.SingleOrDefault(g => g.Layout.SeriesPath == series.Path) is not { Guide: { } guide } group
-                    || guide.FranchiseId != group.Layout.FranchiseId || series.Name != group.Layout.Title) continue;
+                    || guide.FranchiseId != group.Layout.FranchiseId || guide.ReplacesMovieTitle is not null
+                    || series.Name != group.Layout.Title) continue;
                 foreach (var item in candidates[series.Id])
                     if (item.Type == BaseItemKind.Series && item.Name == series.Name && guide.Title.Length < series.Name.Length)
                         item.Name = guide.Title;
@@ -95,14 +96,14 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
                     {
                         if (latest && (item.SeriesId != season.ParentId || item.IndexNumber != saved.Number)) continue;
                         item.Name = label;
-                        if (latest) LabelSeries(item, group.Layout.Title, guide.Title);
+                        if (latest) LabelSeries(item, group.Layout.Title, guide);
                     }
                     else if (item.Type == BaseItemKind.Episode && item.SeasonName == saved.Title)
                     {
                         item.SeasonName = label;
                         if (cards && episodes.TryGetValue(item.Id, out var episode) && Matches(item, episode, saved))
                         {
-                            LabelSeries(item, group.Layout.Title, guide.Title);
+                            LabelSeries(item, group.Layout.Title, guide);
                             LabelCard(item, saved, release, names, client?.Client == "Jellyfin Web");
                         }
                     }
@@ -122,10 +123,10 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
         && saved.Videos.Any(v => v.TargetPath == episode.Path && v.Number == episode.IndexNumber
             && (v.End ?? v.Number) == (episode.IndexNumberEnd ?? episode.IndexNumber));
 
-    private static void LabelSeries(BaseItemDto item, string storedTitle, string guideTitle)
+    private static void LabelSeries(BaseItemDto item, string storedTitle, FranchiseGuide guide)
     {
-        if (item.SeriesName == storedTitle && guideTitle.Length < storedTitle.Length)
-            item.SeriesName = guideTitle;
+        if (guide.ReplacesMovieTitle is null && item.SeriesName == storedTitle && guide.Title.Length < storedTitle.Length)
+            item.SeriesName = guide.Title;
     }
 
     private static void LabelCard(BaseItemDto item, NativeSeason saved, GuideRelease release, ReleaseNames names, bool web)

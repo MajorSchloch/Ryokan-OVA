@@ -155,10 +155,15 @@ public sealed partial class NativeFranchiseMigration
             || episode.IndexNumber is not int n || EpisodeXml(text, season, n) is not { } xml) return false;
         var existing = xml.Element("title")!.Value;
         if (existing == title) return true;
-        var prior = $"<title>{episode.Name}</title>";
-        var position = text.IndexOf(prior, StringComparison.Ordinal);
-        if (existing != episode.Name || position < 0 || position != text.LastIndexOf(prior, StringComparison.Ordinal)) return false;
+        return existing == episode.Name && ReplaceGeneratedTitle(path, text, existing, title);
+    }
+
+    private static bool ReplaceGeneratedTitle(string path, string text, string old, string title)
+    {
+        var prior = new XElement("title", old).ToString(SaveOptions.DisableFormatting);
         var replacement = new XElement("title", title).ToString(SaveOptions.DisableFormatting);
+        var position = text.IndexOf(prior, StringComparison.Ordinal);
+        if (position < 0 || position != text.LastIndexOf(prior, StringComparison.Ordinal)) return false;
         var changed = text[..position] + replacement + text[(position + prior.Length)..];
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try

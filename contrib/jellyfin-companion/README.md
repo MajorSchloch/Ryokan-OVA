@@ -65,6 +65,12 @@ In Companion 0.12.0, open **Dashboard → Plugins → Ryokan Companion → Setti
 
 The report excludes viewer records, media paths and raw errors. The Jellyfin server log has technical details if you need them.
 
+### TV series named after a movie
+
+Starting with Companion 0.14.2, automatic updates can correct a franchise that inherited a prequel movie’s name. Ryokan checks that the saved name matches a direct movie prequel and that the name without the movie label matches a title of the main TV or online series. It keeps distinct local names and ambiguous matches unchanged.
+
+Companion checks the registered series, provider and generated metadata before updating the parent title and its cached labels in Jellyfin. Locked titles and edited names stay in place. The original folder can still contain the movie label. Release titles, file paths, season numbers and watch order stay the same.
+
 ### Replacements and removals
 
 Use Companion 0.11.3 or later with a Ryokan build that exports `retirementRevision` and `retirements`. Allow a scan with all sources online after updating both applications. Companion records the verified episode IDs and starts tracking future changes. Older catalogs still support additions. Earlier missing files stay on hold.

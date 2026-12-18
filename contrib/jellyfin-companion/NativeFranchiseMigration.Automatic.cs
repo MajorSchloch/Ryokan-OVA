@@ -212,7 +212,10 @@ public sealed partial class NativeFranchiseMigration
             }
             if (pendingWatch is null) await UpdateWatchOrder(catalog, held, pass, token).ConfigureAwait(false);
             if (pendingWatch is null && !File.Exists(WatchChangePath) && !ScanRunning())
+            {
+                await RefreshSeriesTitles(catalog, root, scope, pass, token).ConfigureAwait(false);
                 await RefreshEpisodeTitles(id, root, candidates, scope, pass, token).ConfigureAwait(false);
+            }
             RecordAutomaticHolds(held);
             pass.Registered = state.Registry().Groups.Length;
             return File.Exists(WatchChangePath) ? SyncState.Recovering : SyncState.Checked;

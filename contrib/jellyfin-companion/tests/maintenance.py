@@ -55,9 +55,15 @@ def run(args, root, container, base):
     review = native / "automatic-review.json"
     catalog = media / ".ryokan-franchises.json"
 
+    old_title = "The Journey (Movie)"
+    title = old_title
+
     def publish(revision, *events):
-        guide = group(story["aniListId"], "The Journey", [{"title": "Releases", "releases": parts}],
+        guide = group(story["aniListId"], title, [{"title": "Releases", "releases": parts}],
                       [item for item in (story, sequel) if item in parts])
+        guide["franchiseId"] = "ryokan:" + "a" * 32
+        if title != old_title:
+            guide["replacesMovieTitle"] = old_title
         temp = catalog.with_suffix(".tmp")
         temp.write_text(json.dumps({"schemaVersion": 1, "franchises": [guide] if len(parts) > 1 else [],
                                     "registeredOnly": [guide] if len(parts) == 1 else [],
@@ -127,6 +133,48 @@ def run(args, root, container, base):
                 and all(progress(user, item) == snapshot for item in expected.values() if item in saved
                         for user, snapshot in saved[item].items()))
 
+    # A catalog-only correction must also reach native clients and survive
+    # every replacement and retirement below without changing the inventory.
+    cursor = native / "maintenance-cursors.json"
+    original_cursor = cursor.read_bytes()
+    nfo = generated / "tvshow.nfo"
+    original_nfo = nfo.read_bytes()
+    assert show["Name"] == old_title and old_title.encode() in original_nfo
+    url = f"/Items/{series}"
+    item = app.call(f"{url}?userId={first}")
+    app.call(url, "POST", dict(item, LockData=True), 204)
+    # Saving a lock can rewrite the NFO in Jellyfin's own dialect.
+    locked_nfo = nfo.read_bytes()
+    title = "The Journey"
+    publish(0)
+    scan(lambda: json.loads(registry.read_bytes())["groups"][0]["guide"]["title"] == title and complete())
+    assert app.call(f"{url}?userId={first}")["Name"] == old_title and nfo.read_bytes() == locked_nfo
+    latest = f"/Items/Latest?userId={first}&groupItems=true"
+    assert app.call(latest)[0]["Name"] == old_title
+    item = app.call(f"{url}?userId={first}")
+    app.call(url, "POST", dict(item, LockData=False), 204)
+
+    # Restore the original generated sidecar after testing the lock.
+    nfo.write_bytes(original_nfo)
+    # Jellyfin also propagates its own lock changes to every child.
+    children = {f: f.read_bytes() for f in generated.glob("Season */*.nfo")}
+    assert children
+
+    def corrected():
+        return (complete() and app.call(f"{url}?userId={first}")["Name"] == title
+                and all(i["SeriesName"] == title for i in app.items("Season,Episode")) and verified(ids))
+
+    scan(corrected)
+    assert app.call(latest)[0]["Name"] == title
+    assert all(f.read_bytes() == data for f, data in children.items())
+    assert nfo.read_bytes() == original_nfo.replace(old_title.encode(), title.encode())
+    baseline = registry.read_bytes()
+    assert json.loads(baseline)["groups"][0]["layout"] == layout and cursor.read_bytes() == original_cursor
+    stamp = nfo.stat().st_mtime_ns
+    scan(corrected)
+    assert nfo.stat().st_mtime_ns == stamp and registry.read_bytes() == baseline
+    print("Verified a locked name, in-place TV title correction, native children and both viewers.", flush=True)
+
     # A missing mount cannot retire a release, even if its entire folder is gone.
     offline = root / "offline"
     source.rename(offline)
@@ -182,7 +230,7 @@ def run(args, root, container, base):
              and os.readlink(two) == "/media/" + new.relative_to(media).as_posix(), 120)
     ids[1, 3] = slots()[1, 3]
     changed = wait_for(complete)["lastChange"]
-    assert changed["replaced"] == 1 and changed["removed"] == 0
+    assert changed["title"] == title and changed["replaced"] == 1 and changed["removed"] == 0
     playback = [json.loads(path.read_text()) for path in (native / "playback").glob("*.json")]
     assert any(record["NativeId"].replace("-", "") == resumed and record["Data"]["PlaybackPositionTicks"] == 370000000
                for batch in playback for record in batch)

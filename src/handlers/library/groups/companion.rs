@@ -23,6 +23,8 @@ struct Guide {
     franchise_id: String,
     owner_id: i64,
     title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaces_movie_title: Option<String>,
     route_label: Option<&'static str>,
     route_note: Option<&'static str>,
     route: Vec<Release>,
@@ -102,6 +104,8 @@ fn release(entry: &Entry, aliases: &HashMap<i64, String>, members: &HashSet<i64>
 
 fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
     let title = group.display_title().to_owned();
+    let replaces_movie_title =
+        (group.television_title() == Some(title.as_str())).then(|| group.title.clone());
     let entries: Vec<_> = group
         .entries
         .into_iter()
@@ -284,6 +288,7 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         franchise_id,
         owner_id,
         title,
+        replaces_movie_title,
         route_label,
         route_note,
         route,
@@ -337,6 +342,88 @@ mod tests {
                     ..Entry::default()
                 })
                 .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn tv_owner_recovers_the_shared_title_without_moving_a_movie_named_folder() {
+        let db = crate::test_support::in_memory_pool().await;
+        let owner = crate::test_support::seed_series(&db, 700001, "The Crossing").await;
+        let second = crate::test_support::seed_series(&db, 700002, "The Crossing 02").await;
+        let page = "1234567890abcdef1234567890abcdef";
+        sqlx::query(
+            "UPDATE series SET format='TV', title_english=title;
+            UPDATE series SET title_romaji='River Journey' WHERE anilist_id=700001;
+            INSERT INTO library_franchises(folder,owner_provider_id,page_id)
+                VALUES ('River Journey (Movie)',700001,'1234567890abcdef1234567890abcdef');
+            INSERT INTO library_franchise_members(provider_id,folder) VALUES
+                (700001,'River Journey (Movie)'),(700002,'River Journey (Movie)')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        for (id, name) in [(owner, "First"), (second, "Second")] {
+            sqlx::query("INSERT INTO series_library_aliases(series_id,folder_name) VALUES(?,?)")
+                .bind(id)
+                .bind(name)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let saved = "River Journey (Movie)";
+        assert_eq!(catalog(&db).await.unwrap().franchises[0].title, saved);
+        sqlx::query("INSERT INTO series_relations_cache(series_id,related_provider_id,title_romaji,format,media_type,relation_type)
+            VALUES (?,700003,'River Journey (Movie)','MOVIE','ANIME','PREQUEL')")
+            .bind(owner).execute(&db).await.unwrap();
+        let exported = catalog(&db).await.unwrap().franchises.remove(0);
+        assert_eq!(exported.title, "River Journey");
+        assert_eq!(exported.replaces_movie_title.as_deref(), Some(saved));
+        assert_eq!(exported.owner_id, 700001);
+        assert_eq!(exported.franchise_id, format!("ryokan:{page}"));
+        let releases = exported
+            .storylines
+            .iter()
+            .flat_map(|s| &s.releases)
+            .collect::<Vec<_>>();
+        assert!(
+            releases
+                .iter()
+                .any(|r| r.ani_list_id == 700003 && r.title == saved && r.format == "movie")
+        );
+        assert!(
+            releases
+                .iter()
+                .any(|r| r.ani_list_id == 700001 && r.alias.as_deref() == Some("First"))
+        );
+        assert_eq!(
+            crate::handlers::library::navigation::parent_for_provider(&db, 700002)
+                .await
+                .unwrap(),
+            Some((page.into(), "River Journey".into()))
+        );
+        assert_eq!(
+            crate::models::library_layout::page_for_provider(&db, 700002)
+                .await
+                .unwrap(),
+            Some((page.into(), saved.into()))
+        );
+
+        for change in [
+            "INSERT INTO series_relations_cache(series_id,related_provider_id,title_romaji,format,media_type,relation_type)
+             SELECT series_id,related_provider_id,title_romaji,format,media_type,'SIDE_STORY' FROM series_relations_cache",
+            "DELETE FROM series_relations_cache WHERE relation_type='SIDE_STORY';
+             UPDATE series SET format='MOVIE' WHERE anilist_id=700001",
+            "UPDATE series SET format='TV'; UPDATE series_relations_cache SET relation_type='SIDE_STORY'",
+            "UPDATE series_relations_cache SET relation_type='PREQUEL',title_romaji='Another Film'",
+            "UPDATE series_relations_cache SET title_romaji='River Journey (Movie)'; UPDATE series SET title_romaji='Another Series'",
+            "UPDATE series SET title_romaji='River Journey';
+             INSERT INTO series_relations_cache(series_id,related_provider_id,title_romaji,format,media_type,relation_type)
+             SELECT series_id,700004,title_romaji,format,media_type,relation_type FROM series_relations_cache",
+        ] {
+            sqlx::query(change).execute(&db).await.unwrap();
+            let guide = catalog(&db).await.unwrap().franchises.remove(0);
+            assert_eq!(guide.title, saved, "{change}");
+            assert!(guide.replaces_movie_title.is_none());
         }
     }
 

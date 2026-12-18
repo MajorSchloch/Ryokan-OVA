@@ -6,6 +6,7 @@ pub(super) mod playback_storylines;
 pub mod preview;
 mod sequence;
 pub(super) mod storylines;
+pub(super) mod titles;
 
 #[derive(Default)]
 pub(crate) struct FutureFollowView {
@@ -99,7 +100,22 @@ impl Group {
             .entries
             .iter()
             .any(|entry| entry.franchise_name.is_some());
-        curated_title(&self.entries, saved.then_some(self.title.as_str())).unwrap_or(&self.title)
+        curated_title(&self.entries, saved.then_some(self.title.as_str()))
+            .or_else(|| self.television_title())
+            .unwrap_or(&self.title)
+    }
+
+    fn television_title(&self) -> Option<&str> {
+        let owner = self.owner?;
+        self.entries
+            .iter()
+            .find(|e| {
+                e.provider_id == owner
+                    && e.franchise_page_id == self.page_id
+                    && e.franchise_name.as_ref() == Some(&self.title)
+            })?
+            .television_title
+            .as_deref()
     }
 }
 
@@ -137,6 +153,7 @@ pub(super) struct Entry {
     pub(super) folder_name: String,
     pub(super) library_provider_id: Option<i64>,
     pub(super) franchise_name: Option<String>,
+    television_title: Option<String>,
     pub(super) franchise_page_id: Option<String>,
     pub(super) franchise_owner: Option<i64>,
     pub(super) related: Option<RelatedEntry>,
@@ -789,6 +806,7 @@ async fn load_catalog(
     let storage: Vec<(String, String, i64, i64)> = sqlx::query_as(
         "SELECT f.folder,f.page_id,f.owner_provider_id,m.provider_id FROM library_franchises f JOIN library_franchise_members m ON m.folder=f.folder"
     ).fetch_all(db).await?;
+    let mut television_titles = titles::television_titles(db, None).await?;
     for (name, page_id, root, member) in storage {
         let root = library_ids.get(&root).copied().unwrap_or(root);
         let member = library_ids.get(&member).copied().unwrap_or(member);
@@ -797,6 +815,9 @@ async fn load_catalog(
             entry.franchise_name = Some(name.clone());
             entry.franchise_page_id = Some(page_id.clone());
             entry.franchise_owner = Some(root);
+        }
+        if let Some(title) = television_titles.remove(&page_id) {
+            catalog.entries.get_mut(&root).unwrap().television_title = Some(title);
         }
         if root != member {
             catalog
