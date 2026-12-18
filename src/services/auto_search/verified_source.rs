@@ -8,8 +8,63 @@ use crate::services::{
     release_availability::{Policy, Protocol},
 };
 use sqlx::SqlitePool;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 pub(crate) const HOLD: &str = "Could not verify any ranked torrent source";
+
+// A Torznab link can rotate its download token between searches. Remember
+// only a confirmed exclusion, never a successful resolution or a network
+// failure. The hint can only skip a listing while its hash is still blocked.
+type Exclusions = HashMap<u64, (Instant, String)>;
+static EXCLUSIONS: LazyLock<Mutex<Exclusions>> = LazyLock::new(Default::default);
+const MAX_EXCLUSIONS: usize = 1024;
+const EXCLUSION_TTL: Duration = Duration::from_secs(6 * 3600);
+
+fn listing_id(result: &SearchResult, url: &str) -> Option<u64> {
+    if !result.info_hash.is_empty() || result.is_batch {
+        return None;
+    }
+    let indexer = result.indexer_id?;
+    let endpoint = reqwest::Url::parse(url).ok()?;
+    if !matches!(endpoint.scheme(), "http" | "https") {
+        return None;
+    }
+    let guid = if result.source_guid.trim().is_empty() {
+        url
+    } else {
+        &result.source_guid
+    };
+    // Keep credentials, raw URLs and listing details out of the cache.
+    static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    Some(KEYS.hash_one((
+        indexer,
+        endpoint.origin().ascii_serialization(),
+        guid,
+        &result.title,
+        result.size_bytes,
+        result.published_at,
+    )))
+}
+
+fn remember_exclusion(id: u64, hash: &str) {
+    if let Ok(mut entries) = EXCLUSIONS.lock() {
+        if entries.len() >= MAX_EXCLUSIONS {
+            entries.retain(|_, (at, _)| at.elapsed() < EXCLUSION_TTL);
+        }
+        if entries.len() < MAX_EXCLUSIONS {
+            entries.insert(id, (Instant::now(), hash.to_owned()));
+        }
+    }
+}
+
+fn recent_exclusion(id: u64) -> Option<String> {
+    let entries = EXCLUSIONS.lock().ok()?;
+    let (at, hash) = entries.get(&id)?;
+    (at.elapsed() < EXCLUSION_TTL).then(|| hash.clone())
+}
 
 pub(crate) fn grab_url(result: &SearchResult, prefer_metainfo: bool) -> &str {
     if (prefer_metainfo && !result.torrent.is_empty()) || result.magnet.is_empty() {
@@ -77,6 +132,17 @@ impl RankedSources {
                 });
             }
             let url = grab_url(&result, prefer_metainfo(&result));
+            let listing = listing_id(&result, url);
+            if (retrying || trial.is_some())
+                && let Some(hash) = listing.and_then(recent_exclusion)
+                && crate::models::seed_policy::is_blocked(db, &hash)
+                    .await
+                    .map_err(|e| format!("Source exclusion check unavailable: {e}"))?
+            {
+                reasons
+                    .push("Previously blocked mirror is still excluded by seeding policy".into());
+                continue;
+            }
             let verification = self
                 .checks
                 .prepare(
@@ -113,6 +179,12 @@ impl RankedSources {
                     }
                 }
                 Err(SourceCheckError::Unavailable(reason)) => return Err(reason),
+                Err(SourceCheckError::Excluded(hash)) => {
+                    if let Some(id) = listing {
+                        remember_exclusion(id, &hash);
+                    }
+                    "Source excluded by seeding policy".to_string()
+                }
                 Err(error) => error.to_string(),
             };
             logger::info(
@@ -130,7 +202,10 @@ impl RankedSources {
                 reasons.sort();
                 reasons.dedup();
                 reasons.truncate(3);
-                format!("{HOLD} ({count} checked). {}", reasons.join(" · "))
+                format!(
+                    "{HOLD} ({count} checked). {}. No eligible alternative found.",
+                    reasons.join(" · ")
+                )
             }),
             ..Default::default()
         })

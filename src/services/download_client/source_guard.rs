@@ -18,6 +18,7 @@ pub(crate) struct SourceGuard {
 #[derive(Debug)]
 pub(crate) enum SourceCheckError {
     Candidate(String),
+    Excluded(String),
     Indexer(String),
     Timeout,
     Unavailable(String),
@@ -27,6 +28,7 @@ impl std::fmt::Display for SourceCheckError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Timeout => f.write_str("Torrent metadata request timed out"),
+            Self::Excluded(_) => f.write_str("Source excluded by seeding policy; reconsider it explicitly before another grab or resume"),
             Self::Candidate(reason) | Self::Indexer(reason) | Self::Unavailable(reason) => {
                 f.write_str(reason)
             }
@@ -149,7 +151,7 @@ async fn checked_source(
             SourceCheckError::Unavailable(format!("Source exclusion check unavailable: {e}"))
         })?
     {
-        return Err(SourceCheckError::Candidate("Source excluded by seeding policy; reconsider it explicitly before another grab or resume".into()));
+        return Err(SourceCheckError::Excluded(actual));
     }
     Ok((guard, url, actual))
 }

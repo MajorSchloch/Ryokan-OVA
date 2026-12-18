@@ -515,9 +515,16 @@ pub async fn find_best_for_target_with_filter(
         cfs,
         indexers_cache,
         eligible,
+        Discovery::Standard,
     )
     .await;
     (ranked.into_iter().next(), diagnostics)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Discovery {
+    Standard,
+    Retry,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -531,6 +538,7 @@ pub(crate) async fn ranked_for_target_with_filter(
     cfs: &[CompiledCustomFormat],
     indexers_cache: &crate::IndexerCache,
     eligible: Option<CandidateFilter<'_>>,
+    discovery: Discovery,
 ) -> (Vec<SearchResult>, Vec<String>) {
     let (scored, fuzzy_only) = collect_scored_for_target_filtered(
         db,
@@ -542,6 +550,7 @@ pub(crate) async fn ranked_for_target_with_filter(
         cfs,
         indexers_cache,
         eligible,
+        discovery,
     )
     .await;
     if !scored.is_empty() {
@@ -1293,6 +1302,7 @@ async fn collect_scored_for_target_filtered(
     cfs: &[CompiledCustomFormat],
     indexers_cache: &crate::IndexerCache,
     eligible: Option<CandidateFilter<'_>>,
+    discovery: Discovery,
 ) -> (Vec<SearchResult>, Vec<String>) {
     let availability =
         crate::services::release_availability::Policy::load(config, indexers_cache).await;
@@ -1531,8 +1541,17 @@ async fn collect_scored_for_target_filtered(
     let allowed = |c: &SearchResult| {
         !blocklist.rejects_source(&c.info_hash, &c.title, availability.result_protocol(c))
     };
-    // Phase 1: standard queries (primary aliases + episode variants).
-    run_queries(&queries, ctx, &mut seen, &mut candidates).await;
+    // A proxy result may only reveal its excluded hash at preflight. Include
+    // the other common episode spelling in the same ranked pool on retries.
+    let extra = if discovery == Discovery::Retry {
+        append_custom_tokens(
+            retry_indexer_queries(detail, target, expected_season),
+            &series_ctx.custom_tokens,
+        )
+    } else {
+        Vec::new()
+    };
+    run_queries_with_indexer_probes(&queries, &extra, ctx, &mut seen, &mut candidates).await;
     candidates.retain(allowed);
 
     // A legacy-shaped result may still fail the final numbering gate.
@@ -1550,11 +1569,17 @@ async fn collect_scored_for_target_filtered(
         candidates.retain(allowed);
     }
 
-    // Phase 1.5: if no candidates, try extended aliases (synonyms +
+    // Phase 1.5: if no confirmed candidates, try extended aliases (synonyms +
     // decomposed sub-phrases). Rebuild the sibling precompute with the
     // full alias list so own-vs-sibling overlap comparisons see the
     // extended aliases too.
-    if candidates.is_empty() {
+    let only_unresolved = discovery == Discovery::Retry
+        && candidates.iter().all(|candidate| {
+            candidate.info_hash.is_empty()
+                && availability.result_protocol(candidate)
+                    == crate::services::release_availability::Protocol::Torrent
+        });
+    if candidates.is_empty() || only_unresolved {
         let extended = collect_extended_aliases(detail);
         if !extended.is_empty() {
             let ext_queries = append_custom_tokens(
@@ -2132,6 +2157,16 @@ async fn run_queries(
     seen: &mut HashSet<String>,
     candidates: &mut Vec<SearchResult>,
 ) {
+    run_queries_with_indexer_probes(queries, &[], ctx, seen, candidates).await
+}
+
+async fn run_queries_with_indexer_probes(
+    queries: &[String],
+    probes: &[String],
+    ctx: AutoQueryCtx<'_>,
+    seen: &mut HashSet<String>,
+    candidates: &mut Vec<SearchResult>,
+) {
     let opts_list: Vec<SearchOptions> = ctx
         .categories
         .iter()
@@ -2165,7 +2200,7 @@ async fn run_queries(
         if ctx.indexers.is_empty() {
             return Vec::new();
         }
-        stream::iter(queries.iter().cloned())
+        stream::iter([probes, queries].concat())
             .map(|query| async move {
                 let search_query = crate::services::indexers::SearchQuery {
                     q: query.clone(),
@@ -3071,6 +3106,31 @@ fn build_queries_mixed(
     dedupe_strings(queries)
 }
 
+// Indexers can treat a bare episode and SxxExx as unrelated tokens. These
+// probes never add match aliases or override the provider's episode mapping.
+fn retry_indexer_queries(detail: &AnimeDetail, target: &SearchTarget, season: i32) -> Vec<String> {
+    let SearchTarget::Episode(ep) = *target else {
+        return Vec::new();
+    };
+    if ep <= 0
+        || !(media::is_tv_format(&detail.format)
+            || detail.format == "ONA" && detail.episodes != Some(1))
+    {
+        return Vec::new();
+    }
+    let season = season.max(1);
+    dedupe_strings(
+        collect_aliases(detail)
+            .into_iter()
+            .map(|name| aliases::title_without_apostrophes(&name).unwrap_or(name))
+            .map(|name| format!("{name} S{season:02}E{ep:02}"))
+            .collect(),
+    )
+    .into_iter()
+    .take(2)
+    .collect()
+}
+
 fn build_queries_from_aliases(
     aliases: &[String],
     target: &SearchTarget,
@@ -3921,6 +3981,26 @@ mod tests {
     //
     // The pure-function helpers ARE testable end-to-end without
     // network mocking. This block pins them.
+
+    #[test]
+    fn retry_indexer_probes_are_bounded_and_only_for_episodes() {
+        let mut series = detail(101, "Rival", "A Rival’s Friend", "別名");
+        series.format = "TV_SHORT".into();
+        let episode = SearchTarget::Episode(11);
+        assert_eq!(
+            retry_indexer_queries(&series, &episode, 0),
+            ["Rival S01E11", "A Rivals Friend S01E11"]
+        );
+        assert!(retry_indexer_queries(&series, &SearchTarget::Single, 0).is_empty());
+        series.title_native.clear();
+        series.title_english = "Rival".into();
+        assert_eq!(
+            retry_indexer_queries(&series, &episode, 2),
+            ["Rival S02E11"]
+        );
+        series.format = "OVA".into();
+        assert!(retry_indexer_queries(&series, &episode, 2).is_empty());
+    }
 
     fn detail(id: i64, romaji: &str, english: &str, native: &str) -> AnimeDetail {
         AnimeDetail {

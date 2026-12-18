@@ -867,6 +867,7 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
             state,
             t.clone(),
             check_finished_pack,
+            checks.contains_key(&(t.series_id, t.episode)),
         )
         .await;
         let (status, reason) = match outcome {
