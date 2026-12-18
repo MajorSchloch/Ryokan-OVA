@@ -240,6 +240,7 @@ pub(crate) async fn run_recent_missing_target(
     state: &AppState,
     target: crate::services::recent_episodes::Target,
     check_finished_pack: bool,
+    repeat_check: bool,
 ) -> Result<auto_search::AutoSearchReport, String> {
     let sid = target.series_id;
     let ep = target.episode;
@@ -281,6 +282,7 @@ pub(crate) async fn run_recent_missing_target(
         UpgradeContext {
             recent_demand: Some(demand),
             check_finished_pack,
+            repeat_check,
             ..Default::default()
         },
     )
@@ -295,6 +297,8 @@ pub(crate) async fn run_recent_missing_target(
 pub(crate) struct UpgradeContext {
     pub recent_demand: Option<crate::services::recent_episodes::Demand>,
     check_finished_pack: bool,
+    // A previous check can exhaust its sources before creating a grab.
+    repeat_check: bool,
     added_release: Option<(i64, i64)>,
     pub automatic_retry: bool,
     duplicate: Option<Box<crate::services::redownload::CopyRetry>>,
@@ -1016,6 +1020,8 @@ async fn run_auto_search_targets_with_upgrades(
         let mut resolved_at_retry = false;
         let mut source_hold = None;
         if best_pick.is_none() {
+            let retrying =
+                upgrades.repeat_check || retry.latest_grab_id.is_some() || trial_sources.is_some();
             if choices.ranked.is_none() {
                 let (ranked, titles) = auto_search::ranked_for_target_with_filter(
                     &state.db,
@@ -1027,6 +1033,11 @@ async fn run_auto_search_targets_with_upgrades(
                     &cfs,
                     &state.indexers,
                     Some(&primary_eligible),
+                    if retrying {
+                        auto_search::Discovery::Retry
+                    } else {
+                        auto_search::Discovery::Standard
+                    },
                 )
                 .await;
                 choices.fuzzy_titles = titles;
@@ -1038,7 +1049,7 @@ async fn run_auto_search_targets_with_upgrades(
                         &state.db,
                         &availability,
                         &prefer_metainfo,
-                        retry.latest_grab_id.is_some(),
+                        retrying,
                         trial_sources.as_ref(),
                     )
                     .await
@@ -2403,6 +2414,7 @@ async fn search_series(
     let upgrades = UpgradeContext {
         recent_demand: None,
         check_finished_pack: false,
+        repeat_check: false,
         added_release: expected,
         automatic_retry,
         duplicate: None,

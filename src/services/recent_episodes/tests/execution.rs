@@ -100,8 +100,17 @@ impl Indexer for Source {
     async fn caps(&self) -> Result<IndexerCaps, String> {
         Ok(Default::default())
     }
-    async fn search(&self, _: &SearchQuery) -> Result<Vec<Release>, String> {
+    async fn search(&self, query: &SearchQuery) -> Result<Vec<Release>, String> {
         if let Some(releases) = &self.releases {
+            if self.mode == 9 {
+                // This indexer tokenizes "07" and "S01E07" separately.
+                let qualified = query.q == "Test Series S01E07";
+                return Ok(releases
+                    .iter()
+                    .filter(|r| r.guid.starts_with("exact-") == qualified)
+                    .cloned()
+                    .collect());
+            }
             return Ok(releases.clone());
         }
         if !self.changed.swap(true, Ordering::SeqCst) {
@@ -856,6 +865,152 @@ async fn episode_eleven_retries_distinct_listings_without_reusing_a_rejected_has
     assert_eq!(client.adds.load(Ordering::SeqCst), 1);
     let attempts:Vec<String>=sqlx::query_scalar("SELECT json_extract(detail,'$.key') FROM library_activity WHERE action='Automatic source retry attempted'").fetch_all(db).await.unwrap();
     assert_eq!(attempts, [fallback]);
+}
+
+#[tokio::test]
+async fn recovery_rechecks_the_catalog_without_reopening_the_same_excluded_mirror() {
+    retry_excluded_mirror(true).await;
+}
+
+#[tokio::test]
+async fn recovery_probes_other_spellings_after_a_hold_without_any_grab() {
+    retry_excluded_mirror(false).await;
+}
+
+async fn retry_excluded_mirror(previous_failures: bool) {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let (state, client, _root) = state(0).await;
+    let db = &state.db;
+    let sid = series::get_by_anilist_id(db, 101)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    if previous_failures {
+        seed_verified_rejections(db, sid).await;
+        // The failed imports are outside the hourly trial window.
+        sqlx::query("UPDATE grabbed_torrents SET grabbed_at=datetime('now','-3 days')")
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    let blocked = "c".repeat(40);
+    sqlx::query("INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control,blocked_at) VALUES(1,?,'retired','rejected','fixture','retired',CURRENT_TIMESTAMP)")
+        .bind(&blocked).execute(db).await.unwrap();
+    let fresh = "b".repeat(40);
+    for (route, hash) in [("mirror", &blocked), ("exact-new", &fresh)] {
+        Mock::given(path(format!("/{route}")))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("magnet:?xt=urn:btih:{hash}").as_str()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let entry = |guid: &str, episode: &str, seeds: i32| -> Release {
+        serde_json::from_value(serde_json::json!({
+            "indexer_id":91,"indexer_priority":1,"indexer_name":"Fixture",
+            "title":format!("Test.Series.{episode}.1080p.WEB-DL"),
+            "guid":guid,"link":format!("{}/{guid}",server.uri()),"magnet":"",
+            "publish_date":0,"size_bytes":500000000,"seeders":seeds,"leechers":0,
+            "info_hash":"","categories":[5070]
+        }))
+        .unwrap()
+    };
+    let mut listings = vec![
+        entry("mirror", "S01E07", 100),
+        entry("exact-wrong", "S01E08", 200),
+        entry("exact-dead", "S01E07", 0),
+    ];
+    for later in [false, true] {
+        if later {
+            listings[0].link.push_str("?token=rotated");
+            // Same title as the retired listing, different GUID and hash.
+            listings.push(entry("exact-new", "S01E07", 10));
+        }
+        *state.indexers.write().await = Arc::new(vec![Arc::new(Source {
+            db: db.clone(),
+            sid,
+            mode: 9,
+            releases: Some(listings.clone()),
+            changed: AtomicBool::new(false),
+        })]);
+        let report = run_once(&state).await.unwrap();
+        if !later {
+            assert!(report.contains("1 held"), "{report}");
+            let reason: String = sqlx::query_scalar(
+                "SELECT reason FROM library_activity WHERE action=? ORDER BY id DESC LIMIT 1",
+            )
+            .bind(FINISHED)
+            .fetch_one(db)
+            .await
+            .unwrap();
+            assert!(reason.contains("excluded by seeding policy"), "{reason}");
+            assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+        } else {
+            assert!(report.contains("1 queued"), "{report}");
+        }
+    }
+    let jobs = grabbed_torrents::get_all_pending(db).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].episode_numbers, [7]);
+    assert_eq!(jobs[0].hash, fresh);
+    assert_eq!(client.adds.load(Ordering::SeqCst), 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn unblocking_a_hash_lets_the_next_retry_recheck_its_proxy() {
+    use crate::services::{
+        auto_search::verified_source::RankedSources, release_availability::Policy,
+    };
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let hash = "d".repeat(40);
+    Mock::given(path("/listing"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("magnet:?xt=urn:btih:{hash}").as_str()),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let (state, _, _root) = state(0).await;
+    let db = &state.db;
+    let cfg = config::get_config(db).await.unwrap().unwrap();
+    let availability = Policy::load(&cfg, &state.indexers).await;
+    let listing: Release = serde_json::from_value(serde_json::json!({
+        "indexer_id":91,"indexer_priority":1,"indexer_name":"Fixture",
+        "title":"Test.Series.S01E07.1080p.WEB-DL",
+        "guid":"listing","link":format!("{}/listing",server.uri()),"magnet":"",
+        "publish_date":0,"size_bytes":500000000,"seeders":5,"leechers":0,
+        "info_hash":"","categories":[5070]
+    }))
+    .unwrap();
+    sqlx::query("INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control,blocked_at) VALUES(1,?,'retired','rejected','fixture','retired',CURRENT_TIMESTAMP)")
+        .bind(&hash).execute(db).await.unwrap();
+    let ranked = || RankedSources::new(vec![listing.clone().into_search_result()]);
+    for _ in 0..2 {
+        let held = ranked()
+            .next(db, &availability, |_| false, true, None)
+            .await
+            .unwrap();
+        assert!(held.candidate.is_none());
+        assert!(held.hold.unwrap().contains("excluded by seeding policy"));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    sqlx::query("UPDATE torrent_seed_reviews SET unblocked_at=CURRENT_TIMESTAMP WHERE hash=?")
+        .bind(&hash)
+        .execute(db)
+        .await
+        .unwrap();
+    let fresh = ranked()
+        .next(db, &availability, |_| false, true, None)
+        .await
+        .unwrap();
+    assert_eq!(fresh.candidate.unwrap().info_hash, hash);
 }
 
 #[tokio::test]

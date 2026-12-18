@@ -413,7 +413,8 @@ pub struct IndexerSearchOutcome {
 /// indexer (Sonarr convention) and aggregating seeder counts via
 /// `max` (most accurate signal across reporting indexers).
 ///
-/// The dedup key is `info_hash` when present; otherwise `guid`.
+/// The dedup key is `info_hash` when present; otherwise the indexer's
+/// own `guid`. Two independent indexers can issue the same local ID.
 /// The (lossy) fallback exists because some private trackers omit
 /// infohash from torznab responses — without the guid fallback,
 /// every release from those indexers would slip past dedup and
@@ -432,9 +433,9 @@ pub fn dedup_for_auto_search(releases: Vec<Release>) -> Vec<Release> {
     let mut by_key: HashMap<String, Release> = HashMap::new();
     for release in releases {
         let key = if !release.info_hash.is_empty() {
-            release.info_hash.to_ascii_lowercase()
+            format!("hash:{}", release.info_hash.to_ascii_lowercase())
         } else if !release.guid.is_empty() {
-            release.guid.clone()
+            format!("guid:{}:{}", release.indexer_id, release.guid)
         } else {
             // No infohash, no guid — keep the release but key by
             // a uniqueness-safe value so it doesn't collide with
@@ -1007,6 +1008,21 @@ mod tests {
             out.len(),
             1,
             "same guid must collapse even without infohash"
+        );
+    }
+
+    #[test]
+    fn dedup_keeps_independent_guid_namespaces_and_seed_counts() {
+        let out = dedup_for_auto_search(vec![
+            release(1, 5, "", "123", "First", 1),
+            release(2, 5, "", "123", "Second", 42),
+            release(3, 5, "123", "", "Third", 7),
+        ]);
+        assert_eq!(
+            out.iter()
+                .map(|r| (r.indexer_id, r.seeders))
+                .collect::<Vec<_>>(),
+            [(1, 1), (2, 42), (3, 7)]
         );
     }
 
