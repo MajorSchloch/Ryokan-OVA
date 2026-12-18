@@ -753,6 +753,9 @@ fn extract_resolution_from_title(title: &str) -> String {
 }
 
 fn detect_batch_from_title(title: &str) -> bool {
+    if crate::services::release_numbering::episode_pack_range(title).is_some() {
+        return true;
+    }
     // PR #107 review fix #9: tighten "complete" matching with a
     // word-boundary-equivalent check. The earlier substring scan
     // matched "Incomplete Edition" and similar negated forms.

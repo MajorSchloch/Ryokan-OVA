@@ -40,6 +40,26 @@ static SOURCE_SXXEXX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bs(\d{1,2})e\d{1,4}(?:v\d+)?(?:(?:-e|-|e)\d{1,4}(?:v\d+)?)*\b").unwrap()
 });
 
+/// Recognize a pack claim even if it is too large or malformed to inspect.
+/// The single-file parser can otherwise rediscover one endpoint as a single.
+static EPISODE_PACK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s._\[(\-])((?:s\d{1,2})?e(?:p\.?)?(\d{1,4})\s*[-~]\s*e(?:p\.?)?(\d{1,4})(?:v\d+)?)(?:$|[\s._\[\]()\-])").unwrap()
+});
+pub(crate) fn episode_pack_range(title: &str) -> Option<(i32, i32)> {
+    let m = EPISODE_PACK.captures(title)?;
+    let first = m[2].parse::<i32>().ok()?;
+    let last = m[3].parse::<i32>().ok()?;
+    // Short, ordered spans retain the existing multi-episode file rules.
+    (first == 0 || last <= first || last - first >= media::MAX_FILE_SPAN).then_some((first, last))
+}
+
+pub(crate) fn valid_pack_bounds(first: i32, last: i32, count: i32) -> bool {
+    first > 0
+        && last > first
+        && (media::MAX_FILE_SPAN..=200).contains(&(last - first))
+        && last <= count.min(MAX_PLAUSIBLE_EPISODES)
+}
+
 static NUMBERED_SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:specials?|sp|ova|oad)[.\s-]*#?\s*\d{1,3}(?:v\d+)?\b").unwrap()
 });
@@ -91,6 +111,11 @@ impl SourceIdentityChecks {
     ) -> Result<(), String> {
         if let Some(bound) = self.premiere_bound {
             bound.check(published_at)?;
+        }
+        if (!self.regular_episodes || !is_batch) && episode_pack_range(title).is_some() {
+            return Err(
+                "Episode mapping: an episode pack cannot identify a standalone release".into(),
+            );
         }
         if self.regular_episodes && !is_batch && conflicting_numbered_special(title) {
             return Err(
@@ -278,7 +303,11 @@ fn source_heading(title: &str, marked_batch: bool) -> Result<SourceHeading, Stri
             .map_err(|_| "Episode mapping: invalid source season".to_string())?;
         record(number)?;
     }
-    let payload_span = if plain_pack_range {
+    let range = episode_pack_range(&masked);
+    if range.is_some() && !marked_batch {
+        return Err("Episode mapping: an episode pack cannot identify a single video".into());
+    }
+    let payload_span = if plain_pack_range || range.is_some() {
         // The strict file parser can read a later spaced range endpoint as
         // a single episode. This batch-only range uses the isolated parser.
         None
@@ -932,6 +961,34 @@ impl NumberingContext {
         self.choose_with_verified_airing(title, is_batch, None)
     }
 
+    /// Validate the advertised interval independently of the wanted slot.
+    /// This is permission to inspect metadata only, never a grab mapping.
+    pub(crate) fn check_pack_range(&self, title: &str) -> Result<(i32, i32), String> {
+        let (first, last) = episode_pack_range(title).ok_or("Missing explicit episode range")?;
+        let heading = source_heading(title, true)?;
+        let mut tokens = SOURCE_EPISODE.captures_iter(title);
+        let payload = tokens.next().and_then(|caps| caps.name("payload"));
+        if self.cumulative_offset != 0
+            || !valid_pack_bounds(first, last, self.episode_count.unwrap_or_default())
+            || heading.first_episode != Some(first)
+            || heading.season.is_some_and(|s| s != self.expected_season)
+            || payload.is_none_or(|p| {
+                EPISODE_PACK
+                    .captures(title)
+                    .and_then(|m| m.get(1))
+                    .is_none_or(|matched| matched.start() != p.start() || matched.end() != p.end())
+            })
+            || tokens.next().is_some()
+            || SOURCE_PACK_RANGE.is_match(title)
+            || NUMBERED_SPECIAL.is_match(title)
+            || media::is_special_release(title)
+        {
+            return Err("Episode mapping: ambiguous or out-of-bounds episode pack".into());
+        }
+        self.validate_provider_numbers(&(first..=last).collect::<Vec<_>>(), None)?;
+        Ok((first, last))
+    }
+
     /// Each slot beyond the primary source's contiguous identity map needs
     /// evidence from this entry. The requested episode needs its own airing.
     pub(crate) async fn verified_airing(
@@ -1042,6 +1099,9 @@ impl NumberingContext {
         is_batch: bool,
         aired: Option<VerifiedAiredEpisode>,
     ) -> Result<ReleaseMapping, String> {
+        if episode_pack_range(title).is_some() {
+            return Err("Episode mapping: episode range requires a verified file selection".into());
+        }
         let heading = source_heading(title, is_batch)?;
         if self.anilist_id == 0 || (self.tv_series && media::is_special_release(title)) {
             return Err("Episode mapping: source episode needs an explicit mapping".into());
@@ -1764,6 +1824,39 @@ mod tests {
             expected_season: if offset == 0 { 1 } else { 2 },
             provider_plan: None,
         }
+    }
+
+    #[test]
+    fn episode_prefixed_ranges_require_a_bounded_unambiguous_pack() {
+        let ctx = context(0);
+        for title in [
+            "Series E01-E11 WEB-DL 1080p",
+            "Series ep03 ~ ep.11",
+            "Series S01E01-E11",
+        ] {
+            let (first, last) = ctx.check_pack_range(title).unwrap();
+            assert!(matches!(first, 1 | 3));
+            assert_eq!(last, 11);
+            assert!(ctx.choose(title, false).is_err());
+            assert!(ctx.choose(title, true).is_err());
+            assert!(context(13).check_pack_range(title).is_err());
+        }
+        for title in [
+            "Series E01-E14",
+            "Series S02E01-E11",
+            "Series E01-E11 E15",
+            "Series E01-E11 - E12",
+            "Series S01E01-E250",
+            "Series S01E11-E01",
+            "Series E00-E11",
+        ] {
+            assert!(ctx.check_pack_range(title).is_err(), "{title}");
+            assert!(ctx.choose(title, false).is_err(), "{title}");
+            assert!(ctx.choose(title, true).is_err(), "{title}");
+        }
+        assert_eq!(episode_pack_range("Series S01E01-E02"), None);
+        assert_eq!(episode_pack_range("Series 2 - 11"), None);
+        assert!(ctx.choose("Series S01E02", false).is_ok());
     }
 
     fn returner_context() -> NumberingContext {

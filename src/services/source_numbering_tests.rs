@@ -41,6 +41,48 @@ fn entry_pack_proof_requires_complete_unique_episode_files_and_one_wanted_priori
     }
 }
 
+#[test]
+fn native_range_binds_only_one_file_and_requires_every_advertised_slot() {
+    let owner = 9000001;
+    let title = "Quiet Horizon";
+    let domain = domain(owner, title, 12, vec![entry(owner, title, 12)]);
+    let hash = "bbc19f4ddcce0fdd8f33c9da7953bca301a83f8c";
+    let mut files: Vec<_> = (3..=11)
+        .map(|n| format!("{title} E03-E11 WEB-DL 1080p/{title} E{n:02} WEB-DL 1080p.mkv"))
+        .collect();
+    let bind = |files: &[String], episode| {
+        BoundSourceProof::for_native_range(domain.clone(), hash, files, episode, (3, 11))
+    };
+    let proof = bind(&files, 7).unwrap();
+    assert_eq!(proof.episodes(), [7]);
+    assert_eq!(proof.selected_indices(&files).unwrap(), [4]);
+    assert!(bind(&files, 2).is_err());
+    assert!(bind(&files, 12).is_err());
+    let mut manifest: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.as_str(), i == 4))
+        .collect();
+    proof.validate_files(hash, &manifest).unwrap();
+    manifest[1].1 = true;
+    assert!(proof.validate_files(hash, &manifest).is_err());
+    manifest[1] = ("Quiet Horizon - 04v2.mkv", false);
+    assert!(proof.validate_files(hash, &manifest).is_err());
+    assert!(bind(&files[1..], 7).is_err());
+    for name in [
+        "Other Show - 05.mkv",
+        "Quiet Horizon - 04.mkv",
+        "Quiet Horizon S02E05.mkv",
+        "Quiet Horizon E01-E05.mkv",
+    ] {
+        let mut invalid = files.clone();
+        invalid[2] = name.into();
+        assert!(bind(&invalid, 7).is_err(), "{name}");
+    }
+    files.push("Quiet Horizon - 12.mkv".into());
+    assert!(bind(&files, 7).is_err());
+}
+
 fn entry(id: i64, title: &str, count: i32) -> DomainEntry {
     DomainEntry {
         anilist_id: id,

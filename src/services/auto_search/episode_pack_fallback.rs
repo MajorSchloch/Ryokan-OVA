@@ -51,6 +51,7 @@ pub(crate) async fn find_finished_backfill_packs(
         None,
         Some(&lookups),
         config.media_requirements_enabled.then_some(mirrors),
+        None,
     )
     .await;
 
@@ -152,6 +153,7 @@ pub(crate) async fn find_single_episode_batch_fallback(
     eligible: Option<CandidateFilter<'_>>,
     lookups: Option<&BatchLookups>,
     missing: &[i32],
+    range_checks: Option<&mut Vec<SearchResult>>,
 ) -> (Option<SearchResult>, Vec<String>) {
     find_episode_batch_fallback(
         db,
@@ -164,6 +166,7 @@ pub(crate) async fn find_single_episode_batch_fallback(
         lookups,
         None,
         missing,
+        range_checks,
     )
     .await
 }
@@ -182,6 +185,7 @@ pub(crate) async fn find_episode_batch_fallback(
     lookups: Option<&BatchLookups>,
     additional: Option<AdditionalPackEpisodes<'_>>,
     missing: &[i32],
+    range_checks: Option<&mut Vec<SearchResult>>,
 ) -> (Option<SearchResult>, Vec<String>) {
     let SearchTarget::Episode(episode) = *target else {
         return (None, Vec::new());
@@ -207,6 +211,7 @@ pub(crate) async fn find_episode_batch_fallback(
         additional.map(|_| &eligible_group as CandidateFilter<'_>),
         lookups,
         None,
+        range_checks,
     )
     .await;
 

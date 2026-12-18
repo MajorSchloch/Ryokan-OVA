@@ -574,6 +574,7 @@ pub(crate) async fn ranked_for_target_with_filter(
             eligible,
             None,
             None,
+            None,
         )
         .await;
         let mut diagnostics = fuzzy_only;
@@ -833,6 +834,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -864,6 +866,7 @@ async fn collect_scored_batches_for_target_filtered(
     eligible: Option<CandidateFilter<'_>>,
     lookups: Option<&BatchLookups>,
     mirrors: Option<&mut Vec<SearchResult>>,
+    range_checks: Option<&mut Vec<SearchResult>>,
 ) -> (Vec<SearchResult>, Vec<String>) {
     let require_verbatim = mode != BatchSearchMode::Interactive;
     let allow_single_episode_pack = mode != BatchSearchMode::Automatic;
@@ -1258,6 +1261,29 @@ async fn collect_scored_batches_for_target_filtered(
         // still need byte-level pack evidence before automatic selection.
         mirrors.extend(scored.iter().filter(|c| usenet_candidate(c)).cloned());
         scored.retain(ordinary_pack);
+    }
+    // Keep unproven ranges out of the ordinary candidate list, including
+    // RSS, upgrades and whole-pack searches. Only a missing-episode caller
+    // can ask to inspect a stopped torrent after all proven choices fail.
+    if mode == BatchSearchMode::EpisodeFallback
+        && let Some(checks) = range_checks
+    {
+        scored.retain(|c| {
+            let inspect = !usenet_candidate(c)
+                && c.is_batch
+                && c.release_mapping.is_none()
+                && c.replay_episodes.is_none()
+                && c.info_hash.len() == 40
+                && c.info_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                && c.match_provenance
+                    .as_ref()
+                    .is_some_and(|p| p.kind == MatchKind::Verbatim)
+                && crate::services::release_numbering::episode_pack_range(&c.title).is_some();
+            if inspect {
+                checks.push(c.clone());
+            }
+            !inspect
+        });
     }
     let mut diagnostics = fuzzy_rejected.into_inner().unwrap_or_default();
     if require_verbatim {

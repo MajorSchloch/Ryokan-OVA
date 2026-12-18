@@ -5,6 +5,28 @@ use crate::services::download_client::{
 use crate::services::source_numbering::tests::{lagoon_files, lagoon_proof};
 use std::sync::Mutex;
 
+#[test]
+fn native_range_does_not_discard_tracker_credentials_or_webseeds() {
+    let source = "magnet:?xt=urn:btih:7070707070707070707070707070707070707070";
+    assert!(hash_only_transport(source, false));
+    assert!(!hash_only_transport(source, true));
+    let first = format!("{source}&tr=udp://one.test:80/announce");
+    assert!(!hash_only_transport(&first, true));
+    let multi = format!("{first}&tr=udp://two.test:80/announce");
+    assert!(hash_only_transport(&multi, true));
+    for field in [
+        "tr=https://one.test/key/announce",
+        "tr=udp://user@one.test/announce",
+        "tr=udp://one.test/announce%3Fkey%3Dsecret",
+        "ws=https://seed.test/",
+        "xs=https://seed.test/file",
+    ] {
+        for private in [true, false] {
+            assert!(!hash_only_transport(&format!("{multi}&{field}"), private));
+        }
+    }
+}
+
 struct StrictClient {
     files: Mutex<Vec<DownloadFile>>,
     events: Mutex<Vec<&'static str>>,

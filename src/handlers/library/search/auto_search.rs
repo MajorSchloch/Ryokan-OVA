@@ -488,6 +488,7 @@ struct EpisodeChoices {
     fuzzy_titles: Vec<String>,
     batch_lookups: auto_search::BatchLookups,
     occupied: Vec<String>,
+    range_hold: Option<String>,
 }
 
 /// `by_anilist` says `request_id` is an AniList id (`?by=anilist`, see
@@ -1099,6 +1100,7 @@ async fn run_auto_search_targets_with_upgrades(
             }
         }
         let mut used_batch_fallback = false;
+        let mut range_inspection = None;
         let mut batch_diagnostics = Vec::new();
         // A recent episode check may run between season-wide scans. Keep its
         // fallback until we know whether one target-quality pack can fill the gaps.
@@ -1140,6 +1142,7 @@ async fn run_auto_search_targets_with_upgrades(
                     .map_err(|reason| (axum::http::StatusCode::SERVICE_UNAVAILABLE, reason))?;
             }
             if best_pick.is_none() || backfill_episodes.len() >= 2 {
+                let mut ranges = Vec::new();
                 let (pack, diagnostics) = auto_search::find_single_episode_batch_fallback(
                     &state.db,
                     &detail,
@@ -1150,6 +1153,8 @@ async fn run_auto_search_targets_with_upgrades(
                     Some(&available_pack),
                     Some(&choices.batch_lookups),
                     &backfill_episodes,
+                    (!is_upgrade && requirements.enabled && best_pick.is_none())
+                        .then_some(&mut ranges),
                 )
                 .await;
                 batch_diagnostics = diagnostics;
@@ -1165,11 +1170,54 @@ async fn run_auto_search_targets_with_upgrades(
                     verified_url = None;
                     resolved_at_retry = false;
                     used_batch_fallback = true;
+                } else if best_pick.is_none() {
+                    // This is an inspection candidate only. No ordinary add is
+                    // allowed if the stopped-client proof cannot be built.
+                    let mut checks =
+                        crate::services::download_client::source_guard::SourceChecks::ranked();
+                    for candidate in ranges
+                        .into_iter()
+                        .filter(|c| {
+                            transport_ok(c)
+                                && !choices
+                                    .occupied
+                                    .iter()
+                                    .any(|hash| hash.eq_ignore_ascii_case(&c.info_hash))
+                                && !series_id.is_some_and(|sid| {
+                                    duplicate_sources.contains(sid, target_episode, c)
+                                })
+                                && trial_sources.as_ref().is_none_or(|sources| {
+                                    sources.check(&c.info_hash, &c.title, c.into()).is_ok()
+                                })
+                        })
+                        .take(3)
+                    {
+                        match crate::services::source_numbering_grab::RangeInspection::check(
+                            &state.db,
+                            &detail,
+                            &candidate,
+                            target_episode,
+                            candidate
+                                .indexer_id
+                                .is_some_and(|id| pt_indexer_ids.contains(&id)),
+                            &mut checks,
+                        )
+                        .await
+                        {
+                            Ok(inspection) => {
+                                range_inspection = Some(inspection);
+                                best_pick = Some(candidate);
+                                used_batch_fallback = true;
+                                break;
+                            }
+                            Err(reason) => batch_diagnostics.push(reason),
+                        }
+                    }
                 }
             }
         }
         match best_pick {
-            Some(result) => {
+            Some(mut result) => {
                 let is_backfill = result
                     .release_mapping
                     .as_ref()
@@ -1393,17 +1441,19 @@ async fn run_auto_search_targets_with_upgrades(
                         }
                     }
                 }
-                let check_route = demand.is_some() || upgrades.duplicate.is_some();
+                let check_route =
+                    demand.is_some() || upgrades.duplicate.is_some() || range_inspection.is_some();
                 if check_route
                     && let Some(id) = result.indexer_id
-                    && !state
-                        .indexers
-                        .read()
-                        .await
-                        .iter()
-                        .any(|indexer| indexer.id() == id)
+                    && !state.indexers.read().await.iter().any(|indexer| {
+                        indexer.id() == id
+                            && (range_inspection.is_none()
+                                || indexer.is_private_tracker() == pt_indexer_ids.contains(&id))
+                    })
                 {
-                    skipped.push(format!("{label}: search source was disabled or removed"));
+                    skipped.push(format!(
+                        "{label}: search source is no longer available for this grab"
+                    ));
                     continue;
                 }
                 let routed = if (upgrades.recent_demand.is_some()
@@ -1554,6 +1604,50 @@ async fn run_auto_search_targets_with_upgrades(
                     ));
                     continue;
                 }
+                let mut bound_prepared = None;
+                if let Some(inspection) = range_inspection {
+                    use crate::services::source_numbering_grab::RangeHold;
+                    match inspection.prepare(&state.db, &*qbit).await {
+                        Ok(prepared) => {
+                            result.release_mapping = Some(prepared.mapping().clone());
+                            result.is_batch = false;
+                            if !can_retry_one_episode(&result, target_episode)
+                                || !eligible(&result, &incoming_classification)
+                            {
+                                skipped.push(format!(
+                                    "{label}: selected pack file is no longer eligible"
+                                ));
+                                continue;
+                            }
+                            bound_prepared = Some(prepared);
+                        }
+                        Err(hold) => {
+                            let reason = match hold {
+                                RangeHold::Occupied => SOURCE_ALREADY_PRESENT.to_owned(),
+                                RangeHold::InvalidManifest(reason) => reason,
+                                RangeHold::Client(reason) => {
+                                    skipped.push(format!("{label}: {reason}"));
+                                    continue;
+                                }
+                            };
+                            logger::info(
+                                &state.db,
+                                LogCategory::AutoSearch,
+                                &format!("{label}: pack held"),
+                                &reason,
+                            )
+                            .await;
+                            choices.occupied.push(result.info_hash.clone());
+                            if choices.occupied.len() < auto_search::MAX_OCCUPIED_SOURCES {
+                                choices.range_hold = Some(reason);
+                                retry_target = Some((idx, target));
+                            } else {
+                                skipped.push(format!("{label}: {reason}"));
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if let Some(sid) =
                     retry_series.or_else(|| series_id.filter(|_| is_backfill && demand.is_some()))
                 {
@@ -1624,10 +1718,12 @@ async fn run_auto_search_targets_with_upgrades(
                     }
                 }
                 let mut receiver = None;
-                let mut bound_prepared = None;
                 let mut occupied_source = false;
                 let selective_outcome: Result<(Option<Vec<usize>>, String), String> =
-                    if let Some(mapping) = result.release_mapping.as_ref().filter(|_| receive_only)
+                    if let Some(prepared) = &bound_prepared {
+                        Ok((prepared.kept.clone(), prepared.info_hash.clone()))
+                    } else if let Some(mapping) =
+                        result.release_mapping.as_ref().filter(|_| receive_only)
                     {
                         crate::services::receive_only::prepare(
                             &state.db,
@@ -2103,7 +2199,7 @@ async fn run_auto_search_targets_with_upgrades(
                     )
                     .await;
                 }
-                if let Some(reason) = source_hold {
+                if let Some(reason) = choices.range_hold.as_ref().or(source_hold.as_ref()) {
                     skipped.push(format!("{label}: {reason}"));
                 } else if !choices.occupied.is_empty() {
                     skipped.push(format!(

@@ -145,6 +145,13 @@ pub enum ProofProvenance {
         verifier_version: u32,
         publication_url: String,
     },
+    /// Full file list read from a new, stopped metadata-only job. The
+    /// advertised range can be smaller than the catalogued season.
+    NativeEntryPack {
+        verifier_version: u32,
+        first: i32,
+        last: i32,
+    },
     AutomaticNamedPack {
         evidence: NamedPackEvidence,
     },
@@ -740,6 +747,7 @@ impl BoundSourceProof {
                 publication_url, ..
             } => Some(publication_url),
             ProofProvenance::AutomaticNamedPack { evidence } => Some(&evidence.publication_url),
+            ProofProvenance::NativeEntryPack { .. } => None,
         }
     }
 
@@ -749,6 +757,45 @@ impl BoundSourceProof {
         published_files: &[String],
         publication_url: &str,
         episode: i32,
+    ) -> Result<Self, String> {
+        Self::entry_selection(
+            domain,
+            info_hash,
+            published_files,
+            episode,
+            ProofProvenance::AutomaticEntryPack {
+                verifier_version: 1,
+                publication_url: publication_url.to_string(),
+            },
+        )
+    }
+
+    pub(crate) fn for_native_range(
+        domain: SourceDomain,
+        info_hash: &str,
+        files: &[String],
+        episode: i32,
+        (first, last): (i32, i32),
+    ) -> Result<Self, String> {
+        Self::entry_selection(
+            domain,
+            info_hash,
+            files,
+            episode,
+            ProofProvenance::NativeEntryPack {
+                verifier_version: 1,
+                first,
+                last,
+            },
+        )
+    }
+
+    fn entry_selection(
+        domain: SourceDomain,
+        info_hash: &str,
+        published_files: &[String],
+        episode: i32,
+        evidence: ProofProvenance,
     ) -> Result<Self, String> {
         let owner = domain.root_anilist_id;
         let preview = prepare_review(domain, info_hash, published_files, owner)?;
@@ -767,10 +814,7 @@ impl BoundSourceProof {
         }
         let mut proof = preview.confirm(&selected)?;
         proof.version = 2;
-        proof.provenance = Some(ProofProvenance::AutomaticEntryPack {
-            verifier_version: 1,
-            publication_url: publication_url.to_string(),
-        });
+        proof.provenance = Some(evidence);
         proof.validate()?;
         Ok(proof)
     }
@@ -802,6 +846,13 @@ impl BoundSourceProof {
             {
                 Ok(ProofOrigin::AutomaticEntryPack)
             }
+            (
+                2,
+                Some(ProofProvenance::NativeEntryPack {
+                    verifier_version: 1,
+                    ..
+                }),
+            ) => Ok(ProofOrigin::AutomaticEntryPack),
             (2, Some(ProofProvenance::AutomaticNamedPack { evidence }))
                 if evidence.verifier_version == 1
                     && crate::services::nyaa::view_page_url(&evidence.publication_url)
@@ -902,6 +953,15 @@ impl BoundSourceProof {
                 ));
             }
             let mut episodes = BTreeSet::new();
+            let native_range = match self.provenance {
+                Some(ProofProvenance::NativeEntryPack { first, last, .. }) => {
+                    if !crate::services::release_numbering::valid_pack_bounds(first, last, count) {
+                        return Err(fail("invalid native episode range"));
+                    }
+                    Some((first, last))
+                }
+                _ => None,
+            };
             for file in preview.files.iter().filter(|file| {
                 auto_search::main_video_file(
                     Path::new(&file.name),
@@ -915,8 +975,24 @@ impl BoundSourceProof {
                 {
                     return Err(fail("entry-pack proof has conflicting episode files"));
                 }
+                if native_range.is_some() {
+                    let basename = Path::new(&file.name)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or_else(|| fail("invalid entry pack filename"))?;
+                    let (span, season) =
+                        crate::services::release_numbering::validated_source_file_span(basename)?;
+                    validate_source_file_identity(
+                        &self.domain,
+                        &file.name,
+                        span,
+                        season,
+                        SourceTitleCheck::ResolveUnique,
+                    )?;
+                }
             }
-            if count < 2 || episodes.into_iter().ne(1..=count) {
+            let (first, last) = native_range.unwrap_or((1, count));
+            if count < 2 || episodes.into_iter().ne(first..=last) {
                 return Err(fail("entry-pack proof has incomplete episode coverage"));
             }
         }
