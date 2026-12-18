@@ -141,6 +141,10 @@ pub(crate) struct PreparedBoundGrab {
 }
 
 impl PreparedBoundGrab {
+    pub(crate) fn mapping(&self) -> &ReleaseMapping {
+        &self.mapping
+    }
+
     /// Call only after durable source ownership was recorded. Recheck the
     /// client selection at that boundary; pre-existing jobs keep their state.
     pub async fn resume_after_record(&self, client: &dyn DownloadClient) -> Result<(), String> {
@@ -303,6 +307,184 @@ async fn prepare_bound(
         }
         AddOutcome::Added => {}
     }
+    select_stopped(client, info_hash, mapping, recovery)
+        .await
+        .map(Some)
+}
+
+/// A range from an indexer has no independently published file list. Only
+/// the stopped, hash-bound native job can supply that list. Never take over
+/// an existing job or change the selection of a previous grab.
+pub(crate) struct RangeInspection {
+    hash: String,
+    range: (i32, i32),
+    episode: i32,
+    domain: super::source_numbering::SourceDomain,
+}
+
+pub(crate) enum RangeHold {
+    Occupied,
+    InvalidManifest(String),
+    Client(String),
+}
+
+impl From<String> for RangeHold {
+    fn from(reason: String) -> Self {
+        Self::Client(reason)
+    }
+}
+
+// The native stopped add uses the hash alone to avoid merging trackers
+// into an existing job. Reject transport-specific parameters. An aggregate
+// feed can carry a private-tracker upgrade flag even for plain UDP swarms.
+// In that case require multiple distinct, unauthenticated UDP announces.
+fn hash_only_transport(magnet: &str, private_feed: bool) -> bool {
+    let Ok(url) = reqwest::Url::parse(magnet) else {
+        return false;
+    };
+    if url.scheme() != "magnet" || url.fragment().is_some() {
+        return false;
+    }
+    let mut hosts = std::collections::HashSet::new();
+    for (key, value) in url.query_pairs() {
+        match key.to_ascii_lowercase().as_str() {
+            "xt" | "dn" | "xl" => continue,
+            "tr" => {}
+            _ => return false,
+        }
+        let Ok(tracker) = reqwest::Url::parse(&value) else {
+            return false;
+        };
+        let Some(host) = tracker.host_str() else {
+            return false;
+        };
+        if (tracker.scheme() != "udp"
+            && (private_feed || !matches!(tracker.scheme(), "http" | "https")))
+            || !tracker.username().is_empty()
+            || tracker.password().is_some()
+            || tracker.query().is_some()
+            || tracker.fragment().is_some()
+            || !matches!(tracker.path(), "" | "/" | "/announce" | "/announce/")
+        {
+            return false;
+        }
+        hosts.insert(host.to_ascii_lowercase());
+    }
+    !private_feed || hosts.len() >= 2
+}
+
+impl RangeInspection {
+    pub(crate) async fn check(
+        db: &sqlx::SqlitePool,
+        detail: &super::anilist::AnimeDetail,
+        result: &super::nyaa::SearchResult,
+        episode: i32,
+        private_feed: bool,
+        checks: &mut super::download_client::source_guard::SourceChecks,
+    ) -> Result<Self, String> {
+        use super::{anime_relations, auto_search, release_numbering, source_numbering};
+        let hash = source_numbering::normalized_hash(&result.info_hash)?;
+        let row = crate::models::series::get_by_anilist_id(db, detail.id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("Missing tracked release")?;
+        if detail.id <= 0
+            || !super::media::is_tv_format(&detail.format)
+            || row.cumulative_prior_episodes != 0
+            || anime_relations::has_source_namespace(detail.id)
+            || anime_relations::offset_for(detail.id, detail.id_mal).is_some()
+            || auto_search::verified_source::has_source_history(db, &hash).await?
+        {
+            return Err(
+                "Episode mapping: range requires a new, unambiguous entry-relative source".into(),
+            );
+        }
+        release_numbering::SourceIdentityChecks::from_detail(detail).check_result(result)?;
+        let domain = source_numbering::load_domain(db, detail.id).await?;
+        let context = release_numbering::NumberingContext::load(
+            detail.id,
+            detail.id_mal,
+            &detail.format,
+            detail.episodes,
+            0,
+            domain.source_season,
+        )
+        .await?;
+        let range = context.check_pack_range(&result.title)?;
+        if !(range.0..=range.1).contains(&episode) {
+            return Err("Episode mapping: wanted episode outside advertised range".into());
+        }
+        let (magnet, _) = checks
+            .prepare(
+                db,
+                ("indexer", result.indexer_id),
+                auto_search::verified_source::grab_url(result, false),
+                &hash,
+                true,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if !hash_only_transport(&magnet, private_feed) {
+            return Err("Episode mapping: this pack needs tracker-specific metadata".into());
+        }
+        Ok(Self {
+            hash,
+            range,
+            episode,
+            domain,
+        })
+    }
+
+    pub(crate) async fn prepare(
+        self,
+        db: &sqlx::SqlitePool,
+        client: &dyn DownloadClient,
+    ) -> Result<PreparedBoundGrab, RangeHold> {
+        use super::{auto_search, source_numbering};
+        if client.protocol() != "torrent"
+            || auto_search::verified_source::has_source_history(db, &self.hash).await?
+            || source_numbering::load_domain(db, self.domain.root_anilist_id).await? != self.domain
+        {
+            return Err(RangeHold::Client(
+                "Episode mapping: source ownership, route or numbering changed".into(),
+            ));
+        }
+        if client
+            .list_scoped()
+            .await?
+            .iter()
+            .any(|item| item.hash.eq_ignore_ascii_case(&self.hash))
+            || client.add_torrent_metadata_only(&self.hash).await? == AddOutcome::AlreadyPresent
+        {
+            return Err(RangeHold::Occupied);
+        }
+        client.pause(&self.hash).await?;
+        let files = wait_for_files(client, &self.hash, std::time::Duration::from_secs(10)).await?;
+        let names: Vec<_> = files.into_iter().map(|file| file.name).collect();
+        let proof = BoundSourceProof::for_native_range(
+            self.domain,
+            &self.hash,
+            &names,
+            self.episode,
+            self.range,
+        )
+        .map_err(RangeHold::InvalidManifest)?;
+        let mapping = ReleaseMapping::from_bound_source(&proof)?;
+        select_stopped(client, &self.hash, &mapping, None)
+            .await
+            .map_err(RangeHold::Client)
+    }
+}
+
+async fn select_stopped(
+    client: &dyn DownloadClient,
+    info_hash: &str,
+    mapping: &ReleaseMapping,
+    recovery: Option<MetadataRecovery>,
+) -> Result<PreparedBoundGrab, String> {
+    let proof = mapping
+        .bound_source()
+        .ok_or("Episode mapping: missing source proof")?;
     // The strict native method returns only after metadata is ready and the
     // new job is stopped. Verify stop control before changing priorities;
     // a legacy paused-add or whole-download fallback is never permitted.
@@ -334,7 +516,7 @@ async fn prepare_bound(
         // whole download when metadata or a priority operation fails.
         let _ = client.pause(info_hash).await;
     }
-    validated.map(Some)
+    validated
 }
 
 pub(crate) async fn verify_client_selection(

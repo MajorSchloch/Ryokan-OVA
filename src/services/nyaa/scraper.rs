@@ -361,6 +361,9 @@ pub(super) fn sanitize_query_for_nyaa(query: &str) -> String {
 }
 
 fn detect_batch(title: &str) -> bool {
+    if crate::services::release_numbering::episode_pack_range(title).is_some() {
+        return true;
+    }
     let lower = title.to_lowercase();
 
     // Explicit batch keywords.

@@ -478,6 +478,13 @@ pub(crate) async fn refresh(db: &SqlitePool, proof: &BoundSourceProof) -> Result
                 ));
             }
         }
+        Some(ProofProvenance::NativeEntryPack { .. }) => {
+            // This receipt verifies the current grab through import. A later
+            // search cannot refetch a native manifest from a publication URL.
+            return Err(fail(
+                "this range needs fresh stopped-client metadata before reuse",
+            ));
+        }
         Some(ProofProvenance::AutomaticNamedPack { evidence }) => {
             named_pack::refresh(db, proof, evidence).await?;
         }

@@ -14,6 +14,8 @@ use std::sync::{
 mod existing_bound_sources;
 #[path = "finished_add_backfill.rs"]
 mod finished_add_backfill;
+#[path = "indexed_range.rs"]
+mod indexed_range;
 #[path = "root_pack_discovery.rs"]
 mod root_pack_discovery;
 
