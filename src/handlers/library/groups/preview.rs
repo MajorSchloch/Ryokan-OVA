@@ -203,7 +203,7 @@ fn project(
     follows: Vec<release_follows::Follow>,
     title_language: String,
 ) -> Result<Preview, Error> {
-    let title = group.title.clone();
+    let title = group.display_title().to_owned();
     let source_provider = group
         .entries
         .iter()

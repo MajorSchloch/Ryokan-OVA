@@ -78,9 +78,10 @@ pub(crate) async fn parent_for_provider(
             .into_iter()
             .map(|(provider_id, title)| groups::Entry::titled(provider_id, title))
             .collect::<Vec<_>>();
-        let title = groups::curated_title(&entries, Some(&saved))
-            .map(str::to_owned)
-            .unwrap_or(saved);
+        let title = match groups::curated_title(&entries, Some(&saved)) {
+            Some(title) => title.to_owned(),
+            None => groups::titles::breadcrumb(db, &page, saved).await?,
+        };
         return Ok(Some((page, title)));
     }
     let groups = groups::load_groups(db, false, None).await?.groups;

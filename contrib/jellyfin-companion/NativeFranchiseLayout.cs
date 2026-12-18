@@ -21,7 +21,8 @@ internal sealed record NativeSeason(int AniListId, int Number, string Title, str
 internal sealed record NativeLayout(string FranchiseId, string LibraryName, string Title, string SeriesPath, NativeSeason[] Seasons);
 
 internal sealed record NativeRegistration(NativeLayout Layout, FranchiseGuide? Guide,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] NativeFeature[]? Features = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] NativeFeature[]? Features = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CorrectedTitle = null);
 internal sealed record NativeRegistry(Guid Revision, NativeRegistration[] Groups);
 
 public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)

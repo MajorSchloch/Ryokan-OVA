@@ -177,7 +177,7 @@ public sealed partial class NativeFranchiseMigration
                 var replacements = change.After.Layout.Seasons.SelectMany(s => s.Videos)
                     .Count(v => change.Install.ContainsKey(v.TargetPath));
                 var removed = layout.Seasons.Sum(s => s.Videos.Length) - change.Stable.Count;
-                pass.Change = new(layout.Title, replacements, removed, DateTimeOffset.UtcNow);
+                pass.Change = new(group.CorrectedTitle ?? layout.Title, replacements, removed, DateTimeOffset.UtcNow);
                 return true; // Re-read the catalog, index and scope after our scan.
             }
             catch (AwaitingReplacementIndex waiting)

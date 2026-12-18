@@ -625,7 +625,9 @@ public sealed partial class NativeFranchiseMigration(
     private Dictionary<string, BaseItem> VerifyNative(NativeLayout layout)
     {
         var group = FindGroup(layout);
-        if (group is null || group.Name != layout.Title)
+        var registration = state.Find(layout.SeriesPath);
+        if (group is null || (group.Name != layout.Title && (registration?.Layout.FranchiseId != layout.FranchiseId
+            || registration.CorrectedTitle is null || group.Name != registration.CorrectedTitle)))
         {
             throw new InvalidOperationException("Jellyfin did not scan the franchise as a native series with the expected title.");
         }
