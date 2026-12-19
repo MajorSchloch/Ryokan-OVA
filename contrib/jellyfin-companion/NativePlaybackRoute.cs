@@ -9,7 +9,7 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
     internal static bool Eligible(NativeRegistration group)
     {
         if (group.Guide is not { CuratedReleaseOrder: true, Route.Count: > 0, ReleaseOrder: not null } guide
-            || guide.FranchiseId != group.Layout.FranchiseId || guide.Route.Any(release => release.Optional))
+            || guide.Route.Any(release => release.Optional))
             return false;
 
         // Avoid changing Jellyfin's progress rules for already aligned series

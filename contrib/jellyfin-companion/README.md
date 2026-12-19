@@ -147,6 +147,10 @@ Companion checks the route again after library scans. A change to the Ryokan rou
 
 Companion 0.8 adds a format label such as **TV**, **Movie** or **OVA** to each managed release poster with usable artwork. A reviewed guide can also mark a release **Optional**. The label is part of the season image that Jellyfin serves to its clients. The plugin keeps the original artwork and generates a separate image for display.
 
+An attached special gets its own format and optional badge when its shelf contains a single file that matches one guide release. Shared or ambiguous shelves keep a neutral **Special** badge. A side story or movie is only marked optional when the guide says so.
+
+Older groups can keep their original AniList key when Ryokan assigns a franchise key. Companion checks the owner, registered releases, source folders and season paths before using the updated guide for posters, season names and playback. This leaves paths, item IDs and viewing history in place. If ownership is unclear, Jellyfin keeps its native presentation.
+
 Ryokan links to the guide it uses in the franchise’s Releases view. For example, KonoSuba places *Legend of Crimson* after Season 2 and Megumin’s prequel before Season 3. Evangelion keeps the TV series, theatrical ending and Rebuild films together. [KonoSuba guide](https://animeinorder.com/konosuba-watch-order#recommended) · [Evangelion guide](https://animeinorder.com/evangelion-watch-order#recommended)
 
 ## Independent storylines

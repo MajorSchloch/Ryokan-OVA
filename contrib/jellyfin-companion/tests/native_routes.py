@@ -7,7 +7,7 @@ import uuid
 from urllib.parse import urlencode
 
 from library import ACTIVATE, PREPARE, group, release
-from verify import GUID, Jellyfin, main, wait_for, write_media
+from verify import ASSEMBLY, GUID, Jellyfin, main, wait_for, write_media
 
 
 def run(args, root, container, base):
@@ -150,10 +150,26 @@ def run(args, root, container, base):
 
     for part in (movie, recap):
         (root / part["alias"]).rename(media / part["alias"])
+    # The catalog now uses a saved franchise key. The installed layout must
+    # keep its original identity, even when adding releases to that layout.
+    original_key = guide["franchiseId"]
+    guide["franchiseId"] = "ryokan:" + uuid.uuid4().hex
+    (media / ".ryokan-franchises.json").write_text(json.dumps({"schemaVersion": 1, "franchises": [guide]}))
     app.call(config, "POST", dict(app.call(config), EnableAutomaticUpdates=True), 204)
     app.run_task("RefreshLibrary")
     wait_for(lambda: len(episodes()) == 7 and len(app.items("Series")) == 1, 120)
+    registry = root / "config/plugins" / ASSEMBLY / "native-franchise/library-groups.json"
+    registered, = json.loads(registry.read_text())["groups"]
+    assert registered["layout"]["franchiseId"] == original_key
+    assert registered["guide"]["franchiseId"] == guide["franchiseId"]
     files, shelf = episodes(), seasons()
+
+    def bonus_poster():
+        images = app.call(f"/Items/{shelf[2]}/Images")
+        return next((i["Path"] for i in images if i["ImageType"] == "Primary"
+                     and i["Path"].startswith("/cache/ryokan-season-posters/")), None)
+
+    optional_poster = wait_for(bonus_poster, 120)
     assert before.items() <= files.items() and initial_seasons.items() <= shelf.items()
     displayed = viewer.call(f"/Shows/{sid}/Seasons?userId={user}")["Items"]
     assert [s["IndexNumber"] for s in displayed] == [1, 2, 4, 3, 5]
@@ -262,6 +278,26 @@ def run(args, root, container, base):
     wait_for(lambda: queue(startItemId=sequence[0], limit=150) == physical, 120)
     assert queue(adjacentTo=sequence[1]) == physical[:3]
     assert next_up() == [options[1]]
+    def changed_poster():
+        path = bonus_poster()
+        return path if path != optional_poster else None
+
+    plain_poster = wait_for(changed_poster, 120)
+    ending["optional"] = True
+    (media / ".ryokan-franchises.json").write_text(json.dumps({"schemaVersion": 1, "franchises": [guide]}))
+    app.run_task("RefreshLibrary")
+    wait_for(lambda: bonus_poster() == optional_poster, 120)
+    # Two guide releases claim the same attachment. Don't imply either
+    # identity or show an optional badge, even if both say optional.
+    copy = dict(ending, aniListId=510006, title="Another ending", sourceProviderId=None, alias=None)
+    parts.append(copy)
+    guide["releaseOrder"].append(copy["aniListId"])
+    (media / ".ryokan-franchises.json").write_text(json.dumps({"schemaVersion": 1, "franchises": [guide]}))
+    app.run_task("RefreshLibrary")
+    wait_for(lambda: copy["aniListId"] in json.loads(registry.read_text())["groups"][0]["guide"]["releaseOrder"], 120)
+    shelf_by_number = {s["IndexNumber"]: s["Name"] for s in viewer.call(f"/Shows/{sid}/Seasons?userId={user}")["Items"]}
+    assert shelf_by_number[2] == canonical[2]
+    wait_for(lambda: bonus_poster() == plain_poster, 120)
     print("Verified curated Next Up, native queues, direct optional access, IDs and both viewers' progress.", flush=True)
 
 

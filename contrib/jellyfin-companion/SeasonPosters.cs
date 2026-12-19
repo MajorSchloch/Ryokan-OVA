@@ -7,13 +7,15 @@ using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.IO;
 using MediaBrowser.Model.Tasks;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using SkiaSharp;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
 /// <summary>Native primary artwork for a release with a saved season mapping.</summary>
-public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSystem, ILogger<SeasonPosters> log)
+public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSystem, IServiceProvider services,
+    ILogger<SeasonPosters> log)
     : ILocalImageProvider, IHasOrder
 {
     private NativeRegistry? refreshed;
@@ -66,17 +68,19 @@ public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSyste
         if (!Supports(season) || Path.GetDirectoryName(season.Path) is not { } seriesPath) return null;
         try
         {
-            var group = state.Find(seriesPath);
-            var saved = group?.Layout.Seasons.FirstOrDefault(s => s.Number == season.IndexNumber && s.Videos.Length > 0
-                && Path.GetDirectoryName(s.Videos[0].TargetPath) == season.Path);
-            if (group is null || saved is null) return null;
-            var guide = group.Guide ?? FranchiseLibrary.ReadGuide();
-            if (guide?.FranchiseId != group.Layout.FranchiseId) return null;
-            var release = guide.Releases.FirstOrDefault(r => r.AniListId == saved.AniListId);
-            if (release is null) return null;
-
             var current = season.GetImagePath(ImageType.Primary);
             var source = Original(current);
+            FileSystemMetadata? Fallback() => NativeViewBuilder.IsBelow(current, Plugin.Instance.PosterCache)
+                && File.Exists(source) ? fileSystem.GetFileInfo(source) : null;
+            var group = state.Presentation().GetValueOrDefault(seriesPath);
+            var saved = group?.Layout.Seasons.FirstOrDefault(s => s.Number == season.IndexNumber && s.Videos.Length > 0
+                && Path.GetDirectoryName(s.Videos[0].TargetPath) == season.Path);
+            if (group is null || saved is null) return Fallback();
+            var guide = group.Guide ?? FranchiseLibrary.ReadGuide();
+            if (guide is null || (group.Guide is null && guide.FranchiseId != group.Layout.FranchiseId)) return Fallback();
+            var release = SeasonLabels.Identify(guide, group.Layout, saved, season, services.GetRequiredService<ILibraryManager>());
+            var label = release is not null ? Label(release) : saved.IsSpecials ? "Special" : null;
+
             if (!File.Exists(source))
             {
                 source = new[] { season.Path, saved.SourceFolder }.SelectMany(folder =>
@@ -84,13 +88,10 @@ public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSyste
                         .Select(name => Path.Combine(folder, name))).FirstOrDefault(File.Exists);
             }
             if (source is null || !File.Exists(source)) return null;
-            var label = Label(release, saved.IsSpecials);
-            FileSystemMetadata? Fallback() => NativeViewBuilder.IsBelow(current, Plugin.Instance.PosterCache)
-                ? fileSystem.GetFileInfo(source) : null;
             if (label is null) return Fallback();
             var file = new FileInfo(source);
             var stamp = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-                FormattableString.Invariant($"v1\n{source}\n{file.LastWriteTimeUtc.Ticks}\n{file.Length}\n{label}"))));
+                FormattableString.Invariant($"v2\n{source}\n{file.LastWriteTimeUtc.Ticks}\n{file.Length}\n{label}"))));
             var directory = Path.Combine(Plugin.Instance.PosterCache, season.Id.ToString("N"));
             var image = Path.Combine(directory, stamp + ".jpg");
             if (!File.Exists(image))
@@ -114,9 +115,8 @@ public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSyste
         }
     }
 
-    internal static string? Label(GuideRelease release, bool specials)
+    private static string? Label(GuideRelease release)
     {
-        if (specials) return "Special";
         var format = release.Format switch
         {
             ReleaseFormat.Tv => "TV", ReleaseFormat.Ona => "ONA", ReleaseFormat.Ova => "OVA",
@@ -144,6 +144,8 @@ public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSyste
         canvas.DrawImage(art, new SKRect(0, 0, width, height), new SKSamplingOptions(SKFilterMode.Linear));
         using var type = SKTypeface.FromFamilyName("sans-serif", SKFontStyle.Bold);
         using var font = new SKFont(type, Math.Min(width * .081f, height * .09f));
+        var requiredWidth = font.MeasureText(label) + font.Size * 1.58f; // Both margins and both insets.
+        if (requiredWidth > width) font.Size *= width / requiredWidth;
         using var paint = new SKPaint { IsAntialias = true };
         float pad = font.Size * .44f, edge = font.Size * .35f;
         float top = height - edge - font.Size * 1.65f;

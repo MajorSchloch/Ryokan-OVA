@@ -37,7 +37,7 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
         if (!items.Any()) return;
         try
         {
-            var groups = state.Registry().Groups.Where(g => g.Guide is not null).ToArray();
+            var groups = state.Presentation().Values.Where(g => g.Guide is not null).ToArray();
             if (groups.Length == 0) return;
             // Avoid a database lookup for each episode, or any lookup on an
             // unrelated shelf. Names alone never establish an identity.
@@ -71,7 +71,7 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
             {
                 if (!NativeViewBuilder.IsBelow(series.Path, NativeLayoutState.LibraryPath)
                     || groups.SingleOrDefault(g => g.Layout.SeriesPath == series.Path) is not { Guide: { } guide } group
-                    || guide.FranchiseId != group.Layout.FranchiseId || guide.ReplacesMovieTitle is not null
+                    || guide.ReplacesMovieTitle is not null
                     || series.Name != group.Layout.Title) continue;
                 foreach (var item in candidates[series.Id])
                     if (item.Type == BaseItemKind.Series && item.Name == series.Name && guide.Title.Length < series.Name.Length)
@@ -82,12 +82,11 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
             {
                 if (!NativeViewBuilder.IsBelow(season.Path, NativeLayoutState.LibraryPath)
                     || Path.GetDirectoryName(season.Path) is not { } path
-                    || groups.SingleOrDefault(g => g.Layout.SeriesPath == path) is not { Guide: { } guide } group
-                    || guide.FranchiseId != group.Layout.FranchiseId) continue;
+                    || groups.SingleOrDefault(g => g.Layout.SeriesPath == path) is not { Guide: { } guide } group) continue;
                 var saved = group.Layout.Seasons.SingleOrDefault(s => s.Number == season.IndexNumber
                     && s.Title == season.Name && s.Videos.Length > 0
                     && Path.GetDirectoryName(s.Videos[0].TargetPath) == season.Path);
-                if (saved is null || Identify(guide, saved, season) is not { } release) continue;
+                if (saved is null || Identify(guide, group.Layout, saved, season, library) is not { } release) continue;
                 if (!labels.TryGetValue(path, out var names)) labels.Add(path, names = new ReleaseNames(guide));
                 var label = names.Label(release);
                 foreach (var item in candidates[season.Id])
@@ -143,17 +142,30 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
             item.ParentIndexNumber = item.IndexNumber = item.IndexNumberEnd = null;
     }
 
-    private GuideRelease? Identify(FranchiseGuide guide, NativeSeason saved, Season season)
+    internal static GuideRelease? Identify(FranchiseGuide guide, NativeLayout layout, NativeSeason saved,
+        Season season, ILibraryManager library)
     {
+        if (guide.FranchiseId != layout.FranchiseId && !NativeViewBuilder.HasProvider(season, saved.AniListId))
+            return null;
         if (!saved.IsSpecials) return guide.Releases.SingleOrDefault(r => r.AniListId == saved.AniListId);
         // A shared specials shelf has no single release name. For a standalone
         // bonus require the same file identity as the guide and playback route.
         if (saved.Videos is not [var video] || library.FindByPath(video.TargetPath, false) is not Episode episode
-            || episode.ParentId != season.Id || episode.IndexNumber != video.Number
+            || episode.ParentId != season.Id || episode.ParentIndexNumber != saved.Number || episode.IndexNumber != video.Number
             || (episode.IndexNumberEnd ?? video.Number) != (video.End ?? video.Number)) return null;
         var file = new WatchFile(video.Number, video.End ?? video.Number, episode.Id, episode.Name,
             false, 0, null, video.SpecialAniListId);
         var matches = guide.Releases.Where(r => FranchiseLibrary.MatchesSpecial(r, saved.AniListId, file)).ToArray();
-        return matches.Length == 1 ? matches[0] : null;
+        if (matches is not [var matched]) return null;
+        // Don't badge an attachment that is also represented by a regular
+        // release or claimed by a second shelf.
+        foreach (var other in layout.Seasons.Where(s => s != saved))
+        {
+            if (!other.IsSpecials && other.AniListId == matched.AniListId) return null;
+            if (other.IsSpecials && other.Videos.Any(v => v.SpecialAniListId == matched.AniListId
+                || (v.SpecialAniListId is null && matched.SpecialSource is { } source
+                    && source.ParentId == other.AniListId && source.Episode == v.Number))) return null;
+        }
+        return matched;
     }
 }

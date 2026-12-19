@@ -4,7 +4,7 @@ import uuid
 from urllib.request import Request, urlopen
 
 from library import ACTIVATE, PREPARE, group, release
-from verify import Jellyfin, main, wait_for, write_media
+from verify import ASSEMBLY, GUID, Jellyfin, docker, fixture_url, main, wait_for, write_media
 
 
 def run(args, root, container, base):
@@ -88,6 +88,48 @@ def run(args, root, container, base):
     wait_for(lambda: artwork(seasons[102]) == before[102], 120)
     assert labels() == original_labels
     assert original == covers()
+    # Reopen a saved registration with a newer catalog key, without
+    # allowing the automatic updater to rewrite the test cases.
+    config = f"/Plugins/{GUID}/Configuration"
+    app.call(config, "POST", dict(app.call(config), EnableAutomaticUpdates=False), 204)
+    registry = root / "config/plugins" / ASSEMBLY / "native-franchise/library-groups.json"
+    initial = registry.read_text()
+    guide_key = "ryokan:" + uuid.uuid4().hex
+
+    def reopen(change):
+        docker("stop", container)
+        saved = json.loads(initial)
+        entry, = saved["groups"]
+        entry["guide"]["franchiseId"] = guide_key
+        change(entry["guide"])
+        registry.write_text(json.dumps(saved))
+        docker("start", container)
+        app.base = fixture_url(container)
+        wait_for(lambda: app.call("/health", raw=True) == "Healthy")
+
+    def wrong_folder(saved):
+        saved["storylines"][0]["releases"][-1]["alias"] = "Unrelated"
+
+    def missing_member(saved):
+        saved["storylines"][0]["releases"].pop()
+        saved["releaseOrder"].pop()
+
+    for invalidate in (wrong_folder, missing_member, lambda g: g.update(ownerId=101)):
+        reopen(invalidate)
+        assert labels()[104] == "Nova (OVA)"
+        app.call(f"/RyokanCompanion/Guide/{series['Id']}", expected=404, raw=True)
+        wait_for(lambda: all(primary(s) and not cache_path(s) for s in seasons.values()), 60)
+
+    reopen(lambda g: None)
+    wait_for(lambda: all(cache_path(s) for s in seasons.values()), 60)
+    assert labels() == original_labels and original == covers()
+    guide_path = f"/RyokanCompanion/Guide/{series['Id']}"
+    assert app.call(guide_path)["route"]
+    # Reidentifying a season in Jellyfin does not update the registry.
+    item = app.call(f"/Items/{seasons[104]}?userId={user}")
+    app.call(f"/Items/{seasons[104]}", "POST", dict(item, ProviderIds={"AniList": "999"}), 204)
+    assert labels()[999] == "Nova (OVA)"
+    app.call(guide_path, expected=404, raw=True)
     if args.output:
         for id, data in after.items():
             (args.output / f"synthetic-season-{id}.jpg").write_bytes(data)
