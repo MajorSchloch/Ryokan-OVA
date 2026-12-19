@@ -21,20 +21,7 @@ use crate::{
     services::{language_preferences, logger},
 };
 
-pub(super) const CHOICES: &[(&str, &str)] = &[
-    ("en", "English"),
-    ("de", "German"),
-    ("ja", "Japanese"),
-    ("es", "Spanish"),
-    ("fr", "French"),
-    ("it", "Italian"),
-    ("pt", "Portuguese"),
-    ("zh", "Chinese"),
-    ("ko", "Korean"),
-    ("ru", "Russian"),
-    ("ar", "Arabic"),
-    ("pl", "Polish"),
-];
+pub(super) use language_preferences::{CHOICES, summary};
 
 #[derive(Debug, Clone)]
 pub struct LanguageOption {
@@ -62,32 +49,6 @@ pub struct LanguagePreferencesView {
     pub error: Option<String>,
     pub available: bool,
     pub title_language: String,
-}
-
-pub(super) fn summary(languages: &str, match_mode: &str, empty: &str) -> String {
-    let names: Vec<String> = languages
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(|code| {
-            CHOICES
-                .iter()
-                .find(|(c, _)| *c == code)
-                .map(|(_, name)| name.to_string())
-                .unwrap_or_else(|| code.to_uppercase())
-        })
-        .collect();
-    if names.is_empty() {
-        return empty.to_string();
-    }
-    let mut value = names.join(", ");
-    if names.len() > 1 {
-        value.push_str(if match_mode == "any" {
-            " (any one)"
-        } else {
-            " (all)"
-        });
-    }
-    value
 }
 
 impl LanguageRow {

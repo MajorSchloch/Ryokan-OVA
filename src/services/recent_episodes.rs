@@ -14,6 +14,7 @@ use crate::models::{config, download_clients, library_activity, pending_grabs, s
 use crate::services::{custom_formats::CompiledCustomFormat, media};
 
 mod pacing;
+mod rejections;
 mod retry;
 pub(crate) use pacing::{RetryStatus, RetryTiming, retry_statuses};
 pub(crate) use retry::{FailureCooldowns, TrialSources, failure_cooldowns, release_on_hold};
@@ -799,6 +800,9 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
     let mut errors = 0;
     let mut cooldown_series = HashSet::new();
     let mut pack_checks = HashSet::new();
+    // One older release can trigger a season search followed by multiple
+    // individual fallbacks. Never reuse results for new airings or another pass.
+    let mut responses = HashMap::new();
     let mut cooldown_episodes = 0;
     // Complete the admitted search and its history before stopping. Always
     // allow one search so a slow discovery scan cannot prevent progress.
@@ -863,11 +867,25 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
         checked += 1;
         turn.0 = (turn.0 + 1) % PRIORITY_SHARE;
         let check_finished_pack = t.airing_at < recent_cutoff && pack_checks.insert(t.series_id);
+        let release = (t.series_id, t.provider_id);
+        let shared = if t.airing_at >= recent_cutoff {
+            None
+        } else if older
+            .iter()
+            .any(|other| (other.series_id, other.provider_id) == release)
+        {
+            Some(Arc::clone(responses.entry(release).or_default()))
+        } else {
+            // Drop this release's data after its last gap. A lone gap can
+            // also reuse the initial pack lookup in its own fallback.
+            Some(responses.remove(&release).unwrap_or_default())
+        };
         let outcome = crate::handlers::library::search::run_recent_missing_target(
             state,
             t.clone(),
             check_finished_pack,
             checks.contains_key(&(t.series_id, t.episode)),
+            shared,
         )
         .await;
         let (status, reason) = match outcome {

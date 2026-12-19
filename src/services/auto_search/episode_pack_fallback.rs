@@ -19,6 +19,7 @@ pub(crate) type AdditionalPackEpisodes<'a> =
 /// Search once for a complete, proven release and keep only the missing
 /// episodes. A range in a listing or a proof for just part of the entry
 /// cannot make a candidate eligible.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn find_finished_backfill_packs(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -27,6 +28,7 @@ pub(crate) async fn find_finished_backfill_packs(
     indexers_cache: &crate::IndexerCache,
     wanted: &[i32],
     mirrors: &mut Vec<SearchResult>,
+    shared: Option<std::sync::Arc<super::ProviderResponses>>,
 ) -> (Vec<SearchResult>, Vec<String>) {
     let count = detail.episodes.unwrap_or_default();
     let mut wanted = wanted.to_vec();
@@ -39,7 +41,7 @@ pub(crate) async fn find_finished_backfill_packs(
     {
         return (Vec::new(), Vec::new());
     }
-    let lookups = BatchLookups::for_missing_pack();
+    let lookups = BatchLookups::for_missing_pack(shared);
     let (candidates, mut diagnostics) = collect_scored_batches_for_target_filtered(
         db,
         detail,

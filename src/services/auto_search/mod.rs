@@ -43,7 +43,7 @@ pub use aliases::{
     matches_target, names_more_than_the_series, normalize_title, sequel_variant_aliases,
     token_overlap_ratio, token_set, with_alternate_titles,
 };
-pub(crate) use batch_lookups::BatchLookups;
+pub(crate) use batch_lookups::{BatchLookups, ProviderResponses};
 pub(crate) use episode_pack_fallback::{
     AdditionalPackEpisodes, find_episode_batch_fallback, find_finished_backfill_packs,
     find_single_episode_batch_fallback, finished_backfill_selection,
@@ -515,16 +515,16 @@ pub async fn find_best_for_target_with_filter(
         cfs,
         indexers_cache,
         eligible,
-        Discovery::Standard,
+        Discovery::default(),
     )
     .await;
     (ranked.into_iter().next(), diagnostics)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Discovery {
-    Standard,
-    Retry,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Discovery<'a> {
+    pub(crate) retry: bool,
+    pub(crate) responses: Option<&'a ProviderResponses>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,7 +538,7 @@ pub(crate) async fn ranked_for_target_with_filter(
     cfs: &[CompiledCustomFormat],
     indexers_cache: &crate::IndexerCache,
     eligible: Option<CandidateFilter<'_>>,
-    discovery: Discovery,
+    discovery: Discovery<'_>,
 ) -> (Vec<SearchResult>, Vec<String>) {
     let (scored, fuzzy_only) = collect_scored_for_target_filtered(
         db,
@@ -976,7 +976,8 @@ async fn collect_scored_batches_for_target_filtered(
     let automatic_sources = crate::services::source_numbering::loader::Resolver::default();
     let direct_pack_aliases = collect_aliases(detail);
     let ctx = AutoQueryCtx {
-        batch_lookups: lookups,
+        responses: lookups.map(|l| l.responses.as_ref()),
+        receive_only_backfill: lookups.is_some_and(|l| l.receive_only_backfill),
         direct_pack_aliases: (mode == BatchSearchMode::UpgradeFallback)
             .then_some(direct_pack_aliases.as_slice()),
         provider_numbering: None,
@@ -1328,7 +1329,7 @@ async fn collect_scored_for_target_filtered(
     cfs: &[CompiledCustomFormat],
     indexers_cache: &crate::IndexerCache,
     eligible: Option<CandidateFilter<'_>>,
-    discovery: Discovery,
+    discovery: Discovery<'_>,
 ) -> (Vec<SearchResult>, Vec<String>) {
     let availability =
         crate::services::release_availability::Policy::load(config, indexers_cache).await;
@@ -1526,7 +1527,8 @@ async fn collect_scored_for_target_filtered(
         crate::services::release_numbering::ProviderNumbering::load(db, detail, target).await;
     let ctx = AutoQueryCtx {
         direct_pack_aliases: None,
-        batch_lookups: None,
+        responses: discovery.responses,
+        receive_only_backfill: false,
         provider_numbering: provider_numbering.as_ref(),
         allow_single_episode_pack: false,
         automatic_sources: &automatic_sources,
@@ -1569,7 +1571,7 @@ async fn collect_scored_for_target_filtered(
     };
     // A proxy result may only reveal its excluded hash at preflight. Include
     // the other common episode spelling in the same ranked pool on retries.
-    let extra = if discovery == Discovery::Retry {
+    let extra = if discovery.retry {
         append_custom_tokens(
             retry_indexer_queries(detail, target, expected_season),
             &series_ctx.custom_tokens,
@@ -1599,7 +1601,7 @@ async fn collect_scored_for_target_filtered(
     // decomposed sub-phrases). Rebuild the sibling precompute with the
     // full alias list so own-vs-sibling overlap comparisons see the
     // extended aliases too.
-    let only_unresolved = discovery == Discovery::Retry
+    let only_unresolved = discovery.retry
         && candidates.iter().all(|candidate| {
             candidate.info_hash.is_empty()
                 && availability.result_protocol(candidate)
@@ -1937,9 +1939,7 @@ impl AutoQueryCtx<'_> {
             )
             .await;
             if compatible.is_err()
-                && self
-                    .batch_lookups
-                    .is_some_and(|scope| scope.receive_only_backfill)
+                && self.receive_only_backfill
                 && crate::services::receive_only::eligible(
                     self.db,
                     result.release_mapping.as_ref(),
@@ -2026,7 +2026,8 @@ impl AutoQueryCtx<'_> {
 
 #[derive(Clone, Copy)]
 struct AutoQueryCtx<'a> {
-    batch_lookups: Option<&'a BatchLookups>,
+    responses: Option<&'a ProviderResponses>,
+    receive_only_backfill: bool,
     direct_pack_aliases: Option<&'a [String]>,
     provider_numbering: Option<&'a crate::services::release_numbering::ProviderNumbering>,
     allow_single_episode_pack: bool,
@@ -2212,7 +2213,7 @@ async fn run_queries_with_indexer_probes(
 
     let nyaa_responses = stream::iter(opts_list)
         .map(|opts| async move {
-            match ctx.batch_lookups {
+            match ctx.responses {
                 Some(lookups) => lookups.nyaa(opts).await,
                 None => nyaa::search(&opts, 1)
                     .await
@@ -2234,7 +2235,7 @@ async fn run_queries_with_indexer_probes(
                     limit: None,
                     offset: None,
                 };
-                let outcomes = match ctx.batch_lookups {
+                let outcomes = match ctx.responses {
                     Some(lookups) => lookups.indexers(ctx.indexers, &search_query).await,
                     None => {
                         crate::services::indexers::fan_out_search(ctx.indexers, &search_query).await

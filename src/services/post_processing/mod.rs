@@ -1385,6 +1385,7 @@ enum ImportOutcome {
     },
     RequirementsRejected {
         failed_episodes: Vec<i32>,
+        checks: grabbed_torrents::FailedChecks,
         retry_immediately: bool,
     },
     Protected {
@@ -2241,6 +2242,7 @@ async fn import_torrent(
     let mut failed_episodes: Vec<i32> = Vec::new();
     let mut inspection_holds: Vec<(i64, Vec<i32>, String)> = Vec::new();
     let mut requirements_rejected_episode_count = 0_usize;
+    let mut failed_checks = grabbed_torrents::FailedChecks::new();
     let mut unverified_resolution_count = 0_usize;
     let mut retry_immediately = false;
 
@@ -3194,19 +3196,29 @@ async fn import_torrent(
                     {
                         tracing::warn!(grab_id = grab.id, %error, "Could not record the rejected download file");
                     }
-                    if target_series_id == grab.series_id
-                        && let Some(rejection) =
-                            ImportRejection::from_probe_failure(&reason, content_rejection)
-                        && let Err(error) = outcomes::record_import_rejection(
-                            &state.db,
-                            grab,
-                            ctx.series.anilist_id,
-                            &refused,
-                            rejection,
-                        )
-                        .await
+                    if let Some(rejection) =
+                        ImportRejection::from_probe_failure(&reason, content_rejection)
                     {
-                        tracing::warn!(grab_id = grab.id, %error, "Could not record the upgrade rejection");
+                        if content_rejection {
+                            for &episode in &refused {
+                                failed_checks
+                                    .entry(target_series_id)
+                                    .or_default()
+                                    .insert(episode, rejection.storage());
+                            }
+                        }
+                        if target_series_id == grab.series_id
+                            && let Err(error) = outcomes::record_import_rejection(
+                                &state.db,
+                                grab,
+                                ctx.series.anilist_id,
+                                &refused,
+                                rejection,
+                            )
+                            .await
+                        {
+                            tracing::warn!(grab_id = grab.id, %error, "Could not record the upgrade rejection");
+                        }
                     }
                     if retained_pack_videos > 0 {
                         return Err(format!(
@@ -4115,6 +4127,7 @@ async fn import_torrent(
             {
                 return Ok(ImportOutcome::RequirementsRejected {
                     failed_episodes,
+                    checks: failed_checks,
                     retry_immediately,
                 });
             }
@@ -4308,6 +4321,19 @@ async fn import_torrent(
         }
     }
 
+    if let Some(completed_at) = completed_attempt {
+        // Another file in the same pack may have satisfied a refused slot.
+        for (sid, checks) in &mut failed_checks {
+            if let Some(covered) = coverage.get(sid) {
+                checks.retain(|ep, _| !covered.contains(ep));
+            }
+        }
+        import_activity.extend(grabbed_torrents::verification_events(
+            grab,
+            completed_at,
+            &failed_checks,
+        ));
+    }
     for event in import_activity {
         crate::models::library_activity::append(&state.db, event).await;
     }
@@ -5316,6 +5342,7 @@ pub async fn run_once(state: &AppState) {
             }
             Ok(ImportOutcome::RequirementsRejected {
                 failed_episodes,
+                checks,
                 retry_immediately,
             }) => {
                 logger::warn(
@@ -5336,6 +5363,7 @@ pub async fn run_once(state: &AppState) {
                         &state.db,
                         grab,
                         completed_at,
+                        &checks,
                     )
                     .await
                     .is_ok_and(|changed| changed)
@@ -5376,6 +5404,7 @@ pub async fn run_once(state: &AppState) {
                             seen_at,
                             SOURCE_VIDEO_UNVERIFIED,
                             crate::services::media_requirements::UNVERIFIED_RESOLUTION,
+                            &Default::default(),
                         )
                         .await;
                     }
