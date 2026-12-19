@@ -17,6 +17,8 @@ use super::media::{self, EpisodeSpan};
 use super::post_processing::extras;
 pub use super::source_ffprobe::{FileIdentity, ProbeError};
 
+mod library_probes;
+
 const SIDECAR_BYTE_CAP: usize = 16 << 20;
 const SIDECAR_COUNT_CAP: usize = 128;
 const DIRECTORY_ENTRY_CAP: usize = 4096;
@@ -272,7 +274,7 @@ impl LibrarySidecars {
         if identity.cache_key() != stored_identity {
             return None;
         }
-        let mut info = parse_probe_json(json, identity.clone(), true).ok()?;
+        let mut info = library_probes::parse(json, &identity)?;
         let parent = video.parent()?;
         let candidates = match self.directories.entry(parent.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
