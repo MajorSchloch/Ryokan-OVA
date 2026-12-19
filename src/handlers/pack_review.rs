@@ -586,7 +586,7 @@ pub async fn apply(
     HxRequest(is_htmx): HxRequest,
     Form(form): Form<BTreeMap<String, String>>,
 ) -> Response {
-    match tokio::spawn(async move {
+    match crate::services::shutdown::spawn(async move {
         let _importers = post_processing::lock_importers().await;
         let value = proposal(&state, id).await?;
         match commit(&state, &value, &form).await {

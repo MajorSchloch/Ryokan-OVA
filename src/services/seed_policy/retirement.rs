@@ -22,6 +22,9 @@ pub(super) async fn run(state: &AppState) -> Result<(), String> {
             Err(_) => continue, // Unavailable is never an empty client.
         };
         for item in items {
+            if crate::services::shutdown::stopping() {
+                return Ok(());
+            }
             let Some(hash) = normalize_info_hash(&item.hash) else {
                 continue;
             };
@@ -50,6 +53,9 @@ pub(super) async fn run(state: &AppState) -> Result<(), String> {
             } else {
                 review(state, &cfg, *id, &item, client, true).await
             };
+            if crate::services::shutdown::stopping() {
+                return Ok(());
+            }
             if !observed.can_retire {
                 continue;
             }

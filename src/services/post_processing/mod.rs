@@ -4859,6 +4859,11 @@ pub async fn run_once(state: &AppState) {
     let mut researched: HashSet<i64> = HashSet::new();
     let mut episode_researches: HashSet<(i64, i32)> = HashSet::new();
     for stored_grab in &pending {
+        // Complete one grab and all of its bookkeeping together. Still
+        // refresh the Jellyfin view for completed imports below the loop.
+        if crate::services::shutdown::stopping() {
+            break;
+        }
         let mut effective_grab;
         let grab = match grabbed_torrents::get_migration_replay(&state.db, stored_grab.id).await {
             Ok(Some(plan)) => {

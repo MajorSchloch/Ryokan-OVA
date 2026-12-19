@@ -368,7 +368,7 @@ async fn nudge_jellyfin(state: &AppState) {
 pub async fn restore(State(state): State<AppState>, Path(entry_id): Path<String>) -> Response {
     // The task owns the import locks until file placement, retagging,
     // and notification finish, even when the browser disconnects.
-    match tokio::spawn(restore_owned(state, entry_id)).await {
+    match crate::services::shutdown::spawn(restore_owned(state, entry_id)).await {
         Ok(response) => response,
         Err(e) => {
             tracing::error!("recycle restore task failed: {e}");

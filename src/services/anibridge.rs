@@ -488,6 +488,7 @@ pub async fn ensure_loaded() -> bool {
             *w = Some(CacheState { data });
             true
         }
+        Err(_) if crate::services::shutdown::stopping() => false,
         Err(e) => {
             tracing::error!("Failed to load anibridge mappings: {}", e);
             false
@@ -508,6 +509,7 @@ pub async fn reload() -> bool {
             *w = Some(CacheState { data });
             true
         }
+        Err(_) if crate::services::shutdown::stopping() => false,
         Err(e) => {
             tracing::error!("Failed to reload anibridge mappings: {}", e);
             false
@@ -1020,10 +1022,12 @@ async fn download_parse_and_persist() -> Result<MappingCache, String> {
         }
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download mappings: {}", e))?;
+    // This optional refresh also runs at boot. Cancel only network waits,
+    // never interrupt persistence of the cache and its validators.
+    let resp = tokio::select! {
+        _ = crate::services::shutdown::requested() => return Err("Mappings refresh interrupted by shutdown".into()),
+        result = req.send() => result.map_err(|e| format!("Failed to download mappings: {e}"))?,
+    };
 
     let status = resp.status();
 
@@ -1097,9 +1101,11 @@ async fn download_parse_and_persist() -> Result<MappingCache, String> {
 
     // The mappings file is ~9 MB.
     const MAPPINGS_BODY_CAP: usize = 64 << 20;
-    let bytes = crate::services::http_body::read_capped(resp, MAPPINGS_BODY_CAP)
-        .await
-        .map_err(|e| format!("Failed to read mappings response: {e}"))?;
+    let bytes = tokio::select! {
+        _ = crate::services::shutdown::requested() => return Err("Mappings refresh interrupted by shutdown".into()),
+        result = crate::services::http_body::read_capped(resp, MAPPINGS_BODY_CAP) =>
+            result.map_err(|e| format!("Failed to read mappings response: {e}"))?,
+    };
 
     tracing::info!("Parsing anibridge mappings ({} bytes)...", bytes.len());
 

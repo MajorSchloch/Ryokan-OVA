@@ -1237,7 +1237,7 @@ pub async fn check_seed_sources(
     else {
         return (StatusCode::CONFLICT, "A source check is already running").into_response();
     };
-    tokio::spawn(async move {
+    crate::services::shutdown::spawn(async move {
         let _guard = guard;
         // Hold unknown completed jobs before any potentially slow source probes.
         let result = async {

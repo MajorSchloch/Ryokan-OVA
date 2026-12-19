@@ -210,6 +210,9 @@ pub(crate) async fn queue_shim_search(
         let Ok(_permit) = SHIM_SEARCH_PERMITS.acquire().await else {
             return;
         };
+        let Some(_work) = crate::services::shutdown::admit() else {
+            return;
+        };
         let _ = auto_search_series(
             State(state),
             Path(series_id),

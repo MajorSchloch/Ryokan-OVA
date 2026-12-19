@@ -168,7 +168,7 @@ pub async fn choose_progress(
 ) -> Response {
     // A disconnect after posting the decision must not leave the old choice
     // visible once Companion has accepted it.
-    let outcome = tokio::spawn(async move {
+    let outcome = crate::services::shutdown::spawn(async move {
         let Some(client) = state.jellyfin.read().await.clone() else {
             return Outcome::Stale;
         };

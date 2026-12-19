@@ -807,6 +807,7 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
     // Complete the admitted search and its history before stopping. Always
     // allow one search so a slow discovery scan cannot prevent progress.
     while checked < PASS_LIMIT
+        && !crate::services::shutdown::stopping()
         && (checked == 0 || Instant::now() < deadline)
         && let Some(t) = next_target(&mut recent, &mut older, turn.0)
     {
@@ -942,6 +943,9 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
     let mut summary = format!(
         "Checked {checked} missing episodes: {queued} queued, {held} held, {errors} errors. Queued releases still require verified import."
     );
+    if crate::services::shutdown::stopping() && (!recent.is_empty() || !older.is_empty()) {
+        summary.push_str(" Search interrupted by shutdown.");
+    }
     if !incomplete.is_empty() {
         summary.push_str(&format!(
             " Incomplete library scans for {} release(s).",

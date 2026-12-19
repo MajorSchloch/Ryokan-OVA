@@ -260,7 +260,7 @@ pub(in crate::handlers::library) async fn save(
     // Once the first write starts, finish the selection if the tab disconnects.
     let mode = view.selection_mode.into();
     let write_state = state.clone();
-    let outcome = tokio::spawn(async move {
+    let outcome = crate::services::shutdown::spawn(async move {
         if details.len() > 1 {
             // Folder planning must see all verified links between the selected releases
             // before the first release reserves a franchise folder.

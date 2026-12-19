@@ -177,6 +177,13 @@ jobs:
           docker logs ryokan-smoke
           exit 1
 
+      - name: Verify that Ryokan exits cleanly as container PID 1
+        if: matrix.platform == 'linux/amd64'
+        run: |
+          docker stop --timeout 15 ryokan-smoke
+          docker logs ryokan-smoke
+          test "$(docker inspect --format '{{.State.ExitCode}}' ryokan-smoke)" = 0
+
       - name: Tear down smoke-test container
         if: always() && matrix.platform == 'linux/amd64'
         run: docker rm -f ryokan-smoke || true

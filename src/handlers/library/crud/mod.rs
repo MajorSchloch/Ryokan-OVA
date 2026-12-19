@@ -176,7 +176,7 @@ pub(super) async fn add_entry(
         let search_state = options
             .filter(|options| options.search_now && options.mode != monitoring::MonitorMode::None)
             .map(|_| state.clone());
-        tokio::spawn(async move {
+        crate::services::shutdown::spawn(async move {
             let force_fallback = crate::models::config::get_config(&db_clone)
                 .await
                 .ok()
@@ -273,7 +273,7 @@ pub(super) async fn add_entry(
         let scan_state = state.clone();
         let scan_title = tracked.title.clone();
         let scan_id = id;
-        tokio::spawn(async move {
+        crate::services::shutdown::spawn(async move {
             let report = crate::services::post_processing::scan_series_for_unclassified(
                 &scan_state,
                 scan_id,
@@ -361,7 +361,7 @@ pub async fn remove_series(
             ),
         ));
     }
-    match tokio::spawn(remove_series_owned(state, form)).await {
+    match crate::services::shutdown::spawn(remove_series_owned(state, form)).await {
         Ok(result) => result,
         Err(_) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -845,7 +845,7 @@ pub async fn set_monitoring(
             // race window and makes the interactive case feel instant.
             let needs_hydration_delay = form.auto_grab.unwrap_or(false);
             let state_clone = state.clone();
-            tokio::spawn(async move {
+            crate::services::shutdown::spawn(async move {
                 if needs_hydration_delay {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 }

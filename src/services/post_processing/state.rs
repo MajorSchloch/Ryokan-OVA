@@ -209,6 +209,10 @@ async fn scan_for_unclassified(
         let mut rechecks = inspection::Rechecks::new(&cfg);
 
         for row in &tracked {
+            if crate::services::shutdown::stopping() {
+                report.recheck_incomplete = true;
+                return report;
+            }
             if row.folder_name.is_empty() {
                 continue;
             }
@@ -391,6 +395,10 @@ async fn scan_for_unclassified(
     // slow part; doing them here instead of under the lock lets
     // `process_completed_downloads` keep running in parallel.
     for item in pending {
+        if crate::services::shutdown::stopping() {
+            report.recheck_incomplete = true;
+            return report;
+        }
         // Prefer the original torrent name from `grabbed_torrents`
         // (carries full release tags like "[SubsPlease] Foo (01-12)
         // [BD 1080p]"), fall back to the sanitized on-disk filename
@@ -518,6 +526,10 @@ async fn scan_for_unclassified(
     }
 
     for (root, row, failed) in failed_series {
+        if crate::services::shutdown::stopping() {
+            report.recheck_incomplete = true;
+            return report;
+        }
         if let Err(error) = super::failed_upgrades::repair(state, &root, &row, &failed).await {
             tracing::warn!(series_id = row.id, %error, "Could not reconcile installed files after a failed download");
         }

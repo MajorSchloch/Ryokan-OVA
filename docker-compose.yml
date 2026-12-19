@@ -2,6 +2,8 @@ services:
   ryokan:
     image: ghcr.io/majorschloch/ryokan-ova:ova
     container_name: ryokan
+    # Allow in-flight file operations and their database updates to finish.
+    stop_grace_period: 45s
     ports:
       - "8978:8978"
     volumes:

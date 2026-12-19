@@ -132,7 +132,7 @@ pub async fn start_import(
         .await;
     let state = state.clone();
     let id = session_id.to_string();
-    tokio::spawn(async move {
+    crate::services::shutdown::spawn(async move {
         // Held for the job's lifetime; released when the task ends.
         let _guard = guard;
         let fut: std::pin::Pin<
@@ -337,7 +337,7 @@ pub async fn run_import(
 
     // ── Phase 1: land files ─────────────────────────────────────────
     for stored in &sess.groups {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || crate::services::shutdown::stopping() {
             report.cancelled = true;
             break;
         }
@@ -475,7 +475,7 @@ pub async fn run_import(
         let mut landed: Vec<(i32, i32, PathBuf, bool, Vec<PathBuf>)> = Vec::new();
 
         for (file, fv) in group.files.iter().zip(view.files.iter()) {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) || crate::services::shutdown::stopping() {
                 report.cancelled = true;
                 break;
             }
@@ -834,7 +834,7 @@ pub async fn run_import(
     let total_series = touched.len();
     for (i, t) in touched.iter().enumerate() {
         let series_title = nfo::title_for_preference(&t.row, &cfg.title_language);
-        let cancelled = cancel.load(Ordering::Relaxed);
+        let cancelled = cancel.load(Ordering::Relaxed) || crate::services::shutdown::stopping();
         if cancelled {
             report.cancelled = true;
         }

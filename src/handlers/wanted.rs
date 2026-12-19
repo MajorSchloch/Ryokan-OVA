@@ -877,7 +877,7 @@ pub async fn search(
     }
     let queued = targets.len();
     let state_for_task = state.clone();
-    tokio::spawn(async move {
+    crate::services::shutdown::spawn(async move {
         let _guard = guard;
         let state = state_for_task;
         let total = targets.len();
@@ -892,6 +892,9 @@ pub async fn search(
             let mut grabbed = 0usize;
             let mut errors = 0usize;
             for (i, (series_id, title)) in targets.into_iter().enumerate() {
+                if crate::services::shutdown::stopping() {
+                    break;
+                }
                 if let Some(h) = &handle {
                     h.emit(
                         "search",
@@ -933,6 +936,10 @@ pub async fn search(
             (grabbed, errors)
         });
         let (summary, kind) = match loop_task.await {
+            Ok((grabbed, _)) if crate::services::shutdown::stopping() => (
+                format!("Search interrupted by shutdown after {grabbed} grabs"),
+                "warn",
+            ),
             Ok((grabbed, errors)) => {
                 let summary = format!(
                     "Searched {total} series, grabbed {grabbed} release{}{}",

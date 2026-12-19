@@ -191,7 +191,7 @@ pub async fn bulk_delete(
     Json(req): Json<BulkDeleteRequest>,
 ) -> Json<BulkOutcome> {
     let ids = req.series_ids.clone();
-    match tokio::spawn(bulk_delete_owned(state, req)).await {
+    match crate::services::shutdown::spawn(bulk_delete_owned(state, req)).await {
         Ok(outcome) => outcome,
         Err(_) => Json(BulkOutcome {
             downloads_held: 0,

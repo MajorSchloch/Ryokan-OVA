@@ -48,7 +48,7 @@ where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    match tokio::spawn(future).await {
+    match crate::services::shutdown::spawn(future).await {
         Ok(t) => Ok(t),
         Err(e) => {
             // Log loudly on the panic path so the operator has a
@@ -760,7 +760,7 @@ pub async fn api_rebuild_cached_metadata(
     }
 
     let db = state.db.clone();
-    let outer = tokio::spawn(async move {
+    let outer = crate::services::shutdown::spawn(async move {
         let middle_db = db.clone();
         let middle = tokio::spawn(async move {
             let _ = scheduled_tasks::mark_started(

@@ -508,7 +508,7 @@ pub async fn resolve_or_add_series_for_grab(
     // returned to the frontend.
     let db_clone = state.db.clone();
     let series_clone = series_row.clone();
-    tokio::spawn(async move {
+    crate::services::shutdown::spawn(async move {
         if let Err(e) =
             metadata_sync::refresh_series_metadata(&db_clone, &series_clone, false).await
         {

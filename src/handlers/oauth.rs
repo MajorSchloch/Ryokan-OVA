@@ -516,7 +516,7 @@ pub async fn sync_now(
     // status during the run.
     let spawn_state = state.clone();
     let spawn_handle = handle.clone();
-    tokio::spawn(async move {
+    crate::services::shutdown::spawn(async move {
         // try-lock variant so a click while a supervised tick is in
         // flight produces an immediate "already running" toast
         // instead of a silent multi-minute wait that the user can't
