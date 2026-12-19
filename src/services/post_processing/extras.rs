@@ -217,18 +217,71 @@ pub fn walk_extras_with_video_count(dir: &Path, extensions: &[String]) -> (Vec<P
 /// `Show - 01` claim `Show - 010.en.ass`.
 fn names_video(name: &str, video_stem: &str, video_span: Option<media::EpisodeSpan>) -> bool {
     let lower = name.to_ascii_lowercase();
-    if !video_stem.is_empty()
-        && let Some(rest) = lower.strip_prefix(video_stem)
-        && rest.chars().next().is_none_or(|c| !c.is_alphanumeric())
-    {
-        return true;
-    }
-    match (video_span, media::parse_episode_span(&lower)) {
+    matches_stem(&lower, video_stem) || matches_span(video_span, media::parse_episode_span(&lower))
+}
+
+fn matches_stem(lower: &str, video_stem: &str) -> bool {
+    !video_stem.is_empty()
+        && lower
+            .strip_prefix(video_stem)
+            .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+}
+
+fn matches_span(video_span: Option<media::EpisodeSpan>, other: Option<media::EpisodeSpan>) -> bool {
+    match (video_span, other) {
         (Some(v), Some(s)) => {
             s.first == v.first && s.last == v.last && s.season.unwrap_or(1) == v.season.unwrap_or(1)
         }
         _ => false,
     }
+}
+
+/// A directory of adjacent library subtitles. Parse each filename once per
+/// listing, even when a season has a separate subtitle for every episode.
+/// Unlike downloads these never match by parent or single-video fallback.
+pub(crate) struct AdjacentSubtitles {
+    entries: Vec<(PathBuf, String, Option<media::EpisodeSpan>)>,
+}
+
+impl AdjacentSubtitles {
+    pub(crate) fn new(mut paths: Vec<PathBuf>) -> Self {
+        paths.sort();
+        paths.dedup();
+        let entries = paths
+            .into_iter()
+            .map(|path| {
+                let stem = lower_stem(&path);
+                let span = media::parse_episode_span(&stem);
+                (path, stem, span)
+            })
+            .collect();
+        Self { entries }
+    }
+
+    pub(crate) fn for_video(&self, video: &Path) -> Vec<&Path> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let video_stem = lower_stem(video);
+        let video_span = video
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|name| media::parse_episode_span(&name.to_ascii_lowercase()));
+        self.entries
+            .iter()
+            .filter(|(_, stem, span)| {
+                matches_stem(stem, &video_stem) || matches_span(video_span, *span)
+            })
+            .map(|(path, _, _)| path.as_path())
+            .collect()
+    }
+}
+
+fn lower_stem(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
 
 /// The subtitle files among `candidates` (the download's own files
@@ -242,11 +295,7 @@ pub fn find_subtitles(
     candidates: &[PathBuf],
     videos_in_download: usize,
 ) -> Vec<PathBuf> {
-    let video_stem = video_src
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let video_stem = lower_stem(video_src);
     let video_dir = video_src.parent();
     let mut matched: Vec<PathBuf> = candidates
         .iter()
@@ -408,6 +457,37 @@ mod tests {
         // Erai-raws' per-episode folder: the file is just the language.
         let (lang, _) = language_and_tags("eng", "[Erai-raws] Show - 01 [1080p]");
         assert_eq!(lang, Some("en"));
+    }
+
+    #[test]
+    fn adjacent_index_matches_strict_library_rules_across_a_season() {
+        let root = Path::new("/media/Season 01");
+        let paths = [
+            "Show - 010.en.ass",
+            "Show - 01.eng.srt",
+            "Another - S01E01.de.srt",
+            "Show - S02E01.en.ass",
+            "Show - S01E03-E04.en.ssa",
+            "Movie.en.srt",
+            "unrelated.srt",
+            "SHOW - 01 [CC].srt",
+        ]
+        .map(|name| root.join(name));
+        let index = AdjacentSubtitles::new(paths.to_vec());
+        for name in [
+            "Show - 01.mkv",
+            "Show - 010.mkv",
+            "Show - S02E01.mkv",
+            "Show - S01E03.mkv",
+            "Show - S01E03-E04.mkv",
+            "Movie.mkv",
+            "Other.mkv",
+        ] {
+            let video = root.join(name);
+            let span = media::parse_episode_span(&name.to_ascii_lowercase());
+            let expected = find_subtitles(&video, span, &paths, usize::MAX);
+            assert_eq!(index.for_video(&video), expected, "{name}");
+        }
     }
 
     #[test]

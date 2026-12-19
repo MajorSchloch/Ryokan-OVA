@@ -1,6 +1,6 @@
 //! Read-only summaries of managed episode files and current requirement facts.
 use crate::{
-    models::{config, metadata_cache, series},
+    models::{config, media_probe_cache, metadata_cache, series},
     services::{anilist, language_preferences, media, media_info, media_requirements},
 };
 use sqlx::SqlitePool;
@@ -208,124 +208,138 @@ pub(super) async fn load_scanned(
         .flat_map(|l| l.episodes.iter())
         .filter_map(|(path, _)| path.to_str())
         .collect::<Vec<_>>();
-    let probes = cached_probes(db, &paths).await?;
-    let mut result = HashMap::new();
+    let probes = media_probe_cache::get_many(db, &paths).await?;
+    // Overlap filesystem waits across releases. A release always has one
+    // directory listing per folder and at most one subtitle read in flight.
+    use futures_util::{StreamExt, stream};
+    let mut jobs = Vec::with_capacity(library.len());
     for row in library {
-        let ReleaseFiles {
-            mut summary,
-            episodes: files,
-        } = listings.remove(&row.id).unwrap_or_default();
-        let mut sidecars = media_info::LibrarySidecars::default();
-        let mut episodes = HashSet::new();
+        let listing = listings.remove(&row.id).unwrap_or_default();
         let resolved = policies.get(&row.id).and_then(|p| p.as_ref().ok());
-        let policy_error = resolved.is_none();
         let policy =
             media_requirements::Policy::from_config(resolved.map(|p| &p.config).unwrap_or(&cfg));
-        for (path, file) in files {
-            episodes.extend(file.episodes());
-            let cached = path.to_str().and_then(|p| probes.get(p));
-            let info = match cached {
-                Some((identity, json)) => sidecars.inspect_cached_json(&path, identity, json).await,
-                _ => None,
-            };
-            let gate = if policy_error {
-                summary.unverified += 1;
-                FileGate{state:"unverified",label:"Requirements unavailable",reason:"Correct this release's requirements in Settings before assuming it meets a gate.".into()}
-            } else if !policy.enabled {
-                if !policy.required_audio_languages.is_empty() && info.as_ref().is_none() {
-                    summary.unverified += 1;
-                    FileGate{state:"unverified",label:"Audio unverified",reason:"Quality gates are disabled; the configured audio language is still required and has not been verified.".into()}
-                } else if info
-                    .as_ref()
-                    .is_some_and(|info| !policy.observe(info).audio_satisfied)
-                {
-                    summary.unmet += 1;
-                    FileGate{state:"unmet",label:"Audio requirement unmet",reason:"Quality gates are disabled; the file still fails the required dialogue audio language.".into()}
-                } else {
-                    summary.disabled += 1;
-                    FileGate{state:"disabled",label:"Quality checks disabled",reason:"Quality gates are disabled. Any configured audio requirement has been satisfied.".into()}
-                }
-            } else if let Some(info) = info {
-                let status = policy.status(&info);
-                if status.target_met {
-                    summary.target += 1;
-                    FileGate{state:"target",label:"Target met",reason:"Actual file meets the configured target. Target-based upgrades stop here.".into()}
-                } else if status.minimum_met {
-                    summary.minimum += 1;
-                    FileGate {
-                        state: "minimum",
-                        label: "Minimum met",
-                        reason: format!(
-                            "{} Automatic upgrades are {}.",
-                            status.reasons.join(" "),
-                            if row.allow_upgrades { "enabled" } else { "off" }
-                        ),
-                    }
-                } else {
-                    summary.unmet += 1;
-                    FileGate {
-                        state: "unmet",
-                        label: "Requirements unmet",
-                        reason: status.reasons.join(" "),
-                    }
-                }
-            } else {
-                summary.unverified += 1;
-                FileGate{state:"unverified",label:"Unverified",reason:"Current stream facts are unavailable or stale. Inspect the file to verify it.".into()}
-            };
-            let mut gate = gate;
-            if !policy_error
-                && gate.state == "unverified"
-                && let Some((identity, _)) = cached
-                && let Ok(meta) = tokio::fs::metadata(&path).await
-                && let Ok(current) = media_info::FileIdentity::from_metadata(&meta)
-                && current.cache_key() != *identity
-            {
-                summary.changed += 1;
-                gate.label = "Awaiting recheck";
-                gate.reason = "This file changed since its last inspection. The library scan will recheck it automatically. Open file details to check it now.".into();
-            }
-            if policy.required_audio_languages.is_empty() {
-                gate.reason
-                    .push_str(" Audio language check disabled: no requirement.");
-            }
-            if policy.required_languages.is_empty() {
-                gate.reason
-                    .push_str(" Subtitle language check disabled: no requirement.");
-            }
-            if !policy.minimum_subtitle_check {
-                gate.reason.push_str(" Minimum subtitle check disabled.");
-            }
-            if !policy.target_subtitle_check {
-                gate.reason.push_str(" Target subtitle check disabled.");
-            }
-            for ep in file.episodes() {
-                summary.gates.entry(ep).and_modify(|existing| {
-                    *existing=FileGate{state:"unverified",label:"Multiple files",reason:"Several files cover this episode. Inspect the files before assuming its requirements are met.".into()};
-                }).or_insert_with(||gate.clone());
-            }
-        }
-        summary.episodes = episodes.len();
-        result.insert(row.id, summary);
+        jobs.push(summarize_release(
+            row,
+            listing,
+            policy,
+            resolved.is_none(),
+            &probes,
+        ));
     }
-    Ok(result)
+    Ok(stream::iter(jobs).buffer_unordered(4).collect().await)
 }
 
-async fn cached_probes(
-    db: &SqlitePool,
-    paths: &[&str],
-) -> Result<HashMap<String, (String, String)>, sqlx::Error> {
-    if paths.is_empty() {
-        return Ok(HashMap::new());
+async fn summarize_release(
+    row: &series::Series,
+    listing: ReleaseFiles,
+    policy: media_requirements::Policy,
+    policy_error: bool,
+    probes: &media_probe_cache::ProbeRows,
+) -> (i64, FileSummary) {
+    let ReleaseFiles {
+        mut summary,
+        episodes: files,
+    } = listing;
+    let mut sidecars = media_info::LibrarySidecars::default();
+    let mut episodes = HashSet::new();
+    for (path, file) in files {
+        episodes.extend(file.episodes());
+        let cached = path.to_str().and_then(|p| probes.get(p));
+        let info = match cached {
+            Some((identity, json)) => sidecars.inspect_cached_json(&path, identity, json).await,
+            _ => None,
+        };
+        let gate = if policy_error {
+            summary.unverified += 1;
+            FileGate{state:"unverified",label:"Requirements unavailable",reason:"Correct this release's requirements in Settings before assuming it meets a gate.".into()}
+        } else if !policy.enabled {
+            if !policy.required_audio_languages.is_empty() && info.as_ref().is_none() {
+                summary.unverified += 1;
+                FileGate{state:"unverified",label:"Audio unverified",reason:"Quality gates are disabled; the configured audio language is still required and has not been verified.".into()}
+            } else if info
+                .as_ref()
+                .is_some_and(|info| !policy.observe(info).audio_satisfied)
+            {
+                summary.unmet += 1;
+                FileGate{state:"unmet",label:"Audio requirement unmet",reason:"Quality gates are disabled; the file still fails the required dialogue audio language.".into()}
+            } else {
+                summary.disabled += 1;
+                FileGate{state:"disabled",label:"Quality checks disabled",reason:"Quality gates are disabled. Any configured audio requirement has been satisfied.".into()}
+            }
+        } else if let Some(info) = info {
+            let status = policy.status(&info);
+            if status.target_met {
+                summary.target += 1;
+                FileGate {
+                    state: "target",
+                    label: "Target met",
+                    reason:
+                        "Actual file meets the configured target. Target-based upgrades stop here."
+                            .into(),
+                }
+            } else if status.minimum_met {
+                summary.minimum += 1;
+                FileGate {
+                    state: "minimum",
+                    label: "Minimum met",
+                    reason: format!(
+                        "{} Automatic upgrades are {}.",
+                        status.reasons.join(" "),
+                        if row.allow_upgrades { "enabled" } else { "off" }
+                    ),
+                }
+            } else {
+                summary.unmet += 1;
+                FileGate {
+                    state: "unmet",
+                    label: "Requirements unmet",
+                    reason: status.reasons.join(" "),
+                }
+            }
+        } else {
+            summary.unverified += 1;
+            FileGate {
+                state: "unverified",
+                label: "Unverified",
+                reason:
+                    "Current stream facts are unavailable or stale. Inspect the file to verify it."
+                        .into(),
+            }
+        };
+        let mut gate = gate;
+        if !policy_error
+            && gate.state == "unverified"
+            && let Some((identity, _)) = cached
+            && let Ok(meta) = tokio::fs::metadata(&path).await
+            && let Ok(current) = media_info::FileIdentity::from_metadata(&meta)
+            && current.cache_key() != *identity
+        {
+            summary.changed += 1;
+            gate.label = "Awaiting recheck";
+            gate.reason = "This file changed since its last inspection. The library scan will recheck it automatically. Open file details to check it now.".into();
+        }
+        if policy.required_audio_languages.is_empty() {
+            gate.reason
+                .push_str(" Audio language check disabled: no requirement.");
+        }
+        if policy.required_languages.is_empty() {
+            gate.reason
+                .push_str(" Subtitle language check disabled: no requirement.");
+        }
+        if !policy.minimum_subtitle_check {
+            gate.reason.push_str(" Minimum subtitle check disabled.");
+        }
+        if !policy.target_subtitle_check {
+            gate.reason.push_str(" Target subtitle check disabled.");
+        }
+        for ep in file.episodes() {
+            summary.gates.entry(ep).and_modify(|existing| {
+                    *existing=FileGate{state:"unverified",label:"Multiple files",reason:"Several files cover this episode. Inspect the files before assuming its requirements are met.".into()};
+                }).or_insert_with(||gate.clone());
+        }
     }
-    let rows = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT path, identity, probe_json FROM media_probe_cache
-         WHERE path IN (SELECT value FROM json_each(?)) AND identity IS NOT NULL",
-    )
-    .bind(serde_json::json!(paths).to_string())
-    .fetch_all(db)
-    .await?;
-    Ok(rows.into_iter().map(|(p, i, j)| (p, (i, j))).collect())
+    summary.episodes = episodes.len();
+    (row.id, summary)
 }
 
 /// Count each canonical media path once, including specials and unparsed names.

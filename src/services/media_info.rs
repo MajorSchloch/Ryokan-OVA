@@ -17,6 +17,8 @@ use super::media::{self, EpisodeSpan};
 use super::post_processing::extras;
 pub use super::source_ffprobe::{FileIdentity, ProbeError};
 
+mod library_probes;
+
 const SIDECAR_BYTE_CAP: usize = 16 << 20;
 const SIDECAR_COUNT_CAP: usize = 128;
 const DIRECTORY_ENTRY_CAP: usize = 4096;
@@ -246,7 +248,7 @@ pub async fn inspect_cached_json(
 /// video identity and read any matching subtitle contents for that video.
 #[derive(Default)]
 pub(crate) struct LibrarySidecars {
-    directories: std::collections::HashMap<PathBuf, Option<Vec<PathBuf>>>,
+    directories: std::collections::HashMap<PathBuf, Option<extras::AdjacentSubtitles>>,
 }
 
 impl LibrarySidecars {
@@ -257,51 +259,57 @@ impl LibrarySidecars {
         json: &str,
     ) -> Option<MediaInfo> {
         use std::collections::hash_map::Entry;
-        let before = tokio::fs::metadata(video).await.ok()?;
+        if video
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(media::is_stream_stub)
+        {
+            return None;
+        }
+        let before = tokio::fs::symlink_metadata(video).await.ok()?;
+        if !before.is_file() {
+            return None;
+        }
         let identity = FileIdentity::from_metadata(&before).ok()?;
         if identity.cache_key() != stored_identity {
             return None;
         }
-        let mut info = parse_probe_json(json, identity.clone(), true).ok()?;
+        let mut info = library_probes::parse(json, &identity)?;
         let parent = video.parent()?;
         let candidates = match self.directories.entry(parent.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(library_subtitle_paths(parent).await),
         }
-        .as_deref()?;
-        if !candidates.is_empty() {
-            let span = video
-                .file_name()?
-                .to_str()
-                .and_then(|name| media::parse_episode_span(&name.to_ascii_lowercase()));
-            let mut matched = extras::find_subtitles(video, span, candidates, usize::MAX);
-            matched.dedup();
-            if matched.len() > SIDECAR_COUNT_CAP {
-                return None;
-            }
-            for path in matched {
-                info.subtitles.push(inspect_sidecar(video, &path).await);
-            }
+        .as_ref()?;
+        let matched = candidates.for_video(video);
+        if matched.len() > SIDECAR_COUNT_CAP {
+            return None;
         }
-        let after = tokio::fs::metadata(video).await.ok()?;
+        for path in matched {
+            info.subtitles.push(inspect_sidecar(video, path).await);
+        }
+        let after = tokio::fs::symlink_metadata(video).await.ok()?;
         (FileIdentity::from_metadata(&after).ok()? == identity).then_some(info)
     }
 }
 
-async fn library_subtitle_paths(parent: &Path) -> Option<Vec<PathBuf>> {
-    let mut candidates = Vec::new();
-    let mut entries = tokio::fs::read_dir(parent).await.ok()?;
-    let mut count = 0;
-    while let Some(entry) = entries.next_entry().await.ok()? {
-        count += 1;
-        if count > DIRECTORY_ENTRY_CAP {
-            return None;
+async fn library_subtitle_paths(parent: &Path) -> Option<extras::AdjacentSubtitles> {
+    let parent = parent.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut candidates = Vec::new();
+        for (index, entry) in std::fs::read_dir(parent).ok()?.enumerate() {
+            if index >= DIRECTORY_ENTRY_CAP {
+                return None;
+            }
+            let entry = entry.ok()?;
+            if is_subtitle_path(&entry.path()) && entry.file_type().ok()?.is_file() {
+                candidates.push(entry.path());
+            }
         }
-        if is_subtitle_path(&entry.path()) && entry.file_type().await.ok()?.is_file() {
-            candidates.push(entry.path());
-        }
-    }
-    Some(candidates)
+        Some(extras::AdjacentSubtitles::new(candidates))
+    })
+    .await
+    .ok()?
 }
 
 /// Pre-import inspection using the same sidecar matching as the importer.

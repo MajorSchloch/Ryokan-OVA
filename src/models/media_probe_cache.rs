@@ -21,6 +21,7 @@
 //! deleted series, and moved media roots.
 
 use sqlx::{Row, SqlitePool};
+use std::collections::HashMap;
 
 pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -49,6 +50,24 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
             .await?;
     }
     Ok(())
+}
+
+pub(crate) type ProbeRows = HashMap<String, (String, String)>;
+
+/// Read only the requested paths. Each caller must still check the stored
+/// identity against the current file before using the raw probe.
+pub(crate) async fn get_many(db: &SqlitePool, paths: &[&str]) -> Result<ProbeRows, sqlx::Error> {
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT path, identity, probe_json FROM media_probe_cache
+         WHERE path IN (SELECT value FROM json_each(?)) AND identity IS NOT NULL",
+    )
+    .bind(serde_json::json!(paths).to_string())
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|(p, i, j)| (p, (i, j))).collect())
 }
 
 /// Return a probe only when the complete versioned identity matches.
