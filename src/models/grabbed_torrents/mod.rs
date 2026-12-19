@@ -1128,6 +1128,45 @@ pub async fn mark_failed_with_reason(
     Ok(())
 }
 
+pub(crate) const REQUIREMENTS_FAILURE: &str =
+    "Verified file requirements were not met; existing media was kept.";
+
+pub(crate) type FailedChecks =
+    std::collections::BTreeMap<i64, std::collections::BTreeMap<i32, &'static str>>;
+
+/// A routed pack can contain the same episode number in distinct releases.
+/// Keep one activity record per owner, scoped to this completed attempt.
+pub(crate) fn verification_events(
+    grab: &GrabbedTorrent,
+    completed_seen_at: &str,
+    failed: &FailedChecks,
+) -> Vec<crate::models::library_activity::Event> {
+    failed
+        .iter()
+        .filter(|(_, checks)| !checks.is_empty())
+        .map(|(&sid, checks)| {
+            let mut event = crate::models::library_activity::Event::new(
+                format!(
+                    "verification:{}:{}:{completed_seen_at}:{sid}",
+                    grab.id, grab.grabbed_at
+                ),
+                "Failed",
+                Some(sid),
+                "",
+                REQUIREMENTS_FAILURE,
+            );
+            event.grab_id = Some(grab.id);
+            event.detail = serde_json::json!({
+                "release": grab.torrent_name,
+                "completed_at": completed_seen_at,
+                "checks": checks,
+            })
+            .to_string();
+            event
+        })
+        .collect()
+}
+
 /// Fail only the completed attempt which the importer actually inspected.
 /// Reactivation clears `completed_seen_at`, even when it happens within the
 /// same second as the original grab, so a stale import cannot fail it again.
@@ -1135,13 +1174,15 @@ pub(crate) async fn fail_pending_requirements_attempt(
     db: &SqlitePool,
     grab: &GrabbedTorrent,
     completed_seen_at: &str,
+    checks: &FailedChecks,
 ) -> Result<bool, sqlx::Error> {
     fail_completed_media_attempt(
         db,
         grab,
         completed_seen_at,
         crate::services::post_processing::REQUIREMENTS_REJECTED_REASON,
-        "Verified file requirements were not met; existing media was kept.",
+        REQUIREMENTS_FAILURE,
+        checks,
     )
     .await
 }
@@ -1152,7 +1193,25 @@ pub(crate) async fn fail_completed_media_attempt(
     completed_seen_at: &str,
     reason: &str,
     description: &str,
+    checks: &FailedChecks,
 ) -> Result<bool, sqlx::Error> {
+    let mut events = verification_events(grab, completed_seen_at, checks);
+    if events.is_empty() {
+        let mut event = crate::models::library_activity::Event::new(
+            format!("failed:{}:{}:{description}", grab.id, grab.grabbed_at),
+            "Failed",
+            Some(grab.series_id),
+            "",
+            description,
+        );
+        event.grab_id = Some(grab.id);
+        event.detail = grab.torrent_name.clone();
+        events.push(event);
+    }
+    for event in &mut events {
+        event.capture_parent(db).await;
+    }
+    let mut tx = db.begin().await?;
     let updated = sqlx::query(
         "UPDATE grabbed_torrents SET state='failed',failure_reason=? \
          WHERE id=? AND hash=? AND series_id=? AND torrent_name=? AND grabbed_at=? \
@@ -1165,11 +1224,14 @@ pub(crate) async fn fail_completed_media_attempt(
     .bind(&grab.torrent_name)
     .bind(&grab.grabbed_at)
     .bind(completed_seen_at)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 1 {
-        record_failure(db, grab.id, description).await;
+        for event in events {
+            crate::models::library_activity::insert_event(&mut *tx, event).await?;
+        }
     }
+    tx.commit().await?;
     Ok(updated.rows_affected() == 1)
 }
 

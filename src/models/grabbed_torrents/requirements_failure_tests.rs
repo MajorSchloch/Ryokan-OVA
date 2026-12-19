@@ -47,9 +47,10 @@ async fn requirements_failure_only_updates_the_inspected_pending_attempt() {
         .fetch_one(&db)
         .await
         .unwrap();
-        let changed = fail_pending_requirements_attempt(&db, &grab, &completed)
-            .await
-            .unwrap();
+        let changed =
+            fail_pending_requirements_attempt(&db, &grab, &completed, &Default::default())
+                .await
+                .unwrap();
         assert_eq!(changed, change == "same");
         let after: (String, String) = sqlx::query_as(
             "SELECT state,COALESCE(failure_reason,'') FROM grabbed_torrents WHERE id=?",
@@ -67,7 +68,7 @@ async fn requirements_failure_only_updates_the_inspected_pending_attempt() {
                 )
             );
             assert!(
-                !fail_pending_requirements_attempt(&db, &grab, &completed)
+                !fail_pending_requirements_attempt(&db, &grab, &completed, &Default::default())
                     .await
                     .unwrap(),
                 "a failed attempt is not queued twice"

@@ -140,7 +140,30 @@ impl CheckHistory {
         {
             return String::new();
         }
-        display_reason(self.finished_reason.as_deref().unwrap_or_default())
+        let reason = self.finished_reason.as_deref().unwrap_or_default();
+        let text = without_target_label(reason);
+        if let Some((count, causes)) = text
+            .strip_prefix(crate::services::auto_search::verified_source::HOLD)
+            .and_then(|s| s.strip_prefix(" ("))
+            .and_then(|s| s.split_once(" checked). "))
+            && let Ok(count) = count.parse::<usize>()
+            && let Some(causes) = causes.strip_suffix(". No eligible alternative found.")
+            && causes.split(" · ").all(|cause| {
+                matches!(
+                    cause,
+                    "Source excluded by seeding policy"
+                        | "Previously blocked mirror is still excluded by seeding policy"
+                )
+            })
+        {
+            let listings = if count == 1 {
+                "the only listing".into()
+            } else {
+                format!("all {count} listings")
+            };
+            return format!("The seeding policy blocked {listings} checked in the latest search.");
+        }
+        display_reason(reason)
     }
 }
 
@@ -285,7 +308,7 @@ pub(crate) async fn retry_statuses(
     )
     .map_err(|e| e.to_string())?;
     let running_since = running_since.flatten();
-    Ok(slots
+    let mut statuses = slots
         .into_iter()
         .map(|(series_id, episode, airing_at)| {
             let key = (series_id, episode);
@@ -330,6 +353,18 @@ pub(crate) async fn retry_statuses(
                 let retry_at = check
                     .and_then(|h| h.retry_at(airing_at))
                     .filter(|at| *at > now);
+                // A rate limit explains when another search can run. Keep
+                // the outcome of the last search visible alongside it.
+                let with_search_hold = |message: &str| {
+                    check
+                        .filter(|h| h.finished().is_some_and(|d| d.outcome == "held"))
+                        .map(|h| h.visible_reason(airing_at))
+                        .filter(|reason| !reason.is_empty() && reason != message)
+                        .map_or_else(
+                            || message.to_owned(),
+                            |reason| format!("{reason} {message}"),
+                        )
+                };
                 if let Some(cooldown) = cooldowns
                     .releases
                     .get(&series_id)
@@ -339,7 +374,7 @@ pub(crate) async fn retry_statuses(
                     .filter(|hold| retry_at.is_none_or(|at| at <= hold.retry_at))
                 {
                     RetryStatus {
-                        reason: cooldown.reason.clone(),
+                        reason: with_search_hold(&cooldown.reason),
                         timing: if cooldown.retry_at > now {
                             RetryTiming::After(cooldown.retry_at)
                         } else {
@@ -351,7 +386,7 @@ pub(crate) async fn retry_statuses(
                         reason: cooldowns
                             .protocols
                             .get(&series_id)
-                            .map(|hold| hold.reason().to_owned())
+                            .map(|hold| with_search_hold(hold.reason()))
                             .or_else(|| check.map(|h| h.visible_reason(airing_at)))
                             .unwrap_or_default(),
                         timing: retry_at.map_or(RetryTiming::NextPass, RetryTiming::After),
@@ -360,7 +395,11 @@ pub(crate) async fn retry_statuses(
             };
             (key, status)
         })
-        .collect())
+        .collect();
+    if let Err(error) = super::rejections::explain(db, cfg, series_ids, &mut statuses).await {
+        tracing::warn!(%error, "Could not load previous verification results for Wanted");
+    }
+    Ok(statuses)
 }
 
 #[cfg(test)]

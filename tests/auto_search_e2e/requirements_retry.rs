@@ -526,6 +526,16 @@ async fn verified_subtitle_import_rejection_automatically_grabs_the_next_release
         .unwrap(),
         b"original video"
     );
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail FROM library_activity WHERE grab_id=? AND action='Failed' AND operation_key LIKE 'verification:%'",
+    )
+    .bind(grab.id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let failure: serde_json::Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(failure["checks"], serde_json::json!({"3":"subtitles"}));
+    assert_eq!(failure["release"], grab.torrent_name);
     assert_eq!(
         std::fs::read(&source).unwrap(),
         b"completed source without subtitles"

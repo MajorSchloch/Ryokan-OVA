@@ -241,6 +241,7 @@ pub(crate) async fn run_recent_missing_target(
     target: crate::services::recent_episodes::Target,
     check_finished_pack: bool,
     repeat_check: bool,
+    recovery_responses: Option<std::sync::Arc<auto_search::ProviderResponses>>,
 ) -> Result<auto_search::AutoSearchReport, String> {
     let sid = target.series_id;
     let ep = target.episode;
@@ -281,6 +282,7 @@ pub(crate) async fn run_recent_missing_target(
         Some(sid),
         UpgradeContext {
             recent_demand: Some(demand),
+            recovery_responses,
             check_finished_pack,
             repeat_check,
             ..Default::default()
@@ -297,6 +299,7 @@ pub(crate) async fn run_recent_missing_target(
 pub(crate) struct UpgradeContext {
     pub recent_demand: Option<crate::services::recent_episodes::Demand>,
     check_finished_pack: bool,
+    recovery_responses: Option<std::sync::Arc<auto_search::ProviderResponses>>,
     // A previous check can exhaust its sources before creating a grab.
     repeat_check: bool,
     added_release: Option<(i64, i64)>,
@@ -723,6 +726,9 @@ async fn run_auto_search_targets_with_upgrades(
     let mut retry_target = None;
     while let Some((idx, target)) = retry_target.take().or_else(|| {
         choices = EpisodeChoices::default();
+        if let Some(responses) = &upgrades.recovery_responses {
+            choices.batch_lookups.responses = responses.clone();
+        }
         targets.next()
     }) {
         let target_episode = match target {
@@ -990,6 +996,7 @@ async fn run_auto_search_targets_with_upgrades(
                     &state.indexers,
                     &choices.backfill_episodes,
                     &mut choices.mirrors,
+                    upgrades.recovery_responses.clone(),
                 )
                 .await;
                 if packs.is_empty() {
@@ -1034,10 +1041,9 @@ async fn run_auto_search_targets_with_upgrades(
                     &cfs,
                     &state.indexers,
                     Some(&primary_eligible),
-                    if retrying {
-                        auto_search::Discovery::Retry
-                    } else {
-                        auto_search::Discovery::Standard
+                    auto_search::Discovery {
+                        retry: retrying,
+                        responses: upgrades.recovery_responses.as_deref(),
                     },
                 )
                 .await;
@@ -2509,6 +2515,7 @@ async fn search_series(
     // policy gate reads the revision, group, and score from.
     let upgrades = UpgradeContext {
         recent_demand: None,
+        recovery_responses: None,
         check_finished_pack: false,
         repeat_check: false,
         added_release: expected,

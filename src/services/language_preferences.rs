@@ -9,6 +9,47 @@ use crate::models::{
     series_language_preferences::{self, LanguagePreferences},
 };
 
+pub(crate) const CHOICES: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("de", "German"),
+    ("ja", "Japanese"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("it", "Italian"),
+    ("pt", "Portuguese"),
+    ("zh", "Chinese"),
+    ("ko", "Korean"),
+    ("ru", "Russian"),
+    ("ar", "Arabic"),
+    ("pl", "Polish"),
+];
+
+pub(crate) fn summary(languages: &str, match_mode: &str, empty: &str) -> String {
+    let names: Vec<String> = languages
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|code| {
+            CHOICES
+                .iter()
+                .find(|(c, _)| *c == code)
+                .map(|(_, name)| name.to_string())
+                .unwrap_or_else(|| code.to_uppercase())
+        })
+        .collect();
+    if names.is_empty() {
+        return empty.to_string();
+    }
+    let mut value = names.join(", ");
+    if names.len() > 1 {
+        value.push_str(if match_mode == "any" {
+            " (any one)"
+        } else {
+            " (all)"
+        });
+    }
+    value
+}
+
 #[derive(Clone)]
 pub struct EffectivePolicy {
     pub config: Config,

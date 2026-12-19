@@ -9,21 +9,32 @@ struct CachedIndexerQuery {
     releases: Vec<Release>,
 }
 
-/// Successful provider responses for one release in one upgrade scan.
-/// Candidate filtering, numbering proofs and selection run afresh for each episode.
+/// Only raw, successful lookups can cross episode boundaries. Filtering,
+/// numbering proofs, ownership and client selection still run for each target.
+#[derive(Default)]
+pub(crate) struct ProviderResponses {
+    nyaa: Mutex<HashMap<SearchOptions, Vec<SearchResult>>>,
+    indexers: Mutex<HashMap<(i64, SearchQuery), CachedIndexerQuery>>,
+}
+
+// Bound retained results even for prolific providers and large alias sets.
+// A miss after the limit is an ordinary live query.
+const MAX_QUERIES: usize = 1024;
+const MAX_ROWS: usize = 12_288;
+
 #[derive(Default)]
 pub(crate) struct BatchLookups {
     pub(crate) receive_only_backfill: bool,
-    nyaa: Mutex<HashMap<SearchOptions, Vec<SearchResult>>>,
-    indexers: Mutex<HashMap<(i64, SearchQuery), CachedIndexerQuery>>,
+    pub(crate) responses: Arc<ProviderResponses>,
     upgrade_entry_proofs: crate::services::source_numbering::loader::Resolver,
     upgrade_franchise_proofs: crate::services::source_numbering::loader::Resolver,
 }
 
 impl BatchLookups {
-    pub(crate) fn for_missing_pack() -> Self {
+    pub(crate) fn for_missing_pack(shared: Option<Arc<ProviderResponses>>) -> Self {
         Self {
             receive_only_backfill: crate::services::receive_only::configured(),
+            responses: shared.unwrap_or_default(),
             ..Self::default()
         }
     }
@@ -38,13 +49,20 @@ impl BatchLookups {
             &self.upgrade_entry_proofs
         }
     }
+}
 
+impl ProviderResponses {
     pub(super) async fn nyaa(&self, options: SearchOptions) -> Result<Vec<SearchResult>, String> {
         if let Some(results) = self.nyaa.lock().unwrap().get(&options) {
             return Ok(results.clone());
         }
         let results = nyaa::search(&options, 1).await?.results;
-        self.nyaa.lock().unwrap().insert(options, results.clone());
+        let mut cached = self.nyaa.lock().unwrap();
+        if cached.len() < MAX_QUERIES
+            && cached.values().map(Vec::len).sum::<usize>() + results.len() <= MAX_ROWS
+        {
+            cached.insert(options, results.clone());
+        }
         Ok(results)
     }
 
@@ -78,9 +96,18 @@ impl BatchLookups {
 
         let fresh = indexers::fan_out_search(&pending, query).await;
         let mut cached = self.indexers.lock().unwrap();
+        let mut rows = if pending.is_empty() {
+            0
+        } else {
+            cached.values().map(|q| q.releases.len()).sum::<usize>()
+        };
         for (indexer, outcome) in pending.into_iter().zip(fresh) {
             let id = outcome.indexer_id;
-            if let Ok(releases) = &outcome.result {
+            if let Ok(releases) = &outcome.result
+                && cached.len() < MAX_QUERIES
+                && rows + releases.len() <= MAX_ROWS
+            {
+                rows += releases.len();
                 cached.insert(
                     (id, query.clone()),
                     CachedIndexerQuery {
@@ -159,7 +186,7 @@ mod tests {
             q: "A series batch".into(),
             ..Default::default()
         };
-        let lookups = BatchLookups::default();
+        let lookups = ProviderResponses::default();
         let first = lookups.indexers(&indexers, &query).await;
         assert!(first[0].result.as_ref().is_ok_and(Vec::is_empty));
         assert!(first[1].result.is_err());
@@ -179,7 +206,27 @@ mod tests {
         assert_eq!(stable.requests.load(Ordering::Relaxed), 1);
         assert_eq!(transient.requests.load(Ordering::Relaxed), 2);
 
-        BatchLookups::default().indexers(&indexers, &query).await;
+        let replaced = Arc::new(TestIndexer {
+            id: 1,
+            requests: AtomicUsize::new(0),
+            fail_first: false,
+        });
+        let updated: Vec<Arc<dyn Indexer>> = vec![replaced.clone()];
+        lookups.indexers(&updated, &query).await;
+        lookups
+            .indexers(
+                &updated,
+                &SearchQuery {
+                    categories: vec![5070],
+                    ..query.clone()
+                },
+            )
+            .await;
+        assert_eq!(replaced.requests.load(Ordering::Relaxed), 2);
+
+        ProviderResponses::default()
+            .indexers(&indexers, &query)
+            .await;
         assert_eq!(stable.requests.load(Ordering::Relaxed), 2);
         assert_eq!(transient.requests.load(Ordering::Relaxed), 3);
     }

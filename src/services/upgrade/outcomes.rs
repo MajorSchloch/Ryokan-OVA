@@ -56,6 +56,7 @@ pub(crate) enum ImportRejection {
     WrongEpisode,
     Subtitles,
     DialogueAudio,
+    Resolution,
     TargetAudio,
     MediaRequirements,
     Edition,
@@ -75,6 +76,8 @@ impl ImportRejection {
                 Self::WrongEpisode
             } else if reason == MINIMUM_SUBTITLE_REJECTION {
                 Self::Subtitles
+            } else if reason.starts_with("Media requirement: ") && reason.ends_with(" minimum.") {
+                Self::Resolution
             } else if reason == TARGET_AUDIO_REJECTION {
                 Self::TargetAudio
             } else if reason.contains("Required dialogue audio is missing (") {
@@ -85,11 +88,12 @@ impl ImportRejection {
         )
     }
 
-    fn storage(self) -> &'static str {
+    pub(crate) fn storage(self) -> &'static str {
         match self {
             Self::WrongEpisode => "wrong_episode",
             Self::Subtitles => "subtitles",
             Self::DialogueAudio => "dialogue_audio",
+            Self::Resolution => "resolution",
             Self::TargetAudio => "target_audio",
             Self::MediaRequirements => "media_requirements",
             Self::Edition => "edition",
@@ -119,6 +123,7 @@ impl Recorded {
                 }
                 Some("subtitles") => return "The replacement failed the selectable subtitle check.",
                 Some("dialogue_audio") => return "The replacement failed the dialogue audio check.",
+                Some("resolution") => return "The replacement was below the minimum resolution.",
                 Some("target_audio") => {
                     return "The replacement failed the good enough audio check.";
                 }

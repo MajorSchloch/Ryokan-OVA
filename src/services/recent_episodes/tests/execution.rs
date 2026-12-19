@@ -82,6 +82,7 @@ struct Source {
     mode: u8,
     releases: Option<Vec<Release>>,
     changed: AtomicBool,
+    queries: std::sync::Mutex<Vec<String>>,
 }
 #[async_trait::async_trait]
 impl Indexer for Source {
@@ -101,6 +102,7 @@ impl Indexer for Source {
         Ok(Default::default())
     }
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Release>, String> {
+        self.queries.lock().unwrap().push(query.q.clone());
         if let Some(releases) = &self.releases {
             if self.mode == 9 {
                 // This indexer tokenizes "07" and "S01E07" separately.
@@ -194,6 +196,7 @@ async fn state(mode: u8) -> (AppState, Arc<Client>, tempfile::TempDir) {
         mode,
         releases: None,
         changed: AtomicBool::new(false),
+        queries: Default::default(),
     })]);
     (state, client, root)
 }
@@ -514,9 +517,14 @@ async fn seed_verified_rejections(db: &SqlitePool, sid: i64) {
         let completed_at = grabbed_torrents::completed_seen_at(db, id).await.unwrap();
         let grab = grabbed_torrents::get_by_id(db, id).await.unwrap().unwrap();
         assert!(
-            grabbed_torrents::fail_pending_requirements_attempt(db, &grab, &completed_at)
-                .await
-                .unwrap()
+            grabbed_torrents::fail_pending_requirements_attempt(
+                db,
+                &grab,
+                &completed_at,
+                &Default::default()
+            )
+            .await
+            .unwrap()
         );
     }
 }
@@ -855,6 +863,7 @@ async fn episode_eleven_retries_distinct_listings_without_reusing_a_rejected_has
         mode: 0,
         releases: Some(releases),
         changed: AtomicBool::new(false),
+        queries: Default::default(),
     })]);
     let summary = run_once(&state).await.unwrap();
     assert!(summary.contains("1 queued"), "{summary}");
@@ -936,6 +945,7 @@ async fn retry_excluded_mirror(previous_failures: bool) {
             mode: 9,
             releases: Some(listings.clone()),
             changed: AtomicBool::new(false),
+            queries: Default::default(),
         })]);
         let report = run_once(&state).await.unwrap();
         if !later {
@@ -1081,6 +1091,7 @@ async fn ranked_sources(state: &AppState, first: &str, second: &str, hash_digits
         mode: 0,
         releases: Some(releases),
         changed: AtomicBool::new(false),
+        queries: Default::default(),
     })]);
 }
 
@@ -1234,4 +1245,262 @@ async fn recovery_holds_an_unavailable_indexer_without_querying_each_download_li
     assert_eq!(client.adds.load(Ordering::SeqCst), 0);
     let reason:String=sqlx::query_scalar("SELECT reason FROM library_activity WHERE action=? AND json_extract(detail,'$.episode')=7 ORDER BY id DESC LIMIT 1").bind(FINISHED).fetch_one(&state.db).await.unwrap();
     assert!(reason.contains("HTTP 429"), "{reason}");
+}
+
+#[tokio::test]
+async fn older_gaps_share_pack_queries_only_inside_one_recovery_pass() {
+    let (state, client, _root) = state(0).await;
+    let db = &state.db;
+    let sid = series::get_by_anilist_id(db, 101)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    // An actual matching title, but for a different slot. A successful
+    // provider response must never be treated as an eligible selection.
+    let indexers = state.indexers.read().await.clone();
+    let mut listings = indexers[0].search(&SearchQuery::default()).await.unwrap();
+    listings[0].title = "[Fixture] Test Series - 04 [1080p WEB-DL]".into();
+    let source = Arc::new(Source {
+        db: db.clone(),
+        sid,
+        mode: 0,
+        releases: Some(listings),
+        changed: AtomicBool::new(false),
+        queries: Default::default(),
+    });
+    *state.indexers.write().await = Arc::new(vec![source.clone()]);
+    sqlx::query("UPDATE series SET status='FINISHED', episodes=7")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE series_metadata_cache SET detail_json=json_set(detail_json,'$.status','FINISHED','$.episodes',7)").execute(db).await.unwrap();
+    sqlx::query("UPDATE episode_airings SET airing_at=unixepoch()-40*86400")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO episode_airings(series_id,episode,airing_at) VALUES(?,6,unixepoch()-47*86400)",
+    )
+    .bind(sid)
+    .execute(db)
+    .await
+    .unwrap();
+    crate::models::monitoring::set_episode_monitored(db, sid, 6, true)
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        let report = run_once(&state).await.unwrap();
+        assert!(report.contains("2 held"), "{report}");
+        let queries = std::mem::take(&mut *source.queries.lock().unwrap());
+        for q in [
+            "Test Series batch",
+            "Test Series",
+            "Test Series 06",
+            "Test Series 07",
+        ] {
+            assert_eq!(
+                queries.iter().filter(|query| *query == q).count(),
+                1,
+                "{queries:?}"
+            );
+        }
+    }
+    sqlx::query("UPDATE episode_airings SET airing_at=unixepoch()-3600")
+        .execute(db)
+        .await
+        .unwrap();
+    let report = run_once(&state).await.unwrap();
+    assert!(report.contains("2 held"), "{report}");
+    let queries = source.queries.lock().unwrap();
+    assert_eq!(
+        queries.iter().filter(|q| *q == "Test Series batch").count(),
+        2,
+        "{queries:?}"
+    );
+    assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn wanted_explains_the_failed_episode_check_and_preserves_the_next_retry() {
+    let (state, _, _root) = state(0).await;
+    let db = &state.db;
+    let sid = series::get_by_anilist_id(db, 101)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let id = crate::test_support::seed_grabbed_torrent(db, sid, "a", "Pack", &[6, 7]).await;
+    grabbed_torrents::stamp_completed_seen(db, id)
+        .await
+        .unwrap();
+    let at = grabbed_torrents::completed_seen_at(db, id).await.unwrap();
+    let grab = grabbed_torrents::get_by_id(db, id).await.unwrap().unwrap();
+    let checks = [(
+        sid,
+        [(6, "dialogue_audio"), (7, "subtitles")]
+            .into_iter()
+            .collect(),
+    )]
+    .into_iter()
+    .collect();
+    assert!(
+        grabbed_torrents::fail_pending_requirements_attempt(db, &grab, &at, &checks)
+            .await
+            .unwrap()
+    );
+    let retry_at = chrono::Utc::now().timestamp() + 7200;
+    sqlx::query("INSERT INTO library_activity(operation_key,action,series_id,provider_id,title,reason,detail,note)
+        SELECT 'held',?,series_id,101,'Test Series',?,
+        json_object('episode',episode,'airing_at',airing_at,'outcome','held','retry_at',?),'' FROM episode_airings WHERE episode=7")
+        .bind(FINISHED)
+        .bind("Episode 7: Could not verify any ranked torrent source (5 checked). Source excluded by seeding policy. No eligible alternative found.")
+        .bind(retry_at).execute(db).await.unwrap();
+    let html = wanted(&state).await;
+    assert!(html.contains("selectable subtitles in English"), "{html}");
+    assert!(html.contains("seeding policy blocked all 5 listings"));
+    assert!(!html.contains("dialogue audio check"));
+    let cfg = config::get_config(db).await.unwrap().unwrap();
+    assert!(
+        matches!(retry_statuses(db,&cfg,&[sid]).await.unwrap()[&(sid,7)].timing,RetryTiming::After(at) if at==retry_at)
+    );
+    let mut disabled = cfg.clone();
+    disabled.auto_redownload_failed = false;
+    let statuses = retry_statuses(db, &disabled, &[sid]).await.unwrap();
+    let disabled_status = &statuses[&(sid, 7)];
+    assert_eq!(disabled_status.timing, RetryTiming::Blocked);
+    assert!(disabled_status.reason.contains(RETRY_DISABLED));
+    assert!(
+        disabled_status
+            .reason
+            .contains("selectable subtitles in English")
+    );
+    sqlx::query("UPDATE config SET required_subtitle_languages='es'")
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(
+        wanted(&state)
+            .await
+            .contains("Current rules require selectable subtitles in Spanish")
+    );
+    // An hourly trial hold must not erase the last search result.
+    seed_verified_rejections(db, sid).await;
+    sqlx::query("UPDATE library_activity SET detail=json_remove(detail,'$.retry_at') WHERE operation_key='held'").execute(db).await.unwrap();
+    let statuses = retry_statuses(db, &cfg, &[sid]).await.unwrap();
+    let held = &statuses[&(sid, 7)];
+    assert!(matches!(held.timing, RetryTiming::After(_)));
+    assert!(
+        held.reason
+            .contains("seeding policy blocked all 5 listings")
+    );
+    assert!(held.reason.contains("hourly retry hold"));
+    crate::test_support::seed_grabbed_torrent(db, sid, "b", "Replacement", &[7]).await;
+    assert!(
+        !wanted(&state)
+            .await
+            .contains("selectable subtitles in Spanish")
+    );
+}
+
+#[tokio::test]
+async fn legacy_failure_needs_one_exact_log_pair_for_the_same_attempt() {
+    let (state, _, _root) = state(0).await;
+    let db = &state.db;
+    let sid = series::get_by_anilist_id(db, 101)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let id = crate::test_support::seed_grabbed_torrent(db, sid, "a", "Pack", &[7]).await;
+    grabbed_torrents::stamp_completed_seen(db, id)
+        .await
+        .unwrap();
+    let at = grabbed_torrents::completed_seen_at(db, id).await.unwrap();
+    let grab = grabbed_torrents::get_by_id(db, id).await.unwrap().unwrap();
+    assert!(
+        grabbed_torrents::fail_pending_requirements_attempt(db, &grab, &at, &Default::default())
+            .await
+            .unwrap()
+    );
+    let stamp: String = sqlx::query_scalar(
+        "SELECT occurred_at FROM library_activity WHERE grab_id=? AND action='Failed'",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    for pass in 1..=2 {
+        sqlx::query(
+            "INSERT INTO logs(timestamp,level,category,message,detail) VALUES
+           (?1,'warn','post_process',?2,?3),(?1,'warn','post_process',?4,?5)",
+        )
+        .bind(&stamp)
+        .bind("Import of S01E07 for 'Test Series' refused: media requirements were not met")
+        .bind(format!(
+            "Media rejected: {}",
+            crate::services::media_requirements::MINIMUM_SUBTITLE_REJECTION
+        ))
+        .bind("Download rejected for 'Pack': verified media requirements were not met")
+        .bind(format!(
+            "series_id={sid} failed_episodes=[7]; existing media was kept"
+        ))
+        .execute(db)
+        .await
+        .unwrap();
+        let html = wanted(&state).await;
+        assert_eq!(
+            html.contains("selectable subtitles in English"),
+            pass == 1,
+            "{html}"
+        );
+        assert_eq!(html.contains("failed media verification"), pass == 2);
+        assert!(!html.contains("Media rejected:"));
+    }
+}
+#[tokio::test]
+async fn partial_pack_failure_uses_the_routed_owner_and_only_the_rejected_slot() {
+    let (state, _, _root) = state(0).await;
+    let db = &state.db;
+    let sid = series::get_by_anilist_id(db, 101)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let owner = seed_series(db, 202, "Other entry").await;
+    let id = crate::test_support::seed_grabbed_torrent(db, owner, "a", "Pack", &[6, 7]).await;
+    sqlx::query(
+        "INSERT INTO grabbed_torrent_series(grab_id,series_id,episode_numbers) VALUES(?,?,'[6,7]')",
+    )
+    .bind(id)
+    .bind(sid)
+    .execute(db)
+    .await
+    .unwrap();
+    grabbed_torrents::stamp_completed_seen(db, id)
+        .await
+        .unwrap();
+    let at = grabbed_torrents::completed_seen_at(db, id).await.unwrap();
+    let grab = grabbed_torrents::get_by_id(db, id).await.unwrap().unwrap();
+    let checks = [(sid, [(7, "dialogue_audio")].into_iter().collect())]
+        .into_iter()
+        .collect();
+    for event in grabbed_torrents::verification_events(&grab, &at, &checks) {
+        library_activity::append(db, event).await;
+    }
+    sqlx::query("UPDATE grabbed_torrents SET state='imported',is_batch=1,import_mode='partial',imported_episode_coverage=json_object(?,json_array(6)) WHERE id=?")
+        .bind(sid.to_string()).bind(id).execute(db).await.unwrap();
+    let html = wanted(&state).await;
+    assert!(html.contains("dialogue audio in Japanese"), "{html}");
+    let mut event = library_activity::Event::new(
+        "recovered",
+        "Imported",
+        Some(sid),
+        "Test Series",
+        "Replacement accepted",
+    );
+    event.detail = serde_json::json!({"episodes":[7]}).to_string();
+    library_activity::append(db, event).await;
+    assert!(!wanted(&state).await.contains("dialogue audio in Japanese"));
 }
