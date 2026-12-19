@@ -36,8 +36,7 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
         var output = new Dictionary<string, NextUpEpisodeBatchResult>(stock);
         try
         {
-            var groups = state.Registry().Groups
-                .ToDictionary(g => g.Layout.SeriesPath, StringComparer.Ordinal);
+            var groups = state.Presentation();
             if (groups.Count == 0) return stock;
             // ILibraryManager itself depends on INextUpService. Resolve only at
             // query time. A series-specific lookup can bypass Home's folder list.
@@ -54,7 +53,8 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
                     output.Remove(key);
                     continue;
                 }
-                if (NativePlaybackRoute.Eligible(group)) candidates.Add((key, episode.SeriesId, group));
+                if (NativePlaybackRoute.Eligible(group) && PresentationRegistry.IndexMatches(group, episode.SeriesId, library))
+                    candidates.Add((key, episode.SeriesId, group));
             }
             if (candidates.Count == 0) return output;
 

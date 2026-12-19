@@ -35,8 +35,9 @@ public sealed class NativeEpisodeQueue(NativeLayoutState state, ILibraryManager 
         NativeRegistration? group;
         try
         {
-            group = state.Find(series.Path);
-            if (group is not null && !NativePlaybackRoute.Eligible(group)) group = null;
+            group = state.Presentation().GetValueOrDefault(series.Path);
+            if (group is not null && (!NativePlaybackRoute.Eligible(group)
+                || !PresentationRegistry.IndexMatches(group, seriesId, library))) group = null;
         }
         catch (Exception error)
         {

@@ -51,7 +51,9 @@ public sealed class SeasonDisplayOrder(NativeLayoutState state, ILibraryManager 
             || !NativeViewBuilder.IsBelow(series.Path, NativeLayoutState.LibraryPath)) return;
         try
         {
-            if (state.Find(series.Path) is not { Guide: { CuratedReleaseOrder: true, ReleaseOrder: { } order } } group) return;
+            if (state.Presentation().GetValueOrDefault(series.Path) is not
+                { Guide: { CuratedReleaseOrder: true, ReleaseOrder: { } order } } group
+                || !PresentationRegistry.IndexMatches(group, id, library)) return;
             var positions = order.Select((releaseId, index) => (releaseId, index)).ToDictionary(pair => pair.releaseId, pair => pair.index);
             var bySlot = group.Layout.Seasons.ToDictionary(season => season.Number);
             if (result.Items.Any(item => item.IndexNumber is not int number || !bySlot.TryGetValue(number, out var season)

@@ -29,10 +29,11 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
             return null;
         }
 
-        var entry = state.Find(series.Path);
-        var layout = entry?.Layout;
-        var guide = entry?.Guide ?? ReadGuide();
-        if (guide is null || layout is null || (entry?.Guide is null && layout.FranchiseId != guide.FranchiseId))
+        var entry = state.Presentation().GetValueOrDefault(series.Path);
+        if (entry is null) return null;
+        var layout = entry.Layout;
+        var guide = entry.Guide ?? ReadGuide();
+        if (guide is null || (entry.Guide is null && layout.FranchiseId != guide.FranchiseId))
         {
             return null;
         }
@@ -50,6 +51,7 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
             IncludeItemTypes = [BaseItemKind.Season, BaseItemKind.Episode],
             IsVirtualItem = false
         });
+        if (!PresentationRegistry.IndexMatches(entry, series.Id, library, visible.OfType<Season>())) return null;
         var byNumber = visible.OfType<Season>().Where(season => season.IndexNumber.HasValue)
             .ToDictionary(season => season.IndexNumber!.Value);
         var assignments = layout.Seasons.Where(season => !season.IsSpecials)
@@ -66,7 +68,7 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
             .ToDictionary(item => item.Path, StringComparer.Ordinal);
         var runtimes = episodes.Values.ToDictionary(item => item.Id, item => item.RunTimeTicks);
         var files = new Dictionary<int, IReadOnlyList<WatchFile>>();
-        var features = entry?.Features ?? [];
+        var features = entry.Features ?? [];
         var featureItems = new Dictionary<int, (Guid Id, bool Played)>();
         if (features.Length > 0)
         {
@@ -146,7 +148,7 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
             routeLabel = "In this library";
         }
         string? nativeTvNote = null;
-        if (entry is not null && NativeWatchOrder.Enrolled(guide.FranchiseId))
+        if (NativeWatchOrder.Enrolled(guide.FranchiseId))
         {
             try
             {

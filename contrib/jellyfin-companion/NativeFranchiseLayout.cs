@@ -29,6 +29,7 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
 {
     private readonly object sync = new();
     private NativeRegistry? catalog;
+    private IReadOnlyDictionary<string, NativeRegistration>? presentation;
     private Dictionary<string, NativeSeason[]>? hidden;
     private Dictionary<string, NativeFeature>? featureSeasons;
     internal static string Folder => Path.Combine(Plugin.Instance.DataFolderPath, "native-franchise");
@@ -53,6 +54,14 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
         }
     }
 
+    internal IReadOnlyDictionary<string, NativeRegistration> Presentation()
+    {
+        lock (sync)
+        {
+            return presentation ??= PresentationRegistry.Build(Registry());
+        }
+    }
+
     private NativeRegistry LoadRegistry()
     {
         if (File.Exists(CatalogPath))
@@ -73,6 +82,7 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
         {
             WriteJson(CatalogPath, registry);
             catalog = registry;
+            presentation = null;
             hidden = null;
             featureSeasons = null;
         }
@@ -108,6 +118,7 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
             }
 
             catalog = null;
+            presentation = null;
             hidden = null;
             featureSeasons = null;
         }
