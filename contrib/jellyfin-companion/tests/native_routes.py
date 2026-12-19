@@ -129,6 +129,24 @@ def run(args, root, container, base):
     check_queue([before[1, 2]])
     viewer.call(f"/UserPlayedItems/{before[1, 2]}?userId={user}", "POST")
     check_next(None, missing=movie["title"])
+    page = viewer.call(f"/RyokanCompanion/Guide/{sid}")
+    assert page["availableStart"]["itemId"].replace("-", "") == before[3, 1]
+    viewer.call(f"/RyokanCompanion/Guide/{sid}/Play", "POST", expected=409)
+
+    # A deliberate later start changes Next Up for this viewer only. Play All
+    # from the beginning still ends at the unavailable film.
+    viewer.call(f"/UserPlayedItems/{before[3, 1]}?userId={user}", "POST")
+    check_next(before[3, 2])
+    check_queue([before[3, 1], before[3, 2]])
+    assert queue(sortBy="SortName", isMissing="false", limit=150) == [before[1, 1], before[1, 2]]
+    viewer.call(f"/UserPlayedItems/{before[3, 2]}?userId={user}", "POST")
+    check_next(None, missing=movie["title"])
+    caught_up = viewer.call(f"/RyokanCompanion/Guide/{sid}")
+    assert "watched everything available" in caught_up["playback"]["next"]["hold"]
+    assert caught_up["availableStart"] is None
+    for later in (before[3, 1], before[3, 2]):
+        viewer.call(f"/UserPlayedItems/{later}?userId={user}", "DELETE")
+    check_next(None, missing=movie["title"])
 
     for part in (movie, recap):
         (root / part["alias"]).rename(media / part["alias"])

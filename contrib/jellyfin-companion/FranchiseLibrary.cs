@@ -13,7 +13,8 @@ public sealed record BranchView(string Title, IReadOnlyList<ReleaseView> Release
 public sealed record PlaybackChoice(string Title, string Format, Guid ItemId, long? RuntimeTicks);
 public sealed record GuideView(string? RouteLabel, string? RouteNote, IReadOnlyList<ReleaseView> Route,
     IReadOnlyList<BranchView> OptionalBranches, IReadOnlyList<BranchView> Storylines, WatchPlan Playback, string? NativeTvNote,
-    PlaybackChoice? NextRelease, IReadOnlyList<PlaybackChoice> OptionalBeforeNext);
+    PlaybackChoice? NextRelease, IReadOnlyList<PlaybackChoice> OptionalBeforeNext,
+    PlaybackChoice? AvailableStart);
 
 public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, NativeLayoutState state)
 {
@@ -186,9 +187,13 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
             ? Array.FindIndex(route.ToArray(), release => Files(release).Any(file => file.Id == id))
             : -1;
         var nextRelease = index >= 0 && playback.Next?.ItemId is Guid nextId ? Choice(route[index], nextId) : null;
+        PlaybackChoice? availableStart = null;
+        if (playback.LaterStartId is Guid later
+            && route.Where(r => Files(r).Any(file => file.Id == later)).ToArray() is [{ Optional: false } laterRelease])
+            availableStart = Choice(laterRelease, later);
         return new GuideView(routeLabel, guide.RouteNote,
             route.Select(View).ToArray(), branches, (guide.Storylines ?? []).Select(Section).ToArray(),
-            playback, nativeTvNote, nextRelease, OptionalChoices(index, playback.Next).ToArray());
+            playback, nativeTvNote, nextRelease, OptionalChoices(index, playback.Next).ToArray(), availableStart);
     }
 
     // Branch membership and premiere dates alone never establish placement.
