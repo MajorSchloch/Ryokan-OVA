@@ -105,6 +105,10 @@ In Companion 0.5, open a franchise in Jellyfin Web. **Watch next** plays the fir
 
 In Companion 0.8.1, expand **Watch order** above the season list. **Order** shows the sequence and its source when available. **Up next** shows where to continue, including any gap that prevents playback. A required episode gap stops the queue and shows which episode is unavailable. If the catalog lacks an episode total, the queue stops at the end of that release's available files. Update Ryokan as well as Companion to receive episode totals and the latest routes.
 
+In Companion 0.15, **Up next** names a missing release and explains whether it’s a prequel, movie, recap or another type. If the next available release starts at episode 1, **Open the next available release** takes you to its Jellyfin details. Opening the link leaves playback and watch history alone. A missing episode within a season still stops the route.
+
+If you choose to watch that first episode, Companion can continue in the later release for your profile. Saved resume positions still take priority. A missing film stays unwatched and returns to the route when it arrives. Finishing the available episodes leaves a reminder about the gap.
+
 The **Branches** tab appears when the guide has additional releases. Its **Optional branches** section contains bonus stories and alternate endings. An attached special can link to a catalog release through its own AniList ID or an exact parent, episode number and indexed title. Additional specials with unknown placement stay playable there. **Other storylines** lists the remaining releases.
 
 Starting in Companion 0.10, **Up next** can show **Optional before continuing** between two releases. It appears when you finish the previous release and have yet to start the next one. Only available, unwatched extras that Ryokan explicitly places there in a reviewed order appear. Select one to open its details. **Watch next**, Next Up and autoplay stay on the main route. You can always find optional releases under **Branches**.
@@ -125,7 +129,9 @@ Companion 0.9 uses Ryokan's reviewed first-watch route when the series has a dif
 
 The same order applies when a client asks Jellyfin for a series queue starting at an episode, its adjacent episodes, or the standard Android TV **Play All** list. A missing required step stops the queue. Open a later episode to start there, or select a bonus directly to watch its own release. Skipped bonuses stay unwatched. These requests leave files, season numbers, item IDs and saved progress untouched.
 
-Jellyfin keeps its usual behavior for unreviewed routes, ambiguous matches, series already in order, individual season listings and shuffle. Companion only skips releases explicitly marked optional in the guide. Apps that build their own queues from season numbers can still choose a different order. Use **Watch order** in Jellyfin Web to check the route.
+On reviewed routes that Companion manages, **Next Up** follows your progress if you start a later release yourself. **Play All** from the beginning still stops at the gap.
+
+Jellyfin keeps its usual behavior for unreviewed routes, ambiguous matches, series already in order, individual season listings and shuffle. On those routes, **Play All** can go directly from one available season to the next even when the Web guide shows an unavailable movie between them. Companion only skips releases explicitly marked optional in the guide. Apps that build their own queues from season numbers can still choose a different order. Use **Watch order** in Jellyfin Web to check the route.
 
 ### Move a single bonus to Special Features
 
@@ -167,6 +173,7 @@ python3 tests/verify.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/library.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll --legacy /path/to/0.2.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/native_routes.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/watch_gaps.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/maintenance.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/storylines.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/single_release.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll

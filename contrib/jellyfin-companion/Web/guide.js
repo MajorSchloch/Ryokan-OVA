@@ -49,12 +49,12 @@
         return parts.filter(Boolean).join(' · ');
     }
 
-    function choiceLink(id, title, meta, optional) {
+    function choiceLink(id, title, meta, showArrow) {
         const link = make('a', null, 'ryokan-guide-choice');
         link.href = '#/details?id=' + id.replaceAll('-', '');
         link.append(make('span', title, 'ryokan-guide-title'));
         if (meta) link.append(make('span', meta, 'ryokan-guide-choice-info'));
-        if (optional) {
+        if (showArrow) {
             const arrow = make('span', '›', 'ryokan-guide-open');
             arrow.setAttribute('aria-hidden', 'true');
             link.append(arrow);
@@ -75,6 +75,13 @@
         panel.append(row);
         if (!next.itemId) {
             row.append(make('strong', label), make('span', next.hold));
+            const later = guide.availableStart;
+            if (later) {
+                const choice = make('div', null, 'ryokan-guide-extras');
+                choice.append(make('h3', 'Open the next available release'),
+                    choiceLink(later.itemId, later.title, description(later, 1), true));
+                panel.append(choice);
+            }
             return;
         }
         const button = make('button', next.positionTicks > 0 ? 'Resume' : 'Watch next', 'raised button-submit emby-button');

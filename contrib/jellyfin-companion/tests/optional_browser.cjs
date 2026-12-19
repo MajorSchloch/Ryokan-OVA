@@ -22,6 +22,22 @@ async function check(browser, mode, width, height) {
     await summary.focus();
     await page.keyboard.press('Enter');
     await guide.getByRole('tab', { name: 'Up next' }).click();
+    if (fixture.gap) {
+        const later = guide.getByRole('link', { name: /Southern Lights/ });
+        await later.waitFor();
+        assert.match(await guide.innerText(), /Crossing the Sound/);
+        assert.match(await guide.innerText(), /movie is unavailable/);
+        assert.match(await later.innerText(), /Episode 1/);
+        assert.equal(await later.getAttribute('href'), '#/details?id=' + fixture.gap);
+        assert.equal(await guide.getByRole('button', { name: /Watch next/ }).count(), 0);
+        assert.ok(await guide.evaluate(el => el.scrollWidth <= el.clientWidth));
+        await later.focus();
+        await page.keyboard.press('Enter');
+        await page.waitForURL('**/details?id=' + fixture.gap + '**');
+        assert.equal(plays, 0);
+        await page.close();
+        return;
+    }
     const main = guide.getByRole('link', { name: /Bridge film/ });
     const bonus = guide.getByRole('link', { name: /Alternate ending/ });
     await bonus.waitFor();
@@ -48,7 +64,7 @@ async function check(browser, mode, width, height) {
         await check(browser, 'desktop', 1280, 960);
         await check(browser, 'phone', 390, 844);
         await check(browser, 'tv', 1280, 960);
-        console.log('Optional choices, keyboard focus and navigation passed on desktop, narrow and TV layouts.');
+        console.log('Guide choices, keyboard focus and navigation passed on desktop, narrow and TV layouts.');
     } finally {
         await browser.close();
     }
