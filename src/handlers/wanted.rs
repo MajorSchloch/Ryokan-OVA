@@ -425,7 +425,7 @@ async fn observe_library(
         .map(move |(series_id, folder_name, files, cfg)| {
             let db = db.clone();
             async move {
-                let observations = crate::services::media_requirements::observe_files(
+                let observations = crate::services::media_requirements::observe_wanted_files(
                     &db,
                     &cfg,
                     &folder_name,

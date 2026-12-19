@@ -2,10 +2,7 @@
 //!
 //! Release labels are prospective claims. Only local media facts can satisfy
 //! the target or authorize retirement of an existing file.
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-};
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -525,6 +522,33 @@ pub async fn observe_files(
     folder_name: &str,
     files: &[media::EpisodeFile],
 ) -> HashMap<i32, Observed> {
+    observe_files_inner(db, cfg, folder_name, files, Inspection::Direct).await
+}
+
+/// Wanted traverses the whole library. Batch the common case of canonical
+/// files with current probes, falling back to the normal inspector on a miss.
+/// Acquisition always inspects directly at the point of decision.
+pub(crate) async fn observe_wanted_files(
+    db: &SqlitePool,
+    cfg: &Config,
+    folder_name: &str,
+    files: &[media::EpisodeFile],
+) -> HashMap<i32, Observed> {
+    observe_files_inner(db, cfg, folder_name, files, Inspection::Batched).await
+}
+
+enum Inspection {
+    Direct,
+    Batched,
+}
+
+async fn observe_files_inner(
+    db: &SqlitePool,
+    cfg: &Config,
+    folder_name: &str,
+    files: &[media::EpisodeFile],
+    inspection: Inspection,
+) -> HashMap<i32, Observed> {
     let policy = Policy::from_config(cfg);
     if !policy.enabled {
         return HashMap::new();
@@ -538,6 +562,24 @@ pub async fn observe_files(
     if folder == root || !folder.starts_with(&root) {
         return HashMap::new();
     }
+    let mut sidecars = media_info::LibrarySidecars::default();
+    let probes = match inspection {
+        Inspection::Direct => None,
+        Inspection::Batched => {
+            // Prefetch is only a hint. Lookups below always use the checked,
+            // canonical path, including for files reached through a symlink.
+            let paths: Vec<_> = files
+                .iter()
+                .filter(|file| file.is_own_season() && !file.is_special)
+                .map(|file| folder.join(&file.filename))
+                .filter(|path| path.starts_with(&folder))
+                .collect();
+            let keys: Vec<_> = paths.iter().filter_map(|path| path.to_str()).collect();
+            crate::models::media_probe_cache::get_many(db, &keys)
+                .await
+                .ok()
+        }
+    };
     let mut observed = HashMap::new();
     let mut unavailable = HashSet::new();
     let mut seen = HashSet::new();
@@ -560,8 +602,26 @@ pub async fn observe_files(
                 continue;
             }
         };
-        match media_info::inspect(db, Path::new(&path)).await {
-            Ok(info) => {
+        let info = if let Some((identity, json)) =
+            path.to_str().and_then(|key| probes.as_ref()?.get(key))
+        {
+            if let Some(info) = sidecars.inspect_cached_json(&path, identity, json).await {
+                Some(info)
+            } else if tokio::fs::canonicalize(folder.join(&file.filename))
+                .await
+                .is_ok_and(|current| current == path)
+            {
+                // A video may have been replaced during subtitle validation.
+                // Never follow a changed link on the way to a fresh probe.
+                media_info::inspect(db, &path).await.ok()
+            } else {
+                None
+            }
+        } else {
+            media_info::inspect(db, &path).await.ok()
+        };
+        match info {
+            Some(info) => {
                 let value = policy.observe(&info);
                 for ep in episodes {
                     observed
@@ -577,7 +637,7 @@ pub async fn observe_files(
                         .or_insert(value);
                 }
             }
-            Err(_) => {
+            None => {
                 unavailable.extend(episodes);
             }
         }
@@ -1010,6 +1070,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wanted_rechecks_sidecars_policy_and_probe_contents_on_every_request() {
+        let db = crate::test_support::in_memory_pool().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let folder = root.join("Show");
+        std::fs::create_dir(&folder).unwrap();
+        let mut cfg = Config {
+            media_requirements_enabled: true,
+            media_root: root.to_string_lossy().into_owned(),
+            required_subtitle_languages: "en".into(),
+            required_audio_languages: "ja".into(),
+            ..Default::default()
+        };
+        let json = r#"{"streams":[{"codec_type":"video","width":1920,"height":1080},{"codec_type":"audio","tags":{"language":"jpn"}}]}"#;
+        let first = folder.join("Show - S01E01.mkv");
+        let second = folder.join("Show - S01E02.mkv");
+        for path in [&first, &second] {
+            std::fs::write(path, "video").unwrap();
+            let id = media_info::FileIdentity::from_metadata(&path.metadata().unwrap()).unwrap();
+            crate::models::media_probe_cache::upsert_identified(
+                &db,
+                path.to_str().unwrap(),
+                &id.cache_key(),
+                id.size as i64,
+                json,
+            )
+            .await;
+        }
+        let subtitle = first.with_extension("en.srt");
+        std::fs::write(&subtitle, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+        let files = media::scan_series_folder(&cfg.media_root, "Show").await;
+        let initial = observe_wanted_files(&db, &cfg, "Show", &files).await;
+        assert_eq!(initial.len(), 2);
+        assert!(initial[&1].subtitles_satisfied && initial[&1].audio_satisfied);
+        assert!(!initial[&2].subtitles_satisfied);
+        let direct = observe_files(&db, &cfg, "Show", &files).await;
+        assert_eq!(
+            serde_json::to_value(&initial).unwrap(),
+            serde_json::to_value(direct).unwrap()
+        );
+
+        std::fs::rename(&subtitle, second.with_extension("en.srt")).unwrap();
+        sqlx::query("UPDATE media_probe_cache SET probe_json = ? WHERE path = ?")
+            .bind(json.replace("jpn", "deu"))
+            .bind(first.to_str().unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+        let changed = observe_wanted_files(&db, &cfg, "Show", &files).await;
+        assert!(!changed[&1].subtitles_satisfied && !changed[&1].audio_satisfied);
+        assert!(changed[&2].subtitles_satisfied && changed[&2].audio_satisfied);
+        cfg.required_audio_languages = "de".into();
+        let overridden = observe_wanted_files(&db, &cfg, "Show", &files).await;
+        assert!(overridden[&1].audio_satisfied && !overridden[&2].audio_satisfied);
+        std::fs::write(&first, "replacement without valid media").unwrap();
+        let stale = observe_wanted_files(&db, &cfg, "Show", &files).await;
+        assert!(!stale.contains_key(&1));
+        assert!(stale.contains_key(&2));
+    }
+
+    #[tokio::test]
     async fn missing_overlapping_file_invalidates_an_otherwise_observed_episode() {
         let db = crate::test_support::in_memory_pool().await;
         let temp = tempfile::tempdir().unwrap();
@@ -1036,6 +1157,11 @@ mod tests {
         let mut missing = files[0].clone();
         missing.filename = "missing.mkv".into();
         files.push(missing);
+        assert!(
+            !observe_wanted_files(&db, &cfg, "Show", &files)
+                .await
+                .contains_key(&1)
+        );
         assert!(
             !observe_files(&db, &cfg, "Show", &files)
                 .await
