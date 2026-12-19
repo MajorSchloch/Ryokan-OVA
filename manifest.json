@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.15.1.0",
+        "changelog": "Older groups regain watch guidance and format labels when their release identities match. Standalone bonuses show their format and explicit optional status. Shared specials keep a neutral label. Original artwork and media paths stay intact.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.15.1/Jellyfin.Plugin.RyokanCompanion-v0.15.1.zip",
+        "checksum": "fb5e2d3bff2a163ad89a408578a70435",
+        "timestamp": "2026-12-19T08:43:33Z"
+      },
+      {
         "version": "0.15.0.0",
         "changelog": "Up next explains unavailable releases and links to the next available first episode. Continue from your own progress after choosing a later start. Existing native queues and saved playback stay intact.",
         "targetAbi": "12.4.0.0",
