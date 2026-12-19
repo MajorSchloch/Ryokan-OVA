@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.15.0.0",
+        "changelog": "Up next explains unavailable releases and links to the next available first episode. Continue from your own progress after choosing a later start. Existing native queues and saved playback stay intact.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.15.0/Jellyfin.Plugin.RyokanCompanion-v0.15.0.zip",
+        "checksum": "5e6979d38cec0ede207746c6fff0b6d8",
+        "timestamp": "2026-12-19T01:45:17Z"
+      },
+      {
         "version": "0.14.2.0",
         "changelog": "Corrects verified TV franchise names inherited from prequel movies. Preserves custom titles, media paths and watch order. Update Ryokan too and keep Companion automatic updates enabled.",
         "targetAbi": "12.4.0.0",
