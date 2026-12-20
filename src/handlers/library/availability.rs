@@ -430,12 +430,14 @@ pub(super) async fn load(
         p.upcoming |= p.future > 0;
         result.insert(row.id, finish(p));
     }
+    crate::handlers::navigation_timing::mark("inventory");
     let summaries = super::summary::load_scanned(db, root, library, files).await?;
     for (id, files) in summaries {
         if let Some(progress) = result.get_mut(&id) {
             progress.files = files;
         }
     }
+    crate::handlers::navigation_timing::mark("summary");
     Ok(result)
 }
 

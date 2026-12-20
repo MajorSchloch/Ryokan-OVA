@@ -75,6 +75,7 @@ async fn load(db: &SqlitePool) -> Result<Table, sqlx::Error> {
         release_follows::list(db)
     )?;
     let cfg = cfg.unwrap_or_default();
+    crate::handlers::navigation_timing::mark("catalog");
     let progress = super::availability::load(db, &cfg.media_root, &library).await?;
     let totals = super::summary::LibraryTotals::from_library(&library, &progress);
     let aliases = super::summary::titles(db, &library).await?;
@@ -174,6 +175,7 @@ async fn load(db: &SqlitePool) -> Result<Table, sqlx::Error> {
 }
 
 pub async fn page(State(state): State<AppState>) -> Result<Response, StatusCode> {
+    crate::handlers::navigation_timing::mark("setup");
     let (table, pending_review_count) = tokio::join!(
         load(&state.db),
         crate::handlers::review::count::pending_count(&state),
@@ -183,6 +185,7 @@ pub async fn page(State(state): State<AppState>) -> Result<Response, StatusCode>
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
     table.pending_review_count = pending_review_count;
+    crate::handlers::navigation_timing::mark("rows");
     let html = table
         .render()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

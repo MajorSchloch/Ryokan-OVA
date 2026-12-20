@@ -1481,7 +1481,8 @@ async fn run(lease: &mut Option<services::library_guard::LibraryLease>) {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             handlers::auth::require_auth,
-        ));
+        ))
+        .layer(middleware::from_fn(handlers::navigation_timing::apply));
 
     // Sonarr v3 API compatibility layer for Seerr integration.
     // Authenticated via ?apikey= query parameter, not cookies.
