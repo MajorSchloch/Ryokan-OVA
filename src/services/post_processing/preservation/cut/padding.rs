@@ -153,12 +153,11 @@ impl Edges {
                 ]);
                 let pcm = evidence(audio, 32 << 20).await?;
                 let span = pcm.len() as f64 / (4.0 * channels as f64 * f64::from(rate));
-                if pcm.is_empty()
+                let (samples, partial) = pcm.as_chunks::<4>();
+                if samples.is_empty()
                     || (span - seconds).abs() > 0.003
-                    || pcm.len() % 4 != 0
-                    || pcm
-                        .chunks_exact(4)
-                        .any(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]) != 0.0)
+                    || !partial.is_empty()
+                    || samples.iter().any(|&s| f32::from_le_bytes(s) != 0.0)
                 {
                     return Err("Audio in possible padding or incomplete silence evidence".into());
                 }
