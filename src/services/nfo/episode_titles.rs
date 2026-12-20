@@ -4,7 +4,9 @@
 
 use super::{EpisodeNfoEntry, episode_nfo};
 use crate::models::{log::LogCategory, series};
-use crate::services::{anilist, jikan, logger, media, media_info::FileIdentity, post_processing};
+use crate::services::{
+    anilist, jikan, logger, media, media_info::FileIdentity, post_processing, shutdown,
+};
 use roxmltree::Document;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
@@ -260,7 +262,10 @@ fn replace(path: &Path, old: &fs::Metadata, xml: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-fn visit(release: Release, apply: bool) -> io::Result<usize> {
+fn visit(release: Release, apply: bool, stopping: impl Fn() -> bool) -> io::Result<usize> {
+    if stopping() {
+        return Ok(0);
+    }
     let dir = release.root.canonicalize()?.join(&release.folder);
     if dir.canonicalize().ok().as_deref() != Some(dir.as_path()) {
         return Ok(0);
@@ -280,6 +285,10 @@ fn visit(release: Release, apply: bool) -> io::Result<usize> {
         .into_iter()
         .enumerate()
     {
+        // A partial walk cannot establish that an episode is unique.
+        if stopping() {
+            return Ok(0);
+        }
         let entry = entry?;
         if i >= 10_000 || entry.depth() > 8 || entry.file_type().is_symlink() {
             return Ok(0);
@@ -306,6 +315,11 @@ fn visit(release: Release, apply: bool) -> io::Result<usize> {
     }
     let mut count = 0;
     for (number, video) in unique {
+        // Finish each atomic replacement under its locks. The next sweep
+        // safely rediscovers any remaining placeholders.
+        if stopping() {
+            break;
+        }
         let Some(video) = video else { continue };
         let path = video.with_extension("nfo");
         let Some((meta, xml)) = read_nfo(&path) else {
@@ -334,6 +348,9 @@ fn visit(release: Release, apply: bool) -> io::Result<usize> {
 }
 
 pub async fn backfill(db: &SqlitePool) -> Result<(), String> {
+    if shutdown::stopping() {
+        return Ok(());
+    }
     let ids = sqlx::query_scalar::<_, i64>(
         "SELECT DISTINCT series_id FROM series_episode_metadata WHERE source IN ('jikan','kitsu')",
     )
@@ -341,12 +358,19 @@ pub async fn backfill(db: &SqlitePool) -> Result<(), String> {
     .await
     .map_err(|e| e.to_string())?;
     let mut total = 0;
-    for id in ids {
+    'releases: for id in ids {
         // Most sweeps find nothing to do. Take the import and removal locks
         // only for affected releases, then recheck the complete mapping.
         for apply in [false, true] {
+            if shutdown::stopping() {
+                break 'releases;
+            }
             let locks = if apply {
-                Some(post_processing::lock_importers().await)
+                tokio::select! {
+                    biased;
+                    _ = shutdown::requested() => break 'releases,
+                    locks = post_processing::lock_importers() => Some(locks),
+                }
             } else {
                 None
             };
@@ -363,7 +387,7 @@ pub async fn backfill(db: &SqlitePool) -> Result<(), String> {
             }
             let result = tokio::task::spawn_blocking(move || {
                 let _locks = locks;
-                visit(release, apply)
+                visit(release, apply, shutdown::stopping)
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -377,6 +401,12 @@ pub async fn backfill(db: &SqlitePool) -> Result<(), String> {
                 }
             }
         }
+    }
+    if shutdown::stopping() {
+        tracing::info!(
+            updated = total,
+            "Leaving remaining episode title checks for the next refresh"
+        );
     }
     if total > 0 {
         logger::info(
@@ -423,6 +453,47 @@ mod tests {
         ] {
             assert!(revised(&value, "A & B", 10, 7, "Replacement").is_none());
         }
+    }
+
+    #[test]
+    fn shutdown_leaves_only_complete_titles_and_the_next_scan_finishes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("Show/Season 01");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.parent().unwrap().join("tvshow.nfo"),
+            r#"<tvshow><title>A &amp; B</title><uniqueid type="anilist">42</uniqueid></tvshow>"#,
+        )
+        .unwrap();
+        let path = |n| dir.join(format!("Show - E{n:02} - Episode {n} [1080p WEB].nfo"));
+        for n in 1..=2 {
+            fs::write(path(n).with_extension("mkv"), b"fixture").unwrap();
+            fs::write(path(n), placeholder(n)).unwrap();
+        }
+        let release = || Release {
+            root: temp.path().canonicalize().unwrap(),
+            folder: "Show".into(),
+            provider: 42,
+            mal: None,
+            titles: [(1, "First".into()), (2, "Second".into())].into(),
+        };
+        // Either slot may be visited first. Signal as soon as one is published.
+        let published = || {
+            (1..=2)
+                .filter(|&n| {
+                    let xml = fs::read_to_string(path(n)).unwrap();
+                    let title = if n == 1 { "First" } else { "Second" };
+                    let expected = revised(&placeholder(n), "A & B", 42, n, title).unwrap();
+                    assert!(xml == placeholder(n) || xml == expected);
+                    xml == expected
+                })
+                .count()
+        };
+        assert_eq!(visit(release(), true, || published() > 0).unwrap(), 1);
+        assert_eq!(published(), 1);
+        assert_eq!(visit(release(), true, || false).unwrap(), 1);
+        assert_eq!(published(), 2);
+        assert_eq!(visit(release(), true, || false).unwrap(), 0);
     }
 
     #[tokio::test]
