@@ -11,6 +11,8 @@ use crate::services::{
     media_info::normalize_language, media_requirements::Policy, source_ffprobe::FileIdentity,
 };
 
+mod coverage;
+pub(super) mod cut;
 mod packets;
 mod target;
 use packets::{PacketProof, read_hashes};

@@ -17,6 +17,7 @@ use crate::services::{
 };
 
 mod evidence;
+pub(super) use evidence::distributed;
 mod special;
 
 pub(super) const HOLD: &str = "Import protection: Episode identity check incomplete";

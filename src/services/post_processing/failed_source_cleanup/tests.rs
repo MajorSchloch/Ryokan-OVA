@@ -23,27 +23,37 @@ async fn setup(real_media: bool) -> (NzbgetCleanupFixture, i64, Rejection) {
 }
 
 async fn setup_with_path(real_media: bool, mapped: bool) -> (NzbgetCleanupFixture, i64, Rejection) {
+    setup_files(mapped, |f| {
+        if real_media {
+            let inputs = tempfile::tempdir().unwrap();
+            fixture::original(inputs.path(), &f.library_file);
+            assert!(
+                Command::new("ffmpeg")
+                    .args(["-nostdin", "-v", "error", "-y", "-i"])
+                    .arg(&f.library_file)
+                    .args(["-map", "0:v:0", "-map", "0:a:0", "-c", "copy"])
+                    .arg(&f.source)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            fs::write(&f.library_file, "replacement").unwrap();
+        }
+    })
+    .await
+}
+
+async fn setup_files(
+    mapped: bool,
+    write: impl FnOnce(&NzbgetCleanupFixture),
+) -> (NzbgetCleanupFixture, i64, Rejection) {
     let f = nzbget_cleanup_fixture().await;
     let db = &f.state.db;
     let root = f.source.parent().unwrap();
     let downloads = root.parent().unwrap();
     fs::create_dir_all(f.library_file.parent().unwrap()).unwrap();
-    if real_media {
-        let inputs = tempfile::tempdir().unwrap();
-        fixture::original(inputs.path(), &f.library_file);
-        assert!(
-            Command::new("ffmpeg")
-                .args(["-nostdin", "-v", "error", "-y", "-i"])
-                .arg(&f.library_file)
-                .args(["-map", "0:v:0", "-map", "0:a:0", "-c", "copy"])
-                .arg(&f.source)
-                .status()
-                .unwrap()
-                .success()
-        );
-    } else {
-        fs::write(&f.library_file, "replacement").unwrap();
-    }
+    write(&f);
     sqlx::query("UPDATE download_clients SET download_path=?,remove_failed=0 WHERE id=1")
         .bind(if mapped {
             downloads.to_str().unwrap()
@@ -218,7 +228,9 @@ async fn holds_unavailable_native_owner_then_deletes_only_verified_source_once()
             .await
             .unwrap()
     };
-    check_next(&f.state, Mode::Apply, None).await.unwrap();
+    check_next(&f.state, Mode::Apply, Mode::Off, None)
+        .await
+        .unwrap();
     let (held, reason) = status().await;
     assert_eq!(held, "held", "{reason}");
     assert!(f.source.is_file());
@@ -227,7 +239,7 @@ async fn holds_unavailable_native_owner_then_deletes_only_verified_source_once()
         .execute(db)
         .await
         .unwrap();
-    check_next(&f.state, Mode::Preview, Some(allowed_root))
+    check_next(&f.state, Mode::Preview, Mode::Off, Some(allowed_root))
         .await
         .unwrap();
     let (preview, reason) = status().await;
@@ -239,7 +251,7 @@ async fn holds_unavailable_native_owner_then_deletes_only_verified_source_once()
         .execute(db)
         .await
         .unwrap();
-    check_next(&f.state, Mode::Apply, Some(allowed_root))
+    check_next(&f.state, Mode::Apply, Mode::Off, Some(allowed_root))
         .await
         .unwrap();
     let (applied, reason) = status().await;
@@ -262,7 +274,7 @@ async fn holds_unavailable_native_owner_then_deletes_only_verified_source_once()
     assert_eq!(event["source_identity"], r.source_identity);
     assert_eq!(failed_source_review::overview(db).await.unwrap().total, 0);
     fs::write(&f.source, "another job reused this name").unwrap();
-    check_next(&f.state, Mode::Apply, Some(allowed_root))
+    check_next(&f.state, Mode::Apply, Mode::Off, Some(allowed_root))
         .await
         .unwrap();
     assert_eq!(
@@ -288,7 +300,9 @@ async fn a_manual_receipt_hides_only_its_exact_completed_attempt() {
         .await
         .unwrap();
     assert_eq!(failed_source_review::overview(db).await.unwrap().total, 1);
-    check_next(&f.state, Mode::Apply, None).await.unwrap();
+    check_next(&f.state, Mode::Apply, Mode::Off, None)
+        .await
+        .unwrap();
     assert!(f.source.is_file());
 }
 
@@ -441,7 +455,9 @@ async fn tdarr_pair(edit: bool) {
             .is_err()
     );
     // The usual worker has already seen a transcode and is asleep.
-    check_next(&f.state, Mode::Apply, Some(root)).await.unwrap();
+    check_next(&f.state, Mode::Apply, Mode::Off, Some(root))
+        .await
+        .unwrap();
     assert!(f.source.is_file());
     let links = before_retirement(&f.state, &cfg, &row, &policy, Some(root))
         .await
@@ -495,7 +511,9 @@ async fn tdarr_pair(edit: bool) {
             identity(&f.source).await.unwrap().cache_key(),
             r.source_identity
         );
-        check_next(&f.state, Mode::Apply, Some(root)).await.unwrap();
+        check_next(&f.state, Mode::Apply, Mode::Off, Some(root))
+            .await
+            .unwrap();
         assert!(f.source.is_file());
         let reason: String = sqlx::query_scalar("SELECT reason FROM failed_source_checks")
             .fetch_one(db)
@@ -504,7 +522,7 @@ async fn tdarr_pair(edit: bool) {
         assert!(reason.contains("changed after verification"), "{reason}");
         return;
     }
-    check_next(&f.state, Mode::Preview, Some(root))
+    check_next(&f.state, Mode::Preview, Mode::Off, Some(root))
         .await
         .unwrap();
     assert!(f.source.is_file());
@@ -514,7 +532,9 @@ async fn tdarr_pair(edit: bool) {
             .await
             .unwrap();
     assert_eq!(status, "eligible", "{reason}");
-    check_next(&f.state, Mode::Apply, Some(root)).await.unwrap();
+    check_next(&f.state, Mode::Apply, Mode::Off, Some(root))
+        .await
+        .unwrap();
     assert!(!f.source.exists());
     assert_eq!(
         identity(&f.library_file).await.unwrap().cache_key(),
@@ -579,7 +599,9 @@ async fn collector_restores_only_proven_claim_then_normal_checks_remove_download
     assert_eq!(scan(true).await.unwrap().queued, 0);
     assert!(f.source.is_file());
     // A configured client path cannot replace a revoked explicit root.
-    check_next(&f.state, Mode::Apply, None).await.unwrap();
+    check_next(&f.state, Mode::Apply, Mode::Off, None)
+        .await
+        .unwrap();
     let why: String = sqlx::query_scalar("SELECT reason FROM failed_source_checks")
         .fetch_one(db)
         .await
@@ -590,7 +612,7 @@ async fn collector_restores_only_proven_claim_then_normal_checks_remove_download
         .await
         .unwrap();
     // An unavailable client can never authorize a removal, even on a recovered job.
-    check_next(&f.state, Mode::Apply, Some(&root))
+    check_next(&f.state, Mode::Apply, Mode::Off, Some(&root))
         .await
         .unwrap();
     assert!(f.source.is_file());
@@ -599,11 +621,11 @@ async fn collector_restores_only_proven_claim_then_normal_checks_remove_download
         .execute(db)
         .await
         .unwrap();
-    check_next(&f.state, Mode::Preview, Some(&root))
+    check_next(&f.state, Mode::Preview, Mode::Off, Some(&root))
         .await
         .unwrap();
     assert!(f.source.is_file());
-    check_next(&f.state, Mode::Apply, Some(&root))
+    check_next(&f.state, Mode::Apply, Mode::Off, Some(&root))
         .await
         .unwrap();
     let status: String = sqlx::query_scalar("SELECT status FROM failed_source_checks")
@@ -777,7 +799,7 @@ async fn collector_ignores_changed_failure_records_and_reports_reused_attempts()
         .execute(db)
         .await
         .unwrap();
-    check_next(&f.state, Mode::Apply, Some(&root))
+    check_next(&f.state, Mode::Apply, Mode::Off, Some(&root))
         .await
         .unwrap();
     let why: String = sqlx::query_scalar("SELECT reason FROM failed_source_checks")
@@ -794,4 +816,243 @@ async fn collector_ignores_changed_failure_records_and_reports_reused_attempts()
     assert_eq!(report.queued, 0);
     assert!(report.held[0].reason.contains("Prior receipt"));
     assert!(f.source.is_file() && f.library_file.is_file());
+}
+
+fn other_encode(f: &NzbgetCleanupFixture, edit: bool, sparse: bool) {
+    let inputs = tempfile::tempdir().unwrap();
+    let sub = inputs.path().join("line.srt");
+    let mut cues = String::new();
+    let lines = [
+        "Do you remember which train we need to take?",
+        "I think we should ask someone at the station.",
+        "We have enough time to walk there from here.",
+        "Could you put these bags on the other seat?",
+        "They moved the platform while we were waiting.",
+        "She told me the tickets would be ready by noon.",
+        "The conductor said he would look for the children.",
+        "I can see the new bridge from this window.",
+        "Will you come with us to the market after lunch?",
+        "You will find the timetable next to the stairs.",
+    ];
+    for i in 0..if sparse { 1 } else { 30 } {
+        let start = 110 + i * 60;
+        let timestamp = |ms: i32| format!("00:00:{:02},{:03}", ms / 1000, ms % 1000);
+        cues.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            i + 1,
+            timestamp(start),
+            timestamp(start + 50),
+            lines[i as usize % lines.len()]
+        ));
+    }
+    fs::write(&sub, cues).unwrap();
+    for (path, qp, language) in [
+        (&f.library_file, "16", "language=eng"),
+        (&f.source, "19", "language=deu"),
+    ] {
+        let filter = if edit && path == &f.source {
+            "scroll=horizontal=0.02,drawbox=x=400:y=200:w=240:h=200:color=white:t=fill:enable='eq(n,37)'"
+        } else {
+            "scroll=horizontal=0.02"
+        };
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=1920x1080:rate=25:duration=2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=2",
+                    "-i"
+                ])
+                .arg(&sub)
+                .args([
+                    "-vf",
+                    filter,
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "2",
+                    "-preset",
+                    "ultrafast",
+                    "-qp",
+                    qp,
+                    "-bf",
+                    "0",
+                    "-c:a",
+                    "pcm_s16le",
+                    "-c:s",
+                    "srt",
+                    "-metadata:s:a:0",
+                    "language=jpn",
+                    "-metadata:s:s:0",
+                    language
+                ])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+#[tokio::test]
+async fn different_encode_needs_opt_in_and_verified_target_and_only_removes_download() {
+    if !fixture::tools_available() {
+        return;
+    }
+    let (f, _, r) = setup_files(true, |f| other_encode(f, false, false)).await;
+    let db = &f.state.db;
+    let before = identity(&f.library_file).await.unwrap();
+    let bytes = fs::read(&f.library_file).unwrap();
+    f.verify_native_cleanup();
+    let run = async |mode, cut| {
+        sqlx::query("UPDATE failed_source_checks SET next_check=0")
+            .execute(db)
+            .await
+            .unwrap();
+        check_next(&f.state, mode, cut, None).await.unwrap();
+        sqlx::query_as::<_, (String, String)>("SELECT status,reason FROM failed_source_checks")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(run(Mode::Apply, Mode::Off).await.0, "held");
+    assert!(f.source.is_file());
+    sqlx::query("UPDATE config SET target_resolution='2160'")
+        .execute(db)
+        .await
+        .unwrap();
+    let (status, reason) = run(Mode::Apply, Mode::Apply).await;
+    assert_eq!(status, "held", "{reason}");
+    assert!(reason.contains("configured target"), "{reason}");
+    assert!(f.source.is_file());
+    sqlx::query("UPDATE config SET target_resolution='1080'")
+        .execute(db)
+        .await
+        .unwrap();
+    let (status, reason) = run(Mode::Preview, Mode::Apply).await;
+    assert_eq!(status, "eligible", "{reason}");
+    assert!(f.source.is_file());
+    let (status, reason) = run(Mode::Apply, Mode::Preview).await;
+    assert_eq!(status, "cut_preview", "{reason}");
+    assert!(reason.contains("in preview"), "{reason}");
+    assert!(f.source.is_file());
+    check_next(&f.state, Mode::Apply, Mode::Apply, None)
+        .await
+        .unwrap();
+    let (status, reason): (String, String) =
+        sqlx::query_as("SELECT status,reason FROM failed_source_checks")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(status, "removed", "{reason}");
+    assert!(!f.source.exists());
+    assert_eq!(identity(&f.library_file).await.unwrap(), before);
+    assert_eq!(fs::read(&f.library_file).unwrap(), bytes);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT detail->>'$.compared_cut_frames' FROM library_activity WHERE operation_key=?",
+    )
+    .bind(r.key())
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(count, 50);
+}
+
+#[tokio::test]
+async fn different_encode_holds_a_single_interior_edit_even_at_equal_runtime() {
+    if !fixture::tools_available() {
+        return;
+    }
+    let (f, _, _) = setup_files(true, |f| other_encode(f, true, false)).await;
+    f.verify_native_cleanup();
+    check_next(&f.state, Mode::Apply, Mode::Apply, None)
+        .await
+        .unwrap();
+    let (status, reason) =
+        sqlx::query_as::<_, (String, String)>("SELECT status,reason FROM failed_source_checks")
+            .fetch_one(&f.state.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "held");
+    assert!(reason.contains("frame 38"), "{reason}");
+    assert!(f.source.is_file() && f.library_file.is_file());
+}
+
+#[tokio::test]
+async fn different_encode_requires_unambiguous_single_episode_and_no_edition_marker() {
+    let (f, id, mut r) = setup(false).await;
+    let mut conn = f.state.db.acquire().await.unwrap();
+    let mut file = replacement(&mut conn, id, &r).await.unwrap();
+    assert!(check_episode(&r, &file).is_ok());
+    let original = r.relative_path.clone();
+    for name in [
+        "Series - 02.mkv",
+        "Series - 01-03.mkv",
+        "Series OVA 01.mkv",
+        "Series - 01 (Uncensored).mkv",
+        "episode.mkv",
+    ] {
+        r.relative_path = name.to_string();
+        assert!(check_episode(&r, &file).is_err(), "{name}");
+    }
+    r.relative_path = original;
+    file.release = "Example Anime - 01 Director's Cut".into();
+    assert!(check_episode(&r, &file).is_err());
+}
+
+#[tokio::test]
+async fn different_encode_does_not_trust_a_subtitle_header_with_one_cue() {
+    if !fixture::tools_available() {
+        return;
+    }
+    let (f, _, _) = setup_files(true, |f| other_encode(f, false, true)).await;
+    f.verify_native_cleanup();
+    check_next(&f.state, Mode::Apply, Mode::Apply, None)
+        .await
+        .unwrap();
+    let (status, reason) =
+        sqlx::query_as::<_, (String, String)>("SELECT status,reason FROM failed_source_checks")
+            .fetch_one(&f.state.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "held");
+    assert!(reason.contains("selectable dialogue"), "{reason}");
+    assert!(f.source.is_file() && f.library_file.is_file());
+}
+
+#[tokio::test]
+async fn different_encode_rechecks_the_unpacked_name_even_for_a_verified_grab() {
+    let (f, id, mut r) = setup(false).await;
+    let db = &f.state.db;
+    sqlx::query("UPDATE grabbed_torrents SET verification='verified' WHERE id=?")
+        .bind(r.grab_id)
+        .execute(db)
+        .await
+        .unwrap();
+    let file = replacement(&mut db.acquire().await.unwrap(), id, &r)
+        .await
+        .unwrap();
+    for filename in ["Other Name - 01.mkv", "Example Anime - S03E01.mkv"] {
+        r.relative_path = filename.into();
+        let owner = r.owner(&file);
+        assert!(
+            retained_source_guard::verify_title(db, &owner)
+                .await
+                .is_ok()
+        );
+        assert!(
+            retained_source_guard::verify_source_title(db, &owner, true)
+                .await
+                .is_err()
+        );
+    }
 }

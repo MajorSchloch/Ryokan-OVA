@@ -379,7 +379,7 @@ fn visible_ass_text(input: &str) -> bool {
     false
 }
 
-fn has_english_dialogue(srt: &str, duration: f64) -> bool {
+pub(in crate::services::post_processing) fn has_english_dialogue(srt: &str, duration: f64) -> bool {
     // Distinct sentence-like cues across the programme rule out sparse signs,
     // credits and most theme songs. A multilingual detector must identify
     // English independently in each third, with enough text for confidence.
