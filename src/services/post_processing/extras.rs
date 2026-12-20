@@ -251,7 +251,7 @@ impl AdjacentSubtitles {
             .into_iter()
             .map(|path| {
                 let stem = lower_stem(&path);
-                let span = media::parse_episode_span(&stem);
+                let span = media::parse_adjacent_episode_span(&stem);
                 (path, stem, span)
             })
             .collect();
@@ -266,7 +266,7 @@ impl AdjacentSubtitles {
         let video_span = video
             .file_name()
             .and_then(|n| n.to_str())
-            .and_then(|name| media::parse_episode_span(&name.to_ascii_lowercase()));
+            .and_then(|name| media::parse_adjacent_episode_span(&name.to_ascii_lowercase()));
         self.entries
             .iter()
             .filter(|(_, stem, span)| {

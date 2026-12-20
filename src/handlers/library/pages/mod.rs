@@ -138,6 +138,17 @@ pub async fn index(
         .as_ref()
         .map(|c| c.media_root.clone())
         .unwrap_or_default();
+    // Catalog decoding is CPU-heavy. Give it its own task so that a full
+    // SQLite result buffer cannot delay polling the filesystem work. Dropping
+    // this page cancels the task. The cards phase measures only the remaining
+    // wait plus projection, so overlapping work is counted once.
+    let posters = (!individual).then(|| {
+        let db = state.db.clone();
+        let rows = library.clone();
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            super::navigation::poster_metadata(&db, &rows).await
+        }))
+    });
     let mut progress = match super::availability::load(&state.db, &media_root, &library).await {
         Ok(progress) => progress,
         Err(error) => {
@@ -316,31 +327,33 @@ pub async fn index(
         })
         .collect();
 
-    let franchise_cards = if individual {
-        Vec::new()
-    } else {
-        match super::navigation::cards(
-            &state.db,
-            &cards,
-            scope_ids.as_ref(),
-            &search_query,
-            &sort_value,
-            &media_root,
-        )
-        .await
-        {
-            Ok((count, cards)) => {
-                totals.franchises = Some(count);
-                cards
-            }
-            Err(error) => {
-                tracing::error!("Cannot load franchise posters: {error}");
-                return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not load franchises. Try again.",
-                )
-                    .into_response();
-            }
+    let posters = match posters {
+        Some(task) => Some(
+            task.await
+                .unwrap_or_else(|e| Err(sqlx::Error::Protocol(e.to_string()))),
+        ),
+        None => None,
+    };
+    let franchise_cards = match posters {
+        None => Vec::new(),
+        Some(Ok(metadata)) => {
+            let (count, cards) = super::navigation::build_cards(
+                metadata,
+                &cards,
+                scope_ids.as_ref(),
+                &search_query,
+                &sort_value,
+            );
+            totals.franchises = Some(count);
+            cards
+        }
+        Some(Err(error)) => {
+            tracing::error!("Cannot load franchise posters: {error}");
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load franchises. Try again.",
+            )
+                .into_response();
         }
     };
     let status_filter = q

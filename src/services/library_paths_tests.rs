@@ -5,6 +5,47 @@ use crate::{
     test_support::{build_test_app_state, in_memory_pool, seed_series},
 };
 
+#[test]
+fn installed_names_keep_bounded_positive_and_negative_entries() {
+    let mut names = LibraryNames::default();
+    let span = parse_library_episode_span("season - e08-e09 - 10 years later.mkv");
+    assert_eq!(span.map(|s| (s.first, s.last)), Some((8, 9)));
+    names.insert("first", span);
+    names.insert("first", span);
+    for n in 1..LibraryNames::LIMIT {
+        names.insert(&n.to_string(), None);
+    }
+    assert_eq!(names.spans["first"], span);
+    names.insert("last", None);
+    assert!(!names.spans.contains_key("first"));
+    assert_eq!(names.spans.get("last"), Some(&None));
+    assert_eq!(names.spans.len(), LibraryNames::LIMIT);
+    assert_eq!(names.order.len(), LibraryNames::LIMIT);
+}
+
+#[tokio::test]
+async fn cached_basename_does_not_freeze_file_size_or_specials_location() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_str().unwrap();
+    let folder = temp.path().join("Show");
+    let name = "Show - S01E01.mkv";
+    std::fs::create_dir_all(folder.join("Specials")).unwrap();
+    let file = folder.join(name);
+    std::fs::write(&file, b"old").unwrap();
+    let first = scan_series_folder_checked(root, "Show").await.unwrap();
+    assert_eq!(first[0].size_bytes, 3);
+    std::fs::write(&file, b"new version").unwrap();
+    let next = scan_series_folder_checked(root, "Show").await.unwrap();
+    assert_eq!(next[0].size_bytes, 11);
+    std::fs::rename(file, folder.join("Specials").join(name)).unwrap();
+    assert!(
+        scan_series_folder_checked(root, "Show")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn installed_episode_marker_takes_precedence_over_numeric_episode_titles() {
     let temp = tempfile::tempdir().unwrap();
