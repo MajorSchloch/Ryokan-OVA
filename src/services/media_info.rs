@@ -238,27 +238,88 @@ pub async fn inspect_cached_json(
     stored_identity: &str,
     json: &str,
 ) -> Option<MediaInfo> {
-    LibrarySidecars::default()
-        .inspect_cached_json(video, stored_identity, json)
-        .await
+    let path = video.to_owned();
+    let identity = stored_identity.to_owned();
+    let json = json.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || {
+        LibrarySidecars::default().prepare(&path, &identity, &json)
+    })
+    .await
+    .ok()??;
+    prepared.finish(video).await
+}
+
+/// Validate one release's canonical paths in one blocking task. Only matching
+/// external subtitles need async reads, timeouts and a later identity check.
+/// No results or directory listings survive the request.
+pub(crate) async fn inspect_cached_batch(
+    paths: Vec<PathBuf>,
+    probes: std::sync::Arc<crate::models::media_probe_cache::ProbeRows>,
+) -> std::collections::HashMap<PathBuf, MediaInfo> {
+    let mut result = std::collections::HashMap::new();
+    if paths.is_empty() || probes.is_empty() {
+        return result;
+    }
+    let Ok(batch) = tokio::task::spawn_blocking(move || {
+        let mut listing = LibrarySidecars::default();
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let (identity, json) = probes.get(path.to_str()?)?;
+                let prepared = listing.prepare(&path, identity, json)?;
+                Some((path, prepared))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    else {
+        return result;
+    };
+    for (path, prepared) in batch {
+        if let Some(info) = prepared.finish(&path).await {
+            result.insert(path, info);
+        }
+    }
+    result
+}
+
+struct PreparedInspection {
+    info: MediaInfo,
+    matched: Vec<PathBuf>,
+}
+
+impl PreparedInspection {
+    async fn finish(mut self, video: &Path) -> Option<MediaInfo> {
+        if !self.matched.is_empty() {
+            for path in self.matched {
+                self.info
+                    .subtitles
+                    .push(inspect_sidecar(video, &path).await);
+            }
+            let after = tokio::fs::symlink_metadata(video).await.ok()?;
+            if !after.is_file() || FileIdentity::from_metadata(&after).ok()? != self.info.identity {
+                return None;
+            }
+        }
+        Some(self.info)
+    }
 }
 
 /// A single release summary can inspect many videos in the same directory.
 /// Share only candidate names, including a failed listing. Recheck each
 /// video identity and read any matching subtitle contents for that video.
 #[derive(Default)]
-pub(crate) struct LibrarySidecars {
+struct LibrarySidecars {
     directories: std::collections::HashMap<PathBuf, Option<extras::AdjacentSubtitles>>,
 }
 
 impl LibrarySidecars {
-    pub(crate) async fn inspect_cached_json(
+    fn prepare(
         &mut self,
         video: &Path,
         stored_identity: &str,
         json: &str,
-    ) -> Option<MediaInfo> {
-        use std::collections::hash_map::Entry;
+    ) -> Option<PreparedInspection> {
         if video
             .file_name()
             .and_then(|n| n.to_str())
@@ -266,7 +327,7 @@ impl LibrarySidecars {
         {
             return None;
         }
-        let before = tokio::fs::symlink_metadata(video).await.ok()?;
+        let before = std::fs::symlink_metadata(video).ok()?;
         if !before.is_file() {
             return None;
         }
@@ -274,42 +335,42 @@ impl LibrarySidecars {
         if identity.cache_key() != stored_identity {
             return None;
         }
-        let mut info = library_probes::parse(json, &identity)?;
+        let info = library_probes::parse(json, &identity)?;
         let parent = video.parent()?;
-        let candidates = match self.directories.entry(parent.to_owned()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(library_subtitle_paths(parent).await),
-        }
-        .as_ref()?;
+        let candidates = self
+            .directories
+            .entry(parent.to_owned())
+            .or_insert_with(|| library_subtitle_paths(parent))
+            .as_ref()?;
         let matched = candidates.for_video(video);
         if matched.len() > SIDECAR_COUNT_CAP {
             return None;
         }
-        for path in matched {
-            info.subtitles.push(inspect_sidecar(video, path).await);
+        if matched.is_empty() {
+            let after = std::fs::symlink_metadata(video).ok()?;
+            if !after.is_file() || FileIdentity::from_metadata(&after).ok()? != identity {
+                return None;
+            }
         }
-        let after = tokio::fs::symlink_metadata(video).await.ok()?;
-        (FileIdentity::from_metadata(&after).ok()? == identity).then_some(info)
+        Some(PreparedInspection {
+            info,
+            matched: matched.into_iter().map(Path::to_owned).collect(),
+        })
     }
 }
 
-async fn library_subtitle_paths(parent: &Path) -> Option<extras::AdjacentSubtitles> {
-    let parent = parent.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let mut candidates = Vec::new();
-        for (index, entry) in std::fs::read_dir(parent).ok()?.enumerate() {
-            if index >= DIRECTORY_ENTRY_CAP {
-                return None;
-            }
-            let entry = entry.ok()?;
-            if is_subtitle_path(&entry.path()) && entry.file_type().ok()?.is_file() {
-                candidates.push(entry.path());
-            }
+fn library_subtitle_paths(parent: &Path) -> Option<extras::AdjacentSubtitles> {
+    let mut candidates = Vec::new();
+    for (index, entry) in std::fs::read_dir(parent).ok()?.enumerate() {
+        if index >= DIRECTORY_ENTRY_CAP {
+            return None;
         }
-        Some(extras::AdjacentSubtitles::new(candidates))
-    })
-    .await
-    .ok()?
+        let entry = entry.ok()?;
+        if is_subtitle_path(&entry.path()) && entry.file_type().ok()?.is_file() {
+            candidates.push(entry.path());
+        }
+    }
+    Some(extras::AdjacentSubtitles::new(candidates))
 }
 
 /// Pre-import inspection using the same sidecar matching as the importer.
@@ -1174,13 +1235,17 @@ mod tests {
         std::fs::write(&subtitle, valid).unwrap();
         let mut listing = LibrarySidecars::default();
         let one = listing
-            .inspect_cached_json(&first, &first_id, video)
+            .prepare(&first, &first_id, video)
+            .unwrap()
+            .finish(&first)
             .await
             .unwrap();
         assert_eq!(one.subtitles.len(), 1);
         assert!(one.subtitles[0].valid);
         let two = listing
-            .inspect_cached_json(&second, &second_id, video)
+            .prepare(&second, &second_id, video)
+            .unwrap()
+            .finish(&second)
             .await
             .unwrap();
         assert!(two.subtitles.is_empty());
@@ -1188,17 +1253,16 @@ mod tests {
 
         std::fs::write(&subtitle, "invalid").unwrap();
         let changed = listing
-            .inspect_cached_json(&first, &first_id, video)
+            .prepare(&first, &first_id, video)
+            .unwrap()
+            .finish(&first)
             .await
             .unwrap();
         assert!(!changed.subtitles[0].valid);
+        let pending = listing.prepare(&first, &first_id, video).unwrap();
         std::fs::write(&first, b"replacement video").unwrap();
-        assert!(
-            listing
-                .inspect_cached_json(&first, &first_id, video)
-                .await
-                .is_none()
-        );
+        assert!(pending.finish(&first).await.is_none());
+        assert!(listing.prepare(&first, &first_id, video).is_none());
         std::fs::write(second.with_extension("en.srt"), valid).unwrap();
         let refreshed = inspect_cached_json(&second, &second_id, video)
             .await

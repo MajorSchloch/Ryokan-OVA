@@ -569,14 +569,24 @@ async fn scan_release_checked(
     let release = root.join(&folder.name);
     tokio::task::spawn_blocking(move || {
         let scan = if allow_missing_release {
-            scan_if_present(&root, &release, &folder)
+            scan_if_present(&root, &release, &folder, false)
         } else {
-            scan_checked(&release, &folder)
+            scan_checked(&release, &folder, false)
         };
-        scan.map_err(|e| format!("Import protection: cannot scan {}: {e}", release.display()))
+        scan.map(|scan| scan.episodes)
+            .map_err(|e| format!("Import protection: cannot scan {}: {e}", release.display()))
     })
     .await
     .map_err(|e| format!("Import protection: library scan failed: {e}"))?
+}
+
+/// One checked walk. Only the Library needs the additional names for logical
+/// size (including specials, unrecognised files and other seasons). A directory
+/// link can change traversal order, so linked trees need a no-follow walk.
+#[derive(Clone, Default)]
+pub(crate) struct CheckedRelease {
+    pub episodes: Vec<EpisodeFile>,
+    pub media_paths: Option<Vec<PathBuf>>,
 }
 
 /// A tracked release can exist in the database before it has a folder.
@@ -585,12 +595,13 @@ fn scan_if_present(
     root: &Path,
     release: &Path,
     folder: &LibraryFolder,
-) -> std::io::Result<Vec<EpisodeFile>> {
+    collect_paths: bool,
+) -> std::io::Result<CheckedRelease> {
     match release.symlink_metadata() {
-        Ok(_) => scan_checked(release, folder),
+        Ok(_) => scan_checked(release, folder, collect_paths),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::read_dir(root)?;
-            Ok(Vec::new())
+            Ok(CheckedRelease::default())
         }
         Err(e) => Err(e),
     }
@@ -620,14 +631,18 @@ async fn checked_scan_of_unimported_release_requires_accessible_media_root() {
     assert!(!root.join("Franchise").exists());
 }
 
-fn scan_checked(root: &Path, folder: &LibraryFolder) -> std::io::Result<Vec<EpisodeFile>> {
+fn scan_checked(
+    root: &Path,
+    folder: &LibraryFolder,
+    collect_paths: bool,
+) -> std::io::Result<CheckedRelease> {
     fn walk(
         dir: &Path,
         root: &Path,
         folder: &LibraryFolder,
         depth: usize,
         visited: &mut HashSet<PathBuf>,
-        files: &mut Vec<EpisodeFile>,
+        scan: &mut CheckedRelease,
     ) -> std::io::Result<()> {
         let real = dir.canonicalize()?;
         if !visited.insert(real) {
@@ -637,12 +652,27 @@ fn scan_checked(root: &Path, folder: &LibraryFolder) -> std::io::Result<Vec<Epis
             return Err(std::io::Error::other("library scan depth exceeded"));
         }
         for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.metadata()?.is_dir() {
-                walk(&path, root, folder, depth + 1, visited, files)?;
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = path.metadata()?;
+            if scan.media_paths.is_some() && !entry.file_type().is_ok_and(|t| !t.is_symlink()) {
+                scan.media_paths = None;
+            }
+            if metadata.is_dir() {
+                walk(&path, root, folder, depth + 1, visited, scan)?;
             } else if is_library_file(&path) {
-                match parse_tracked_episode_file(&path, root, folder) {
-                    Some(ep) if !ep.is_special && ep.is_own_season() => files.push(ep),
+                if let Some(paths) = &mut scan.media_paths {
+                    if let Ok(relative) = path.strip_prefix(root)
+                        && relative.to_str().is_some()
+                        && metadata.is_file()
+                    {
+                        paths.push(relative.to_owned());
+                    } else {
+                        scan.media_paths = None;
+                    }
+                }
+                match tracked_episode_with_metadata(&path, root, folder, Some(&metadata)) {
+                    Some(ep) if !ep.is_special && ep.is_own_season() => scan.episodes.push(ep),
                     None if folder.movie.is_some() && movie_location(&path, root) => {
                         return Err(std::io::Error::other(format!(
                             "movie file needs review: {}",
@@ -655,9 +685,12 @@ fn scan_checked(root: &Path, folder: &LibraryFolder) -> std::io::Result<Vec<Epis
         }
         Ok(())
     }
-    let mut files = Vec::new();
-    walk(root, root, folder, 0, &mut HashSet::new(), &mut files)?;
-    Ok(files)
+    let mut scan = CheckedRelease {
+        media_paths: collect_paths.then(Vec::new),
+        ..Default::default()
+    };
+    walk(root, root, folder, 0, &mut HashSet::new(), &mut scan)?;
+    Ok(scan)
 }
 
 /// Keep the checked files for callers that also need sizes and stream facts.
@@ -667,6 +700,18 @@ pub(crate) async fn library_files<K: Eq + std::hash::Hash + Send + 'static>(
     root: String,
     folders: Vec<(K, LibraryFolder)>,
 ) -> std::collections::HashMap<K, Vec<EpisodeFile>> {
+    checked_library(root, folders, false)
+        .await
+        .into_iter()
+        .map(|(key, scan)| (key, scan.episodes))
+        .collect()
+}
+
+pub(crate) async fn checked_library<K: Eq + std::hash::Hash + Send + 'static>(
+    root: String,
+    folders: Vec<(K, LibraryFolder)>,
+    collect_paths: bool,
+) -> std::collections::HashMap<K, CheckedRelease> {
     tokio::task::spawn_blocking(move || {
         let mut result = std::collections::HashMap::new();
         let root = Path::new(&root);
@@ -678,7 +723,7 @@ pub(crate) async fn library_files<K: Eq + std::hash::Hash + Send + 'static>(
                 continue;
             }
             let path = root.join(&folder.name);
-            if let Ok(files) = scan_if_present(root, &path, &folder) {
+            if let Ok(files) = scan_if_present(root, &path, &folder, collect_paths) {
                 result.insert(key, files);
             }
         }
@@ -846,10 +891,12 @@ fn scan_dir_recursive(
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let metadata = path.metadata().ok();
+        if metadata.as_ref().is_some_and(std::fs::Metadata::is_dir) {
             scan_dir_recursive(&path, series_root, folder, files, depth + 1, visited);
         } else if is_library_file(&path)
-            && let Some(ep) = parse_tracked_episode_file(&path, series_root, folder)
+            && let Some(ep) =
+                tracked_episode_with_metadata(&path, series_root, folder, metadata.as_ref())
         {
             files.push(ep);
         }
@@ -886,6 +933,15 @@ pub(crate) fn parse_tracked_episode_file(
     series_root: &Path,
     folder: &LibraryFolder,
 ) -> Option<EpisodeFile> {
+    tracked_episode_with_metadata(path, series_root, folder, path.metadata().ok().as_ref())
+}
+
+fn tracked_episode_with_metadata(
+    path: &Path,
+    series_root: &Path,
+    folder: &LibraryFolder,
+    metadata: Option<&std::fs::Metadata>,
+) -> Option<EpisodeFile> {
     let basename = path.file_name()?.to_str()?.to_string();
     let lower = basename.to_lowercase();
 
@@ -901,8 +957,7 @@ pub(crate) fn parse_tracked_episode_file(
 
     let quality = parse_quality(&lower);
 
-    let metadata = std::fs::metadata(path).ok();
-    let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+    let size_bytes = metadata.map_or(0, std::fs::Metadata::len);
     // A `.strm` stub is a few bytes of text; its size says nothing
     // about the episode, and "0 MiB" read like a broken file.
     let size_display = if is_stream_stub(&basename) {
@@ -1174,7 +1229,49 @@ pub fn parse_episode_span(lower: &str) -> Option<EpisodeSpan> {
 /// Parse an installed filename using Ryokan's delimited episode field.
 /// Source attribution still uses the original release parser.
 pub(crate) fn parse_library_episode_span(lower: &str) -> Option<EpisodeSpan> {
-    parse_episode_filename(lower, true)
+    // Only the pure basename parse is reusable. The same name can move
+    // under Specials, change on disk or acquire a different movie NFO.
+    static NAMES: LazyLock<std::sync::Mutex<LibraryNames>> = LazyLock::new(Default::default);
+    if lower.len() > 512 {
+        return parse_episode_filename(lower, true);
+    }
+    if let Some(span) = NAMES
+        .lock()
+        .ok()
+        .and_then(|names| names.spans.get(lower).copied())
+    {
+        return span;
+    }
+    // Never hold the lock across the tokenizer. Concurrent misses are OK.
+    let span = parse_episode_filename(lower, true);
+    if let Ok(mut names) = NAMES.lock() {
+        names.insert(lower, span);
+    }
+    span
+}
+
+#[derive(Default)]
+struct LibraryNames {
+    spans: std::collections::HashMap<std::sync::Arc<str>, Option<EpisodeSpan>>,
+    order: std::collections::VecDeque<std::sync::Arc<str>>,
+}
+
+impl LibraryNames {
+    const LIMIT: usize = 8192;
+
+    fn insert(&mut self, name: &str, span: Option<EpisodeSpan>) {
+        if self.spans.contains_key(name) {
+            return;
+        }
+        if self.spans.len() >= Self::LIMIT
+            && let Some(old) = self.order.pop_front()
+        {
+            self.spans.remove(&old);
+        }
+        let name = std::sync::Arc::<str>::from(name);
+        self.order.push_back(name.clone());
+        self.spans.insert(name, span);
+    }
 }
 
 fn parse_episode_filename(lower: &str, library_file: bool) -> Option<EpisodeSpan> {

@@ -208,7 +208,7 @@ pub(super) async fn load_scanned(
         .flat_map(|l| l.episodes.iter())
         .filter_map(|(path, _)| path.to_str())
         .collect::<Vec<_>>();
-    let probes = media_probe_cache::get_many(db, &paths).await?;
+    let probes = std::sync::Arc::new(media_probe_cache::get_many(db, &paths).await?);
     // Overlap filesystem waits across releases. A release always has one
     // directory listing per folder and at most one subtitle read in flight.
     use futures_util::{StreamExt, stream};
@@ -234,21 +234,22 @@ async fn summarize_release(
     listing: ReleaseFiles,
     policy: media_requirements::Policy,
     policy_error: bool,
-    probes: &media_probe_cache::ProbeRows,
+    probes: &std::sync::Arc<media_probe_cache::ProbeRows>,
 ) -> (i64, FileSummary) {
     let ReleaseFiles {
         mut summary,
         episodes: files,
     } = listing;
-    let mut sidecars = media_info::LibrarySidecars::default();
+    let mut inspected = media_info::inspect_cached_batch(
+        files.iter().map(|(path, _)| path.clone()).collect(),
+        probes.clone(),
+    )
+    .await;
     let mut episodes = HashSet::new();
     for (path, file) in files {
         episodes.extend(file.episodes());
         let cached = path.to_str().and_then(|p| probes.get(p));
-        let info = match cached {
-            Some((identity, json)) => sidecars.inspect_cached_json(&path, identity, json).await,
-            _ => None,
-        };
+        let info = inspected.remove(&path);
         let gate = if policy_error {
             summary.unverified += 1;
             FileGate{state:"unverified",label:"Requirements unavailable",reason:"Correct this release's requirements in Settings before assuming it meets a gate.".into()}
@@ -348,13 +349,18 @@ fn list_release(
     real_root: &Path,
     folder: &str,
     bin: Option<&Path>,
-    files: Vec<media::EpisodeFile>,
+    scan: media::CheckedRelease,
 ) -> Result<ReleaseFiles, String> {
+    let media::CheckedRelease {
+        episodes: files,
+        media_paths,
+    } = scan;
     let base = real_root.join(folder);
     let mut listing = ReleaseFiles::default();
     let summary = &mut listing.summary;
     if !base.try_exists().map_err(|e| e.to_string())? {
-        summary.complete_scan = files.is_empty();
+        summary.complete_scan =
+            files.is_empty() && media_paths.is_none_or(|paths| paths.is_empty());
         return Ok(listing);
     }
     let real_base = base.canonicalize().map_err(|e| e.to_string())?;
@@ -362,37 +368,32 @@ fn list_release(
         return Err("Invalid release location".into());
     }
     let mut paths = HashMap::new();
-    for entry in walkdir::WalkDir::new(&real_base)
-        .follow_links(false)
-        .max_depth(33)
-        .into_iter()
-        .filter_entry(|e| bin.is_none_or(|bin| !e.path().starts_with(bin)))
-    {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if entry.depth() > 32 {
-            return Err("Media scan depth exceeded".into());
+    let direct = media_paths.is_some();
+    if let Some(relative_paths) = media_paths {
+        // The checked walk already visited every entry. Validate the paths
+        // again for changes between inventory and summary, without a second
+        // traversal or a second canonicalization for each episode.
+        for relative in relative_paths {
+            let path = real_base.join(relative);
+            if bin.is_some_and(|bin| path.starts_with(bin)) {
+                continue;
+            }
+            if path.canonicalize().map_err(|e| e.to_string())? != path {
+                return Err("Library path changed during scan".into());
+            }
+            let metadata = path.symlink_metadata().map_err(|e| e.to_string())?;
+            if !metadata.is_file() {
+                return Err("Library file changed during scan".into());
+            }
+            let bytes = if media::is_stream_stub(path.to_str().unwrap_or_default()) {
+                0
+            } else {
+                metadata.len()
+            };
+            paths.insert(path, bytes);
         }
-        if entry.file_type().is_dir() {
-            continue;
-        }
-        let path = entry.path();
-        if !media::is_library_file(path) {
-            continue;
-        }
-        let real = path.canonicalize().map_err(|e| e.to_string())?;
-        if !real.starts_with(&real_base) || bin.is_some_and(|bin| real.starts_with(bin)) {
-            continue;
-        }
-        let metadata = real.metadata().map_err(|e| e.to_string())?;
-        if !metadata.is_file() {
-            continue;
-        }
-        let bytes = if media::is_stream_stub(path.to_str().unwrap_or_default()) {
-            0
-        } else {
-            metadata.len()
-        };
-        paths.insert(real, bytes);
+    } else {
+        paths = walk_media_paths(&real_base, bin)?;
     }
     summary.paths = paths;
     summary.bytes = summary.paths.values().sum();
@@ -400,7 +401,11 @@ fn list_release(
     summary.complete_scan = true;
     let mut seen = HashSet::new();
     for file in files {
-        let Ok(path) = base.join(&file.filename).canonicalize() else {
+        let path = if direct {
+            real_base.join(&file.filename)
+        } else if let Ok(path) = base.join(&file.filename).canonicalize() {
+            path
+        } else {
             summary.complete_scan = false;
             continue;
         };
@@ -430,6 +435,43 @@ fn list_release(
         .count();
     summary.unverified = summary.files - listing.episodes.len() - summary.specials;
     Ok(listing)
+}
+
+fn walk_media_paths(real_base: &Path, bin: Option<&Path>) -> Result<HashMap<PathBuf, u64>, String> {
+    let mut paths = HashMap::new();
+    for entry in walkdir::WalkDir::new(real_base)
+        .follow_links(false)
+        .max_depth(33)
+        .into_iter()
+        .filter_entry(|e| bin.is_none_or(|bin| !e.path().starts_with(bin)))
+    {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.depth() > 32 {
+            return Err("Media scan depth exceeded".into());
+        }
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if !media::is_library_file(path) {
+            continue;
+        }
+        let real = path.canonicalize().map_err(|e| e.to_string())?;
+        if !real.starts_with(real_base) || bin.is_some_and(|bin| real.starts_with(bin)) {
+            continue;
+        }
+        let metadata = real.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() {
+            continue;
+        }
+        let bytes = if media::is_stream_stub(path.to_str().unwrap_or_default()) {
+            0
+        } else {
+            metadata.len()
+        };
+        paths.insert(real, bytes);
+    }
+    Ok(paths)
 }
 
 /// Provider synonyms help recognition and browsing; acquisition aliases remain

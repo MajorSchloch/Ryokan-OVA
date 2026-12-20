@@ -138,7 +138,20 @@ pub async fn index(
         .as_ref()
         .map(|c| c.media_root.clone())
         .unwrap_or_default();
-    let mut progress = match super::availability::load(&state.db, &media_root, &library).await {
+    // Build the grouped catalog while the blocking pool checks the media.
+    // Inventory and summary timings include the overlap, cards records only
+    // the remaining wait plus final projection. Individual view skips it.
+    let (progress, posters) = tokio::join!(
+        super::availability::load(&state.db, &media_root, &library),
+        async {
+            if individual {
+                None
+            } else {
+                Some(super::navigation::poster_metadata(&state.db, &library).await)
+            }
+        },
+    );
+    let mut progress = match progress {
         Ok(progress) => progress,
         Err(error) => {
             tracing::error!("Cannot read library availability: {error}");
@@ -316,31 +329,26 @@ pub async fn index(
         })
         .collect();
 
-    let franchise_cards = if individual {
-        Vec::new()
-    } else {
-        match super::navigation::cards(
-            &state.db,
-            &cards,
-            scope_ids.as_ref(),
-            &search_query,
-            &sort_value,
-            &media_root,
-        )
-        .await
-        {
-            Ok((count, cards)) => {
-                totals.franchises = Some(count);
-                cards
-            }
-            Err(error) => {
-                tracing::error!("Cannot load franchise posters: {error}");
-                return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not load franchises. Try again.",
-                )
-                    .into_response();
-            }
+    let franchise_cards = match posters {
+        None => Vec::new(),
+        Some(Ok(metadata)) => {
+            let (count, cards) = super::navigation::build_cards(
+                metadata,
+                &cards,
+                scope_ids.as_ref(),
+                &search_query,
+                &sort_value,
+            );
+            totals.franchises = Some(count);
+            cards
+        }
+        Some(Err(error)) => {
+            tracing::error!("Cannot load franchise posters: {error}");
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load franchises. Try again.",
+            )
+                .into_response();
         }
     };
     let status_filter = q

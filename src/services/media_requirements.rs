@@ -542,6 +542,25 @@ enum Inspection {
     Batched,
 }
 
+/// A link may have changed during the batched lookup. An old target's
+/// valid probe says nothing about the path a viewer would open now.
+async fn wanted_inspection(
+    db: &SqlitePool,
+    requested: &std::path::Path,
+    canonical: &std::path::Path,
+    inspected: Option<MediaInfo>,
+) -> Option<MediaInfo> {
+    if (requested != canonical || inspected.is_none())
+        && tokio::fs::canonicalize(requested).await.ok()?.as_path() != canonical
+    {
+        return None;
+    }
+    match inspected {
+        Some(info) => Some(info),
+        None => media_info::inspect(db, canonical).await.ok(),
+    }
+}
+
 async fn observe_files_inner(
     db: &SqlitePool,
     cfg: &Config,
@@ -562,22 +581,42 @@ async fn observe_files_inner(
     if folder == root || !folder.starts_with(&root) {
         return HashMap::new();
     }
-    let mut sidecars = media_info::LibrarySidecars::default();
-    let probes = match inspection {
+    let mut batch = match inspection {
         Inspection::Direct => None,
         Inspection::Batched => {
-            // Prefetch is only a hint. Lookups below always use the checked,
-            // canonical path, including for files reached through a symlink.
             let paths: Vec<_> = files
                 .iter()
                 .filter(|file| file.is_own_season() && !file.is_special)
                 .map(|file| folder.join(&file.filename))
-                .filter(|path| path.starts_with(&folder))
                 .collect();
-            let keys: Vec<_> = paths.iter().filter_map(|path| path.to_str()).collect();
-            crate::models::media_probe_cache::get_many(db, &keys)
+            // Look up hints first and resolve targets after the database wait.
+            // Links without a cached canonical path use the normal inspector.
+            let keys = paths
+                .iter()
+                .filter(|p| p.starts_with(&folder))
+                .filter_map(|path| path.to_str())
+                .collect::<Vec<_>>();
+            let probes = crate::models::media_probe_cache::get_many(db, &keys)
                 .await
-                .ok()
+                .unwrap_or_default();
+            let base = folder.clone();
+            let canonical = tokio::task::spawn_blocking(move || {
+                paths
+                    .into_iter()
+                    .filter_map(|path| {
+                        let real = path.canonicalize().ok()?;
+                        real.starts_with(&base).then_some((path, real))
+                    })
+                    .collect::<HashMap<_, _>>()
+            })
+            .await
+            .unwrap_or_default();
+            let inspected = media_info::inspect_cached_batch(
+                canonical.values().cloned().collect(),
+                std::sync::Arc::new(probes),
+            )
+            .await;
+            Some((canonical, inspected))
         }
     };
     let mut observed = HashMap::new();
@@ -595,30 +634,18 @@ async fn observe_files_inner(
                 unavailable.insert(ep);
             }
         }
-        let path = match tokio::fs::canonicalize(folder.join(&file.filename)).await {
-            Ok(path) if path.starts_with(&folder) => path,
-            _ => {
+        let requested = folder.join(&file.filename);
+        let info = if let Some((canonical, inspected)) = &mut batch {
+            let Some(path) = canonical.get(&requested) else {
                 unavailable.extend(episodes);
                 continue;
-            }
-        };
-        let info = if let Some((identity, json)) =
-            path.to_str().and_then(|key| probes.as_ref()?.get(key))
-        {
-            if let Some(info) = sidecars.inspect_cached_json(&path, identity, json).await {
-                Some(info)
-            } else if tokio::fs::canonicalize(folder.join(&file.filename))
-                .await
-                .is_ok_and(|current| current == path)
-            {
-                // A video may have been replaced during subtitle validation.
-                // Never follow a changed link on the way to a fresh probe.
-                media_info::inspect(db, &path).await.ok()
-            } else {
-                None
-            }
+            };
+            wanted_inspection(db, &requested, path, inspected.remove(path)).await
         } else {
-            media_info::inspect(db, &path).await.ok()
+            match tokio::fs::canonicalize(requested).await {
+                Ok(path) if path.starts_with(&folder) => media_info::inspect(db, &path).await.ok(),
+                _ => None,
+            }
         };
         match info {
             Some(info) => {
@@ -1067,6 +1094,39 @@ mod tests {
         p.required_languages = vec!["en".into()];
         assert!(!p.target_met(&p.observe(&info)));
         assert_eq!(p.observe(&info).resolution, Resolution::R2160p);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wanted_discards_a_cached_hit_after_a_link_changes() {
+        let db = crate::test_support::in_memory_pool().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let real = root.join("first.mkv");
+        let alias = root.join("alias.mkv");
+        let other = root.join("second.mkv");
+        std::fs::write(&real, "one").unwrap();
+        std::fs::write(&other, "two").unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let identity = media_info::FileIdentity::from_metadata(&real.metadata().unwrap()).unwrap();
+        let hit = media_info::parse_probe_json(
+            r#"{"streams":[{"codec_type":"video","height":1080}]}"#,
+            identity,
+            true,
+        )
+        .unwrap();
+        assert!(
+            wanted_inspection(&db, &alias, &real, Some(hit.clone()))
+                .await
+                .is_some()
+        );
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(other, &alias).unwrap();
+        assert!(
+            wanted_inspection(&db, &alias, &real, Some(hit))
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]

@@ -25,11 +25,11 @@ struct Schedule {
     future_frontier: Option<i32>,
 }
 
-pub(super) type CheckedFiles = HashMap<i64, Vec<media::EpisodeFile>>;
+pub(super) type CheckedFiles = HashMap<i64, media::CheckedRelease>;
 
 pub(super) async fn scan(root: &str, library: &[Series]) -> CheckedFiles {
     let folders = library.iter().map(|s| (s.id, s.into())).collect();
-    media::library_files(root.to_owned(), folders).await
+    media::checked_library(root.to_owned(), folders, true).await
 }
 
 pub(super) async fn load(
@@ -110,7 +110,9 @@ pub(super) async fn load_with_files(
         schedule
             .aired
             .retain(|ep| !schedule.upcoming.contains(ep) && total.is_none_or(|n| *ep <= n));
-        let slots = disk.get(&s.id).map(|files| media::episode_slots(files));
+        let slots = disk
+            .get(&s.id)
+            .map(|files| media::episode_slots(&files.episodes));
         let aired = schedule.aired.clone();
         let missing = slots.as_ref().and_then(|have| {
             let enough = !schedule.aired.is_empty()

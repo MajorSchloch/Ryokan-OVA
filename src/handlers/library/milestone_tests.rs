@@ -717,6 +717,56 @@ async fn structured_import_activity_supersedes_matching_legacy_record() {
 }
 
 #[tokio::test]
+async fn library_summary_reuses_checked_media_paths_only_for_ordinary_trees() {
+    let db = in_memory_pool().await;
+    let temp = tempfile::tempdir().unwrap();
+    let id = seed_series(&db, 7001, "Test").await;
+    let folder = temp.path().join("Test");
+    std::fs::create_dir_all(folder.join("Specials")).unwrap();
+    std::fs::create_dir(folder.join("recovery")).unwrap();
+    cached_file(&db, &folder.join("Test - S01E01-E02.mkv"), "jpn", 1080).await;
+    std::fs::write(folder.join("Specials/Test - S00E01.mkv"), b"bonus").unwrap();
+    std::fs::write(folder.join("unparsed.mkv"), b"extra").unwrap();
+    std::fs::write(folder.join("Test - S01E03.strm"), b"not video bytes").unwrap();
+    std::fs::write(folder.join("recovery/old.mkv"), b"exclude").unwrap();
+    let cfg = config::Config {
+        media_root: temp.path().display().to_string(),
+        recycle_bin_path: folder.join("recovery").display().to_string(),
+        ..policy()
+    };
+    config::save_config(&db, &cfg).await.unwrap();
+    let rows = series::get_all(&db).await.unwrap();
+    let scan = super::inventory::scan(&cfg.media_root, &rows).await;
+    assert_eq!(scan[&id].media_paths.as_ref().unwrap().len(), 5);
+    let fast = summary::load_scanned(&db, &cfg.media_root, &rows, scan)
+        .await
+        .unwrap();
+    let s = &fast[&id];
+    assert!(s.complete_scan);
+    assert_eq!((s.files, s.bytes, s.episodes, s.specials), (4, 26, 3, 1));
+    assert_eq!((s.target, s.unverified), (1, 2));
+
+    #[cfg(unix)]
+    {
+        let outside = temp.path().join("Elsewhere");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("Test - S01E04.mkv"), b"external").unwrap();
+        std::os::unix::fs::symlink(outside, folder.join("view")).unwrap();
+        let scan = super::inventory::scan(&cfg.media_root, &rows).await;
+        assert!(scan[&id].media_paths.is_none());
+        let linked = summary::load_scanned(&db, &cfg.media_root, &rows, scan)
+            .await
+            .unwrap();
+        let other = &linked[&id];
+        assert_eq!(
+            (other.files, other.bytes, other.specials),
+            (s.files, s.bytes, s.specials)
+        );
+        assert_eq!((other.episodes, other.target, other.unverified), (3, 1, 2));
+    }
+}
+
+#[tokio::test]
 async fn logical_size_includes_unparsed_media_once_and_excludes_recovery_and_views() {
     let db = in_memory_pool().await;
     let temp = tempfile::tempdir().unwrap();

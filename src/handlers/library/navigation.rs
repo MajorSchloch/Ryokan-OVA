@@ -207,6 +207,40 @@ fn upcoming_releases(group: &groups::Group, library: &HashMap<i64, &series::Seri
         .count()
 }
 
+pub(super) struct PosterMetadata {
+    groups: Vec<groups::Group>,
+    follows: Vec<release_follows::Follow>,
+    aliases: HashMap<i64, String>,
+    owner_aliases: HashMap<i64, String>,
+    provider_ratings: HashMap<i64, i32>,
+}
+
+/// Independent of file availability. Keep this request-local so edits to a
+/// title, follow or grouping are visible on the next visit.
+pub(super) async fn poster_metadata(
+    db: &SqlitePool,
+    rows: &[series::Series],
+) -> Result<PosterMetadata, sqlx::Error> {
+    let groups = groups::load_groups(db, false, None).await?.groups;
+    let library: HashMap<_, _> = rows.iter().map(|s| (s.id, s)).collect();
+    let follows = release_follows::list(db).await?;
+    let aliases = super::summary::titles(db, rows).await?;
+    let owner_aliases = super::summary::franchise_owner_titles(db, &groups, &library).await?;
+    let owner_ids = groups
+        .iter()
+        .filter_map(super::summary::franchise_title_provider)
+        .collect::<Vec<_>>();
+    let provider_ratings = super::summary::provider_ratings(db, &owner_ids).await;
+    Ok(PosterMetadata {
+        groups,
+        follows,
+        aliases,
+        owner_aliases,
+        provider_ratings,
+    })
+}
+
+#[cfg(test)]
 pub(super) async fn cards(
     db: &SqlitePool,
     releases: &[(series::Series, CardProgress)],
@@ -215,20 +249,37 @@ pub(super) async fn cards(
     sort: &str,
     _media_root: &str,
 ) -> Result<(usize, Vec<FranchiseCard>), sqlx::Error> {
-    let groups = groups::load_groups(db, false, None).await?.groups;
+    let rows = releases
+        .iter()
+        .map(|(row, _)| row.clone())
+        .collect::<Vec<_>>();
+    Ok(build_cards(
+        poster_metadata(db, &rows).await?,
+        releases,
+        matching_ids,
+        search,
+        sort,
+    ))
+}
+
+pub(super) fn build_cards(
+    metadata: PosterMetadata,
+    releases: &[(series::Series, CardProgress)],
+    matching_ids: Option<&HashSet<i64>>,
+    search: &str,
+    sort: &str,
+) -> (usize, Vec<FranchiseCard>) {
+    let PosterMetadata {
+        groups,
+        follows,
+        aliases,
+        owner_aliases,
+        provider_ratings,
+    } = metadata;
     let library: HashMap<_, _> = releases.iter().map(|(s, _)| (s.id, s)).collect();
     let progress: HashMap<_, _> = releases.iter().map(|(s, p)| (s.id, p)).collect();
-    let follows = release_follows::list(db).await?;
     let total = groups.len();
     let needle = search.trim().to_lowercase();
-    let tracked_rows: Vec<_> = library.values().map(|s| (**s).clone()).collect();
-    let aliases = super::summary::titles(db, &tracked_rows).await?;
-    let owner_aliases = super::summary::franchise_owner_titles(db, &groups, &library).await?;
-    let owner_ids = groups
-        .iter()
-        .filter_map(super::summary::franchise_title_provider)
-        .collect::<Vec<_>>();
-    let provider_ratings = super::summary::provider_ratings(db, &owner_ids).await;
     let mut cards = Vec::new();
     for group in groups {
         if matching_ids.is_some_and(|ids| {
@@ -334,7 +385,7 @@ pub(super) async fn cards(
             _ => b.added_at.cmp(&a.added_at).then_with(title),
         }
     });
-    Ok((total, cards))
+    (total, cards)
 }
 
 struct Release {
