@@ -1,6 +1,7 @@
 //! Retire a single rejected NZBGet video only after verifying its independent replacement.
 use std::path::{Component, Path};
 
+pub mod collection;
 mod continuity;
 pub(super) use continuity::{Link, before_retirement};
 
@@ -82,7 +83,9 @@ pub(crate) fn recorded_source(
 
 pub(crate) async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(
-        "CREATE TABLE IF NOT EXISTS failed_source_checks (
+        "CREATE TABLE IF NOT EXISTS download_collection (
+             id INTEGER PRIMARY KEY CHECK(id=1), report TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS failed_source_checks (
              rejection_id INTEGER PRIMARY KEY REFERENCES library_activity(id) ON DELETE CASCADE,
              status TEXT NOT NULL DEFAULT 'waiting', reason TEXT NOT NULL DEFAULT '',
              next_check INTEGER NOT NULL DEFAULT 0, stage TEXT NOT NULL DEFAULT '');
@@ -116,6 +119,7 @@ struct Rejection {
     source_root: String,
     relative_path: String,
     source_identity: String,
+    recovered_from: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -207,6 +211,9 @@ async fn replacement(
     rejection_id: i64,
     r: &Rejection,
 ) -> Result<Replacement, String> {
+    if let Some(failure) = r.recovered_from {
+        collection::revalidate(db, r, failure).await?;
+    }
     let source = Path::new(&r.source_root).join(&r.relative_path);
     let source = source.to_str().ok_or("Invalid source path")?;
     let query = format!("{matches}
@@ -326,6 +333,9 @@ async fn exact_folder(
                     && area == paths::db_dir().join("source-quarantine") => {}
             Err(_) => return Err("Cannot verify a protected directory".into()),
         }
+    }
+    if r.recovered_from.is_some() {
+        collection::check_location(r, cfg, download_root).await?;
     }
     let mut items = tokio::fs::read_dir(root).await.map_err(|e| e.to_string())?;
     let file = items
@@ -499,11 +509,15 @@ async fn check_next(
 }
 
 fn download_root<'a>(
+    rejection: &Rejection,
     allowed_root: Option<&'a Path>,
     download_path: &'a str,
 ) -> Result<&'a Path, String> {
     // When NZBGet chooses the destination by category there is no configured
     // local download path. Require a separately authorized local root then.
+    if rejection.recovered_from.is_some() && allowed_root.is_none() {
+        return Err("Recovered jobs require an explicitly configured cleanup root".into());
+    }
     let route_root = (!download_path.is_empty()).then(|| Path::new(download_path));
     let root = allowed_root
         .or(route_root)
@@ -536,7 +550,7 @@ async fn check(
         .await
         .map_err(|e| e.to_string())?
         .ok_or("Download client unavailable")?;
-    let root = download_root(allowed_root, &route.download_path)?;
+    let root = download_root(r, allowed_root, &route.download_path)?;
     exact_folder(r, cfg, root).await?;
     let source = Path::new(&owner.source);
     let library = Path::new(&replaced.library);

@@ -129,6 +129,18 @@ If Tdarr finishes first, Ryokan can compare the rejected file against the accept
 
 The job must contain one rejected episode in one Matroska file. The replacement needs a separate import receipt, the same current file identity, and a passing check against the effective release requirements. New torrent and Usenet import receipts record the installed file identity. Older imports need an existing retained-file receipt. Ryokan compares video packets and timing, chapters, attachments, and audio and subtitle packets. It also checks playback and looks for other owners, including other clients. Files with conflicting evidence, external tracks, or different encodes can stay on hold. The Downloads report shows the reason for each checked job in the latest 25 eligible entries. It lists all interrupted cleanups separately. Ryokan moves the verified video into a private staging directory before deleting it. If the operation stops, the Downloads report shows the staging path for review. Completed cleanup appears in Activity. The failed grab and NZBGet history remain available.
 
+### Automatic download inventory
+
+With post-processing enabled, an explicit `RYOKAN_FAILED_NZBGET_ROOT` and failed-source cleanup set to `preview` or `apply`, Ryokan checks the completed category about a minute after startup and then hourly. Open **Downloads → Storage → Automatic cleanup** for the last successful inventory. Expand a reason to see the affected jobs. The counts can overlap the recorded originals below. Unmatched videos may belong to another application. Their size excludes shared hardlink blocks on Unix and does not indicate reclaimable space.
+
+For older failed NZBGet jobs, Ryokan can recover the original inspection when the recorded attempt, release, episode, provider, client route and file identity still agree. Only a single independent MKV in its own job directory can qualify. Ryokan queues up to 16 recovered jobs per pass for the same ownership, playback, track and replacement checks described above. Preview records decisions and keeps the files. Apply removes only verified download copies. Keep the explicit root configured for a recovered job to proceed.
+
+A moved file can have the same size and timestamp but a different filesystem identity. Ryokan keeps it for review. A new scan cannot establish which file was present during an older attempt. Unknown paths, packs and other clients remain outside automatic recovery. When regular NZBGet cleanup removes an imported original, Ryokan records that outcome on the matching retained file. A file that was already absent remains unconfirmed.
+
+To include additional directories in the report only, set `RYOKAN_GC_REPORT_ROOTS` to a platform search path of separate absolute directories (colon-separated on Linux). Keep all roots separate from each other, the library and recovery directories. The inventory skips links and stops on a read error or if it exceeds 100,000 entries or 16 directory levels. A failed inventory retries after five minutes.
+
+Run `ryokan --audit-downloads` with the same database and root settings for a read-only JSON inventory. It uses no clients, makes no media changes and never schedules a cleanup. Jobs that still need live verification remain on hold.
+
 ## Rejected torrent files
 
 **Downloads → Storage** shows rejected single-file qBittorrent jobs when a blocked job has a retirement record and a file of the recorded size remains at that path. The path and size help locate the file. They do not prove ownership or make it eligible for automatic deletion.

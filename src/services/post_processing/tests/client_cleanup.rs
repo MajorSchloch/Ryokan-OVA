@@ -956,6 +956,16 @@ impl NzbgetCleanupFixture {
             .unwrap()
     }
 
+    async fn retained_status(&self) -> (String, Option<String>) {
+        sqlx::query_as(
+            "SELECT status, retired_library_identity FROM retained_download_files WHERE grab_id=?",
+        )
+        .bind(self.grab_id)
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap()
+    }
+
     async fn assert_retained(&self) {
         let report = post_processing::sweep_finished_seeds_now(&self.state)
             .await
@@ -1014,6 +1024,7 @@ async fn nzbget_sweep_unlinks_verified_import_source_then_removes_only_history()
     assert!(fixture.client.deletes().is_empty());
 
     fixture.assert_retained().await;
+    assert_eq!(fixture.retained_status().await, ("waiting".into(), None));
     fixture.verify_native_cleanup();
     let report = post_processing::sweep_finished_seeds_now(&fixture.state)
         .await
@@ -1025,6 +1036,14 @@ async fn nzbget_sweep_unlinks_verified_import_source_then_removes_only_history()
     );
     assert!(!fixture.source.exists());
     assert_eq!(std::fs::read(&fixture.library_file).unwrap(), NZBGET_VIDEO);
+    let identity = post_processing::retained_cleanup::identity(&fixture.library_file)
+        .await
+        .unwrap()
+        .cache_key();
+    assert_eq!(
+        fixture.retained_status().await,
+        ("removed".into(), Some(identity))
+    );
     assert_eq!(std::fs::read(unrelated).unwrap(), b"another download");
     assert!(
         client_removed_at(&fixture.state.db, fixture.grab_id)
@@ -1037,6 +1056,59 @@ async fn nzbget_sweep_unlinks_verified_import_source_then_removes_only_history()
             .unwrap(),
         SweepReport::default()
     );
+}
+
+#[tokio::test]
+async fn nzbget_cleanup_preserves_interrupted_and_mismatched_retained_rows() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for change in [
+        "UPDATE retained_download_files SET status='interrupted'",
+        "UPDATE retained_download_files SET source_identity='other'",
+        "UPDATE retained_download_files SET library_identity='other'",
+        "UPDATE retained_download_files SET grabbed_at='older'",
+    ] {
+        let f = nzbget_cleanup_fixture().await;
+        post_processing::run_once(&f.state).await;
+        sqlx::query(change).execute(&f.state.db).await.unwrap();
+        let before = f.retained_status().await;
+        f.verify_native_cleanup();
+        let report = post_processing::sweep_finished_seeds_now(&f.state)
+            .await
+            .unwrap();
+        assert_eq!(report.removed, 1, "{change}");
+        assert_eq!(f.retained_status().await, before, "{change}");
+        assert_eq!(std::fs::read(&f.library_file).unwrap(), NZBGET_VIDEO);
+    }
+}
+
+#[tokio::test]
+async fn nzbget_cleanup_rolls_back_both_stamps_and_never_credits_an_absent_retry() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = nzbget_cleanup_fixture().await;
+    post_processing::run_once(&f.state).await;
+    f.verify_native_cleanup();
+    let db = &f.state.db;
+    sqlx::query(
+        "CREATE TRIGGER reject_cleanup BEFORE UPDATE OF client_removed_at ON grabbed_torrents
+         BEGIN SELECT RAISE(ABORT, 'simulated stamp failure'); END",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let sweep = || post_processing::sweep_finished_seeds_now(&f.state);
+    assert_eq!(sweep().await.unwrap().removed, 0);
+    assert!(!f.source.exists());
+    assert!(client_removed_at(db, f.grab_id).await.is_none());
+    assert_eq!(f.retained_status().await, ("waiting".into(), None));
+
+    sqlx::query("DROP TRIGGER reject_cleanup")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(sweep().await.unwrap().removed, 1);
+    assert!(client_removed_at(db, f.grab_id).await.is_some());
+    assert_eq!(f.retained_status().await, ("waiting".into(), None));
+    assert_eq!(std::fs::read(&f.library_file).unwrap(), NZBGET_VIDEO);
 }
 
 #[tokio::test]
@@ -1318,6 +1390,9 @@ async fn release_removal_retires_only_receipted_sources_after_a_verified_recycle
     assert!(!f.source.exists());
     assert_eq!(std::fs::read(video).unwrap(), NZBGET_VIDEO);
     assert!(client_removed_at(&state.db, f.grab_id).await.is_some());
+    // The release-removal snapshot compares these statuses again before
+    // dropping the library row. Only the client timestamp may change.
+    assert_eq!(f.retained_status().await, ("waiting".into(), None));
     assert_eq!(f.client.deletes(), vec![(grab.hash, false)]);
 }
 

@@ -386,3 +386,29 @@ async fn retired_rejection_is_measured_only_as_a_present_matching_single_file() 
         .unwrap();
     assert!(records::load(&db).await.unwrap().is_empty());
 }
+
+#[test]
+fn download_inventory_groups_holds_without_exporting_titles() {
+    use failed_source_cleanup::collection::{Hold, Report as Inventory};
+    let scan = Inventory {
+        held: (1..=2)
+            .map(|grab| Hold {
+                grab,
+                title: "<example>".into(),
+                bytes: 42,
+                reason: "Changed file".into(),
+            })
+            .collect(),
+        ..Inventory::default()
+    };
+    assert!(!serde_json::to_string(&scan).unwrap().contains("example"));
+    let html = Report {
+        collection: Some(scan),
+        ..Report::default()
+    }
+    .render()
+    .unwrap();
+    assert!(html.contains("Changed file (2)"));
+    assert!(html.contains("Grab #1") && html.contains("Grab #2"));
+    assert!(!html.contains("<example>"));
+}

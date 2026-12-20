@@ -221,8 +221,9 @@ impl VerifiedBatch {
             .map_err(|e| path_error(stage, e))
     }
 
-    /// Only metadata is re-read here. All content proof happened in prepare.
-    pub(super) async fn remove(self) -> Result<usize, String> {
+    /// Return the input indices actually unlinked. Already absent sources
+    /// can complete a history retry but cannot attest a new removal.
+    pub(super) async fn remove(self) -> Result<Vec<usize>, String> {
         tokio::task::spawn_blocking(move || remove_verified(&self.copies))
             .await
             .map_err(|error| format!("Download copy removal failed: {error}"))?
@@ -447,14 +448,16 @@ fn check_unchanged(pair: &VerifiedCopy) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_verified(verified: &[VerifiedCopy]) -> Result<usize, String> {
+fn remove_verified(verified: &[VerifiedCopy]) -> Result<Vec<usize>, String> {
     for pair in verified {
         check_unchanged(pair)?;
     }
-    let mut removed = 0;
-    for pair in verified.iter().filter(|pair| pair.source.file.is_some()) {
-        unlink(pair)?;
-        removed += 1;
+    let mut removed = Vec::new();
+    for (index, pair) in verified.iter().enumerate() {
+        if pair.source.file.is_some() {
+            unlink(pair)?;
+            removed.push(index);
+        }
     }
     Ok(removed)
 }
@@ -497,7 +500,7 @@ mod tests {
         source_root: &Path,
         media_root: &Path,
         copies: &[DownloadCopy],
-    ) -> Result<usize, String> {
+    ) -> Result<Vec<usize>, String> {
         prepare_cleanup(source_root, media_root, copies)
             .await?
             .remove()
@@ -543,22 +546,26 @@ mod tests {
         let fixture = Fixture::new();
         let copies = [
             fixture.pair("copy.mkv", Some(b"original video")),
+            fixture.pair("absent.mkv", None),
             fixture.pair("link.mkv", None),
         ];
+        fs::remove_file(&copies[1].source).unwrap();
         let sidecar = fixture.downloads.join("copy.en.srt");
         fs::write(&sidecar, b"subtitles").unwrap();
         assert_eq!(
             verify_and_remove(&fixture.downloads, &fixture.library, &copies).await,
-            Ok(2)
+            Ok(vec![0, 2])
         );
         for pair in &copies {
             assert!(!pair.source.exists());
             assert_eq!(fs::read(&pair.library).unwrap(), b"original video");
         }
         assert!(sidecar.exists());
-        assert_eq!(
-            verify_and_remove(&fixture.downloads, &fixture.library, &copies).await,
-            Ok(0)
+        assert!(
+            verify_and_remove(&fixture.downloads, &fixture.library, &copies)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

@@ -37,6 +37,7 @@ struct StoragePage {
 #[derive(Template, Default)]
 #[template(path = "partials/downloads/storage.html")]
 struct Report {
+    collection: Option<failed_source_cleanup::collection::Report>,
     rows: Vec<Row>,
     exclusive: u64,
     shared: u64,
@@ -439,7 +440,10 @@ pub(super) async fn page(state: &AppState, fragment: bool) -> Response {
         )
     });
     match tokio::time::timeout(Duration::from_secs(25), task).await {
-        Ok(Ok(report)) => html(report),
+        Ok(Ok(mut report)) => {
+            report.collection = failed_source_cleanup::collection::latest(&state.db).await;
+            html(report)
+        }
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
