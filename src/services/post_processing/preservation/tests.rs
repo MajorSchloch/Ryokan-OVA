@@ -27,6 +27,23 @@ fn metadata() -> Value {
 }
 
 #[test]
+fn different_encode_only_allows_cover_art_after_the_retained_video() {
+    let mut doc = metadata();
+    let art = json!({"index":4,"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}});
+    doc["streams"].as_array_mut().unwrap().push(art);
+    assert!(inventory(&doc).is_err());
+    assert!(stream_inventory(&doc, true).is_ok());
+    doc["streams"][4]["codec_name"] = json!("hevc");
+    assert!(stream_inventory(&doc, true).is_err());
+    doc["streams"][4]["codec_name"] = json!("png");
+    doc["streams"][4]["disposition"]["attached_pic"] = json!(0);
+    assert!(stream_inventory(&doc, true).is_err());
+    doc["streams"][4]["disposition"]["attached_pic"] = json!(1);
+    doc["streams"].as_array_mut().unwrap().swap(0, 4);
+    assert!(stream_inventory(&doc, true).is_err());
+}
+
+#[test]
 fn rejects_losses_in_video_chapters_and_attachments() {
     let old = inventory(&metadata()).unwrap();
     for (field, value) in [

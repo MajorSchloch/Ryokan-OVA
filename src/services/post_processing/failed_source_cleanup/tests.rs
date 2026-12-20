@@ -818,7 +818,18 @@ async fn collector_ignores_changed_failure_records_and_reports_reused_attempts()
     assert!(f.source.is_file() && f.library_file.is_file());
 }
 
-fn other_encode(f: &NzbgetCleanupFixture, edit: bool, sparse: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum Variant {
+    Standard,
+    Edit,
+    Sparse,
+    Padding,
+    AudioOverBlack,
+    CaptionOverBlack,
+    Offset,
+}
+
+fn other_encode(f: &NzbgetCleanupFixture, variant: Variant) {
     let inputs = tempfile::tempdir().unwrap();
     let sub = inputs.path().join("line.srt");
     let mut cues = String::new();
@@ -834,7 +845,7 @@ fn other_encode(f: &NzbgetCleanupFixture, edit: bool, sparse: bool) {
         "Will you come with us to the market after lunch?",
         "You will find the timetable next to the stairs.",
     ];
-    for i in 0..if sparse { 1 } else { 30 } {
+    for i in 0..if variant == Variant::Sparse { 1 } else { 30 } {
         let start = 110 + i * 60;
         let timestamp = |ms: i32| format!("00:00:{:02},{:03}", ms / 1000, ms % 1000);
         cues.push_str(&format!(
@@ -850,10 +861,36 @@ fn other_encode(f: &NzbgetCleanupFixture, edit: bool, sparse: bool) {
         (&f.library_file, "16", "language=eng"),
         (&f.source, "19", "language=deu"),
     ] {
-        let filter = if edit && path == &f.source {
-            "scroll=horizontal=0.02,drawbox=x=400:y=200:w=240:h=200:color=white:t=fill:enable='eq(n,37)'"
+        let (video, audio, offset) = match if path == &f.source {
+            variant
         } else {
-            "scroll=horizontal=0.02"
+            Variant::Standard
+        } {
+            Variant::Edit => (
+                "scroll=horizontal=0.02,drawbox=x=400:y=200:w=240:h=200:color=white:t=fill:enable='eq(n,37)'",
+                "anull",
+                "0",
+            ),
+            Variant::Padding | Variant::CaptionOverBlack => (
+                "scroll=horizontal=0.02,tpad=start=5:stop=6",
+                "adelay=200:all=1,apad=pad_dur=0.24",
+                if variant == Variant::Padding {
+                    "0.2"
+                } else {
+                    "0"
+                },
+            ),
+            Variant::AudioOverBlack => (
+                "scroll=horizontal=0.02,tpad=stop=6",
+                "apad=pad_dur=0.24,adelay=200:all=1,atrim=end=2.24",
+                "0",
+            ),
+            Variant::Offset => (
+                "scroll=horizontal=0.02,settb=1/1000,setpts=PTS+43",
+                "anull",
+                "0",
+            ),
+            _ => ("scroll=horizontal=0.02", "anull", "0"),
         };
         assert!(
             Command::new("ffmpeg")
@@ -869,13 +906,19 @@ fn other_encode(f: &NzbgetCleanupFixture, edit: bool, sparse: bool) {
                     "-f",
                     "lavfi",
                     "-i",
-                    "sine=duration=2",
+                    "sine=duration=2:sample_rate=48000",
+                    "-itsoffset",
+                    offset,
                     "-i"
                 ])
                 .arg(&sub)
                 .args([
                     "-vf",
-                    filter,
+                    video,
+                    "-af",
+                    audio,
+                    "-enc_time_base:v",
+                    "1:1000",
                     "-c:v",
                     "libx264",
                     "-threads",
@@ -908,7 +951,7 @@ async fn different_encode_needs_opt_in_and_verified_target_and_only_removes_down
     if !fixture::tools_available() {
         return;
     }
-    let (f, _, r) = setup_files(true, |f| other_encode(f, false, false)).await;
+    let (f, _, r) = setup_files(true, |f| other_encode(f, Variant::Standard)).await;
     let db = &f.state.db;
     let before = identity(&f.library_file).await.unwrap();
     let bytes = fs::read(&f.library_file).unwrap();
@@ -968,11 +1011,74 @@ async fn different_encode_needs_opt_in_and_verified_target_and_only_removes_down
 }
 
 #[tokio::test]
+async fn different_encode_removes_only_the_download_after_proving_empty_edges_or_clock_shift() {
+    if !fixture::tools_available() {
+        return;
+    }
+    for variant in [Variant::Padding, Variant::Offset] {
+        let (f, _, r) = setup_files(true, |f| other_encode(f, variant)).await;
+        let before = fs::read(&f.library_file).unwrap();
+        f.verify_native_cleanup();
+        check_next(&f.state, Mode::Apply, Mode::Apply, None)
+            .await
+            .unwrap();
+        let (status, reason): (String, String) =
+            sqlx::query_as("SELECT status,reason FROM failed_source_checks")
+                .fetch_one(&f.state.db)
+                .await
+                .unwrap();
+        assert_eq!(status, "removed", "{reason}");
+        let proof: String = sqlx::query_scalar(
+            "SELECT detail->>'$.cut_timing' FROM library_activity WHERE operation_key=?",
+        )
+        .bind(r.key())
+        .fetch_one(&f.state.db)
+        .await
+        .unwrap();
+        let proof: serde_json::Value = serde_json::from_str(&proof).unwrap();
+        assert_eq!(proof["frames"], 50);
+        if variant == Variant::Padding {
+            assert_eq!(proof["source_padding"]["leading"], 5);
+            assert_eq!(proof["source_padding"]["trailing"], 6);
+        } else {
+            assert_eq!(proof["source_minus_library_us"], 43_000);
+        }
+        assert!(!f.source.exists());
+        assert_eq!(fs::read(&f.library_file).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn different_encode_holds_black_frames_with_sound_or_captions() {
+    if !fixture::tools_available() {
+        return;
+    }
+    for (variant, why) in [
+        (Variant::AudioOverBlack, "Audio in possible padding"),
+        (Variant::CaptionOverBlack, "Subtitle cues"),
+    ] {
+        let (f, _, _) = setup_files(true, |f| other_encode(f, variant)).await;
+        f.verify_native_cleanup();
+        check_next(&f.state, Mode::Apply, Mode::Apply, None)
+            .await
+            .unwrap();
+        let (status, reason): (String, String) =
+            sqlx::query_as("SELECT status,reason FROM failed_source_checks")
+                .fetch_one(&f.state.db)
+                .await
+                .unwrap();
+        assert_eq!(status, "held");
+        assert!(reason.contains(why), "{reason}");
+        assert!(f.source.is_file() && f.library_file.is_file());
+    }
+}
+
+#[tokio::test]
 async fn different_encode_holds_a_single_interior_edit_even_at_equal_runtime() {
     if !fixture::tools_available() {
         return;
     }
-    let (f, _, _) = setup_files(true, |f| other_encode(f, true, false)).await;
+    let (f, _, _) = setup_files(true, |f| other_encode(f, Variant::Edit)).await;
     f.verify_native_cleanup();
     check_next(&f.state, Mode::Apply, Mode::Apply, None)
         .await
@@ -1014,7 +1120,7 @@ async fn different_encode_does_not_trust_a_subtitle_header_with_one_cue() {
     if !fixture::tools_available() {
         return;
     }
-    let (f, _, _) = setup_files(true, |f| other_encode(f, false, true)).await;
+    let (f, _, _) = setup_files(true, |f| other_encode(f, Variant::Sparse)).await;
     f.verify_native_cleanup();
     check_next(&f.state, Mode::Apply, Mode::Apply, None)
         .await
