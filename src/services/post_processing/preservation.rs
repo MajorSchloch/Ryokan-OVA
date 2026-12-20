@@ -297,6 +297,10 @@ pub(super) async fn thumbnail(path: &Path, seconds: f64, stream: &str) -> Result
 }
 
 async fn inspect(path: &Path) -> Result<Inventory, String> {
+    inventory(&inspect_streams(path).await?)
+}
+
+async fn inspect_streams(path: &Path) -> Result<Value, String> {
     let mut child = tool("ffprobe")
         .args([
             "-show_streams",
@@ -332,7 +336,7 @@ async fn inspect(path: &Path) -> Result<Inventory, String> {
     if !child.wait().await.is_ok_and(|s| s.success()) {
         return Err("Cannot verify complete Matroska metadata".into());
     }
-    inventory(&serde_json::from_slice(&bytes).map_err(|_| "Invalid media metadata")?)
+    serde_json::from_slice(&bytes).map_err(|_| "Invalid media metadata".into())
 }
 
 // Both tools run at log level error. Even a successful exit can accompany
@@ -440,6 +444,10 @@ struct Inventory {
 }
 
 fn inventory(doc: &Value) -> Result<Inventory, String> {
+    stream_inventory(doc, false)
+}
+
+fn stream_inventory(doc: &Value, allow_library_cover: bool) -> Result<Inventory, String> {
     if text(&doc["format"], "format_name")? != "matroska,webm" {
         return Err("Only Matroska media can be compared after transcoding".into());
     }
@@ -481,6 +489,14 @@ fn inventory(doc: &Value) -> Result<Inventory, String> {
                     serde_json::json!([codec, s["extradata_size"], s["extradata_hash"]]);
                 video = Some((index, video_shape(s)?, codec_data));
             }
+            // Only the retained library copy in the independent-cut check
+            // may have extra cover art. Require the real video first so
+            // v:0 and V:0 address the same stream on both decoders.
+            "video"
+                if allow_library_cover
+                    && video.is_some()
+                    && s["disposition"]["attached_pic"] == 1
+                    && matches!(s["codec_name"].as_str(), Some("mjpeg" | "png")) => {}
             "audio" | "subtitle" => {
                 let codec = text(s, "codec_name")?;
                 let disposition = s["disposition"]

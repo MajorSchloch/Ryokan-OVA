@@ -651,12 +651,12 @@ async fn check(
     };
     // Only the read-only, long-running work can be cancelled. Leave it
     // due on restart and never interrupt a durable retirement claim.
-    let cut_frames = tokio::select! {
+    let cut_proof = tokio::select! {
         _ = crate::services::shutdown::requested() => return Err("Comparison interrupted by shutdown".into()),
         result = verify => result?,
     };
     proof.recheck()?;
-    if cut_frames.is_some() && cut == Mode::Preview {
+    if cut_proof.is_some() && cut == Mode::Preview {
         return Ok(Check::CutPreview);
     }
     if mode != Mode::Apply {
@@ -687,7 +687,7 @@ async fn check(
         return Err("Effective requirements changed during verification".into());
     }
     retained_source_guard::native(state, &owner).await?;
-    if cut_frames.is_some() {
+    if cut_proof.is_some() {
         retained_source_guard::verify_source_title(&state.db, &owner, true).await?;
     }
 
@@ -727,7 +727,7 @@ async fn check(
     }
     retained_policy::confirm(&state.db, r.series_id, &policy).await?;
     exact_folder(r, &current, root).await?;
-    if cut_frames.is_some() {
+    if cut_proof.is_some() {
         collection::check_location(r, &current, root).await?;
     }
     proof.retire_isolated(&stage)?;
@@ -736,8 +736,8 @@ async fn check(
         "Failed download source cleaned",
         Some(r.series_id),
         &r.release,
-        if cut_frames.is_some() {
-            "The library encode met the current target and matched every frame and its timing. Optional tracks may differ."
+        if cut_proof.is_some() {
+            "The library encode met the current target. All episode pictures and timing matched after checking clock offsets and any empty padding. Optional tracks may differ."
         } else {
             "An independent import passed the active requirements and retained the rejected video's tracks and cut."
         },
@@ -746,7 +746,7 @@ async fn check(
     event.grab_id = Some(r.grab_id);
     event.detail=serde_json::json!({"version":1,"source_root":r.source_root,"source":owner.source,
         "source_identity":r.source_identity,"replacement":replaced.library,"replacement_identity":replaced.library_identity,
-        "compared_cut_frames":cut_frames,"replacement_grab":replaced.grab_id,"episodes":r.episodes,"verified_through_tdarr":replaced.pair_stamp.is_some()}).to_string();
+        "compared_cut_frames":cut_proof.as_ref().map(|proof| proof.frames),"cut_timing":cut_proof,"replacement_grab":replaced.grab_id,"episodes":r.episodes,"verified_through_tdarr":replaced.pair_stamp.is_some()}).to_string();
     if !library_activity::insert_event(&mut *tx, event)
         .await
         .map_err(|e| e.to_string())?

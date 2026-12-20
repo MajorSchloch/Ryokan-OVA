@@ -3,9 +3,19 @@
 use super::{Policy, coverage, inspect, no_errors, sha256, target, tool};
 use std::{path::Path, time::Duration};
 use tokio::{
-    io::AsyncReadExt,
-    process::{Child, ChildStdout},
+    io::{AsyncRead, AsyncReadExt},
+    process::Child,
 };
+
+mod padding;
+
+#[derive(Debug, serde::Serialize)]
+pub(in crate::services::post_processing) struct Comparison {
+    pub(in crate::services::post_processing) frames: usize,
+    source_minus_library_us: i64,
+    source_padding: padding::Edges,
+    library_padding: padding::Edges,
+}
 
 const PIXELS: usize = 160 * 90;
 const BYTES: usize = PIXELS * 3 / 2;
@@ -84,6 +94,10 @@ fn decoder(path: &Path) -> Result<Child, String> {
             "scale=160:90:flags=area,format=yuv420p",
             "-fps_mode",
             "passthrough",
+            // Avoid rounding two distinct PTS to the same output tick.
+            // The original clocks are checked separately via ffprobe.
+            "-enc_time_base:v",
+            "1:1000000",
             "-threads",
             "1",
             "-f",
@@ -94,7 +108,7 @@ fn decoder(path: &Path) -> Result<Child, String> {
         .map_err(|_| "Cannot start full episode decode".into())
 }
 
-async fn frame(pipe: &mut ChildStdout, bytes: &mut [u8]) -> Result<bool, String> {
+async fn frame(pipe: &mut (impl AsyncRead + Unpin), bytes: &mut [u8]) -> Result<bool, String> {
     if pipe
         .read(&mut bytes[..1])
         .await
@@ -150,39 +164,122 @@ fn distributed(changes: &[bool]) -> bool {
         })
 }
 
-async fn pictures(mut left: ChildStdout, mut right: ChildStdout) -> Result<usize, String> {
+// These are only candidates. A second, full-resolution check must confirm
+// any excess frames and verify empty audio and subtitle intervals.
+fn black(picture: &[u8]) -> bool {
+    picture[..PIXELS].iter().all(|v| v.abs_diff(16) <= 1)
+        && picture[PIXELS..].iter().all(|v| v.abs_diff(128) <= 1)
+}
+
+#[derive(Default)]
+struct Alignment {
+    frames: usize,
+    source: padding::Edges,
+    library: padding::Edges,
+}
+
+async fn pictures<T: AsyncRead + Unpin>(mut left: T, mut right: T) -> Result<Alignment, String> {
     let mut a = vec![0; BYTES];
     let mut b = vec![0; BYTES];
     let mut previous_a = vec![0; BYTES];
     let mut previous_b = vec![0; BYTES];
-    let mut count = 0;
     let mut changes = Vec::new();
-    loop {
-        match tokio::try_join!(frame(&mut left, &mut a), frame(&mut right, &mut b))? {
-            (false, false) => break,
-            (true, true) if count < LIMIT => (),
-            _ => return Err("Unequal or excessive video frame counts".into()),
+    let mut alignment = Alignment::default();
+    let (mut l, mut r) = tokio::try_join!(frame(&mut left, &mut a), frame(&mut right, &mut b))?;
+
+    // Prefer the original pairing. Encoders can disagree by one or two
+    // levels on the first frame of a fade. Never turn that into a skip.
+    while l && r && black(&a) && black(&b) && changes.len() < LIMIT {
+        changes.push(false);
+        (l, r) = tokio::try_join!(frame(&mut left, &mut a), frame(&mut right, &mut b))?;
+    }
+    if l && r && !similar(&a, &b) {
+        while l && black(&a) && alignment.source.leading < LIMIT {
+            alignment.source.leading += 1;
+            l = frame(&mut left, &mut a).await?;
+        }
+        while r && black(&b) && alignment.library.leading < LIMIT {
+            alignment.library.leading += 1;
+            r = frame(&mut right, &mut b).await?;
+        }
+    }
+
+    // Never resynchronize after the first picture. Only a black suffix
+    // beyond the other decoder's EOF can be extra padding.
+    let mut first = true;
+    while l && r {
+        if changes.len() + alignment.source.leading.max(alignment.library.leading) >= LIMIT {
+            return Err("Too many frames to compare".into());
         }
         if !similar(&a, &b) {
             return Err(format!(
                 "Different picture at frame {}. Check the episode and cut",
-                count + 1
+                changes.len() + 1
             ));
         }
-        changes.push(count > 0 && moving(&a, &previous_a) && moving(&b, &previous_b));
+        changes.push(!first && moving(&a, &previous_a) && moving(&b, &previous_b));
+        first = false;
         std::mem::swap(&mut previous_a, &mut a);
         std::mem::swap(&mut previous_b, &mut b);
-        count += 1;
+        (l, r) = tokio::try_join!(frame(&mut left, &mut a), frame(&mut right, &mut b))?;
+    }
+    for (mut more, pipe, picture, edges) in [
+        (l, &mut left, &mut a, &mut alignment.source),
+        (r, &mut right, &mut b, &mut alignment.library),
+    ] {
+        while more {
+            if !black(picture) || changes.len() + edges.leading + edges.trailing >= LIMIT {
+                return Err("Extra video is not empty black padding".into());
+            }
+            edges.trailing += 1;
+            more = frame(pipe, picture).await?;
+        }
     }
     if !distributed(&changes) {
         return Err("Too little changing video to establish the episode".into());
     }
-    Ok(count)
+    alignment.frames = changes.len();
+    Ok(alignment)
 }
 
-async fn compare(source: &Path, library: &Path, policy: &Policy) -> Result<usize, String> {
+impl Alignment {
+    fn clocks(self, a: &[u64], b: &[u64], old: f64, new: f64) -> Result<Comparison, String> {
+        let (left, source_duration) = self.source.content(a, self.frames, old)?;
+        let (right, library_duration) = self.library.content(b, self.frames, new)?;
+        if self.source.any() && self.library.any() {
+            return Err("Extra frames on opposite ends require review".into());
+        }
+
+        if (source_duration - library_duration).abs() > 0.25 {
+            return Err("Runtime differs after accounting for padding".into());
+        }
+
+        // Accept a single origin shift, plus one Matroska tick of
+        // rounding over the entire episode, never cumulative drift.
+        let shift = left[0] as i64 - right[0] as i64;
+        let (mut lo, mut hi) = (shift, shift);
+        for (&x, &y) in left.iter().zip(right) {
+            let delta = x as i64 - y as i64;
+            lo = lo.min(delta);
+            hi = hi.max(delta);
+        }
+        // Preserve the existing exact-endpoint case, which allows a
+        // millisecond of interior rounding in either direction.
+        if target::compare_times(left, right).is_err() && hi - lo > 1_000 {
+            return Err("Video timing changes within the episode".into());
+        }
+        Ok(Comparison {
+            frames: self.frames,
+            source_minus_library_us: shift,
+            source_padding: self.source,
+            library_padding: self.library,
+        })
+    }
+}
+
+async fn compare(source: &Path, library: &Path, policy: &Policy) -> Result<Comparison, String> {
     let old = inspect(source).await?;
-    let new = inspect(library).await?;
+    let new = super::stream_inventory(&super::inspect_streams(library).await?, true)?;
     if old
         .attachments
         .iter()
@@ -201,7 +298,7 @@ async fn compare(source: &Path, library: &Path, policy: &Policy) -> Result<usize
     };
     let (w, h) = dimensions(&old)?;
     let (width, height) = dimensions(&new)?;
-    if (old.duration - new.duration).abs() > 0.25
+    if (old.duration - new.duration).abs() > padding::MAX_SECONDS + 0.25
         || old.video[5] != new.video[5]
         || w * height != width * h
     {
@@ -210,7 +307,7 @@ async fn compare(source: &Path, library: &Path, policy: &Policy) -> Result<usize
     coverage::verify(library, new.duration, policy).await?;
     let mut left = decoder(source)?;
     let mut right = decoder(library)?;
-    let (count, (), ()) = tokio::try_join!(
+    let (alignment, (), ()) = tokio::try_join!(
         pictures(
             left.stdout.take().ok_or("Missing original pictures")?,
             right.stdout.take().ok_or("Missing library pictures")?
@@ -228,18 +325,17 @@ async fn compare(source: &Path, library: &Path, policy: &Policy) -> Result<usize
     // Independently verify complete presentation clocks on both inputs.
     let a = target::decode(source, old.duration).await?;
     let b = target::decode(library, new.duration).await?;
-    if a.len() != count || b.len() != count {
-        return Err("Decoded pictures and frame timestamps disagree".into());
-    }
-    target::compare_times(&a, &b)?;
-    Ok(count)
+    let proof = alignment.clocks(&a, &b, old.duration, new.duration)?;
+    proof.source_padding.verify(source, &old, &a).await?;
+    proof.library_padding.verify(library, &new, &b).await?;
+    Ok(proof)
 }
 
 pub(in crate::services::post_processing) async fn verify(
     source: &Path,
     library: &Path,
     policy: &Policy,
-) -> Result<usize, String> {
+) -> Result<Comparison, String> {
     tokio::time::timeout(Duration::from_secs(900), compare(source, library, policy))
         .await
         .map_err(|_| "Episode comparison timed out")?
@@ -248,6 +344,79 @@ pub(in crate::services::post_processing) async fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn different_encode_never_resyncs_on_a_fade_or_an_interior_black_frame() {
+        let single = |luma| {
+            let mut out = vec![128; BYTES];
+            out[..PIXELS].fill(luma);
+            out
+        };
+        let mut a = single(16);
+        let mut b = a.clone();
+        a.extend(single(17));
+        b.extend(single(18));
+        for n in 0..50 {
+            let picture = single(if n % 2 == 0 { 80 } else { 160 });
+            a.extend(&picture);
+            b.extend(&picture);
+        }
+        let proof = pictures(a.as_slice(), b.as_slice()).await.unwrap();
+        assert_eq!(proof.frames, 52);
+        assert!(!proof.source.any() && !proof.library.any());
+        b.extend(single(80));
+        assert!(pictures(a.as_slice(), b.as_slice()).await.is_err());
+        b.truncate(a.len());
+        b.splice(21 * BYTES..21 * BYTES, single(16));
+        assert!(pictures(a.as_slice(), b.as_slice()).await.is_err());
+    }
+
+    #[test]
+    fn different_encode_accepts_one_origin_with_rounding_but_not_drift() {
+        let shifted = [43_000, 84_000, 126_000, 167_000];
+        let reference = [0, 42_000, 83_000, 125_000];
+        let check = |a: &[u64], b: &[u64]| {
+            Alignment {
+                frames: 4,
+                ..Default::default()
+            }
+            .clocks(a, b, 0.21, 0.21)
+        };
+        assert!(target::compare_times(&shifted, &reference).is_err());
+        assert!(check(&[0, 41_000, 79_000, 120_000], &[0, 40_000, 80_000, 120_000]).is_ok());
+        assert_eq!(
+            check(&shifted, &reference).unwrap().source_minus_library_us,
+            43_000
+        );
+        assert_eq!(
+            check(&reference, &shifted).unwrap().source_minus_library_us,
+            -43_000
+        );
+        assert!(check(&shifted[..3], &reference).is_err());
+        assert!(check(&[43_000, 84_000, 128_000, 167_000], &reference).is_err());
+        assert!(check(&[43_000, 85_000, 127_000, 170_000], &reference).is_err());
+    }
+
+    #[test]
+    fn different_encode_limits_all_padding_and_rejects_opposing_edges() {
+        let t: Vec<_> = (0..200).map(|i| i * 40_000).collect();
+        let head_tail = |h, t| padding::Edges {
+            leading: h,
+            trailing: t,
+        };
+        let check = |src, lib, frames, b: &[u64]| {
+            Alignment {
+                frames,
+                source: src,
+                library: lib,
+            }
+            .clocks(&t, b, 8., b.len() as f64 * 0.04)
+        };
+        assert!(check(head_tail(75, 75), head_tail(0, 0), 50, &t[..50]).is_ok());
+        assert!(check(head_tail(76, 75), head_tail(0, 0), 49, &t[..49]).is_err());
+        assert!(check(head_tail(5, 0), head_tail(0, 5), 195, &t).is_err());
+        assert!(check(head_tail(2, 2), head_tail(0, 0), 197, &t[..197]).is_err());
+    }
+
     #[test]
     fn different_encode_needs_motion_in_both_pictures_throughout() {
         let mut a = vec![128; BYTES];
