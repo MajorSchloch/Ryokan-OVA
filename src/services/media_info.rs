@@ -294,7 +294,7 @@ impl PreparedInspection {
             for path in self.matched {
                 self.info
                     .subtitles
-                    .push(inspect_sidecar(video, &path).await);
+                    .push(inspect_sidecar(video, &path, SidecarValidation::Library).await);
             }
             let after = tokio::fs::symlink_metadata(video).await.ok()?;
             if !after.is_file() || FileIdentity::from_metadata(&after).ok()? != self.info.identity {
@@ -400,7 +400,8 @@ pub async fn inspect_with_sidecars(
         ));
     }
     for path in matched {
-        info.subtitles.push(inspect_sidecar(video, &path).await);
+        info.subtitles
+            .push(inspect_sidecar(video, &path, SidecarValidation::Direct).await);
     }
     Ok(info)
 }
@@ -440,7 +441,8 @@ pub async fn inspect_cached_source(
         return Err("Too many source subtitles".into());
     }
     for path in matched {
-        info.subtitles.push(inspect_sidecar(video, &path).await);
+        info.subtitles
+            .push(inspect_sidecar(video, &path, SidecarValidation::Direct).await);
     }
     let after = tokio::fs::metadata(video)
         .await
@@ -697,7 +699,16 @@ fn sidecar_labels(video: &Path, path: &Path) -> (Option<String>, Option<String>,
     (language, raw_language, forced, signs_only, hearing_impaired)
 }
 
-async fn inspect_sidecar(video: &Path, path: &Path) -> SubtitleStream {
+enum SidecarValidation {
+    Library,
+    Direct,
+}
+
+async fn inspect_sidecar(
+    video: &Path,
+    path: &Path,
+    validation: SidecarValidation,
+) -> SubtitleStream {
     let (language, raw_language, forced, signs_only, hearing_impaired) =
         sidecar_labels(video, path);
     let codec = path
@@ -726,7 +737,7 @@ async fn inspect_sidecar(video: &Path, path: &Path) -> SubtitleStream {
     };
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        read_and_validate_sidecar(path, &codec),
+        read_and_validate_sidecar(path, &codec, validation),
     )
     .await
     .unwrap_or_else(|_| Err("inspection_timeout".to_string()));
@@ -741,7 +752,11 @@ async fn inspect_sidecar(video: &Path, path: &Path) -> SubtitleStream {
     stream
 }
 
-async fn read_and_validate_sidecar(path: &Path, codec: &str) -> Result<usize, String> {
+async fn read_and_validate_sidecar(
+    path: &Path,
+    codec: &str,
+    validation: SidecarValidation,
+) -> Result<usize, String> {
     let before = tokio::fs::symlink_metadata(path)
         .await
         .map_err(|_| "unreadable".to_string())?;
@@ -777,12 +792,17 @@ async fn read_and_validate_sidecar(path: &Path, codec: &str) -> Result<usize, St
         return Err("file_changed".to_string());
     }
     let codec = codec.to_string();
-    tokio::task::spawn_blocking(move || {
-        let text = decode_subtitle_text(&bytes)?;
-        validate_subtitle_text(&text, &codec)
+    tokio::task::spawn_blocking(move || match validation {
+        SidecarValidation::Library => library_probes::sidecar_cues(&bytes, &codec),
+        SidecarValidation::Direct => validate_sidecar_bytes(&bytes, &codec),
     })
     .await
     .map_err(|_| "validation_unavailable".to_string())?
+}
+
+fn validate_sidecar_bytes(bytes: &[u8], codec: &str) -> Result<usize, String> {
+    let text = decode_subtitle_text(bytes)?;
+    validate_subtitle_text(&text, codec)
 }
 
 fn decode_subtitle_text(bytes: &[u8]) -> Result<String, String> {

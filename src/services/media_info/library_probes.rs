@@ -1,4 +1,4 @@
-//! Memoize only the pure embedded-stream parse for library pages. Every
+//! Memoize pure stream and subtitle parsing for library pages. Every
 //! request still reads the SQLite row, checks the video before and after,
 //! reads live subtitles, and evaluates the current release policy.
 
@@ -70,9 +70,45 @@ pub(super) fn parse(json: &str, identity: &FileIdentity) -> Option<MediaInfo> {
     Some(info)
 }
 
+/// The caller has read the complete, size-limited file and checked its
+/// identity before, during and after the read. Keep only a digest and the
+/// positive cue count. A new file with the same size, name and timestamps
+/// must still supply identical bytes. Labels and language are always live.
+pub(super) fn sidecar_cues(bytes: &[u8], codec: &str) -> Result<usize, String> {
+    static CUES: LazyLock<Mutex<HashMap<Key, usize>>> = LazyLock::new(Default::default);
+    let key: Key = Sha256::new()
+        .chain_update(codec)
+        .chain_update([0])
+        .chain_update(bytes)
+        .finalize()
+        .into();
+    if let Some(count) = CUES.lock().ok().and_then(|c| c.get(&key).copied()) {
+        return Ok(count);
+    }
+    let count = super::validate_sidecar_bytes(bytes, codec)?;
+    if let Ok(mut cache) = CUES.lock() {
+        if cache.len() >= ENTRY_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key, count);
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidecar_cues_require_current_format_and_contents() {
+        let valid = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+        let empty = b"1\n00:00:01,000 --> 00:00:02,000\n     \n";
+        assert_eq!(valid.len(), empty.len());
+        assert_eq!(sidecar_cues(valid, "srt"), Ok(1));
+        assert!(sidecar_cues(valid, "ass").is_err());
+        assert!(sidecar_cues(empty, "srt").is_err());
+        assert_eq!(sidecar_cues(valid, "srt"), Ok(1));
+    }
 
     #[test]
     fn eviction_accounts_for_duplicate_fills_and_large_inputs() {

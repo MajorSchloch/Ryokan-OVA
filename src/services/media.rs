@@ -1229,13 +1229,25 @@ pub fn parse_episode_span(lower: &str) -> Option<EpisodeSpan> {
 /// Parse an installed filename using Ryokan's delimited episode field.
 /// Source attribution still uses the original release parser.
 pub(crate) fn parse_library_episode_span(lower: &str) -> Option<EpisodeSpan> {
+    cached_library_name(lower, true)
+}
+
+/// Subtitle matching has always used the source parser, which can disagree
+/// with an installed episode marker. Never share results across those modes.
+pub(crate) fn parse_adjacent_episode_span(lower: &str) -> Option<EpisodeSpan> {
+    cached_library_name(lower, false)
+}
+
+fn cached_library_name(lower: &str, installed: bool) -> Option<EpisodeSpan> {
     // Only the pure basename parse is reusable. The same name can move
     // under Specials, change on disk or acquire a different movie NFO.
-    static NAMES: LazyLock<std::sync::Mutex<LibraryNames>> = LazyLock::new(Default::default);
+    static INSTALLED: LazyLock<std::sync::Mutex<LibraryNames>> = LazyLock::new(Default::default);
+    static ADJACENT: LazyLock<std::sync::Mutex<LibraryNames>> = LazyLock::new(Default::default);
+    let cache = if installed { &INSTALLED } else { &ADJACENT };
     if lower.len() > 512 {
-        return parse_episode_filename(lower, true);
+        return parse_episode_filename(lower, installed);
     }
-    if let Some(span) = NAMES
+    if let Some(span) = cache
         .lock()
         .ok()
         .and_then(|names| names.spans.get(lower).copied())
@@ -1243,8 +1255,8 @@ pub(crate) fn parse_library_episode_span(lower: &str) -> Option<EpisodeSpan> {
         return span;
     }
     // Never hold the lock across the tokenizer. Concurrent misses are OK.
-    let span = parse_episode_filename(lower, true);
-    if let Ok(mut names) = NAMES.lock() {
+    let span = parse_episode_filename(lower, installed);
+    if let Ok(mut names) = cache.lock() {
         names.insert(lower, span);
     }
     span
@@ -2406,7 +2418,11 @@ mod tests {
         std::fs::create_dir_all(&season).unwrap();
         let episode = "Show Season 2 - E09 - Opening [1080p BluRay] [BDRip].mkv";
         assert_eq!(parse(episode), None);
-        assert!(super::is_non_episodic_file(&episode.to_lowercase()));
+        let lower = episode.to_lowercase();
+        assert_eq!(super::parse_library_episode_span(&lower).unwrap().first, 9);
+        assert_eq!(super::parse_adjacent_episode_span(&lower), None);
+        assert_eq!(super::parse_library_episode_span(&lower).unwrap().first, 9);
+        assert!(super::is_non_episodic_file(&lower));
         for file in [
             episode,
             "Show Season 2 - S01E12 - Ending.mkv",
