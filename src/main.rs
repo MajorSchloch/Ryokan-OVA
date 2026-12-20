@@ -390,6 +390,19 @@ fn main() {
 
 async fn run(lease: &mut Option<services::library_guard::LibraryLease>) {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--audit-downloads") {
+        if args.len() != 1 {
+            eprintln!("Use --audit-downloads without additional arguments");
+            std::process::exit(1);
+        }
+        if let Err(err) =
+            services::post_processing::failed_source_cleanup::collection::audit().await
+        {
+            eprintln!("Download audit failed. {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--verify-historical-sources") {
         if let Err(err) = services::post_processing::historical::run(&args).await {
             eprintln!("Historical verification failed. {err}");
@@ -2630,11 +2643,23 @@ async fn run(lease: &mut Option<services::library_guard::LibraryLease>) {
             supervise(&registry, "retained_download_cleanup", move || {
                 let state = cleanup_state.clone();
                 async move {
+                    let mut inventory_due = tokio::time::Instant::now();
                     loop {
                         tokio::time::sleep(Duration::from_secs(60)).await;
                         let Some(_tick) = shutdown::admit() else {
                             return;
                         };
+                        if tokio::time::Instant::now() >= inventory_due {
+                            let delay = match services::post_processing::failed_source_cleanup::collection::collect(&state.db).await {
+                                Ok(()) => 3600,
+                                Err(error) => {
+                                    tracing::warn!(%error, "Download inventory unavailable");
+                                    300
+                                }
+                            };
+                            inventory_due = tokio::time::Instant::now() + Duration::from_secs(delay);
+                        }
+                        if shutdown::stopping() { return; }
                         if let Err(error) =
                             services::post_processing::failed_source_cleanup::tick(&state).await
                         {

@@ -85,6 +85,40 @@ impl Receipt {
             files,
         }
     }
+
+    async fn record_unlinked(
+        &self,
+        db: &mut sqlx::SqliteConnection,
+        grab: &grabbed_torrents::GrabbedTorrent,
+        indices: &[usize],
+    ) -> Result<(), sqlx::Error> {
+        for &index in indices {
+            let copy = &self.files[index];
+            // A retained row is optional and may describe an earlier import.
+            // Preserve interrupted operations and prior transcode evidence.
+            sqlx::query(
+                "UPDATE retained_download_files
+                 SET status='removed', retired_library_identity=library_identity,
+                     reason='Removed the NZBGet download after verifying the library copy.',
+                     checked_at=unixepoch(), next_check=0
+                 WHERE grab_id=? AND hash=? AND grabbed_at=? AND client_id=? AND source_root=?
+                   AND source=? AND library=? AND source_identity=? AND library_identity=?
+                   AND status NOT IN ('interrupted','removed') AND retired_library_identity IS NULL",
+            )
+            .bind(grab.id)
+            .bind(&grab.hash)
+            .bind(&self.grabbed_at)
+            .bind(grab.download_client_id)
+            .bind(self.source_root.to_str())
+            .bind(copy.paths.source.to_str())
+            .bind(copy.paths.library.to_str())
+            .bind(&copy.source_identity)
+            .bind(&copy.library_identity)
+            .execute(&mut *db)
+            .await?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn finish_import(
@@ -377,11 +411,19 @@ async fn remove_verified(
         }
         Err(error) => return Err(error),
     };
+    // Release removal has its own receipt. Its ownership snapshot includes
+    // the retained statuses and must remain unchanged across recycling.
+    if recycled.is_none() {
+        receipt
+            .record_unlinked(&mut tx, grab, &removed)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     sqlx::query("UPDATE grabbed_torrents SET client_removed_at=CURRENT_TIMESTAMP WHERE id=?")
         .bind(grab.id)
         .execute(&mut *tx)
         .await
         .map_err(|error| error.to_string())?;
     tx.commit().await.map_err(|error| error.to_string())?;
-    Ok(removed)
+    Ok(removed.len())
 }

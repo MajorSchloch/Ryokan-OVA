@@ -523,3 +523,275 @@ async fn tdarr_pair(edit: bool) {
     let attested:bool=sqlx::query_scalar("SELECT detail->>'$.verified_through_tdarr' FROM library_activity WHERE action='Failed download source cleaned'").fetch_one(db).await.unwrap();
     assert!(attested);
 }
+
+// Re-create the older release format without a durable per-file rejection.
+async fn legacy_failure(real_media: bool) -> (NzbgetCleanupFixture, PathBuf) {
+    let (f, id, rejection) = setup(real_media).await;
+    let db = &f.state.db;
+    sqlx::query("DELETE FROM library_activity WHERE id=?")
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+    let reason = grabbed_torrents::REQUIREMENTS_FAILURE;
+    sqlx::query("INSERT INTO library_activity(operation_key,occurred_at,action,series_id,provider_id,grab_id,title,reason,detail,note)
+                 VALUES(?,?,'Failed',?,?,?,'Example',?,?,'')")
+        .bind(format!("failed:{}:{FAILED_AT}:{reason}",f.grab_id)).bind(SEEN_AT)
+        .bind(rejection.series_id).bind(rejection.provider_id).bind(f.grab_id)
+        .bind(reason).bind(rejection.release).execute(db).await.unwrap();
+    if real_media {
+        media_info::inspect(db, &f.source).await.unwrap();
+    }
+    let stamp = identity(&f.source).await.unwrap();
+    let n = sqlx::query("UPDATE media_probe_cache SET cached_at=?,identity=?,size=? WHERE path=?")
+        .bind(SEEN_AT)
+        .bind(stamp.cache_key())
+        .bind(stamp.size as i64)
+        .bind(f.source.to_str())
+        .execute(db)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(n, 1);
+    let root = f.source.parent().unwrap().parent().unwrap().to_owned();
+    (f, root)
+}
+
+#[tokio::test]
+async fn collector_restores_only_proven_claim_then_normal_checks_remove_download_once() {
+    if !fixture::tools_available() {
+        return;
+    }
+    let (f, root) = legacy_failure(true).await;
+    let db = &f.state.db;
+    let before = fs::read(&f.library_file).unwrap();
+    let scan = |write| collection::scan(db, vec![root.clone()], write);
+    let dry = scan(false).await.unwrap();
+    assert_eq!(dry.scanned, 1);
+    assert_eq!(dry.queued, 0);
+    assert!(
+        dry.held[0].reason.contains("live ownership"),
+        "{}",
+        dry.held[0].reason
+    );
+    let report = scan(true).await.unwrap();
+    assert_eq!(report.queued, 1);
+    assert_eq!(scan(true).await.unwrap().queued, 0);
+    assert!(f.source.is_file());
+    // A configured client path cannot replace a revoked explicit root.
+    check_next(&f.state, Mode::Apply, None).await.unwrap();
+    let why: String = sqlx::query_scalar("SELECT reason FROM failed_source_checks")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert!(why.contains("explicitly configured"), "{why}");
+    sqlx::query("UPDATE failed_source_checks SET next_check=0")
+        .execute(db)
+        .await
+        .unwrap();
+    // An unavailable client can never authorize a removal, even on a recovered job.
+    check_next(&f.state, Mode::Apply, Some(&root))
+        .await
+        .unwrap();
+    assert!(f.source.is_file());
+    f.verify_native_cleanup();
+    sqlx::query("UPDATE failed_source_checks SET next_check=0")
+        .execute(db)
+        .await
+        .unwrap();
+    check_next(&f.state, Mode::Preview, Some(&root))
+        .await
+        .unwrap();
+    assert!(f.source.is_file());
+    check_next(&f.state, Mode::Apply, Some(&root))
+        .await
+        .unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM failed_source_checks")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(status, "removed");
+    assert!(!f.source.exists());
+    assert_eq!(fs::read(&f.library_file).unwrap(), before);
+    assert_eq!(scan(true).await.unwrap().queued, 0);
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM library_activity WHERE action='Failed download source cleaned'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn collector_holds_stale_reprobed_or_ambiguous_evidence_without_creating_a_receipt() {
+    let (f, root) = legacy_failure(false).await;
+    let db = &f.state.db;
+    let scan = || collection::scan(db, vec![root.clone()], true);
+    let original = identity(&f.source).await.unwrap();
+    // Same size and timestamp after migration, different filesystem identity.
+    let mut stale = original.clone();
+    stale.inode = Some(0);
+    sqlx::query("UPDATE media_probe_cache SET identity=? WHERE path=?")
+        .bind(stale.cache_key())
+        .bind(f.source.to_str())
+        .execute(db)
+        .await
+        .unwrap();
+    let stale_scan = scan().await.unwrap();
+    assert_eq!(stale_scan.queued, 0);
+    assert!(stale_scan.held[0].reason.contains("identity changed"));
+    sqlx::query("UPDATE media_probe_cache SET identity=?,cached_at=? WHERE path=?")
+        .bind(original.cache_key())
+        .bind(PLACED_AT)
+        .bind(f.source.to_str())
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(
+        scan().await.unwrap().held[0]
+            .reason
+            .contains("No saved inspection")
+    );
+    sqlx::query("UPDATE media_probe_cache SET cached_at=? WHERE path=?")
+        .bind(SEEN_AT)
+        .bind(f.source.to_str())
+        .execute(db)
+        .await
+        .unwrap();
+    for (time, valid) in [
+        ("2026-03-10 11:30:00+01:00", true),
+        ("2026-03-10 10:30:00+04:00", false),
+    ] {
+        sqlx::query("UPDATE media_probe_cache SET cached_at=? WHERE path=?")
+            .bind(time)
+            .bind(f.source.to_str())
+            .execute(db)
+            .await
+            .unwrap();
+        let report = collection::scan(db, vec![root.clone()], false)
+            .await
+            .unwrap();
+        assert_eq!(report.held[0].reason.contains("live ownership"), valid);
+    }
+    sqlx::query("UPDATE media_probe_cache SET cached_at=? WHERE path=?")
+        .bind(SEEN_AT)
+        .bind(f.source.to_str())
+        .execute(db)
+        .await
+        .unwrap();
+    // Replacement without an installed identity cannot be upgraded into a receipt.
+    sqlx::query("DELETE FROM retained_download_files")
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(
+        scan().await.unwrap().held[0]
+            .reason
+            .contains("replacement receipt")
+    );
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM library_activity WHERE action='Download file rejected'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(n, 0);
+    assert!(f.source.is_file() && f.library_file.is_file());
+}
+
+#[tokio::test]
+async fn collector_ignores_foreign_roots_packs_and_reused_paths() {
+    let (f, root) = legacy_failure(false).await;
+    let db = &f.state.db;
+    let other = tempfile::tempdir().unwrap();
+    let other = other.path().canonicalize().unwrap();
+    let loose = other.join("other.mkv");
+    fs::write(&loose, "other").unwrap();
+    let report = collection::scan(db, vec![other, root.clone()], true)
+        .await
+        .unwrap();
+    assert_eq!((report.scanned, report.unmatched, report.queued), (2, 1, 0));
+    assert!(report.held[0].reason.contains("Outside automatic"));
+    let extra = f.source.with_file_name("episode2.mkv");
+    fs::write(&extra, "other").unwrap();
+    let scan = || collection::scan(db, vec![root.clone()], true);
+    assert_eq!(scan().await.unwrap().queued, 0);
+    fs::remove_file(extra).unwrap();
+    sqlx::query("INSERT INTO grabbed_torrents(hash,torrent_name,series_id,client_content_path) SELECT 'other','Other',series_id,client_content_path FROM grabbed_torrents WHERE id=?")
+        .bind(f.grab_id).execute(db).await.unwrap();
+    assert!(
+        scan().await.unwrap().held[0]
+            .reason
+            .contains("Multiple jobs")
+    );
+    assert!(f.source.is_file() && f.library_file.is_file() && loose.is_file());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn collector_excludes_hardlinks_symlinks_library_and_recovery() {
+    use std::os::unix::fs::symlink;
+    let (f, root) = legacy_failure(false).await;
+    let db = &f.state.db;
+    let cfg = config::get_config(db).await.unwrap().unwrap();
+    let library = PathBuf::from(cfg.media_root);
+    symlink(&library, root.join("library-link")).unwrap();
+    fs::hard_link(&f.source, library.join("shared.mkv")).unwrap();
+    let report = collection::scan(db, vec![root.clone()], true)
+        .await
+        .unwrap();
+    assert_eq!((report.scanned, report.queued, report.skipped), (1, 0, 1));
+    assert_eq!(report.held[0].bytes, 0);
+    assert!(
+        collection::scan(db, vec![library.clone()], true)
+            .await
+            .is_err()
+    );
+    assert!(
+        collection::scan(db, vec![root.join("library-link")], true)
+            .await
+            .is_err()
+    );
+    assert!(
+        collection::scan(db, vec![root.clone(), root.clone()], true)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE config SET recycle_bin_path=?")
+        .bind(root.to_str())
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(collection::scan(db, vec![root], true).await.is_err());
+    assert!(f.source.is_file() && f.library_file.is_file());
+}
+
+#[tokio::test]
+async fn collector_ignores_changed_failure_records_and_reports_reused_attempts() {
+    let (f, root) = legacy_failure(false).await;
+    let db = &f.state.db;
+    let scan = || collection::scan(db, vec![root.clone()], true);
+    assert_eq!(scan().await.unwrap().queued, 1);
+    sqlx::query("UPDATE library_activity SET detail='other' WHERE action='Failed'")
+        .execute(db)
+        .await
+        .unwrap();
+    check_next(&f.state, Mode::Apply, Some(&root))
+        .await
+        .unwrap();
+    let why: String = sqlx::query_scalar("SELECT reason FROM failed_source_checks")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert!(why.contains("failure record"), "{why}");
+    sqlx::query("UPDATE grabbed_torrents SET grabbed_at='2026-04-04 10:00:00' WHERE id=?")
+        .bind(f.grab_id)
+        .execute(db)
+        .await
+        .unwrap();
+    let report = scan().await.unwrap();
+    assert_eq!(report.queued, 0);
+    assert!(report.held[0].reason.contains("Prior receipt"));
+    assert!(f.source.is_file() && f.library_file.is_file());
+}

@@ -1,4 +1,21 @@
 <div data-storage-report>
+    {% if let Some(scan) = collection %}
+    <details class="storage-notes">
+        <summary>Automatic cleanup · {{ scan.held.len() }} held · {{ scan.unmatched }} unmatched videos</summary>
+        <p>Last inventory {{ scan.checked }}. Checked {{ scan.scanned }} videos and queued {{ scan.queued }} additional source checks. Held downloads stay on disk.</p>
+        {% if scan.unmatched > 0 %}<p>{{ self::display_bytes(scan.unmatched_bytes) }} in videos without a matching Ryokan job path, excluding shared blocks. These may belong to another app. Ryokan leaves them alone.</p>{% endif %}
+        {% if scan.skipped > 0 %}<p>Skipped {{ scan.skipped }} links, empty videos or inaccessible paths.</p>{% endif %}
+        {% if !scan.held.is_empty() %}
+        <p>Older failed jobs without a usable file receipt are listed here. The inventory can overlap the totals below.</p>
+        {% for (reason, holds) in scan.groups() %}
+        <details>
+            <summary>{{ reason }} ({{ holds.len() }})</summary>
+            <ul>{% for item in holds %}<li>{% if !item.title.is_empty() %}{{ item.title }} · {% endif %}Grab #{{ item.grab }}{% if item.bytes > 0 %} · {{ self::display_bytes(item.bytes) }}{% endif %}</li>{% endfor %}</ul>
+        </details>
+        {% endfor %}
+        {% endif %}
+    </details>
+    {% endif %}
     {% if partial_clients %}<p class="alert alert-warn" role="status">Some torrent clients are unavailable. Seeding status may be incomplete.</p>{% endif %}
     {% if truncated %}<p class="alert alert-warn" role="status">Partial results. The disk check reached its time limit. Refresh when storage is less busy.</p>{% endif %}
     {% if rows.is_empty() %}

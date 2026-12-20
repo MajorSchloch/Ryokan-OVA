@@ -91,7 +91,7 @@ fn selection(args: &[String]) -> Result<(&Path, Vec<i64>), String> {
 
 const USAGE: &str = "Use --verify-historical-sources ABSOLUTE_DOWNLOAD_DIRECTORY GRAB_ID [GRAB_ID …] with 1 to 32 distinct positive IDs";
 
-async fn open(path: &Path) -> Result<SqlitePool, String> {
+pub(super) async fn open(path: &Path) -> Result<SqlitePool, String> {
     SqlitePoolOptions::new()
         .max_connections(2)
         .connect_with(

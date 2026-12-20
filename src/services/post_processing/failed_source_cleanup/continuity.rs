@@ -52,7 +52,7 @@ pub(in crate::services::post_processing) async fn before_retirement(
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or("Download client unavailable")?;
-            let root = download_root(allowed_root, &route.download_path)?;
+            let root = download_root(&r, allowed_root, &route.download_path)?;
             exact_folder(&r, cfg, root).await?;
             let source = Path::new(&r.source_root).join(&r.relative_path);
             let (proof, installed) = snapshot_retained(
