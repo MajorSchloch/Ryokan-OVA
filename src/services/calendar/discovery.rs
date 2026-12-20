@@ -238,7 +238,7 @@ pub async fn run(db: &SqlitePool) {
         let age = chrono::Utc::now().timestamp().saturating_sub(at).max(0) as u64;
         tokio::time::sleep(PERIOD.saturating_sub(Duration::from_secs(age))).await;
     }
-    loop {
+    while !crate::services::shutdown::stopping() {
         let delay = match refresh(db).await {
             Ok(()) => PERIOD,
             Err(err) => {

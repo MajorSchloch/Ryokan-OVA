@@ -481,7 +481,7 @@ pub async fn grab_preview(
     let db = state.db.clone();
     let hash = info_hash.clone();
     let preview_id_for_task = preview_id.clone();
-    tokio::spawn(async move {
+    crate::services::shutdown::spawn(async move {
         let files = match download_client::wait_for_files(
             client.as_ref(),
             &hash,

@@ -421,6 +421,9 @@ async fn write_provider_detail(
 
     artwork::cache_provider_detail_artwork(db, cache_provider_id, detail.id_mal, detail).await;
     for related in &detail.relations {
+        if crate::services::shutdown::stopping() {
+            break;
+        }
         artwork::cache_provider_relation_artwork(
             db,
             cache_provider_id,
@@ -555,6 +558,9 @@ async fn hydrate_relation_tree(
     let mut total_cooldown_wait = std::time::Duration::ZERO;
 
     loop {
+        if crate::services::shutdown::stopping() {
+            return;
+        }
         // Pre-batch this round's pending AL ids into a single
         // `Page(media(id_in:[]))` call so the per-id fetch loop below
         // becomes a sequence of DETAIL_CACHE hits instead of N
@@ -583,6 +589,9 @@ async fn hydrate_relation_tree(
         }
 
         while let Some((provider_id, mal_id)) = queue.pop_front() {
+            if crate::services::shutdown::stopping() {
+                return;
+            }
             if processed >= MAX_RELATION_TREE_NODES {
                 break;
             }
@@ -657,6 +666,9 @@ async fn hydrate_relation_tree(
         let wait_start = std::time::Instant::now();
         let remaining_budget = MAX_HYDRATION_WAIT_TOTAL.saturating_sub(total_cooldown_wait);
         while anilist::anilist_cooldown_active() {
+            if crate::services::shutdown::stopping() {
+                return;
+            }
             // Stop polling if the per-hydration wait budget is exhausted —
             // the next iteration of the outer loop will drop the
             // remaining deferred and exit. Without this guard a
@@ -827,6 +839,9 @@ async fn refresh_series_metadata_inner(
             .iter()
             .filter(|r| matches!(r.media_type.as_str(), "ANIME" | "MUSIC"))
         {
+            if crate::services::shutdown::stopping() {
+                break;
+            }
             artwork::cache_relation_artwork(
                 db,
                 tracked.id,
@@ -857,44 +872,47 @@ async fn refresh_series_metadata_inner(
         )
         .await;
 
-        // #30 — With the franchise graph freshly cached, walk the PREQUEL
-        // chain and store the cumulative prior-cour episode count on
-        // the series row. Search reads this at query time to match
-        // absolute-numbered Nyaa titles against relative-numbered AL
-        // episodes. Must run AFTER hydrate_relation_tree so the cache
-        // covers the whole chain, not just the immediate neighbors.
-        //
-        // #206 — A curated anime-relations rule for this entry wins
-        // over the walk; see `services::anime_relations`.
-        let (cumulative, offset_source) = anime_relations::cumulative_prior_episodes(
-            db,
-            stored_anilist_id,
-            detail.id_mal.or(tracked.mal_id),
-        )
-        .await;
-        // Known once a curated rule or an authoritative AniList detail
-        // produced it; a fallback provider's walk sees no relations and
-        // would stamp a wrong zero as final.
-        let offset_known =
-            matches!(offset_source, anime_relations::OffsetSource::Rule(_)) || authoritative_detail;
-        match series::update_cumulative_prior_episodes(db, tracked.id, cumulative, offset_known)
-            .await
-        {
-            Err(err) => tracing::warn!(
-                target: "ryokan::metadata_sync",
-                series_id = tracked.id,
-                "failed to persist cumulative_prior_episodes: {err}"
-            ),
-            Ok(written) => {
-                if let anime_relations::OffsetSource::Rule(rule) = offset_source {
-                    if written && cumulative != tracked.cumulative_prior_episodes {
-                        log_rule_offset(db, tracked, &rule).await;
+        // Preserve the previous offset if hydration stopped partway.
+        if !crate::services::shutdown::stopping() {
+            // #30 — With the franchise graph freshly cached, walk the PREQUEL
+            // chain and store the cumulative prior-cour episode count on
+            // the series row. Search reads this at query time to match
+            // absolute-numbered Nyaa titles against relative-numbered AL
+            // episodes. Must run AFTER hydrate_relation_tree so the cache
+            // covers the whole chain, not just the immediate neighbors.
+            //
+            // #206 — A curated anime-relations rule for this entry wins
+            // over the walk; see `services::anime_relations`.
+            let (cumulative, offset_source) = anime_relations::cumulative_prior_episodes(
+                db,
+                stored_anilist_id,
+                detail.id_mal.or(tracked.mal_id),
+            )
+            .await;
+            // Known once a curated rule or an authoritative AniList detail
+            // produced it; a fallback provider's walk sees no relations and
+            // would stamp a wrong zero as final.
+            let offset_known = matches!(offset_source, anime_relations::OffsetSource::Rule(_))
+                || authoritative_detail;
+            match series::update_cumulative_prior_episodes(db, tracked.id, cumulative, offset_known)
+                .await
+            {
+                Err(err) => tracing::warn!(
+                    target: "ryokan::metadata_sync",
+                    series_id = tracked.id,
+                    "failed to persist cumulative_prior_episodes: {err}"
+                ),
+                Ok(written) => {
+                    if let anime_relations::OffsetSource::Rule(rule) = offset_source {
+                        if written && cumulative != tracked.cumulative_prior_episodes {
+                            log_rule_offset(db, tracked, &rule).await;
+                        }
+                        hydrate_rule_source(db, stored_anilist_id, &rule, force_kitsu_fallback)
+                            .await;
                     }
-                    hydrate_rule_source(db, stored_anilist_id, &rule, force_kitsu_fallback).await;
                 }
             }
         }
-
         if !authoritative_detail {
             logger::info(
                 db,
@@ -1136,6 +1154,9 @@ async fn run_metadata_sweep(
     // ── Main pass ────────────────────────────────────────────────────────
     let total = tracked.len();
     for (idx, tracked) in tracked.into_iter().enumerate() {
+        if crate::services::shutdown::stopping() {
+            return Err(format!("{sweep_label} interrupted by shutdown"));
+        }
         // Pre-check: if AL cooldown is already active, don't burn the
         // call — defer immediately. (Saves a guaranteed-to-fail HTTP
         // round trip per series.)
@@ -1220,6 +1241,9 @@ async fn run_metadata_sweep(
             .await;
             let wait_start = std::time::Instant::now();
             while anilist::anilist_cooldown_active() {
+                if crate::services::shutdown::stopping() {
+                    return Err(format!("{sweep_label} interrupted by shutdown"));
+                }
                 if wait_start.elapsed() >= remaining_budget {
                     break;
                 }
@@ -1231,6 +1255,9 @@ async fn run_metadata_sweep(
         let to_retry = std::mem::take(&mut deferred);
         let total = to_retry.len();
         for (idx, tracked) in to_retry.into_iter().enumerate() {
+            if crate::services::shutdown::stopping() {
+                return Err(format!("{sweep_label} interrupted by shutdown"));
+            }
             match refresh_series_metadata_inner(
                 db,
                 &tracked,

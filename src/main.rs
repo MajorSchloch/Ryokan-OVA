@@ -28,6 +28,7 @@ use services::{
     custom_formats::{self, CompiledCfCache},
     jellyfin::JellyfinClient,
     progress::ProgressRegistry,
+    shutdown,
 };
 
 #[derive(OpenApi)]
@@ -279,8 +280,7 @@ async fn supervise<F, Fut>(
     registry: &services::task_registry::TaskRegistry,
     name: &'static str,
     mut make_fut: F,
-) -> !
-where
+) where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
@@ -300,7 +300,7 @@ where
     let task_state = registry.register(name).await;
 
     let mut backoff = MIN_BACKOFF;
-    loop {
+    while !shutdown::stopping() {
         let started = Instant::now();
         task_state.mark_started(unix_now());
         let handle = tokio::spawn(make_fut());
@@ -313,6 +313,7 @@ where
                 tracing::error!("Background task '{}' join error: {:?}", name, e);
                 services::task_registry::ExitKind::JoinError
             }
+            Ok(()) if shutdown::stopping() => return,
             Ok(()) => {
                 tracing::warn!("Background task '{}' exited normally", name);
                 services::task_registry::ExitKind::Normal
@@ -379,8 +380,15 @@ fn resolve_live_db_path() -> std::path::PathBuf {
     services::paths::live_db_path()
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Drop the runtime (including blocking filesystem work) before
+    // releasing the exclusive lease to any offline library tools.
+    let mut lease = None;
+    let runtime = tokio::runtime::Runtime::new().expect("Cannot start Tokio");
+    runtime.block_on(run(&mut lease));
+}
+
+async fn run(lease: &mut Option<services::library_guard::LibraryLease>) {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--verify-historical-sources") {
         if let Err(err) = services::post_processing::historical::run(&args).await {
@@ -419,17 +427,19 @@ async fn main() {
         std::fs::create_dir_all(services::paths::data_dir()).expect("Cannot create data directory");
     }
     // Keep the lease for the whole process, including restore and CLI modes.
-    let _library_lease = tokio::task::spawn_blocking(|| {
-        let lease = services::library_guard::LibraryLease::acquire_configured(
-            &services::paths::live_db_path(),
-            services::paths::database_url().as_deref(),
-        )?;
-        lease.require_clean()?;
-        Ok::<_, String>(lease)
-    })
-    .await
-    .expect("Library startup guard failed")
-    .expect("Library is not ready to open");
+    *lease = Some(
+        tokio::task::spawn_blocking(|| {
+            let lease = services::library_guard::LibraryLease::acquire_configured(
+                &services::paths::live_db_path(),
+                services::paths::database_url().as_deref(),
+            )?;
+            lease.require_clean()?;
+            Ok::<_, String>(lease)
+        })
+        .await
+        .expect("Library startup guard failed")
+        .expect("Library is not ready to open"),
+    );
     // One-shot CLI modes run BEFORE tracing init so their output isn't
     // interleaved with startup log lines. Each mode exits the process
     // on completion; falling through means "boot the server normally."
@@ -446,6 +456,7 @@ async fn main() {
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
+    shutdown::listen().expect("Could not register shutdown signals");
 
     // #3b — write-side floor for the DB-backed `logs` table. Separate
     // from RUST_LOG (which controls what reaches the console). Default
@@ -1757,7 +1768,7 @@ async fn main() {
     .await;
 
     // Pre-load anibridge mappings so the first Seerr request doesn't block on download.
-    tokio::spawn(async {
+    shutdown::spawn(async {
         services::anibridge::ensure_loaded().await;
     });
 
@@ -1821,6 +1832,7 @@ async fn main() {
                     let mut consecutive_errors: i64 = 0;
                     loop {
                         interval.tick().await;
+                        let Some(_tick) = shutdown::admit() else { return };
                         minutes_since_last += 1;
 
                         let cfg = match models::config::get_config(&inner_state.db).await {
@@ -1918,6 +1930,7 @@ async fn main() {
                     let mut turn = services::recent_episodes::SearchTurn::default();
                     loop {
                         interval.tick().await;
+                        let Some(_tick) = shutdown::admit() else { return };
                         let Ok(Some(cfg)) = models::config::get_config(&state.db).await else { continue; };
                         let enabled = services::recent_episodes::enabled(&cfg);
                         let _ = models::scheduled_tasks::touch_definition(&state.db, services::recent_episodes::TASK,
@@ -1966,12 +1979,13 @@ async fn main() {
                         let due = tokio::time::Instant::now() + delay;
                         if delay > Duration::from_secs(300) {
                             tokio::time::sleep(Duration::from_secs(60)).await;
+                            let Some(_tick) = shutdown::admit() else { return };
                             if let Ok(_guard) = services::metadata_sync::METADATA_SWEEP_LOCK.try_lock() {
                                 services::nfo::catch_up_episode_titles(&db).await;
                             }
                         }
                         tokio::time::sleep_until(due).await;
-                        loop {
+                        while let Some(tick) = shutdown::admit() {
                             let _ = models::scheduled_tasks::mark_started(
                                 &db,
                                 "metadata_refresh",
@@ -1991,6 +2005,10 @@ async fn main() {
                                         }
                                         (report.status(), report.detail(false))
                                     }
+                                    Err(_) if shutdown::stopping() => {
+                                        let _ = models::scheduled_tasks::mark_interrupted(&db, "metadata_refresh").await;
+                                        return;
+                                    }
                                     Err(busy) => ("warn", busy),
                                 };
                             let _ = models::scheduled_tasks::mark_finished(
@@ -2000,6 +2018,7 @@ async fn main() {
                                 &detail,
                             )
                             .await;
+                            drop(tick);
                             tokio::time::sleep(period).await;
                         }
                     }
@@ -2025,7 +2044,7 @@ async fn main() {
             supervise(&registry, key, move || {
                 let db = db.clone();
                 async move {
-                    loop {
+                    while let Some(tick) = shutdown::admit() {
                         let _ = models::scheduled_tasks::mark_started(
                             &db,
                             key,
@@ -2038,6 +2057,7 @@ async fn main() {
                         };
                         let _ =
                             models::scheduled_tasks::mark_finished(&db, key, status, &detail).await;
+                        drop(tick);
                         tokio::select! {
                             _ = tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)) => {},
                             _ = services::release_follows::SETTINGS_CHANGED.notified() => {},
@@ -2086,7 +2106,7 @@ async fn main() {
                     )
                     .await;
                     tokio::time::sleep(delay).await;
-                    loop {
+                    while let Some(tick) = shutdown::admit() {
                         // Hold the process-wide lock for the duration
                         // of the run so a manual-trigger doesn't
                         // double up.
@@ -2123,6 +2143,7 @@ async fn main() {
                             }
                         }
                         drop(_guard);
+                        drop(tick);
                         tokio::time::sleep(period).await;
                     }
                 }
@@ -2162,7 +2183,7 @@ async fn main() {
                     touch(db.clone(), initial.backup_schedule != "disabled").await;
                     // Let boot settle before the first check.
                     tokio::time::sleep(std::time::Duration::from_secs(120)).await;
-                    loop {
+                    while let Some(tick) = shutdown::admit() {
                         let cfg = models::config::get_config(&db)
                             .await
                             .ok()
@@ -2222,6 +2243,7 @@ async fn main() {
                                 }
                             }
                         }
+                        drop(tick);
                         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                     }
                 }
@@ -2250,7 +2272,7 @@ async fn main() {
                     )
                     .await;
                     tokio::time::sleep(delay).await;
-                    loop {
+                    while let Some(tick) = shutdown::admit() {
                         let _ = models::scheduled_tasks::mark_started(
                             &cleanup_db,
                             "cleanup",
@@ -2524,6 +2546,7 @@ async fn main() {
                             &detail,
                         )
                         .await;
+                        drop(tick);
                         tokio::time::sleep(period).await;
                     }
                 }
@@ -2545,6 +2568,9 @@ async fn main() {
                     ));
                     loop {
                         interval.tick().await;
+                        let Some(_tick) = shutdown::admit() else {
+                            return;
+                        };
                         let enabled = models::config::get_config(&pp_state.db)
                             .await
                             .ok()
@@ -2575,8 +2601,11 @@ async fn main() {
                         // Issue #228: remove imported torrents whose
                         // client reports seeding finished (throttled to
                         // every 5 minutes inside).
+                        // Finish the accepted-only check even during a drain.
                         services::seed_policy::tick(&pp_state).await;
-                        services::post_processing::sweep_finished_seeds(&pp_state).await;
+                        if !shutdown::stopping() {
+                            services::post_processing::sweep_finished_seeds(&pp_state).await;
+                        }
                         let _ = models::scheduled_tasks::mark_finished(
                             &pp_state.db,
                             "post_processing",
@@ -2602,13 +2631,17 @@ async fn main() {
                 async move {
                     loop {
                         tokio::time::sleep(Duration::from_secs(60)).await;
+                        let Some(_tick) = shutdown::admit() else {
+                            return;
+                        };
                         if let Err(error) =
                             services::post_processing::failed_source_cleanup::tick(&state).await
                         {
                             tracing::warn!(%error, "Failed NZBGet source cleanup check failed");
                         }
-                        if let Err(error) =
-                            services::post_processing::retained_cleanup::tick(&state).await
+                        if !shutdown::stopping()
+                            && let Err(error) =
+                                services::post_processing::retained_cleanup::tick(&state).await
                         {
                             tracing::warn!(%error, "Retained download cleanup check failed");
                         }
@@ -2655,7 +2688,7 @@ async fn main() {
                     .await
                     .max(MIN_STARTUP_DELAY);
                     tokio::time::sleep(delay).await;
-                    loop {
+                    while let Some(tick) = shutdown::admit() {
                         let _ = models::scheduled_tasks::touch_definition(
                             &classify_state.db,
                             "library_classify",
@@ -2699,6 +2732,7 @@ async fn main() {
                             &detail,
                         )
                         .await;
+                        drop(tick);
                         tokio::time::sleep(period).await;
                     }
                 }
@@ -2725,7 +2759,7 @@ async fn main() {
                     )
                     .await;
                     tokio::time::sleep(delay).await;
-                    loop {
+                    while let Some(tick) = shutdown::admit() {
                         let enabled = models::config::get_config(&upgrade_state.db)
                             .await
                             .ok()
@@ -2747,6 +2781,7 @@ async fn main() {
                         // whether or not the task ran this iteration. When
                         // the toggle is off we still wake every 24h to
                         // touch the definition row and pick up a flip.
+                        drop(tick);
                         tokio::time::sleep(period).await;
                     }
                 }
@@ -2782,7 +2817,7 @@ async fn main() {
                         )
                         .await;
                         tokio::time::sleep(delay).await;
-                        loop {
+                        while let Some(tick) = shutdown::admit() {
                             let _ = models::scheduled_tasks::mark_started(
                                 &anibridge_db,
                                 "anibridge_refresh",
@@ -2797,6 +2832,13 @@ async fn main() {
                                     "Mappings refreshed",
                                 )
                                 .await;
+                            } else if shutdown::stopping() {
+                                let _ = models::scheduled_tasks::mark_interrupted(
+                                    &anibridge_db,
+                                    "anibridge_refresh",
+                                )
+                                .await;
+                                return;
                             } else {
                                 let _ = models::scheduled_tasks::mark_finished(
                                     &anibridge_db,
@@ -2806,6 +2848,7 @@ async fn main() {
                                 )
                                 .await;
                             }
+                            drop(tick);
                             tokio::time::sleep(period).await;
                         }
                     }
@@ -2855,6 +2898,9 @@ async fn main() {
                     let mut interval = tokio::time::interval(services::grab_sweep::SWEEP_INTERVAL);
                     loop {
                         interval.tick().await;
+                        let Some(_tick) = shutdown::admit() else {
+                            return;
+                        };
                         if let Err(e) = services::grab_sweep::sweep_once(&state).await {
                             tracing::warn!(
                                 target: "ryokan::grab_sweep",
@@ -2882,6 +2928,9 @@ async fn main() {
                     let mut interval = tokio::time::interval(services::misgrab::SWEEP_INTERVAL);
                     loop {
                         interval.tick().await;
+                        let Some(_tick) = shutdown::admit() else {
+                            return;
+                        };
                         match services::misgrab::sweep_once(&state).await {
                             Ok(summary) if summary.misgrabs > 0 || summary.remediated > 0 => {
                                 tracing::info!(
@@ -2933,6 +2982,9 @@ async fn main() {
                     let mut consecutive_errors: i64 = 0;
                     loop {
                         interval.tick().await;
+                        let Some(_tick) = shutdown::admit() else {
+                            return;
+                        };
                         minutes_since_last += 1;
 
                         let cfg = match models::config::get_config(&state.db).await {
@@ -3050,8 +3102,12 @@ async fn main() {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown::requested())
     .await
     .expect("Server error");
+    shutdown::drain().await;
+    db.close().await;
+    tracing::info!("Ryokan shutdown complete");
 }
 
 #[cfg(test)]

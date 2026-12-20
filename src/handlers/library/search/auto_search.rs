@@ -26,7 +26,7 @@ use sqlx::SqlitePool;
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, monitoring, series};
-use crate::services::{anilist, auto_search, logger, media, progress};
+use crate::services::{anilist, auto_search, logger, media, progress, shutdown};
 
 use super::super::reconcile::{maybe_hydrate_cumulative_offset, resolve_series_context_by};
 
@@ -379,7 +379,12 @@ async fn record_search_activity(
     let (action, reason, detail) = match result {
         Ok(r) => (
             "Search completed",
-            if r.cancelled {
+            if r.cancelled && shutdown::stopping() {
+                format!(
+                    "Search stopped for shutdown. {} releases already queued.",
+                    r.grabbed.len()
+                )
+            } else if r.cancelled {
                 "Search stopped because the library entry changed.".to_string()
             } else {
                 format!(
@@ -731,6 +736,15 @@ async fn run_auto_search_targets_with_upgrades(
         }
         targets.next()
     }) {
+        if shutdown::stopping() {
+            return Ok(auto_search::AutoSearchReport {
+                notes,
+                grabbed,
+                skipped,
+                quality_profile: cfg.quality_profile,
+                cancelled: true,
+            });
+        }
         let target_episode = match target {
             auto_search::SearchTarget::Episode(ep) => ep,
             auto_search::SearchTarget::Single => 1,
@@ -2540,7 +2554,7 @@ async fn search_series(
     // handle through every signature.
     let state_clone = state.clone();
     let progress_for_task = progress_handle.clone();
-    let handle = tokio::spawn(progress::run_with_progress(progress_for_task, async move {
+    let handle = shutdown::spawn(progress::run_with_progress(progress_for_task, async move {
         let result = run_auto_search_targets_with_upgrades(
             &state_clone,
             request_id,
@@ -2638,7 +2652,7 @@ pub async fn auto_search_episode(
     // into the user's sticky toast without threading the handle down.
     let state_clone = state.clone();
     let progress_for_task = progress_handle.clone();
-    let handle = tokio::spawn(progress::run_with_progress(progress_for_task, async move {
+    let handle = shutdown::spawn(progress::run_with_progress(progress_for_task, async move {
         let result = run_auto_search_targets_with_upgrades(
             &state_clone,
             request_id,

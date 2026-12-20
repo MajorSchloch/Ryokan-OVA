@@ -435,7 +435,7 @@ pub async fn decide(
         let job = format!("review_{:032x}", rand::random::<u128>());
         let handle = state.progress.register(job.clone()).await;
         let owned_state = state.clone();
-        tokio::spawn(async move {
+        crate::services::shutdown::spawn(async move {
             let target = series::get_by_id(&owned_state.db, review.series_id)
                 .await
                 .ok()
@@ -512,7 +512,7 @@ pub async fn decide(
     }
 
     let owned_state = state.clone();
-    match tokio::spawn(async move {
+    match crate::services::shutdown::spawn(async move {
         let _reservation = reservation;
         crate::services::post_processing::resolve_edition(
             &owned_state,

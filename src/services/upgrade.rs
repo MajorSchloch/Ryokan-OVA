@@ -194,6 +194,9 @@ pub async fn run_scheduled_once(state: &AppState) -> Result<UpgradeSummary, Stri
                 scheduled_tasks::mark_finished(&state.db, "upgrade_search", "ok", &summary.detail)
                     .await;
         }
+        Err(_) if crate::services::shutdown::stopping() => {
+            let _ = scheduled_tasks::mark_interrupted(&state.db, "upgrade_search").await;
+        }
         Err(err) => {
             let _ = scheduled_tasks::mark_finished(&state.db, "upgrade_search", "error", err).await;
             logger::error(&state.db, LogCategory::System, "Upgrade search failed", err).await;
@@ -318,6 +321,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     }
 
     for row in &tracked {
+        if crate::services::shutdown::stopping() {
+            return Err("Upgrade search interrupted by shutdown".into());
+        }
         // Skip series with no folder (not set up yet).
         if row.folder_name.is_empty() {
             continue;
@@ -493,6 +499,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         while let Some((target, attempt)) =
             retry_pack.take().or_else(|| targets.next().map(|t| (t, 0)))
         {
+            if crate::services::shutdown::stopping() {
+                // Persist outcomes already recorded in this pass below.
+                break;
+            }
             let label = auto_search::target_label(&target);
             let slot = match target {
                 auto_search::SearchTarget::Episode(ep) => ep,
@@ -1243,6 +1253,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         }
 
         record_outcomes(&state.db, row, &results.into_iter().collect::<Vec<_>>()).await;
+        if crate::services::shutdown::stopping() {
+            return Err("Upgrade search interrupted by shutdown".into());
+        }
 
         // Rate-limit between series.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;

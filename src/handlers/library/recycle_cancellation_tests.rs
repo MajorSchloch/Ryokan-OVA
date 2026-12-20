@@ -4,6 +4,7 @@ use crate::services::anilist::AnimeDetail;
 use crate::services::recycle::{
     self as bin, RecycleKind, RecycleOutcome, test_support::PausedCopy,
 };
+use crate::services::shutdown;
 use crate::test_support::{
     build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
 };
@@ -169,6 +170,10 @@ async fn delete_keeps_the_other_season_when_episode_numbers_repeat() {
 
 #[tokio::test]
 async fn delete_finishes_catalog_and_client_cleanup_after_request_disconnect() {
+    disconnected_delete(false).await;
+}
+
+async fn disconnected_delete(stopping: bool) {
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -211,7 +216,13 @@ async fn delete_finishes_catalog_and_client_cleanup_after_request_disconnect() {
     // The real copy path has run; the move and all catalog work still
     // need to finish after the HTTP future has been dropped.
     assert!(f.video.is_file());
+    if stopping {
+        stop_with_copy_pending(&f, "-TERM").await;
+    }
     copy.release();
+    if stopping {
+        shutdown::drain().await;
+    }
     f.wait_for_log(&format!(
         "Deleted episode 6 file: Season 01/{}",
         f.video.file_name().unwrap().to_str().unwrap()
@@ -435,6 +446,10 @@ async fn cancel_without_pending_owner_still_repairs_imported_tag_drift() {
 
 #[tokio::test]
 async fn restore_retains_import_locks_and_retags_after_request_disconnect() {
+    disconnected_restore(false).await;
+}
+
+async fn disconnected_restore(stopping: bool) {
     let f = Fixture::new().await;
     let outcome = bin::recycle(
         &f.db,
@@ -466,6 +481,9 @@ async fn restore_retains_import_locks_and_retags_after_request_disconnect() {
         .unwrap();
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
+    if stopping {
+        stop_with_copy_pending(&f, "-INT").await;
+    }
     assert!(
         crate::services::post_processing::POST_PROC_LOCK
             .try_lock()
@@ -479,6 +497,9 @@ async fn restore_retains_import_locks_and_retags_after_request_disconnect() {
         "restore must retain manual-import lock after disconnect"
     );
     copy.release();
+    if stopping {
+        shutdown::drain().await;
+    }
     f.wait_for_log("Restored from recycle bin").await;
 
     // Reacquiring both locks also waits for the complete owned task.
@@ -505,4 +526,87 @@ async fn restore_retains_import_locks_and_retags_after_request_disconnect() {
         assert!(history.iter().any(|h| h.state == "completed"));
         assert!(history.iter().any(|h| h.state == "removed"));
     }
+}
+
+// Signal handling and closing admission are process-wide. Always isolate
+// them from other tests, including under cargo test's shared runtime.
+#[tokio::test]
+async fn shutdown_drains_disconnected_delete_and_restore() {
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let test = format!("{module}::signal_during_copy");
+    for operation in ["delete", "restore", "tick"] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", &test, "--nocapture"])
+                .env("RYOKAN_TEST_SHUTDOWN_COPY", operation)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("shutdown stalled")
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{operation} failed with {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[ignore = "subprocess of shutdown_drains_disconnected_delete_and_restore"]
+#[tokio::test]
+async fn signal_during_copy() {
+    match std::env::var("RYOKAN_TEST_SHUTDOWN_COPY").as_deref() {
+        Ok("tick") => {
+            shutdown::listen().unwrap();
+            let tick = shutdown::admit().unwrap();
+            send_stop("-TERM").await;
+            assert!(futures_util::poll!(std::pin::pin!(shutdown::drain())).is_pending());
+            // Work that was already admitted can hand off its final writes
+            // to a child even when the signal arrived just before the spawn.
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            drop(shutdown::spawn(rx));
+            drop(tick);
+            assert!(futures_util::poll!(std::pin::pin!(shutdown::drain())).is_pending());
+            tx.send(()).unwrap();
+            shutdown::drain().await;
+        }
+        Ok("delete") => disconnected_delete(true).await,
+        Ok("restore") => disconnected_restore(true).await,
+        _ => panic!("run via shutdown_drains_disconnected_delete_and_restore"),
+    }
+}
+
+async fn stop_with_copy_pending(f: &Fixture, signal: &str) {
+    use axum::response::IntoResponse;
+    shutdown::listen().unwrap();
+    let state = build_test_app_state(f.db.clone(), None);
+    let _job = state.progress.register("idle".into()).await;
+    let response = crate::handlers::progress::stream_progress(State(state), Path("idle".into()))
+        .await
+        .unwrap()
+        .into_response();
+    let mut stream = std::pin::pin!(axum::body::to_bytes(response.into_body(), 4096));
+    assert!(futures_util::poll!(&mut stream).is_pending());
+
+    send_stop(signal).await;
+    assert!(stream.await.unwrap().is_empty(), "idle progress must close");
+    // Only the disconnected operation is keeping shutdown open now.
+    assert!(futures_util::poll!(std::pin::pin!(shutdown::drain())).is_pending());
+}
+
+async fn send_stop(signal: &str) {
+    assert!(
+        tokio::process::Command::new("kill")
+            .args([signal, &std::process::id().to_string()])
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    shutdown::requested().await;
+    assert!(shutdown::admit().is_none());
 }

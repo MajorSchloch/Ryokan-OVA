@@ -406,7 +406,7 @@ async fn resolve_series_context_raw(
             {
                 let db_clone = db.clone();
                 let tracked_clone = tracked.clone();
-                tokio::spawn(async move {
+                crate::services::shutdown::spawn(async move {
                     let force_fallback = crate::models::config::get_config(&db_clone)
                         .await
                         .ok()

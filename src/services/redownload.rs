@@ -348,7 +348,7 @@ async fn search_replacement_with_retry(
     let title = grab.torrent_name.clone();
     let why = why.to_string();
     let state = state.clone();
-    tokio::spawn(async move {
+    crate::services::shutdown::spawn(async move {
         use crate::handlers::library::search::{
             AutoSearchQuery, auto_search_series_with_retry, run_auto_search_targets,
             run_failed_download_search,

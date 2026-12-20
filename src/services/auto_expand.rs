@@ -66,6 +66,11 @@ pub async fn expand_from_files(
     let _import_guard = crate::services::post_processing::POST_PROC_LOCK
         .lock()
         .await;
+    // Background metadata waits can last minutes. Drain only the write
+    // phase. The importer can reconstruct the mapping if it hasn't begun.
+    let Some(_work) = crate::services::shutdown::admit() else {
+        return 0;
+    };
     match try_expand_from_files(
         db,
         filenames,

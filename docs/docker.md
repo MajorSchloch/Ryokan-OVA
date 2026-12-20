@@ -79,6 +79,13 @@ The probe targets `/login` because that's the canonical "is Ryokan up" endpoint.
 
 ## Updating
 
+Wait for long imports, backups and searches to finish before updating. Ryokan
+handles SIGTERM and Ctrl+C by stopping new scheduled work, closing progress
+streams and waiting for active requests and file operations to finish before
+closing SQLite. The example Compose service sets `stop_grace_period: 45s`.
+Allow more time for large copies on slow storage. Docker can still force a
+stop when the grace period expires.
+
 ```sh
 docker compose pull
 docker compose up -d

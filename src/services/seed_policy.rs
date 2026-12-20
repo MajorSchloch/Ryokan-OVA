@@ -884,9 +884,11 @@ pub async fn tick(state: &AppState) {
         )
         .await;
     }
-    if let Ok(guard) = CHECK_LOCK.clone().try_lock_owned() {
+    if !crate::services::shutdown::stopping()
+        && let Ok(guard) = CHECK_LOCK.clone().try_lock_owned()
+    {
         let state = state.clone();
-        tokio::spawn(async move {
+        crate::services::shutdown::spawn(async move {
             let _guard = guard;
             if let Err(e) = retirement::run(&state).await {
                 crate::services::logger::warn(

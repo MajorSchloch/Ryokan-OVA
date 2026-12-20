@@ -82,6 +82,20 @@ pub async fn mark_finished(
     Ok(())
 }
 
+/// An interrupted pass must not move the next-run deadline. On restart
+/// the previous finish time still determines whether work is due.
+pub async fn mark_interrupted(db: &SqlitePool, task_key: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE scheduled_task_runs SET last_status = 'warn',
+           last_detail = 'Interrupted by shutdown', updated_at = CURRENT_TIMESTAMP
+           WHERE task_key = ? AND last_status = 'running'",
+    )
+    .bind(task_key)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Boot-time recovery: any row left at `last_status = 'running'` when
 /// the process starts is by definition stuck. The handler / supervised
 /// loop that wrote it can't still be running — they live in this
@@ -217,6 +231,28 @@ mod tests {
         assert_eq!(rows[0].display_name, "RSS Sync (renamed)");
         assert_eq!(rows[0].schedule_label, "every 30s");
         assert!(!rows[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_the_previous_run_deadline() {
+        let db = in_memory_pool().await;
+        touch_definition(&db, "upgrade_search", "Upgrades", "24h", true)
+            .await
+            .unwrap();
+        for finished in [None, Some("2025-01-01 00:00:00")] {
+            sqlx::query("UPDATE scheduled_task_runs SET last_finished_at = ?")
+                .bind(finished)
+                .execute(&db)
+                .await
+                .unwrap();
+            mark_started(&db, "upgrade_search", "running")
+                .await
+                .unwrap();
+            mark_interrupted(&db, "upgrade_search").await.unwrap();
+            let rows = list(&db).await.unwrap();
+            assert_eq!(rows[0].last_status, "warn");
+            assert_eq!(rows[0].last_finished_at.as_deref(), finished);
+        }
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use axum::{
     response::Json,
     response::sse::{Event, KeepAlive, Sse},
 };
-use futures_util::stream::Stream;
+use futures_util::stream::{Stream, StreamExt};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -173,6 +173,9 @@ pub async fn stream_progress(
         }
     });
 
+    // Idle subscribers must not hold the HTTP drain open. The actual
+    // operation has its own lifetime independent of its progress stream.
+    let stream = stream.take_until(crate::services::shutdown::requested());
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL)))
 }
 

@@ -229,7 +229,7 @@ async fn delete_episode_task(
 ) -> Response {
     // Keep the move and its catalog/client updates together if the
     // browser disconnects. Dropping this join handle detaches the task.
-    match tokio::spawn(delete_episode_file_owned(
+    match crate::services::shutdown::spawn(delete_episode_file_owned(
         state,
         is_htmx,
         request_id,
@@ -1232,7 +1232,7 @@ pub async fn mark_episode_failed(
 
     let target = auto_search::SearchTarget::for_episode(&detail, episode_number);
     let state_clone = state.clone();
-    let handle = tokio::spawn(async move {
+    let handle = crate::services::shutdown::spawn(async move {
         run_auto_search_targets(
             &state_clone,
             request_id,

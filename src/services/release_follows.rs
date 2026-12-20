@@ -52,6 +52,9 @@ async fn check_follow(
     let mut added = 0;
     let mut incomplete = false;
     while !frontier.is_empty() {
+        if crate::services::shutdown::stopping() {
+            return Err("Follow check interrupted by shutdown".into());
+        }
         let missing: Vec<_> = frontier
             .iter()
             .copied()
@@ -97,6 +100,9 @@ pub async fn refresh(db: &SqlitePool) -> Result<usize, String> {
     let mut added = 0;
     let mut errors = Vec::new();
     for follow in follows {
+        if crate::services::shutdown::stopping() {
+            return Err("Follow checks interrupted by shutdown".into());
+        }
         let result = check_follow(db, &follow, &mut graph).await;
         if let Err(e) = release_follows::record_check(db, &follow, result.is_ok()).await {
             errors.push(format!(

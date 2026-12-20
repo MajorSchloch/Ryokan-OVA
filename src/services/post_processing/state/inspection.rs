@@ -83,6 +83,10 @@ impl Rechecks {
         // One child at a time. Revalidate each path after waiting for earlier
         // probes. probe_cached also checks identity before and after ffprobe.
         for path in stale {
+            if crate::services::shutdown::stopping() {
+                report.recheck_incomplete = true;
+                break;
+            }
             let video = Path::new(&path);
             if tokio::fs::canonicalize(video).await.as_deref().ok() != Some(video) {
                 continue;
