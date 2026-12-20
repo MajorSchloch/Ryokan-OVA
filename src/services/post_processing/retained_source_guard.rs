@@ -126,15 +126,25 @@ pub(super) async fn check_import(
 }
 
 pub(super) async fn verify_title(db: &sqlx::SqlitePool, c: &Candidate) -> Result<(), String> {
+    verify_source_title(db, c, false).await
+}
+
+pub(super) async fn verify_source_title(
+    db: &sqlx::SqlitePool,
+    c: &Candidate,
+    require_filename: bool,
+) -> Result<(), String> {
     if receive_only::job_id(&c.hash).is_none() {
         let grab = grabbed_torrents::get_by_id(db, c.grab_id)
             .await
             .map_err(|e| e.to_string())?
             .ok_or("The import owner was removed")?;
-        if !matches!(
-            grab.verification.as_deref(),
-            Some("verified" | "whitelisted")
-        ) {
+        if require_filename
+            || !matches!(
+                grab.verification.as_deref(),
+                Some("verified" | "whitelisted")
+            )
+        {
             // Usenet can be labelled "unverifiable" before unpack, while its
             // article names are still the only available evidence. Check the
             // actual unpacked filename without changing the historical verdict.
@@ -147,6 +157,13 @@ pub(super) async fn verify_title(db: &sqlx::SqlitePool, c: &Candidate) -> Result
             let aliases = misgrab::aliases_for_grab(db, &grab, &names)
                 .await
                 .ok_or("Cannot verify source title")?;
+            if require_filename
+                && media::parse_episode_span(&name.to_ascii_lowercase())
+                    .and_then(|span| span.season)
+                    .is_some_and(|n| n != aliases.expected_season)
+            {
+                return Err("The rejected episode season could not be confirmed".into());
+            }
             let verdict = misgrab::assess(&misgrab::VerdictInput {
                 own_aliases: &aliases.own,
                 sibling_aliases: &[],

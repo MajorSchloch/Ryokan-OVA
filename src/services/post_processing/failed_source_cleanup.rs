@@ -28,7 +28,11 @@ enum Mode {
 
 impl Mode {
     fn current() -> Self {
-        match paths::env_nonblank("RYOKAN_FAILED_NZBGET_CLEANUP").as_deref() {
+        Self::from_setting("RYOKAN_FAILED_NZBGET_CLEANUP")
+    }
+
+    fn from_setting(key: &str) -> Self {
+        match paths::env_nonblank(key).as_deref() {
             Some("preview") => Self::Preview,
             Some("apply") => Self::Apply,
             _ => Self::Off,
@@ -124,6 +128,7 @@ struct Rejection {
 
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 struct Replacement {
+    release: String,
     grab_id: i64,
     library: String,
     library_identity: String,
@@ -217,7 +222,7 @@ async fn replacement(
     let source = Path::new(&r.source_root).join(&r.relative_path);
     let source = source.to_str().ok_or("Invalid source path")?;
     let query = format!("{matches}
-        SELECT m.grab_id,coalesce(m.installed_path,rf.library) AS library,
+        SELECT m.grab_id,m.torrent_name AS release,coalesce(m.installed_path,rf.library) AS library,
                coalesce(p.output_identity,m.installed_identity,rf.library_identity) AS library_identity,m.file,
                rf.id AS retained_id, p.pair_stamp
         FROM eligible f JOIN matches m ON m.failed_id=f.id
@@ -438,18 +443,26 @@ pub(super) async fn wake_replacements(db: &SqlitePool, grab: i64) -> Result<(), 
     Ok(())
 }
 
+enum Check {
+    Removed,
+    Eligible,
+    CutPreview,
+}
+
 pub async fn tick(state: &AppState) -> Result<(), String> {
     let mode = Mode::current();
     if mode == Mode::Off {
         return Ok(());
     }
     let allowed_root = paths::env_nonblank("RYOKAN_FAILED_NZBGET_ROOT");
-    check_next(state, mode, allowed_root.as_deref().map(Path::new)).await
+    let cut = Mode::from_setting("RYOKAN_FAILED_NZBGET_CUT_CLEANUP");
+    check_next(state, mode, cut, allowed_root.as_deref().map(Path::new)).await
 }
 
 async fn check_next(
     state: &AppState,
     mode: Mode,
+    cut: Mode,
     allowed_root: Option<&Path>,
 ) -> Result<(), String> {
     let cfg = config::get_config(&state.db)
@@ -468,12 +481,13 @@ async fn check_next(
              AND g.failure_reason='requirements_rejected' AND g.grabbed_at=(CASE WHEN json_valid(a.detail) THEN a.detail END)->>'$.grabbed_at'
              AND g.hash=(CASE WHEN json_valid(a.detail) THEN a.detail END)->>'$.job_key'
          WHERE c.status NOT IN ('interrupted','removed')
-             AND (c.next_check<=unixepoch() OR (? AND c.status='eligible'))
+             AND (c.next_check<=unixepoch() OR (? AND c.status='eligible') OR (? AND c.status='cut_preview'))
              AND NOT EXISTS(SELECT 1 FROM library_activity done WHERE done.operation_key=
                    'failed_source_cleaned:'||g.id||':'||g.grabbed_at||':'||g.hash)
          ORDER BY c.next_check,c.rejection_id LIMIT 1",
     )
     .bind(mode == Mode::Apply)
+    .bind(mode == Mode::Apply && cut == Mode::Apply)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| e.to_string())?;
@@ -481,12 +495,19 @@ async fn check_next(
         return Ok(());
     };
     let result = match Rejection::parse(&key, &detail) {
-        Ok(r) => check(state, &cfg, mode, id, &r, allowed_root).await,
+        Ok(r) => check(state, &cfg, mode, cut, id, &r, allowed_root).await,
         Err(e) => Err(e),
     };
+    if crate::services::shutdown::stopping() {
+        return Ok(());
+    }
     let (status, reason) = match result {
-        Ok(true) => return Ok(()),
-        Ok(false) => (
+        Ok(Check::Removed) => return Ok(()),
+        Ok(Check::CutPreview) => (
+            "cut_preview",
+            "Same cut and target verified. Different-encode cleanup is in preview".into(),
+        ),
+        Ok(Check::Eligible) => (
             "eligible",
             "Current library file and exclusive source verified".into(),
         ),
@@ -533,14 +554,54 @@ fn download_root<'a>(
     Ok(root)
 }
 
+// A policy-only comparison is narrower than a normal import. Only accept
+// an ordinary, unambiguous episode and hold explicit edition markers.
+fn check_episode(r: &Rejection, replacement: &Replacement) -> Result<(), String> {
+    let ordinary =
+        media::parse_episode_span(&r.relative_path.to_ascii_lowercase()).is_some_and(|span| {
+            !span.special && span.first == r.episodes[0] && span.last == span.first
+        });
+    if !ordinary {
+        return Err("The rejected filename does not confirm one matching episode".into());
+    }
+    for name in [
+        &r.release,
+        &r.relative_path,
+        &replacement.release,
+        &replacement.file,
+    ] {
+        let compact: String = name
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if [
+            "uncut",
+            "censored",
+            "directorscut",
+            "alternatecut",
+            "extended",
+            "specialedition",
+            "recap",
+        ]
+        .iter()
+        .any(|label| compact.contains(label))
+        {
+            return Err("A release names a possible alternate cut".into());
+        }
+    }
+    Ok(())
+}
+
 async fn check(
     state: &AppState,
     cfg: &config::Config,
     mode: Mode,
+    cut: Mode,
     id: i64,
     r: &Rejection,
     allowed_root: Option<&Path>,
-) -> Result<bool, String> {
+) -> Result<Check, String> {
     let replaced = {
         let mut conn = state.db.acquire().await.map_err(|e| e.to_string())?;
         replacement(&mut conn, id, r).await?
@@ -568,21 +629,38 @@ async fn check(
     }
     let policy = checked_policy(state, cfg, r, &replaced).await?;
     retained_source_guard::native(state, &owner).await?;
-    // Only the video comparison is transitive. Even if Tdarr deliberately
-    // dropped an optional track from the accepted input, the current output
-    // must preserve every track from the rejection.
-    if let Some(stamp) = &replaced.pair_stamp {
-        if proof.continuity_stamp().as_ref() != Some(stamp) {
-            return Err("The rejected file or Tdarr output changed after verification".into());
-        }
-        // No Tdarr selection can authorize omissions from a different source.
-        preservation::verify(source, library, &policy, None).await?;
-    } else {
-        preservation::verify_independent(source, library, &policy).await?;
-    }
+    // Never use a failed strict comparison as permission to drop tracks.
+    // Tdarr receipts remain transitive only for exact video preservation.
+    let verify = async {
+        let frames = if let Some(stamp) = &replaced.pair_stamp {
+            if proof.continuity_stamp().as_ref() != Some(stamp) {
+                return Err("The rejected file or Tdarr output changed after verification".into());
+            }
+            preservation::verify(source, library, &policy, None).await?;
+            None
+        } else if cut != Mode::Off && preservation::cut::different_video(source, library).await? {
+            collection::check_location(r, cfg, root).await?;
+            check_episode(r, &replaced)?;
+            retained_source_guard::verify_source_title(&state.db, &owner, true).await?;
+            Some(preservation::cut::verify(source, library, &policy).await?)
+        } else {
+            preservation::verify_independent(source, library, &policy).await?;
+            None
+        };
+        Ok::<_, String>(frames)
+    };
+    // Only the read-only, long-running work can be cancelled. Leave it
+    // due on restart and never interrupt a durable retirement claim.
+    let cut_frames = tokio::select! {
+        _ = crate::services::shutdown::requested() => return Err("Comparison interrupted by shutdown".into()),
+        result = verify => result?,
+    };
     proof.recheck()?;
+    if cut_frames.is_some() && cut == Mode::Preview {
+        return Ok(Check::CutPreview);
+    }
     if mode != Mode::Apply {
-        return Ok(false);
+        return Ok(Check::Eligible);
     }
 
     let _importers = super::lock_importers().await;
@@ -609,6 +687,9 @@ async fn check(
         return Err("Effective requirements changed during verification".into());
     }
     retained_source_guard::native(state, &owner).await?;
+    if cut_frames.is_some() {
+        retained_source_guard::verify_source_title(&state.db, &owner, true).await?;
+    }
 
     let mut tx = state
         .db
@@ -646,19 +727,26 @@ async fn check(
     }
     retained_policy::confirm(&state.db, r.series_id, &policy).await?;
     exact_folder(r, &current, root).await?;
+    if cut_frames.is_some() {
+        collection::check_location(r, &current, root).await?;
+    }
     proof.retire_isolated(&stage)?;
     let mut event = library_activity::Event::new(
         r.key(),
         "Failed download source cleaned",
         Some(r.series_id),
         &r.release,
-        "An independent import passed the active requirements and retained the rejected video's tracks and cut.",
+        if cut_frames.is_some() {
+            "The library encode met the current target and matched every frame and its timing. Optional tracks may differ."
+        } else {
+            "An independent import passed the active requirements and retained the rejected video's tracks and cut."
+        },
     );
     event.provider_id = Some(r.provider_id);
     event.grab_id = Some(r.grab_id);
     event.detail=serde_json::json!({"version":1,"source_root":r.source_root,"source":owner.source,
         "source_identity":r.source_identity,"replacement":replaced.library,"replacement_identity":replaced.library_identity,
-        "replacement_grab":replaced.grab_id,"episodes":r.episodes,"verified_through_tdarr":replaced.pair_stamp.is_some()}).to_string();
+        "compared_cut_frames":cut_frames,"replacement_grab":replaced.grab_id,"episodes":r.episodes,"verified_through_tdarr":replaced.pair_stamp.is_some()}).to_string();
     if !library_activity::insert_event(&mut *tx, event)
         .await
         .map_err(|e| e.to_string())?
@@ -668,7 +756,7 @@ async fn check(
     sqlx::query("UPDATE failed_source_checks SET status='removed',reason='Verified rejected download removed' WHERE rejection_id=? AND status='interrupted'")
         .bind(id).execute(&mut *tx).await.map_err(|e|e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(true)
+    Ok(Check::Removed)
 }
 
 #[cfg(test)]

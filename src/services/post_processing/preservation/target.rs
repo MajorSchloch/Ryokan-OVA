@@ -193,7 +193,7 @@ fn film_clocks(a: &[u64], b: &[u64]) -> bool {
         && on_clock(b, 24000, 1001)
 }
 
-fn compare_times(a: &[u64], b: &[u64]) -> Result<(), String> {
+pub(super) fn compare_times(a: &[u64], b: &[u64]) -> Result<(), String> {
     // At most one Matroska millisecond at each presentation time. Require
     // equal frame counts and exact first and last times to exclude drift.
     if a.len() < 2
@@ -207,7 +207,7 @@ fn compare_times(a: &[u64], b: &[u64]) -> Result<(), String> {
     Ok(())
 }
 
-async fn decode(path: &Path, duration: f64) -> Result<Vec<u64>, String> {
+pub(super) async fn decode(path: &Path, duration: f64) -> Result<Vec<u64>, String> {
     // Two full sequential decodes share the comparison deadline. Bound
     // frame parallelism so long HD episodes can finish on a multi-core
     // host without letting FFmpeg allocate a thread per available CPU.

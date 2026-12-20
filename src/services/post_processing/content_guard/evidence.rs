@@ -72,7 +72,7 @@ pub(super) async fn audio(path: &Path, tracks: &Tracks, prefix: bool) -> Option<
         .then_some(hash)
 }
 
-fn distributed(text: &str, duration: f64) -> bool {
+pub(in crate::services::post_processing) fn distributed(text: &str, duration: f64) -> bool {
     let mut dialogue: [HashSet<&str>; 3] = Default::default();
     for cue in text.split("\n\n") {
         let mut lines = cue.lines();
