@@ -717,6 +717,7 @@ pub async fn page(
     HxBoosted(is_boosted): HxBoosted,
     Query(q): Query<WantedQuery>,
 ) -> Html<String> {
+    crate::handlers::navigation_timing::mark("setup");
     let tab = tab_name(q.tab.as_deref());
     let cfg = config::get_config(&state.db)
         .await
@@ -727,6 +728,7 @@ pub async fn page(
     let load_failed = library.is_err();
     let library = library.unwrap_or_default();
     let library_is_empty = library.is_empty();
+    crate::handlers::navigation_timing::mark("catalog");
     let (result, transfers) = tokio::join!(
         rows_for(&state, &cfg, &library, &tab),
         transfers::load(&state.db, &cfg, &library)
@@ -742,6 +744,7 @@ pub async fn page(
         }
     });
     let inventory_incomplete = incomplete || load_failed;
+    crate::handlers::navigation_timing::mark("inventory");
     let mut recovery_unavailable = false;
     if !rows.is_empty() {
         let series_ids: Vec<_> = rows.iter().map(|row| row.series_id).collect();
@@ -763,6 +766,7 @@ pub async fn page(
             );
         }
     }
+    crate::handlers::navigation_timing::mark("recovery");
     if is_htmx && !is_boosted {
         let partial = WantedListPartial {
             tab,

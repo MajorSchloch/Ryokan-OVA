@@ -79,6 +79,7 @@ pub async fn index(
         }
     }
 
+    crate::handlers::navigation_timing::mark("setup");
     let individual = q
         .individual
         .as_deref()
@@ -128,6 +129,8 @@ pub async fn index(
         .flatten()
         .map(|a| a.score_format)
         .unwrap_or_default();
+
+    crate::handlers::navigation_timing::mark("catalog");
 
     // One read-only projection supplies every release and franchise card.
     // Monitoring and exact air-date sets decide which gaps are actionable.
@@ -362,6 +365,7 @@ pub async fn index(
     )
     .await;
 
+    crate::handlers::navigation_timing::mark("cards");
     let recycle_enabled = cfg
         .as_ref()
         .map(|c| !c.recycle_bin_path.trim().is_empty())
@@ -376,6 +380,7 @@ pub async fn index(
     } else {
         0
     };
+    crate::handlers::navigation_timing::mark("recycle");
     let template = IndexTemplate {
         search_titles,
         provider_ratings,
