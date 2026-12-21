@@ -412,3 +412,28 @@ fn download_inventory_groups_holds_without_exporting_titles() {
     assert!(html.contains("Grab #1") && html.contains("Grab #2"));
     assert!(!html.contains("<example>"));
 }
+
+#[test]
+fn failed_transfer_outcomes_group_reasons_without_adding_to_video_totals() {
+    let report = Report {
+        residue: (1..=2)
+            .map(|grab| failed_source_cleanup::extra::Outcome {
+                kind: "NZBGet intermediate files".into(),
+                grab,
+                status: "held".into(),
+                title: "<series>".into(),
+                stage: String::new(),
+                reason: "Unknown ownership".into(),
+                bytes: 1024,
+            })
+            .collect(),
+        ..Report::default()
+    };
+    let html = report.render().unwrap();
+    assert!(html.contains("Held · NZBGet intermediate files (2)"));
+    assert_eq!(html.matches("Unknown ownership").count(), 1);
+    assert!(!html.contains("<series>"));
+    assert!(html.contains("Grab #2"));
+    assert_eq!(report.total(), 0);
+    assert_eq!(report.preview, 0);
+}

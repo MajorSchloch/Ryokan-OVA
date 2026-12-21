@@ -2649,7 +2649,8 @@ async fn run(lease: &mut Option<services::library_guard::LibraryLease>) {
                         let Some(_tick) = shutdown::admit() else {
                             return;
                         };
-                        if tokio::time::Instant::now() >= inventory_due {
+                        let refresh = tokio::time::Instant::now() >= inventory_due;
+                        if refresh {
                             let delay = match services::post_processing::failed_source_cleanup::collection::collect(&state.db).await {
                                 Ok(()) => 3600,
                                 Err(error) => {
@@ -2665,6 +2666,7 @@ async fn run(lease: &mut Option<services::library_guard::LibraryLease>) {
                         {
                             tracing::warn!(%error, "Failed NZBGet source cleanup check failed");
                         }
+                        services::post_processing::failed_source_cleanup::extra::tick(&state, refresh).await;
                         if !shutdown::stopping()
                             && let Err(error) =
                                 services::post_processing::retained_cleanup::tick(&state).await

@@ -327,6 +327,17 @@ impl DownloadClient for SourceGuard {
             .await
     }
 
+    async fn check_retired_torrent(
+        &self,
+        source: &str,
+        local_path: &str,
+        retired_hash: &str,
+    ) -> Result<(), String> {
+        self.inner
+            .check_retired_torrent(source, local_path, retired_hash)
+            .await
+    }
+
     async fn list_scoped_fresh(&self) -> Result<Vec<DownloadItem>, String> {
         self.inner.list_scoped_fresh().await
     }

@@ -301,6 +301,35 @@ pub trait DownloadClient: Send + Sync {
         Err("This download client cannot check all native file owners".into())
     }
 
+    /// Verify that the exact retired torrent is gone and that no other
+    /// native download owns its former source.
+    async fn check_retired_torrent(
+        &self,
+        _source: &str,
+        _local_path: &str,
+        _retired_hash: &str,
+    ) -> Result<(), String> {
+        Err("This client cannot verify retired torrent ownership".into())
+    }
+
+    /// Discovery only. These job keys and native paths may be ambiguous.
+    async fn failed_intermediate_paths(
+        &self,
+        _root: &std::path::Path,
+    ) -> Result<Vec<(String, String)>, String> {
+        Err("This client cannot list failed NZBGet intermediates".into())
+    }
+
+    /// Read-only proof of a terminal failed NZB in the shared intermediate
+    /// directory, including an ownership check across all native categories.
+    async fn failed_intermediate(
+        &self,
+        _key: &str,
+        _root: &std::path::Path,
+    ) -> Result<nzbget::FailedIntermediate, String> {
+        Err("This client cannot verify a failed NZBGet intermediate".into())
+    }
+
     /// Verify a unique completed job and its output directory against the
     /// client's native queue and history. Return its exact native job ID.
     async fn verify_completed_cleanup(

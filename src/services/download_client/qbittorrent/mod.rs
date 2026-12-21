@@ -29,6 +29,7 @@
 
 use async_trait::async_trait;
 mod metadata_only;
+mod retired;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -742,26 +743,11 @@ impl DownloadClient for QbitClient {
             .map_err(|_| "qBittorrent did not return a usable native inventory")?;
         let mut roots = std::collections::BTreeSet::new();
         let mut visible_dirs = std::collections::BTreeSet::new();
-        if jobs.iter().any(|job| job.download_path.is_empty()) {
-            #[derive(Deserialize)]
-            struct IncompleteDirectory {
-                temp_path_enabled: bool,
-                #[serde(default)]
-                temp_path: String,
-            }
-            let preferences = self
-                .do_get("/api/v2/app/preferences")
-                .await
-                .map_err(|_| "qBittorrent incomplete-directory settings are unavailable")?
-                .error_for_status()
-                .map_err(|_| "qBittorrent did not return a usable native inventory")?
-                .json::<IncompleteDirectory>()
-                .await
-                .map_err(|_| "qBittorrent did not return a usable native inventory")?;
-            if preferences.temp_path_enabled {
-                roots.insert(preferences.temp_path.clone());
-                visible_dirs.insert(preferences.temp_path);
-            }
+        if jobs.iter().any(|job| job.download_path.is_empty())
+            && let Some(path) = self.incomplete_directory().await?
+        {
+            roots.insert(path.clone());
+            visible_dirs.insert(path);
         }
         for job in jobs {
             visible_dirs.insert(job.save_path.clone());
@@ -791,6 +777,16 @@ impl DownloadClient for QbitClient {
             }
         }
         super::cleanup_inventory::ensure_disjoint(source, roots, visible_dirs).await
+    }
+
+    async fn check_retired_torrent(
+        &self,
+        source: &str,
+        local_path: &str,
+        retired_hash: &str,
+    ) -> Result<(), String> {
+        self.exclude_torrent_owners(source, local_path, retired_hash)
+            .await
     }
 
     async fn list_scoped_fresh(&self) -> Result<Vec<DownloadItem>, String> {

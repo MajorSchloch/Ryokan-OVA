@@ -33,4 +33,5 @@ mod control;
 mod files;
 mod fixture;
 mod list;
+mod retired;
 mod seed_rules;

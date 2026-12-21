@@ -24,6 +24,8 @@ SELECT newer.id, older.id
 FROM live newer JOIN live older USING(series_id,provider_id,client,episodes,bytes)
 LEFT JOIN failed_source_duplicates d ON d.rejection_id=newer.id AND d.survivor_id=older.id
 WHERE newer.id>older.id AND newer.bytes>0
+  AND NOT EXISTS (SELECT 1 FROM download_residue p JOIN library_activity a ON a.grab_id=p.keeper
+                  WHERE a.id=newer.id AND p.status IN ('interrupted','removed'))
   AND NOT EXISTS (SELECT 1 FROM failed_source_duplicates p
                   WHERE p.survivor_id=newer.id AND p.status='removed')
   AND (d.status IS NULL OR (d.status IN ('held','preview') AND

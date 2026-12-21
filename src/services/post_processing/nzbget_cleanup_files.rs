@@ -167,7 +167,9 @@ impl VerifiedBatch {
             .source
             .parent()
             .ok_or("Missing source directory")?;
-        if parent.parent() != root.parent() {
+        // Completed NZBGet files are in a job folder. Retired standalone
+        // torrent files are direct children of the dedicated download root.
+        if parent.parent() != root.parent() && Some(parent) != root.parent() {
             return Err("Staging is outside the download volume".into());
         }
         let source = OpenOptions::new()

@@ -54,12 +54,12 @@ fn only_success_in_a_job_directory_is_ready_for_import() {
         ..Default::default()
     };
     assert_eq!(job.item(true, "/mount").content_path, "/mount/episode");
-    job.final_dir = "/completed/ryokan".into();
+    job.final_dir = Some("/completed/ryokan".into());
     let shared = job.item(true, "/mount");
     assert_eq!(shared.state_kind, DownloadItemState::Warning);
     assert!(shared.content_path.is_empty());
 
-    job.final_dir.clear();
+    job.final_dir = None;
     job.status = "WARNING/SPACE".into();
     let warning = job.item(true, "/mount");
     assert_eq!(warning.state_kind, DownloadItemState::Warning);
@@ -224,3 +224,5 @@ fn retained_source_only_exempts_pathless_tombstones_and_unfetched_nzb_urls() {
     job.dest_dir = "/downloads/job".into();
     assert!(!job.pathless_metadata(true));
 }
+
+mod intermediate;

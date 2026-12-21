@@ -8,8 +8,12 @@ use async_trait::async_trait;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Component, Path};
 use std::time::Duration;
+
+mod intermediate;
+pub use intermediate::FailedIntermediate;
 
 pub struct NzbgetClient {
     http: reqwest::Client,
@@ -54,7 +58,7 @@ struct Job {
     par_status: String,
     unpack_status: String,
     dest_dir: String,
-    final_dir: String,
+    final_dir: Option<String>,
     file_size_lo: u32,
     file_size_hi: u32,
     remaining_size_lo: u32,
@@ -129,9 +133,42 @@ impl Job {
     }
 
     fn reported_dirs(&self) -> impl Iterator<Item = &str> {
-        [self.dest_dir.as_str(), self.final_dir.as_str()]
-            .into_iter()
-            .filter(|dir| !dir.is_empty())
+        [
+            self.dest_dir.as_str(),
+            self.final_dir.as_deref().unwrap_or_default(),
+        ]
+        .into_iter()
+        .filter(|dir| !dir.is_empty())
+    }
+
+    fn add_inventory(
+        &self,
+        history: bool,
+        local_path: &str,
+        roots: &mut BTreeSet<String>,
+        visible_dirs: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        if self.reported_dirs().next().is_none() {
+            // DUP tombstones and a failed fetch of the NZB URL itself
+            // never claim a payload. A failed unpack remains an owner.
+            if self.pathless_metadata(history) {
+                return Ok(());
+            }
+            return Err("Another NZBGet job has no reported output directory".into());
+        }
+        for raw in self.reported_dirs() {
+            let parent = Path::new(raw)
+                .parent()
+                .and_then(Path::to_str)
+                .ok_or("Invalid NZBGet job directory")?;
+            roots.insert(raw.to_owned());
+            roots.insert(translate_client_path(raw, parent, local_path));
+            visible_dirs.insert(parent.to_owned());
+            if !local_path.is_empty() {
+                visible_dirs.insert(local_path.to_owned());
+            }
+        }
+        Ok(())
     }
 
     // HistoryFinalDelete can erase a failed unpack even if the job was
@@ -148,11 +185,11 @@ impl Job {
         let mut status = self.status.as_str();
         let mut content_path = String::new();
         if state.is_complete() {
-            let dir = if self.final_dir.is_empty() {
-                &self.dest_dir
-            } else {
-                &self.final_dir
-            };
+            let dir = self
+                .final_dir
+                .as_deref()
+                .filter(|dir| !dir.is_empty())
+                .unwrap_or(&self.dest_dir);
             if let Some(path) = self.job_dir(dir)
                 && let Some(parent) = path.parent().and_then(Path::to_str)
             {
@@ -571,9 +608,9 @@ impl DownloadClient for NzbgetClient {
         local_path: &str,
         verified_job: Option<&str>,
     ) -> Result<(), String> {
-        let mut roots = std::collections::BTreeSet::new();
+        let mut roots = BTreeSet::new();
         let mut excluded = 0;
-        let mut visible_dirs = std::collections::BTreeSet::new();
+        let mut visible_dirs = BTreeSet::new();
         for (job, history) in self
             .native_jobs(true)
             .await
@@ -586,31 +623,40 @@ impl DownloadClient for NzbgetClient {
                 excluded += 1;
                 continue;
             }
-            if job.reported_dirs().next().is_none() {
-                // DUP tombstones and a failed fetch of the NZB URL itself
-                // never claim a payload. A failed unpack remains an owner.
-                if job.pathless_metadata(history) {
-                    continue;
-                }
-                return Err("Another NZBGet job has no reported output directory".into());
-            }
-            for raw in job.reported_dirs() {
-                let parent = Path::new(raw)
-                    .parent()
-                    .and_then(Path::to_str)
-                    .ok_or("Invalid NZBGet job directory")?;
-                roots.insert(raw.to_owned());
-                roots.insert(translate_client_path(raw, parent, local_path));
-                visible_dirs.insert(parent.to_owned());
-                if !local_path.is_empty() {
-                    visible_dirs.insert(local_path.to_owned());
-                }
-            }
+            job.add_inventory(history, local_path, &mut roots, &mut visible_dirs)?;
         }
         if excluded != usize::from(verified_job.is_some()) {
             return Err("The verified NZBGet history item is no longer unique".into());
         }
         super::cleanup_inventory::ensure_disjoint(source, roots, visible_dirs).await
+    }
+
+    async fn failed_intermediate_paths(
+        &self,
+        root: &Path,
+    ) -> Result<Vec<(String, String)>, String> {
+        Ok(self
+            .rpc::<Vec<Job>>("history", json!([false]))
+            .await
+            .map_err(|_| "Cannot read NZBGet history")?
+            .into_iter()
+            .filter(|j| {
+                j.kind == "NZB"
+                    && j.category == self.category
+                    && self.owns_key(&j.dupe_key)
+                    && matches!(j.status.as_str(), "FAILURE/HEALTH" | "FAILURE/PAR")
+                    && j.job_dir(&j.dest_dir).and_then(Path::parent) == Some(root)
+            })
+            .map(|j| (j.dupe_key, j.dest_dir))
+            .collect())
+    }
+
+    async fn failed_intermediate(
+        &self,
+        key: &str,
+        root: &Path,
+    ) -> Result<FailedIntermediate, String> {
+        self.verify_intermediate(key, root).await
     }
 
     async fn verify_completed_cleanup(&self, key: &str, content_path: &str) -> Result<i64, String> {

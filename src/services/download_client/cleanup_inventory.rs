@@ -35,9 +35,13 @@ pub(super) async fn ensure_disjoint(
 fn check_paths(source: &Path, roots: &BTreeSet<String>) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let mut ancestors = Vec::new();
+    let mut directory = false;
     for ancestor in source.ancestors() {
         let metadata =
             fs::metadata(ancestor).map_err(|e| format!("Cannot verify cleanup location: {e}"))?;
+        if ancestor == source {
+            directory = metadata.is_dir();
+        }
         ancestors.push((ancestor, metadata.dev(), metadata.ino()));
     }
     for raw in roots {
@@ -72,7 +76,18 @@ fn check_paths(source: &Path, roots: &BTreeSet<String>) -> Result<(), String> {
                     }
                 }
             }
-            break;
+            if !directory {
+                break;
+            }
+            // A whole intermediate directory can also contain an existing
+            // file reached through another mount or a symlink. Check the
+            // resolved path and continue up through the mount's ancestors.
+            if fs::canonicalize(ancestor)
+                .map_err(|e| format!("Cannot resolve a native job directory: {e}"))?
+                .starts_with(source)
+            {
+                return Err("Another native job may still use this download folder".into());
+            }
         }
     }
     Ok(())
@@ -107,5 +122,12 @@ mod tests {
         assert!(check(&alias).is_err());
         assert!(check(&alias.join("episode.mkv")).is_err());
         assert!(check(Path::new("unknown")).is_err());
+        let link = base.join("linked-episode.mkv");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        for path in [link, alias.join("episode.mkv")] {
+            assert!(
+                check_paths(&root, &BTreeSet::from([path.to_str().unwrap().to_owned()])).is_err()
+            );
+        }
     }
 }
