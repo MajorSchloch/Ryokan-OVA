@@ -118,8 +118,11 @@ pub(super) async fn load(db: &SqlitePool) -> Result<Vec<Source>, sqlx::Error> {
     let mut tx = db.begin().await?;
     let mut files: Vec<Source> = sqlx::query_as(SOURCES).fetch_all(&mut *tx).await?;
     let rejected: Vec<Failed> = sqlx::query_as(
-        "SELECT g.id,s.title,g.download_client_id client,g.hash,g.grabbed_at,a.operation_key,
-                a.detail,c.status,c.reason,
+        concat!("SELECT g.id,s.title,g.download_client_id client,g.hash,g.grabbed_at,a.operation_key,
+                a.detail,c.status,
+                CASE WHEN g.state='failed' THEN trim(c.reason||' '||coalesce((",
+                    include_str!("../../../services/post_processing/failed_source_cleanup/duplicates/notes.sql"),
+                "),'')) ELSE c.reason END reason,
                 CASE WHEN g.state='failed' AND g.failure_reason='requirements_rejected' AND NOT EXISTS
                   (SELECT 1 FROM library_activity done WHERE done.operation_key=
                    'failed_source_cleaned:'||g.id||':'||g.grabbed_at||':'||g.hash)
@@ -128,7 +131,7 @@ pub(super) async fn load(db: &SqlitePool) -> Result<Vec<Source>, sqlx::Error> {
          JOIN grabbed_torrents g ON g.id=a.grab_id
          JOIN series s ON s.id=a.series_id AND s.anilist_id=a.provider_id
          JOIN download_clients d ON d.id=g.download_client_id AND d.kind='nzbget'
-         WHERE a.action='Download file rejected' AND g.grabbed_at IS NOT NULL"
+         WHERE a.action='Download file rejected' AND g.grabbed_at IS NOT NULL")
     ).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     for r in rejected {

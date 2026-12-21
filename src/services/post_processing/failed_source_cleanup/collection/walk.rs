@@ -17,9 +17,20 @@ pub(super) struct Folder {
 
 impl Folder {
     pub fn single(&self) -> Option<&(String, String)> {
-        self.single
-            .as_ref()
-            .filter(|_| self.entries == 1 && self.skipped == 0)
+        self.single.as_ref()
+    }
+
+    fn classify(&mut self, root: &Path) {
+        let eligible = self.single.as_ref().is_some_and(|(name, _)| {
+            self.skipped == 0
+                && self.videos == 1
+                && (self.entries == 1
+                    || (self.entries == 2
+                        && matches!(super::super::sidecar::inspect(root, name), Ok(Some(_)))))
+        });
+        if !eligible {
+            self.single = None;
+        }
     }
 }
 
@@ -46,9 +57,14 @@ fn aliases(_: &Path, _: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn mount(path: &Path) -> Result<u64, String> {
+pub(in super::super) fn mount(path: &Path) -> Result<u64, String> {
     use std::os::fd::AsRawFd;
-    let file = fs::File::open(path).map_err(super::error)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(super::error)?;
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
         .map_err(super::error)?;
     info.lines()
@@ -60,7 +76,8 @@ pub(in super::super) async fn check_location(
     r: &super::super::Rejection,
     cfg: &crate::models::config::Config,
     root: &Path,
-) -> Result<(), String> {
+) -> Result<Option<super::super::sidecar::Stamp>, String> {
+    let video = r.relative_path.clone();
     let roots = [root.to_owned()];
     let job = PathBuf::from(&r.source_root);
     let source = job.join(&r.relative_path);
@@ -81,7 +98,7 @@ pub(in super::super) async fn check_location(
                 return Err("The job crosses a download mount".into());
             }
         }
-        Ok(())
+        super::super::sidecar::inspect(&job, &video)
     })
     .await
     .map_err(super::error)?
@@ -200,6 +217,13 @@ pub(super) fn inventory(
                 .map_err(|e| e.to_string())?;
         if end.device != root_id.device || end.inode != root_id.inode {
             return Err("Download mount changed during scan".into());
+        }
+    }
+    // The remaining roots are metadata-only inventories. Only inspect
+    // release notes under the configured completed-download category.
+    for (job, folder) in &mut folders {
+        if job.parent() == roots.first().map(PathBuf::as_path) {
+            folder.classify(job);
         }
     }
     Ok(folders)

@@ -1,8 +1,11 @@
-//! Retire a single rejected NZBGet video only after verifying its independent replacement.
+//! Retire a single rejected NZBGet video after verifying a replacement or a byte-identical independent copy.
 use std::path::{Component, Path};
 
 pub mod collection;
 mod continuity;
+mod duplicates;
+mod sidecar;
+mod transfer;
 pub(super) use continuity::{Link, before_retirement};
 
 use serde::Deserialize;
@@ -104,10 +107,12 @@ pub(crate) async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
          SELECT id FROM library_activity WHERE action='Download file rejected';",
     )
     .execute(db).await?;
+    duplicates::migrate(db).await?;
+    transfer::migrate(db).await?;
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 struct Rejection {
     version: u8,
     release: String,
@@ -190,6 +195,14 @@ impl Rejection {
 
     fn owner(&self, replacement: &Replacement) -> retained_cleanup::Candidate {
         retained_cleanup::Candidate {
+            library: replacement.library.clone(),
+            library_identity: replacement.library_identity.clone(),
+            ..self.source_owner()
+        }
+    }
+
+    fn source_owner(&self) -> retained_cleanup::Candidate {
+        retained_cleanup::Candidate {
             id: 0,
             grab_id: self.grab_id,
             hash: self.job_key.clone(),
@@ -202,9 +215,9 @@ impl Rejection {
                 .join(&self.relative_path)
                 .display()
                 .to_string(),
-            library: replacement.library.clone(),
+            library: String::new(),
             source_identity: self.source_identity.clone(),
-            library_identity: replacement.library_identity.clone(),
+            library_identity: String::new(),
         }
     }
 }
@@ -240,6 +253,10 @@ async fn replacement(
             AND g.download_client_id=?7 AND d.enabled=1 AND d.remove_completed=1
             AND {since} <= unixepoch(g.grabbed_at) AND g.failure_reason='requirements_rejected'
             AND g.replaced_by_grab_id IS NULL AND g.imported_at IS NULL AND g.is_batch=0
+            AND NOT EXISTS(SELECT 1 FROM failed_source_duplicates du WHERE du.survivor_id=?2 AND du.status='interrupted')
+            AND coalesce(g.verification,'')!='misgrab' AND g.nzbget_cleanup_receipt IS NULL
+            AND coalesce(g.imported_source_paths,'[]')='[]'
+            AND coalesce(g.imported_episode_coverage,json_object())=json_object()
             AND (rf.id IS NULL OR rf.status!='interrupted')
             AND ((m.installed_path IS NULL AND m.installed_identity IS NULL)
                  OR (m.installed_path LIKE '/%' AND m.installed_identity!=''
@@ -310,7 +327,7 @@ async fn exact_folder(
     r: &Rejection,
     cfg: &config::Config,
     download_root: &Path,
-) -> Result<(), String> {
+) -> Result<Option<sidecar::Stamp>, String> {
     let root = Path::new(&r.source_root);
     if root.parent() != Some(download_root)
         || tokio::fs::canonicalize(root).await.ok().as_deref() != Some(root)
@@ -339,26 +356,7 @@ async fn exact_folder(
             Err(_) => return Err("Cannot verify a protected directory".into()),
         }
     }
-    if r.recovered_from.is_some() {
-        collection::check_location(r, cfg, download_root).await?;
-    }
-    let mut items = tokio::fs::read_dir(root).await.map_err(|e| e.to_string())?;
-    let file = items
-        .next_entry()
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("Download file is missing")?;
-    if file.file_name().to_str() != Some(&r.relative_path)
-        || !file.file_type().await.map_err(|e| e.to_string())?.is_file()
-        || items
-            .next_entry()
-            .await
-            .map_err(|e| e.to_string())?
-            .is_some()
-    {
-        return Err("The job contains additional files, a link, or a different video".into());
-    }
-    Ok(())
+    collection::check_location(r, cfg, download_root).await
 }
 
 async fn checked_policy(
@@ -456,7 +454,21 @@ pub async fn tick(state: &AppState) -> Result<(), String> {
     }
     let allowed_root = paths::env_nonblank("RYOKAN_FAILED_NZBGET_ROOT");
     let cut = Mode::from_setting("RYOKAN_FAILED_NZBGET_CUT_CLEANUP");
-    check_next(state, mode, cut, allowed_root.as_deref().map(Path::new)).await
+    let root = allowed_root.as_deref().map(Path::new);
+    check_next(state, mode, cut, root).await?;
+    let duplicates = Mode::from_setting("RYOKAN_FAILED_NZBGET_DUPLICATE_CLEANUP");
+    if duplicates != Mode::Off
+        && let Some(root) = root
+        && !crate::services::shutdown::stopping()
+    {
+        duplicates::tick(
+            state,
+            mode == Mode::Apply && duplicates == Mode::Apply,
+            root,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn check_next(
@@ -556,7 +568,7 @@ fn download_root<'a>(
 
 // A policy-only comparison is narrower than a normal import. Only accept
 // an ordinary, unambiguous episode and hold explicit edition markers.
-fn check_episode(r: &Rejection, replacement: &Replacement) -> Result<(), String> {
+fn check_episode(r: &Rejection, release: &str, file: &str) -> Result<(), String> {
     let ordinary =
         media::parse_episode_span(&r.relative_path.to_ascii_lowercase()).is_some_and(|span| {
             !span.special && span.first == r.episodes[0] && span.last == span.first
@@ -564,12 +576,7 @@ fn check_episode(r: &Rejection, replacement: &Replacement) -> Result<(), String>
     if !ordinary {
         return Err("The rejected filename does not confirm one matching episode".into());
     }
-    for name in [
-        &r.release,
-        &r.relative_path,
-        &replacement.release,
-        &replacement.file,
-    ] {
+    for name in [r.release.as_str(), &r.relative_path, release, file] {
         let compact: String = name
             .chars()
             .filter(char::is_ascii_alphanumeric)
@@ -602,45 +609,62 @@ async fn check(
     r: &Rejection,
     allowed_root: Option<&Path>,
 ) -> Result<Check, String> {
-    let replaced = {
+    let replacement_result = {
         let mut conn = state.db.acquire().await.map_err(|e| e.to_string())?;
-        replacement(&mut conn, id, r).await?
+        let found = replacement(&mut conn, id, r).await;
+        // A waiting source can acquire a pre-move fingerprint only when
+        // its own immutable receipt and independent ownership still hold.
+        if let Err(reason) = &found
+            && (allowed_root.is_none() || duplicates::owner(&mut conn, id, r).await.is_err())
+        {
+            return Err(reason.clone());
+        }
+        found
     };
-    let owner = r.owner(&replaced);
     let route = download_clients::get_by_id(&state.db, r.download_client_id)
         .await
         .map_err(|e| e.to_string())?
         .ok_or("Download client unavailable")?;
     let root = download_root(r, allowed_root, &route.download_path)?;
-    exact_folder(r, cfg, root).await?;
+    let note = exact_folder(r, cfg, root).await?;
+    retained_source_guard::native(state, &r.source_owner()).await?;
+    let replaced = match replacement_result {
+        Ok(replacement) => replacement,
+        Err(reason) => {
+            transfer::capture_source(&state.db, id, r).await?;
+            return Err(reason);
+        }
+    };
+    let owner = r.owner(&replaced);
     let source = Path::new(&owner.source);
     let library = Path::new(&replaced.library);
-    let (proof, identity) = snapshot_retained(
-        Path::new(&r.source_root),
-        Path::new(&cfg.media_root),
-        DownloadCopy {
-            source: source.into(),
-            library: library.into(),
-        },
-        &r.source_identity,
-    )?;
-    if identity.cache_key() != replaced.library_identity {
-        return Err("Current library file changed since import".into());
+    let (proof, source_key, library_key, bound) =
+        transfer::verify(&state.db, id, r, &replaced, Path::new(&cfg.media_root)).await?;
+    let moved = source_key != r.source_identity || library_key != replaced.library_identity;
+    if moved {
+        let mut conn = state.db.acquire().await.map_err(|e| e.to_string())?;
+        transfer::claims(&mut conn, r, &source_key, &library_key, &bound).await?;
     }
-    let policy = checked_policy(state, cfg, r, &replaced).await?;
-    retained_source_guard::native(state, &owner).await?;
+    let live_source = Rejection {
+        source_identity: source_key.clone(),
+        ..r.clone()
+    };
+    let live_file = Replacement {
+        library_identity: library_key.clone(),
+        ..replaced.clone()
+    };
+    let policy = checked_policy(state, cfg, &live_source, &live_file).await?;
     // Never use a failed strict comparison as permission to drop tracks.
     // Tdarr receipts remain transitive only for exact video preservation.
     let verify = async {
         let frames = if let Some(stamp) = &replaced.pair_stamp {
-            if proof.continuity_stamp().as_ref() != Some(stamp) {
+            if !bound.moved_preservation() && proof.continuity_stamp().as_ref() != Some(stamp) {
                 return Err("The rejected file or Tdarr output changed after verification".into());
             }
             preservation::verify(source, library, &policy, None).await?;
             None
         } else if cut != Mode::Off && preservation::cut::different_video(source, library).await? {
-            collection::check_location(r, cfg, root).await?;
-            check_episode(r, &replaced)?;
+            check_episode(r, &replaced.release, &replaced.file)?;
             retained_source_guard::verify_source_title(&state.db, &owner, true).await?;
             Some(preservation::cut::verify(source, library, &policy).await?)
         } else {
@@ -656,6 +680,9 @@ async fn check(
         result = verify => result?,
     };
     proof.recheck()?;
+    if exact_folder(r, cfg, root).await? != note {
+        return Err("The job contents changed during verification".into());
+    }
     if cut_proof.is_some() && cut == Mode::Preview {
         return Ok(Check::CutPreview);
     }
@@ -683,7 +710,7 @@ async fn check(
     {
         return Err("Settings or client ownership changed during verification".into());
     }
-    if policy != checked_policy(state, &current, r, &replaced).await? {
+    if policy != checked_policy(state, &current, &live_source, &live_file).await? {
         return Err("Effective requirements changed during verification".into());
     }
     retained_source_guard::native(state, &owner).await?;
@@ -699,7 +726,12 @@ async fn check(
     if replacement(&mut tx, id, r).await? != replaced {
         return Err("Replacement receipt changed".into());
     }
-    exact_folder(r, &current, root).await?;
+    if moved {
+        transfer::claims(&mut tx, r, &source_key, &library_key, &bound).await?;
+    }
+    if exact_folder(r, &current, root).await? != note {
+        return Err("The job contents changed during verification".into());
+    }
     proof.recheck()?;
     let stage = root
         .join(format!(
@@ -725,10 +757,12 @@ async fn check(
     if replacement(&mut tx, id, r).await? != replaced {
         return Err("Replacement receipt changed".into());
     }
+    if moved {
+        transfer::claims(&mut tx, r, &source_key, &library_key, &bound).await?;
+    }
     retained_policy::confirm(&state.db, r.series_id, &policy).await?;
-    exact_folder(r, &current, root).await?;
-    if cut_proof.is_some() {
-        collection::check_location(r, &current, root).await?;
+    if exact_folder(r, &current, root).await? != note {
+        return Err("The job contents changed during verification".into());
     }
     proof.retire_isolated(&stage)?;
     let mut event = library_activity::Event::new(
@@ -745,6 +779,8 @@ async fn check(
     event.provider_id = Some(r.provider_id);
     event.grab_id = Some(r.grab_id);
     event.detail=serde_json::json!({"version":1,"source_root":r.source_root,"source":owner.source,
+        "preserved_nfo":note.is_some(),"pre_move_identity_verified":moved,
+        "current_source_identity":source_key,"current_library_identity":library_key,
         "source_identity":r.source_identity,"replacement":replaced.library,"replacement_identity":replaced.library_identity,
         "compared_cut_frames":cut_proof.as_ref().map(|proof| proof.frames),"cut_timing":cut_proof,"replacement_grab":replaced.grab_id,"episodes":r.episodes,"verified_through_tdarr":replaced.pair_stamp.is_some()}).to_string();
     if !library_activity::insert_event(&mut *tx, event)
