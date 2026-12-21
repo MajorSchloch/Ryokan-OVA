@@ -190,8 +190,7 @@ fn digest(path: &Path, expected: &Stamp) -> Result<Vec<u8>, String> {
     Ok(hasher.finalize().to_vec())
 }
 
-/// Duplicate comparison is stricter than transfer verification: it always
-/// requires the exact original path identity and a fresh scan of each file.
+/// Hash the complete file only if it still has the supplied live identity.
 pub(super) async fn digest_original(path: &Path, original: &str) -> Result<Vec<u8>, String> {
     let stamp = Stamp::read(path)?;
     if stamp.identity.cache_key() != original {
@@ -205,7 +204,7 @@ pub(super) async fn digest_original(path: &Path, original: &str) -> Result<Vec<u
 
 /// A same-volume replacement is never a transfer. Reconstruct the original
 /// device and inode with the current size and mtime and require the exact key.
-fn moved(original: &str, now: &FileIdentity) -> bool {
+pub(super) fn moved(original: &str, now: &FileIdentity) -> bool {
     fn number(part: &str) -> Option<u64> {
         part.strip_prefix("Some(")?.strip_suffix(')')?.parse().ok()
     }
@@ -346,6 +345,12 @@ pub(super) async fn capture_source(db: &SqlitePool, id: i64, r: &Rejection) -> R
         .map(|_| ())
 }
 
+pub(super) fn enabled(root: &Path) -> bool {
+    paths::env_nonblank("RYOKAN_FAILED_NZBGET_TRANSFER").as_deref() == Some("verify")
+        && paths::env_nonblank("RYOKAN_FAILED_NZBGET_ROOT")
+            .is_some_and(|allowed| Path::new(&allowed) == root)
+}
+
 pub(super) async fn verify(
     db: &SqlitePool,
     id: i64,
@@ -353,9 +358,7 @@ pub(super) async fn verify(
     replaced: &Replacement,
     media_root: &Path,
 ) -> Result<(VerifiedBatch, String, String, Bound), String> {
-    let enabled = paths::env_nonblank("RYOKAN_FAILED_NZBGET_TRANSFER").as_deref() == Some("verify")
-        && paths::env_nonblank("RYOKAN_FAILED_NZBGET_ROOT")
-            .is_some_and(|root| Path::new(&r.source_root).parent() == Some(Path::new(&root)));
+    let enabled = Path::new(&r.source_root).parent().is_some_and(enabled);
     verify_pair(db, id, r, replaced, media_root, enabled).await
 }
 

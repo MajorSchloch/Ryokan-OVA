@@ -426,3 +426,177 @@ async fn paused_processing_never_marks_a_pair_held_or_delays_reactivation() {
     tick(&f.state, false, &root).await.unwrap();
     expect(db, "preview").await;
 }
+
+// Model two original NZBGet failures moved together, before fingerprint
+// capture existed. Both current paths and all comparisons use real files.
+async fn migrated_pair(different: bool) -> (NzbgetCleanupFixture, PathBuf, PathBuf) {
+    use sha2::{Digest, Sha256};
+    let (f, root, source) = setup_named(
+        different,
+        Some("Example.Anime.S01E01.episode.1.720p.UNCENSORED.OV.mkv"),
+    )
+    .await;
+    let db = &f.state.db;
+    let records: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id,detail FROM library_activity WHERE action='Download file rejected' ORDER BY id",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(records.len(), 2);
+    for (id, value) in records {
+        let mut detail: serde_json::Value = serde_json::from_str(&value).unwrap();
+        let path = Path::new(detail["source_root"].as_str().unwrap())
+            .join(detail["relative_path"].as_str().unwrap());
+        let mut old = identity(&path).await.unwrap();
+        old.device = Some(old.device.unwrap() ^ 1);
+        old.inode = Some(100 + id as u64);
+        detail["source_identity"] = old.cache_key().into();
+        let detail = detail.to_string();
+        let key = format!(
+            "download_file_rejected:{}",
+            hex::encode(Sha256::digest(&detail))
+        );
+        sqlx::query("UPDATE library_activity SET operation_key=?,detail=? WHERE id=?")
+            .bind(key)
+            .bind(detail)
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT OR REPLACE INTO media_probe_cache(path,mtime,size,identity,probe_json,cached_at)
+            SELECT ?,0,?,?,json_object('streams',json_array(json_object('codec_type','video','height',720))),occurred_at
+            FROM library_activity WHERE id=?",
+        )
+        .bind(path.to_str())
+        .bind(old.size as i64)
+        .bind(old.cache_key())
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO library_activity(operation_key,action,title,reason,detail,grab_id,series_id,provider_id,note)
+             SELECT 'failed:'||g.id||':'||g.grabbed_at||':'||?1,'Failed',a.title,?1,g.torrent_name,g.id,a.series_id,a.provider_id,''
+             FROM library_activity a JOIN grabbed_torrents g ON g.id=a.grab_id WHERE a.id=?2")
+            .bind(grabbed_torrents::REQUIREMENTS_FAILURE).bind(id).execute(db).await.unwrap();
+    }
+    (f, root, source)
+}
+
+#[tokio::test]
+async fn retries_a_migrated_pair_without_fabricating_a_transfer_receipt() {
+    let (f, root, source) = migrated_pair(false).await;
+    let db = &f.state.db;
+    let library = identity(&f.library_file).await;
+    let keeper = identity(&f.source).await.unwrap();
+    let duplicate = identity(&source).await.unwrap();
+    sqlx::query("INSERT INTO failed_source_duplicates
+        SELECT max(rejection_id),min(rejection_id),'held','Original identity changed',0 FROM failed_source_checks")
+        .execute(db).await.unwrap();
+    run(&f.state, true, &root, false).await.unwrap();
+    expect(db, "held").await;
+    assert!(source.is_file() && f.source.is_file());
+    sqlx::query("UPDATE failed_source_duplicates SET next_check=0")
+        .execute(db)
+        .await
+        .unwrap();
+    run(&f.state, false, &root, true).await.unwrap();
+    expect(db, "preview").await;
+    assert!(source.is_file() && f.source.is_file());
+    run(&f.state, true, &root, true).await.unwrap();
+    expect(db, "removed").await;
+    assert!(!source.exists());
+    assert_eq!(identity(&f.source).await, Some(keeper.clone()));
+    assert_eq!(identity(&f.library_file).await, library);
+    let event: String = sqlx::query_scalar(
+        "SELECT detail FROM library_activity WHERE action='Failed download source cleaned'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let receipt: serde_json::Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(receipt["compared_after_move"], true);
+    assert_eq!(receipt["current_source_identity"], duplicate.cache_key());
+    assert_eq!(receipt["current_survivor_identity"], keeper.cache_key());
+    assert_ne!(
+        receipt["source_identity"],
+        receipt["current_source_identity"]
+    );
+    let done: bool = sqlx::query_scalar("SELECT EXISTS(
+        SELECT 1 FROM failed_source_duplicates d
+        JOIN failed_source_checks c ON c.rejection_id=d.rejection_id
+        JOIN failed_source_checks k ON k.rejection_id=d.survivor_id
+        WHERE d.status='removed' AND c.status='removed' AND k.status NOT IN ('removed','interrupted'))
+        AND NOT EXISTS(SELECT 1 FROM failed_source_fingerprints)")
+        .fetch_one(db).await.unwrap();
+    assert!(done);
+}
+
+#[tokio::test]
+async fn matching_size_after_a_move_still_needs_both_original_attempts_and_fresh_identical_bytes() {
+    for case in [
+        "bytes",
+        "probe",
+        "empty probe",
+        "failure",
+        "mtime",
+        "fingerprint",
+        "during claim",
+    ] {
+        let (f, root, source) = migrated_pair(case == "bytes").await;
+        let db = &f.state.db;
+        match case {
+            "bytes" => (),
+            "probe" => {
+                sqlx::query("UPDATE media_probe_cache SET cached_at='2000-01-01' WHERE path=?")
+                    .bind(f.source.to_str())
+                    .execute(db)
+                    .await
+                    .unwrap();
+            }
+            "empty probe" => {
+                sqlx::query("UPDATE media_probe_cache SET probe_json='{}'")
+                    .execute(db)
+                    .await
+                    .unwrap();
+            }
+            "failure" => {
+                sqlx::query("UPDATE library_activity SET detail='reused' WHERE action='Failed'")
+                    .execute(db)
+                    .await
+                    .unwrap();
+            }
+            "mtime" => fs::File::open(&source)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap(),
+            "fingerprint" => {
+                sqlx::query("INSERT INTO failed_source_fingerprints(rejection_id,binding,identity,stamp,digest)
+                    SELECT id,operation_key,detail->>'$.source_identity','stamp',zeroblob(32) FROM library_activity
+                    WHERE action='Download file rejected' AND grab_id=?")
+                    .bind(f.grab_id).execute(db).await.unwrap();
+            }
+            _ => {
+                sqlx::query(
+                    "CREATE TRIGGER lose_evidence AFTER UPDATE OF status ON failed_source_checks
+                    WHEN NEW.status='interrupted' BEGIN DELETE FROM media_probe_cache; END",
+                )
+                .execute(db)
+                .await
+                .unwrap();
+            }
+        }
+        run(&f.state, true, &root, true).await.unwrap();
+        expect(
+            db,
+            match case {
+                "bytes" => "different",
+                "during claim" => "interrupted",
+                _ => "held",
+            },
+        )
+        .await;
+        assert!(source.is_file() && f.source.is_file() && f.library_file.is_file());
+    }
+}

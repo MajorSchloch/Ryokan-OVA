@@ -5,7 +5,9 @@ use super::super::nzbget_cleanup_files::{DownloadCopy, snapshot_retained};
 use super::{
     AppState, Path, Rejection, SqliteConnection, SqlitePool, check_episode_number, collection,
     config, download_clients, download_root, exact_folder, library_activity, retained_source_guard,
+    transfer,
 };
+use crate::services::media_info::FileIdentity;
 
 pub(super) async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(
@@ -20,6 +22,15 @@ pub(super) async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
 }
 
 pub(super) async fn tick(state: &AppState, apply: bool, allowed_root: &Path) -> Result<(), String> {
+    run(state, apply, allowed_root, transfer::enabled(allowed_root)).await
+}
+
+async fn run(
+    state: &AppState,
+    apply: bool,
+    allowed_root: &Path,
+    allow_move: bool,
+) -> Result<(), String> {
     if crate::services::shutdown::stopping() {
         return Ok(());
     }
@@ -33,7 +44,7 @@ pub(super) async fn tick(state: &AppState, apply: bool, allowed_root: &Path) -> 
     let Some((id, keep_id)) = pair else {
         return Ok(());
     };
-    let (status, reason) = match check(state, apply, allowed_root, id, keep_id).await {
+    let (status, reason) = match check(state, apply, allowed_root, id, keep_id, allow_move).await {
         Ok(Comparison::Removed) => return Ok(()),
         Ok(Comparison::Different) => (
             "different",
@@ -90,7 +101,7 @@ pub(super) async fn owner(db: &mut SqliteConnection, id: i64, r: &Rejection) -> 
     if &job.receipt != r || reserved {
         return Err("The rejection receipt changed or another cleanup needs this copy".into());
     }
-    job.owner(db, None).await
+    job.owner(db, None, None).await
 }
 
 struct Job {
@@ -117,7 +128,12 @@ impl Job {
         })
     }
 
-    async fn owner(&self, db: &mut SqliteConnection, stage: Option<&str>) -> Result<(), String> {
+    async fn owner(
+        &self,
+        db: &mut SqliteConnection,
+        stage: Option<&str>,
+        moved_key: Option<&str>,
+    ) -> Result<(), String> {
         let r = &self.receipt;
         let source = Path::new(&r.source_root).join(&r.relative_path);
         let query = format!(
@@ -143,6 +159,8 @@ impl Job {
             .bind(&self.key)
             .bind(&self.detail)
             .bind(stage)
+            .bind(moved_key)
+            .bind(crate::models::grabbed_torrents::REQUIREMENTS_FAILURE)
             .fetch_one(&mut *db)
             .await
             .map_err(error)?;
@@ -151,16 +169,48 @@ impl Job {
                 "Download ownership, client route or review state cannot be confirmed".into(),
             );
         }
-        crate::models::removal_sources::guard_source(
-            db,
-            &r.job_key,
-            Path::new(&r.source_root),
-            &source,
-            &r.source_identity,
-            None,
-        )
-        .await
+        for key in [Some(r.source_identity.as_str()), moved_key]
+            .into_iter()
+            .flatten()
+        {
+            crate::models::removal_sources::guard_source(
+                db,
+                &r.job_key,
+                Path::new(&r.source_root),
+                &source,
+                key,
+                None,
+            )
+            .await?;
+        }
+        Ok(())
     }
+}
+
+// This validates a pair for deduplication only. A matching live digest says
+// nothing about either pre-move file, and can never authorize the removal of
+// the last copy. Both independent jobs must have crossed the same volumes.
+fn paired_move(
+    original: &str,
+    source: &FileIdentity,
+    retained: &str,
+    keeper: &FileIdentity,
+) -> Result<bool, String> {
+    if source.cache_key() == original && keeper.cache_key() == retained {
+        return Ok(false);
+    }
+    // moved() checks every field, including nanosecond mtime, and validates
+    // the v2 device and inode fields before we compare the old pair.
+    if transfer::moved(original, source)
+        && transfer::moved(retained, keeper)
+        && original.rsplit(':').nth(1) == retained.rsplit(':').nth(1)
+        && original.rsplit(':').next() != retained.rsplit(':').next()
+        && source.device == keeper.device
+        && source.inode != keeper.inode
+    {
+        return Ok(true);
+    }
+    Err("The rejected files do not establish a common storage move".into())
 }
 
 // Even two matching copies must not contradict a recorded pre-move
@@ -173,7 +223,8 @@ async fn confirm_digests(
     let conflict: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM failed_source_fingerprints f
          JOIN library_activity a ON a.id=f.rejection_id AND a.operation_key=f.binding
-         WHERE f.rejection_id IN (?,?) AND f.digest!=?)",
+         WHERE f.rejection_id IN (?,?) AND
+            (f.digest!=? OR f.identity IS NOT a.detail->>'$.source_identity'))",
     )
     .bind(ids.0)
     .bind(ids.1)
@@ -199,13 +250,14 @@ async fn check(
     root: &Path,
     id: i64,
     keep_id: i64,
+    allow_move: bool,
 ) -> Result<Comparison, String> {
     let (source, keeper) = {
         let mut db = state.db.acquire().await.map_err(error)?;
         let source = Job::load(&mut db, id).await?;
         let keeper = Job::load(&mut db, keep_id).await?;
-        source.owner(&mut db, None).await?;
-        keeper.owner(&mut db, None).await?;
+        source.owner(&mut db, None, None).await?;
+        keeper.owner(&mut db, None, None).await?;
         (source, keeper)
     };
     let r = &source.receipt;
@@ -246,14 +298,32 @@ async fn check(
         source: Path::new(&owner.source).to_owned(),
         library: Path::new(&kept_owner.source).to_owned(),
     };
+    let live = super::super::retained_cleanup::identity(&copy.source)
+        .await
+        .ok_or("Cannot identify the rejected download")?;
+    let source_key = live.cache_key();
     let (proof, identity) = snapshot_retained(
         Path::new(&r.source_root),
         Path::new(&keep.source_root),
         copy.clone(),
-        &r.source_identity,
+        &source_key,
     )?;
-    if identity.size == 0 || identity.cache_key() != keep.source_identity {
+    if identity.size == 0 || identity.size != live.size {
         return Err("The retained download changed since inspection".into());
+    }
+    let keeper_key = identity.cache_key();
+    let moved = paired_move(&r.source_identity, &live, &keep.source_identity, &identity)?;
+    if moved && !allow_move {
+        return Err(
+            "Both copies moved. Enable storage transfer verification to compare them".into(),
+        );
+    }
+    let new_source = moved.then_some(source_key.as_str());
+    let new_keeper = moved.then_some(keeper_key.as_str());
+    if moved {
+        let mut db = state.db.acquire().await.map_err(error)?;
+        source.owner(&mut db, None, new_source).await?;
+        keeper.owner(&mut db, None, new_keeper).await?;
     }
     let verify = || async {
         for job in [&owner, &kept_owner] {
@@ -264,8 +334,8 @@ async fn check(
     };
     let initial = async {
         verify().await?;
-        let digest = super::transfer::digest_original(&copy.source, &r.source_identity).await?;
-        let other = super::transfer::digest_original(&copy.library, &keep.source_identity).await?;
+        let digest = transfer::digest_original(&copy.source, &source_key).await?;
+        let other = transfer::digest_original(&copy.library, &keeper_key).await?;
         Ok::<_, String>((digest == other).then_some(digest))
     };
     let digest = tokio::select! {
@@ -288,6 +358,8 @@ async fn check(
     };
     if !apply {
         let mut db = state.db.acquire().await.map_err(error)?;
+        source.owner(&mut db, None, new_source).await?;
+        keeper.owner(&mut db, None, new_keeper).await?;
         confirm_digests(&mut db, (id, keep_id), &digest).await?;
         return Ok(Comparison::Preview);
     }
@@ -329,8 +401,8 @@ async fn check(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(error)?;
-    source.owner(&mut tx, None).await?;
-    keeper.owner(&mut tx, None).await?;
+    source.owner(&mut tx, None, new_source).await?;
+    keeper.owner(&mut tx, None, new_keeper).await?;
     confirm_digests(&mut tx, (id, keep_id), &digest).await?;
     recheck().await?;
     let protected: bool = sqlx::query_scalar(
@@ -377,8 +449,8 @@ async fn check(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(error)?;
-    source.owner(&mut tx, Some(stage)).await?;
-    keeper.owner(&mut tx, None).await?;
+    source.owner(&mut tx, Some(stage), new_source).await?;
+    keeper.owner(&mut tx, None, new_keeper).await?;
     confirm_digests(&mut tx, (id, keep_id), &digest).await?;
     let reason = format!(
         "Removed one byte-identical download. Kept the original of job #{} for review.",
@@ -413,6 +485,8 @@ async fn check(
         "source_identity": r.source_identity, "episodes": r.episodes,
         "preserved_nfo": note.is_some(), "survivor_grab": keep.grab_id,
         "survivor": kept_owner.source, "survivor_identity": keep.source_identity,
+        "compared_after_move": moved, "current_source_identity": source_key,
+        "current_survivor_identity": keeper_key,
         "compared_bytes": identity.size, "sha256": hex::encode(digest)
     })
     .to_string();

@@ -141,6 +141,8 @@ Ryokan can account for a constant clock offset when both videos start within 100
 
 A successful preview appears with the failed download’s check reason. Enabling both apply settings schedules another verification before removal. Activity records the matched frame count, the first matched time difference in microseconds and the leading and trailing padding frame counts for each file. This setting does not change library files, change normal import rules or override a missing migration receipt.
 
+When Tdarr replaces a verified single-episode hardlink import, the protected torrent file can still identify the original import. With `RYOKAN_TDARR_DB` configured, Ryokan checks that file against the original import record and verifies Tdarr’s completed worker and health records for the current library file. It compares the rejected download directly with the current library encode, including the target, playback and cut checks above. It repeats the Tdarr check before removal. A pending job, changed file or missing link in that history keeps the download for review. Only the rejected NZBGet video can be removed. The torrent file and its client job stay intact.
+
 ### Duplicate rejected downloads
 
 Set `RYOKAN_FAILED_NZBGET_DUPLICATE_CLEANUP=preview` and configure `RYOKAN_FAILED_NZBGET_ROOT` to compare two rejected downloads of the same episode. The main failed-source setting must also be on. Both settings must be `apply` to delete a duplicate. This check is off by default.
@@ -148,6 +150,8 @@ Set `RYOKAN_FAILED_NZBGET_DUPLICATE_CLEANUP=preview` and configure `RYOKAN_FAILE
 Ryokan checks at most one pair per cleanup cycle. Both jobs need original rejection receipts, separate inactive files, the same client and episode, and matching current ownership. Reconstructed jobs, partial imports, active downloads, conflicts and recovery claims stay protected. Equal sizes qualify a pair for a full SHA-256 comparison. A confirmed mismatch keeps both files and ends duplicate checks for that pair of attempts. Temporary holds retry after a day.
 
 Different edition labels are allowed only when the two videos match byte for byte and both filenames confirm the same ordinary episode. Comparisons of different encodes still hold possible alternate cuts.
+
+For retries that moved together before Ryokan recorded fingerprints, enable `RYOKAN_FAILED_NZBGET_TRANSFER=verify` as well. Each job needs its own original inspection, rejection and failure records. Both files must have moved between the same two filesystems, with separate identities, unchanged paths, sizes and exact modification times. Ryokan reads both files and compares their full digests. This proves they are identical today and allows removal of one redundant copy only. It never creates a historical fingerprint or authorizes removal of the last copy.
 
 For identical videos, Ryokan keeps the older rejection and removes only the redundant video, even if a library replacement is still pending. The surviving video remains subject to ordinary replacement checks. A duplicate decision never marks the episode as imported. **Downloads → Storage** shows the last comparison. Activity records the surviving job and comparison digest. An interrupted removal protects both jobs for review.
 
