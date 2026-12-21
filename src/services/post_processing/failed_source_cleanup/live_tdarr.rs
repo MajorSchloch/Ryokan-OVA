@@ -153,9 +153,11 @@ impl Proof {
     pub(super) async fn confirm(
         &self,
         db: &mut SqliteConnection,
+        rejection_id: i64,
         r: &Rejection,
         file: &Replacement,
     ) -> Result<(), String> {
+        super::transfer::confirm_rejection(db, rejection_id, r).await?;
         if receipt(db, r, file).await?.as_ref() != Some(&self.receipt) {
             return Err("The protected input receipt changed during comparison".into());
         }

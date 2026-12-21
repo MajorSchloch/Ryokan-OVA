@@ -741,7 +741,7 @@ async fn check(
     {
         live.attest(&replaced).await?;
         let mut conn = state.db.acquire().await.map_err(|e| e.to_string())?;
-        live.confirm(&mut conn, r, &replaced).await?;
+        live.confirm(&mut conn, id, r, &replaced).await?;
     }
     if exact_folder(r, cfg, root).await? != note {
         return Err("The job contents changed during verification".into());
@@ -796,7 +796,7 @@ async fn check(
         transfer::claims(&mut tx, r, &source_key, &library_key, transfer).await?;
     }
     if let Some(live) = &live {
-        live.confirm(&mut tx, r, &replaced).await?;
+        live.confirm(&mut tx, id, r, &replaced).await?;
     }
     if exact_folder(r, &current, root).await? != note {
         return Err("The job contents changed during verification".into());
@@ -830,7 +830,7 @@ async fn check(
         transfer::claims(&mut tx, r, &source_key, &library_key, transfer).await?;
     }
     if let Some(live) = &live {
-        live.confirm(&mut tx, r, &replaced).await?;
+        live.confirm(&mut tx, id, r, &replaced).await?;
     }
     retained_policy::confirm(&state.db, r.series_id, &policy).await?;
     if exact_folder(r, &current, root).await? != note {

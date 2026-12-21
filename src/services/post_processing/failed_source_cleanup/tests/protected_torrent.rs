@@ -99,6 +99,23 @@ async fn verifies_live_tdarr_replacement_without_retiring_or_touching_the_torren
     fs::rename(&torrent, &input).unwrap();
     assert!(run(Mode::Apply, Mode::Apply).await.is_err());
     fs::rename(&input, &torrent).unwrap();
+    let replaced = replacement(&mut db.acquire().await.unwrap(), id, &r)
+        .await
+        .unwrap();
+    let proof = live_tdarr::Proof::load(db, &r, &replaced, Path::new(&cfg.media_root), &tdarr)
+        .await
+        .unwrap()
+        .unwrap();
+    // The failed attempt and the accepted input must remain valid even
+    // when the comparison takes long enough for another worker to act.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("UPDATE library_activity SET detail='{}' WHERE id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(proof.confirm(&mut tx, id, &r, &replaced).await.is_err());
+    tx.rollback().await.unwrap();
     let td_db = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&tdarr))
         .await
@@ -108,6 +125,7 @@ async fn verifies_live_tdarr_replacement_without_retiring_or_touching_the_torren
         .execute(&td_db)
         .await
         .unwrap();
+    assert!(matches!(proof.attest(&replaced).await,Err(e) if e.contains("work queue")));
     assert!(matches!(run(Mode::Apply, Mode::Apply).await,Err(e) if e.contains("work queue")));
     sqlx::query("DELETE FROM stagedjsondb")
         .execute(&td_db)

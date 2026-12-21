@@ -39,6 +39,14 @@ fn error(e: impl std::fmt::Display) -> String {
     format!("Storage transfer verification failed: {e}")
 }
 
+pub(super) async fn confirm_rejection(
+    db: &mut SqliteConnection,
+    id: i64,
+    r: &Rejection,
+) -> Result<(), String> {
+    binding(db, id, r, None, true).await.map(|_| ())
+}
+
 /// Bind to the exact rejection and (for the second endpoint) the complete
 /// import receipt, including the attempt, client job and installed identity.
 async fn binding(
