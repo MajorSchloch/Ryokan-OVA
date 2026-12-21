@@ -18,7 +18,7 @@ const FAILED_AT: &str = "2026-03-10 10:00:00";
 const SEEN_AT: &str = "2026-03-10 10:30:00";
 const PLACED_AT: &str = "2026-03-11 12:00:00";
 
-async fn setup(real_media: bool) -> (NzbgetCleanupFixture, i64, Rejection) {
+pub(super) async fn setup(real_media: bool) -> (NzbgetCleanupFixture, i64, Rejection) {
     setup_with_path(real_media, true).await
 }
 
@@ -161,6 +161,19 @@ async fn cleanup_route_keeps_replacement_evidence_but_respects_opt_out_and_route
         .unwrap();
         assert!(!eligible().await);
     }
+    assert!(f.source.is_file() && f.library_file.is_file());
+}
+
+#[tokio::test]
+async fn partial_import_evidence_protects_a_failed_job_with_a_qualifying_replacement() {
+    let (f, id, rejection) = setup(false).await;
+    let db = &f.state.db;
+    let mut conn = db.acquire().await.unwrap();
+    assert!(replacement(&mut conn, id, &rejection).await.is_ok());
+    sqlx::query("UPDATE grabbed_torrents SET imported_episode_coverage=json_object('1',json_array(1)) WHERE id=?")
+        .bind(rejection.grab_id).execute(&mut *conn).await.unwrap();
+    assert!(replacement(&mut conn, id, &rejection).await.is_err());
+    assert!(duplicates::owner(&mut conn, id, &rejection).await.is_err());
     assert!(f.source.is_file() && f.library_file.is_file());
 }
 
@@ -1098,7 +1111,7 @@ async fn different_encode_requires_unambiguous_single_episode_and_no_edition_mar
     let (f, id, mut r) = setup(false).await;
     let mut conn = f.state.db.acquire().await.unwrap();
     let mut file = replacement(&mut conn, id, &r).await.unwrap();
-    assert!(check_episode(&r, &file).is_ok());
+    assert!(check_episode(&r, &file.release, &file.file).is_ok());
     let original = r.relative_path.clone();
     for name in [
         "Series - 02.mkv",
@@ -1108,11 +1121,14 @@ async fn different_encode_requires_unambiguous_single_episode_and_no_edition_mar
         "episode.mkv",
     ] {
         r.relative_path = name.to_string();
-        assert!(check_episode(&r, &file).is_err(), "{name}");
+        assert!(
+            check_episode(&r, &file.release, &file.file).is_err(),
+            "{name}"
+        );
     }
     r.relative_path = original;
     file.release = "Example Anime - 01 Director's Cut".into();
-    assert!(check_episode(&r, &file).is_err());
+    assert!(check_episode(&r, &file.release, &file.file).is_err());
 }
 
 #[tokio::test]
@@ -1147,6 +1163,11 @@ async fn different_encode_rechecks_the_unpacked_name_even_for_a_verified_grab() 
     let file = replacement(&mut db.acquire().await.unwrap(), id, &r)
         .await
         .unwrap();
+    r.relative_path = "Example.Anime.S01E01.1080p.mkv".into();
+    let first = r.owner(&file);
+    retained_source_guard::verify_source_title(db, &first, true)
+        .await
+        .unwrap();
     for filename in ["Other Name - 01.mkv", "Example Anime - S03E01.mkv"] {
         r.relative_path = filename.into();
         let owner = r.owner(&file);
@@ -1160,5 +1181,169 @@ async fn different_encode_rechecks_the_unpacked_name_even_for_a_verified_grab() 
                 .await
                 .is_err()
         );
+    }
+    sqlx::query("UPDATE series SET title='Example Anime Season 2' WHERE id=?")
+        .bind(r.series_id)
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(
+        retained_source_guard::verify_source_title(db, &first, true)
+            .await
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn matching_nfo_must_be_single_bounded_plain_text_and_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let video = "Example - 01.mkv";
+    fs::write(root.join(video), b"video").unwrap();
+    let inspect = || sidecar::inspect(root, video);
+    assert_eq!(inspect().unwrap(), None);
+    let note = root.join("Example - 01.NFO");
+    fs::write(&note, "Release\r\nEpisode 1\n").unwrap();
+    let original = inspect().unwrap();
+    assert!(original.is_some());
+    fs::write(&note, "Release\r\nEpisode 2\n").unwrap();
+    assert_ne!(original, inspect().unwrap());
+    let second = root.join("Example - 01.txt");
+    fs::write(&second, "unrelated").unwrap();
+    assert!(inspect().is_err());
+    fs::remove_file(second).unwrap();
+    fs::remove_file(&note).unwrap();
+    for name in [
+        "Other.nfo",
+        "Example - 01.en.srt",
+        "Example - 01.mkv.nfo",
+        "extra.mkv",
+    ] {
+        let other = root.join(name);
+        fs::write(&other, "note").unwrap();
+        assert!(inspect().is_err());
+        fs::remove_file(other).unwrap();
+    }
+    fs::create_dir(&note).unwrap();
+    assert!(inspect().is_err());
+    fs::remove_dir(&note).unwrap();
+    for bytes in [vec![], vec![0xFF], b"abc\0bin".to_vec(), vec![b'x'; 65537]] {
+        fs::write(&note, bytes).unwrap();
+        assert!(inspect().is_err());
+    }
+    let external = tempfile::NamedTempFile::new().unwrap();
+    fs::write(external.path(), b"note").unwrap();
+    fs::remove_file(&note).unwrap();
+    fs::hard_link(external.path(), &note).unwrap();
+    assert!(inspect().is_err());
+    fs::remove_file(&note).unwrap();
+    std::os::unix::fs::symlink(external.path(), &note).unwrap();
+    assert!(inspect().is_err());
+    assert_eq!(fs::read(external.path()).unwrap(), b"note");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nfo_does_not_authorize_removal_or_block_an_otherwise_proven_job() {
+    if !fixture::tools_available() {
+        return;
+    }
+    for recovered in [false, true] {
+        let (f, root) = if recovered {
+            legacy_failure(true).await
+        } else {
+            let (f, _, _) = setup(true).await;
+            let root = f.source.parent().unwrap().parent().unwrap().to_owned();
+            (f, root)
+        };
+        let db = &f.state.db;
+        let library = fs::read(&f.library_file).unwrap();
+        let note = f.source.with_extension("nfo");
+        let extra = f.source.with_extension("srt");
+        fs::write(&note, "Release info").unwrap();
+        fs::write(&extra, "other").unwrap();
+        if recovered {
+            assert_eq!(
+                collection::scan(db, vec![root.clone()], true)
+                    .await
+                    .unwrap()
+                    .queued,
+                0
+            );
+        }
+        f.verify_native_cleanup();
+        check_next(&f.state, Mode::Apply, Mode::Off, Some(&root))
+            .await
+            .unwrap();
+        assert!(f.source.is_file() && extra.is_file());
+        fs::remove_file(extra).unwrap();
+        if recovered {
+            assert_eq!(
+                collection::scan(db, vec![root.clone()], true)
+                    .await
+                    .unwrap()
+                    .queued,
+                1
+            );
+        }
+        sqlx::query("UPDATE failed_source_checks SET next_check=0")
+            .execute(db)
+            .await
+            .unwrap();
+        check_next(&f.state, Mode::Preview, Mode::Off, Some(&root))
+            .await
+            .unwrap();
+        assert!(f.source.is_file());
+        check_next(&f.state, Mode::Apply, Mode::Off, Some(&root))
+            .await
+            .unwrap();
+        let status: (String, String) =
+            sqlx::query_as("SELECT status, reason FROM failed_source_checks")
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(status.0, "removed", "{status:?}");
+        assert!(!f.source.exists());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "Release info");
+        assert_eq!(fs::read(&f.library_file).unwrap(), library);
+        let events:i64=sqlx::query_scalar("SELECT COUNT(*) FROM library_activity WHERE action='Failed download source cleaned' AND json_extract(detail,'$.preserved_nfo')=1").fetch_one(db).await.unwrap();
+        assert_eq!(events, 1);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_waiting_or_changed_replacement_never_prevents_sealing_the_original_alone() {
+    for missing in [false, true] {
+        let (f, id, rejection) = setup(false).await;
+        let db = &f.state.db;
+        let root = f.source.parent().unwrap().parent().unwrap();
+        if missing {
+            sqlx::query("DELETE FROM episode_quality_tags")
+                .execute(db)
+                .await
+                .unwrap();
+        } else {
+            fs::write(&f.library_file, b"unverified later encode").unwrap();
+        }
+        let library = fs::read(&f.library_file).unwrap();
+        let original = fs::read(&f.source).unwrap();
+        f.verify_native_cleanup();
+        check_next(&f.state, Mode::Apply, Mode::Apply, Some(root))
+            .await
+            .unwrap();
+        let seals: Vec<(String, String)> = sqlx::query_as(
+            "SELECT c.status,f.identity FROM failed_source_checks c
+             JOIN failed_source_fingerprints f ON c.rejection_id=f.rejection_id
+             WHERE c.rejection_id=?",
+        )
+        .bind(id)
+        .fetch_all(db)
+        .await
+        .unwrap();
+        assert_eq!(seals, [("held".into(), rejection.source_identity)]);
+        assert_eq!(fs::read(&f.source).unwrap(), original);
+        assert_eq!(fs::read(&f.library_file).unwrap(), library);
     }
 }

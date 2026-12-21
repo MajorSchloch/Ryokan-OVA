@@ -157,10 +157,26 @@ pub(super) async fn verify_source_title(
             let aliases = misgrab::aliases_for_grab(db, &grab, &names)
                 .await
                 .ok_or("Cannot verify source title")?;
+            // The release matcher represents an unnumbered title as 0.
+            // Treat it as S01 for strict filename checks only. The series-row
+            // fallback also uses 0 when a later season is explicit in the
+            // title but its provider details are absent. Keep that case held.
+            let expected_season = if require_filename && aliases.expected_season == 0 {
+                if aliases
+                    .own
+                    .iter()
+                    .any(|title| crate::services::auto_search::parse_release_season(title) > 1)
+                {
+                    return Err("The rejected episode season could not be confirmed".into());
+                }
+                1
+            } else {
+                aliases.expected_season
+            };
             if require_filename
                 && media::parse_episode_span(&name.to_ascii_lowercase())
                     .and_then(|span| span.season)
-                    .is_some_and(|n| n != aliases.expected_season)
+                    .is_some_and(|n| n != expected_season)
             {
                 return Err("The rejected episode season could not be confirmed".into());
             }
@@ -168,7 +184,7 @@ pub(super) async fn verify_source_title(
                 own_aliases: &aliases.own,
                 sibling_aliases: &[],
                 filenames: &names,
-                expected_season: aliases.expected_season,
+                expected_season,
             });
             if !matches!(verdict,misgrab::Verdict::Verified{ref notes,..} if notes.is_empty()) {
                 return Err(

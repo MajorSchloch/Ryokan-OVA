@@ -6,6 +6,8 @@ mod mounts;
 mod walk;
 pub(super) use legacy::revalidate;
 pub(super) use walk::check_location;
+#[cfg(target_os = "linux")]
+pub(super) use walk::mount;
 
 use super::super::historical;
 use crate::{models::config, services::paths};
@@ -164,7 +166,7 @@ pub(super) async fn scan(
                 "No unique replacement receipt or another operation owns this download"
             }
         } else {
-            "Expected one independent MKV file with no other folder contents"
+            super::sidecar::OTHER
         };
         report.held.push(Hold {
             grab: a.id,

@@ -34,7 +34,9 @@ pub(crate) async fn overview(db: &SqlitePool) -> Result<Overview, sqlx::Error> {
         concat!(include_str!("failed_source_matches.sql"), "
         SELECT f.id AS grab_id, f.series_id, f.title, f.torrent_name AS release_name,
                (SELECT group_concat(value, ', ' ORDER BY value) FROM json_each(f.slots)) AS episodes,
-               coalesce((SELECT c.reason FROM failed_source_checks c JOIN library_activity a ON a.id=c.rejection_id
+               coalesce((SELECT trim(c.reason||' '||coalesce((",
+                    include_str!("failed_source_cleanup/duplicates/notes.sql"),
+                    "),'')) FROM failed_source_checks c JOIN library_activity a ON a.id=c.rejection_id
                    WHERE a.grab_id=f.id AND (CASE WHEN json_valid(a.detail) THEN a.detail END)->>'$.grabbed_at'=f.grabbed_at AND (CASE WHEN json_valid(a.detail) THEN a.detail END)->>'$.job_key'=f.hash
                    ORDER BY c.rejection_id DESC LIMIT 1),'') AS check_reason,
                count(*) OVER () AS matches
