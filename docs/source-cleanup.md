@@ -147,6 +147,8 @@ Set `RYOKAN_FAILED_NZBGET_DUPLICATE_CLEANUP=preview` and configure `RYOKAN_FAILE
 
 Ryokan checks at most one pair per cleanup cycle. Both jobs need original rejection receipts, separate inactive files, the same client and episode, and matching current ownership. Reconstructed jobs, partial imports, active downloads, conflicts and recovery claims stay protected. Equal sizes qualify a pair for a full SHA-256 comparison. A confirmed mismatch keeps both files and ends duplicate checks for that pair of attempts. Temporary holds retry after a day.
 
+Different edition labels are allowed only when the two videos match byte for byte and both filenames confirm the same ordinary episode. Comparisons of different encodes still hold possible alternate cuts.
+
 For identical videos, Ryokan keeps the older rejection and removes only the redundant video, even if a library replacement is still pending. The surviving video remains subject to ordinary replacement checks. A duplicate decision never marks the episode as imported. **Downloads → Storage** shows the last comparison. Activity records the surviving job and comparison digest. An interrupted removal protects both jobs for review.
 
 ### Moving storage

@@ -1163,6 +1163,11 @@ async fn different_encode_rechecks_the_unpacked_name_even_for_a_verified_grab() 
     let file = replacement(&mut db.acquire().await.unwrap(), id, &r)
         .await
         .unwrap();
+    r.relative_path = "Example.Anime.S01E01.1080p.mkv".into();
+    let first = r.owner(&file);
+    retained_source_guard::verify_source_title(db, &first, true)
+        .await
+        .unwrap();
     for filename in ["Other Name - 01.mkv", "Example Anime - S03E01.mkv"] {
         r.relative_path = filename.into();
         let owner = r.owner(&file);
@@ -1177,6 +1182,16 @@ async fn different_encode_rechecks_the_unpacked_name_even_for_a_verified_grab() 
                 .is_err()
         );
     }
+    sqlx::query("UPDATE series SET title='Example Anime Season 2' WHERE id=?")
+        .bind(r.series_id)
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(
+        retained_source_guard::verify_source_title(db, &first, true)
+            .await
+            .is_err()
+    );
 }
 
 #[cfg(unix)]

@@ -3,8 +3,8 @@
 //! until the regular, independent replacement checks can retire it.
 use super::super::nzbget_cleanup_files::{DownloadCopy, snapshot_retained};
 use super::{
-    AppState, Path, Rejection, SqliteConnection, SqlitePool, check_episode, collection, config,
-    download_clients, download_root, exact_folder, library_activity, retained_source_guard,
+    AppState, Path, Rejection, SqliteConnection, SqlitePool, check_episode_number, collection,
+    config, download_clients, download_root, exact_folder, library_activity, retained_source_guard,
 };
 
 pub(super) async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -236,8 +236,10 @@ async fn check(
     download_root(r, Some(root), &route.download_path)?;
     let note = exact_folder(r, &cfg, root).await?;
     let kept_note = exact_folder(keep, &cfg, root).await?;
-    check_episode(r, &keep.release, &keep.relative_path)?;
-    check_episode(keep, &r.release, &r.relative_path)?;
+    // Conflicting edition labels cannot change the contents of two
+    // byte-identical videos. Never use a similarity or cut comparison here.
+    check_episode_number(r)?;
+    check_episode_number(keep)?;
     let owner = r.source_owner();
     let kept_owner = keep.source_owner();
     let copy = DownloadCopy {

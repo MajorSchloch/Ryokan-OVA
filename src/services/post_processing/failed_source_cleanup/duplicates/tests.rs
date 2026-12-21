@@ -74,13 +74,21 @@ impl DownloadClient for History {
 }
 
 async fn setup(different: bool) -> (NzbgetCleanupFixture, PathBuf, PathBuf) {
+    setup_named(different, None).await
+}
+
+async fn setup_named(
+    different: bool,
+    name: Option<&str>,
+) -> (NzbgetCleanupFixture, PathBuf, PathBuf) {
     let (f, _, keeper) = super::super::tests::setup(false).await;
+    let filename = name.unwrap_or(&keeper.relative_path);
     let db = &f.state.db;
     migrate(db).await.unwrap();
     let root = f.source.parent().unwrap().parent().unwrap().to_owned();
     let job = root.join("Second release");
     fs::create_dir(&job).unwrap();
-    let source = job.join(&keeper.relative_path);
+    let source = job.join(filename);
     let mut bytes = fs::read(&f.source).unwrap();
     if different {
         *bytes.last_mut().unwrap() ^= 1;
@@ -108,7 +116,7 @@ async fn setup(different: bool) -> (NzbgetCleanupFixture, PathBuf, PathBuf) {
             &grab,
             &keeper.completed_seen_at,
             job.to_str().unwrap(),
-            &keeper.relative_path,
+            filename,
             &identity(&source).await.unwrap(),
             &target,
             &[1],
@@ -191,6 +199,49 @@ async fn preview_then_apply_keeps_one_original_both_notes_and_library() {
     let activity:Vec<i64>=sqlx::query_scalar("SELECT detail->>'$.survivor_grab' FROM library_activity WHERE action='Failed download source cleaned'")
         .fetch_all(db).await.unwrap();
     assert_eq!(activity, [f.grab_id]);
+}
+
+#[tokio::test]
+async fn edition_labels_are_harmless_only_for_byte_identical_copies_of_the_same_episode() {
+    for (name, different, expected) in [
+        (
+            "Example Anime S01E01 UNCENSORED SUBFRENCH 1080p.mkv",
+            false,
+            "removed",
+        ),
+        (
+            "Example.Anime.S01E01.episode.1.720p.UNCENSORED.OV.mkv",
+            false,
+            "removed",
+        ),
+        (
+            "Example Anime S01E01 UNCENSORED SUBFRENCH 1080p.mkv",
+            true,
+            "different",
+        ),
+        (
+            "Example Anime S02E01 UNCENSORED SUBFRENCH 1080p.mkv",
+            false,
+            "held",
+        ),
+        (
+            "Example Anime S01E02 UNCENSORED SUBFRENCH 1080p.mkv",
+            false,
+            "held",
+        ),
+    ] {
+        let (f, root, source) = setup_named(different, Some(name)).await;
+        let note = source.with_extension("nfo");
+        fs::write(&note, "Release note").unwrap();
+        let original = identity(&f.source).await;
+        let library = identity(&f.library_file).await;
+        tick(&f.state, true, &root).await.unwrap();
+        expect(&f.state.db, expected).await;
+        assert_eq!(source.is_file(), expected != "removed");
+        assert_eq!(fs::read_to_string(note).unwrap(), "Release note");
+        assert_eq!(identity(&f.source).await, original);
+        assert_eq!(identity(&f.library_file).await, library);
+    }
 }
 
 #[tokio::test]

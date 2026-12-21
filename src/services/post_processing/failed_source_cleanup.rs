@@ -566,9 +566,7 @@ fn download_root<'a>(
     Ok(root)
 }
 
-// A policy-only comparison is narrower than a normal import. Only accept
-// an ordinary, unambiguous episode and hold explicit edition markers.
-fn check_episode(r: &Rejection, release: &str, file: &str) -> Result<(), String> {
+fn check_episode_number(r: &Rejection) -> Result<(), String> {
     let ordinary =
         media::parse_episode_span(&r.relative_path.to_ascii_lowercase()).is_some_and(|span| {
             !span.special && span.first == r.episodes[0] && span.last == span.first
@@ -576,6 +574,12 @@ fn check_episode(r: &Rejection, release: &str, file: &str) -> Result<(), String>
     if !ordinary {
         return Err("The rejected filename does not confirm one matching episode".into());
     }
+    Ok(())
+}
+
+// A policy-only comparison of different encodes cannot resolve a cut label.
+fn check_episode(r: &Rejection, release: &str, file: &str) -> Result<(), String> {
+    check_episode_number(r)?;
     for name in [r.release.as_str(), &r.relative_path, release, file] {
         let compact: String = name
             .chars()
