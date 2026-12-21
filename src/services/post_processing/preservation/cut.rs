@@ -336,9 +336,16 @@ pub(in crate::services::post_processing) async fn verify(
     library: &Path,
     policy: &Policy,
 ) -> Result<Comparison, String> {
-    tokio::time::timeout(Duration::from_secs(900), compare(source, library, policy))
-        .await
-        .map_err(|_| "Episode comparison timed out")?
+    // This opt-in path decodes both videos twice, once for the picture
+    // comparison and again for presentation times. HD transcodes can take
+    // longer than 15 minutes on a busy server. Keep a single bounded budget
+    // and let the cleanup worker cancel the read-only work on shutdown.
+    tokio::time::timeout(
+        Duration::from_secs(30 * 60),
+        compare(source, library, policy),
+    )
+    .await
+    .map_err(|_| "Episode comparison timed out")?
 }
 
 #[cfg(test)]

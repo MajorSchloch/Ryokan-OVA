@@ -2,6 +2,8 @@ use std::{fs, path::PathBuf, process::Command};
 
 use serde_json::json;
 
+mod protected_torrent;
+
 use super::*;
 use crate::{
     models::grabbed_torrents,

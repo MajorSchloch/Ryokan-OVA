@@ -4,6 +4,7 @@ use std::path::{Component, Path};
 pub mod collection;
 mod continuity;
 mod duplicates;
+mod live_tdarr;
 mod sidecar;
 mod transfer;
 pub(super) use continuity::{Link, before_retirement};
@@ -507,7 +508,19 @@ async fn check_next(
         return Ok(());
     };
     let result = match Rejection::parse(&key, &detail) {
-        Ok(r) => check(state, &cfg, mode, cut, id, &r, allowed_root).await,
+        Ok(r) => {
+            let tdarr = paths::env_nonblank("RYOKAN_TDARR_DB");
+            check(
+                state,
+                &cfg,
+                (mode, cut),
+                id,
+                &r,
+                allowed_root,
+                tdarr.as_deref().map(Path::new),
+            )
+            .await
+        }
         Err(e) => Err(e),
     };
     if crate::services::shutdown::stopping() {
@@ -607,11 +620,11 @@ fn check_episode(r: &Rejection, release: &str, file: &str) -> Result<(), String>
 async fn check(
     state: &AppState,
     cfg: &config::Config,
-    mode: Mode,
-    cut: Mode,
+    (mode, cut): (Mode, Mode),
     id: i64,
     r: &Rejection,
     allowed_root: Option<&Path>,
+    tdarr_db: Option<&Path>,
 ) -> Result<Check, String> {
     let replacement_result = {
         let mut conn = state.db.acquire().await.map_err(|e| e.to_string())?;
@@ -642,12 +655,45 @@ async fn check(
     let owner = r.owner(&replaced);
     let source = Path::new(&owner.source);
     let library = Path::new(&replaced.library);
-    let (proof, source_key, library_key, bound) =
-        transfer::verify(&state.db, id, r, &replaced, Path::new(&cfg.media_root)).await?;
-    let moved = source_key != r.source_identity || library_key != replaced.library_identity;
-    if moved {
+    let media_root = Path::new(&cfg.media_root);
+    // A changed output may be a completed transcode of a protected torrent.
+    // Never use the new inode to rewrite an import or mint a transfer proof.
+    let live = if cut != Mode::Off
+        && let Some(db) = tdarr_db
+        && retained_cleanup::identity(library)
+            .await
+            .is_some_and(|i| i.cache_key() != replaced.library_identity)
+    {
+        live_tdarr::Proof::load(&state.db, r, &replaced, media_root, db).await?
+    } else {
+        None
+    };
+    let (proof, source_key, library_key, bound) = if let Some(live) = &live {
+        transfer::capture_source(&state.db, id, r).await?;
+        let (pair, output) = snapshot_retained(
+            Path::new(&r.source_root),
+            media_root,
+            DownloadCopy {
+                source: source.into(),
+                library: library.into(),
+            },
+            &r.source_identity,
+        )?;
+        if &output != live.output() {
+            return Err("The verified Tdarr output changed".into());
+        }
+        (pair, r.source_identity.clone(), output.cache_key(), None)
+    } else {
+        let (pair, source_key, library_key, bound) =
+            transfer::verify(&state.db, id, r, &replaced, media_root).await?;
+        (pair, source_key, library_key, Some(bound))
+    };
+    let moved = bound
+        .as_ref()
+        .filter(|_| source_key != r.source_identity || library_key != replaced.library_identity);
+    if let Some(transfer) = moved {
         let mut conn = state.db.acquire().await.map_err(|e| e.to_string())?;
-        transfer::claims(&mut conn, r, &source_key, &library_key, &bound).await?;
+        transfer::claims(&mut conn, r, &source_key, &library_key, transfer).await?;
     }
     let live_source = Rejection {
         source_identity: source_key.clone(),
@@ -662,7 +708,11 @@ async fn check(
     // Tdarr receipts remain transitive only for exact video preservation.
     let verify = async {
         let frames = if let Some(stamp) = &replaced.pair_stamp {
-            if !bound.moved_preservation() && proof.continuity_stamp().as_ref() != Some(stamp) {
+            if !bound
+                .as_ref()
+                .is_some_and(transfer::Bound::moved_preservation)
+                && proof.continuity_stamp().as_ref() != Some(stamp)
+            {
                 return Err("The rejected file or Tdarr output changed after verification".into());
             }
             preservation::verify(source, library, &policy, None).await?;
@@ -671,6 +721,8 @@ async fn check(
             check_episode(r, &replaced.release, &replaced.file)?;
             retained_source_guard::verify_source_title(&state.db, &owner, true).await?;
             Some(preservation::cut::verify(source, library, &policy).await?)
+        } else if live.is_some() {
+            return Err("The Tdarr output requires an independent different-encode check".into());
         } else {
             preservation::verify_independent(source, library, &policy).await?;
             None
@@ -684,6 +736,13 @@ async fn check(
         result = verify => result?,
     };
     proof.recheck()?;
+    if let Some(live) = &live
+        && (mode != Mode::Apply || cut == Mode::Preview)
+    {
+        live.attest(&replaced).await?;
+        let mut conn = state.db.acquire().await.map_err(|e| e.to_string())?;
+        live.confirm(&mut conn, id, r, &replaced).await?;
+    }
     if exact_folder(r, cfg, root).await? != note {
         return Err("The job contents changed during verification".into());
     }
@@ -721,6 +780,9 @@ async fn check(
     if cut_proof.is_some() {
         retained_source_guard::verify_source_title(&state.db, &owner, true).await?;
     }
+    if let Some(live) = &live {
+        live.attest(&replaced).await?;
+    }
 
     let mut tx = state
         .db
@@ -730,8 +792,11 @@ async fn check(
     if replacement(&mut tx, id, r).await? != replaced {
         return Err("Replacement receipt changed".into());
     }
-    if moved {
-        transfer::claims(&mut tx, r, &source_key, &library_key, &bound).await?;
+    if let Some(transfer) = moved {
+        transfer::claims(&mut tx, r, &source_key, &library_key, transfer).await?;
+    }
+    if let Some(live) = &live {
+        live.confirm(&mut tx, id, r, &replaced).await?;
     }
     if exact_folder(r, &current, root).await? != note {
         return Err("The job contents changed during verification".into());
@@ -761,8 +826,11 @@ async fn check(
     if replacement(&mut tx, id, r).await? != replaced {
         return Err("Replacement receipt changed".into());
     }
-    if moved {
-        transfer::claims(&mut tx, r, &source_key, &library_key, &bound).await?;
+    if let Some(transfer) = moved {
+        transfer::claims(&mut tx, r, &source_key, &library_key, transfer).await?;
+    }
+    if let Some(live) = &live {
+        live.confirm(&mut tx, id, r, &replaced).await?;
     }
     retained_policy::confirm(&state.db, r.series_id, &policy).await?;
     if exact_folder(r, &current, root).await? != note {
@@ -783,10 +851,11 @@ async fn check(
     event.provider_id = Some(r.provider_id);
     event.grab_id = Some(r.grab_id);
     event.detail=serde_json::json!({"version":1,"source_root":r.source_root,"source":owner.source,
-        "preserved_nfo":note.is_some(),"pre_move_identity_verified":moved,
+        "preserved_nfo":note.is_some(),"pre_move_identity_verified":moved.is_some(),
+        "protected_tdarr_input":live.as_ref().map(live_tdarr::Proof::retained_id),
         "current_source_identity":source_key,"current_library_identity":library_key,
         "source_identity":r.source_identity,"replacement":replaced.library,"replacement_identity":replaced.library_identity,
-        "compared_cut_frames":cut_proof.as_ref().map(|proof| proof.frames),"cut_timing":cut_proof,"replacement_grab":replaced.grab_id,"episodes":r.episodes,"verified_through_tdarr":replaced.pair_stamp.is_some()}).to_string();
+        "compared_cut_frames":cut_proof.as_ref().map(|proof| proof.frames),"cut_timing":cut_proof,"replacement_grab":replaced.grab_id,"episodes":r.episodes,"verified_through_tdarr":live.is_some() || replaced.pair_stamp.is_some()}).to_string();
     if !library_activity::insert_event(&mut *tx, event)
         .await
         .map_err(|e| e.to_string())?
