@@ -1,3 +1,8 @@
+use super::super::{
+    Mode,
+    extra::exercise_mode,
+    tests::{Variant, other_encode, setup_files},
+};
 use super::*;
 use crate::{
     models::{library_activity, seed_policy},
@@ -63,8 +68,19 @@ impl Fixture {
 }
 
 async fn fixture(different: bool) -> Fixture {
-    let (f, rejection_id, keep) = setup(false).await;
+    build_fixture(different, None).await
+}
+
+async fn build_fixture(different: bool, variant: Option<Variant>) -> Fixture {
+    let (f, rejection_id, keep) = if let Some(v) = variant {
+        setup_files(true, |f| other_encode(f, v)).await
+    } else {
+        setup(false).await
+    };
     let db = &f.state.db;
+    if variant.is_some() {
+        media_info::inspect(db, &f.source).await.unwrap();
+    }
     let completed = f.source.parent().unwrap().parent().unwrap().to_path_buf();
     let root = completed.parent().unwrap().join("torrents");
     fs::create_dir(&root).unwrap();
@@ -158,6 +174,9 @@ async fn fixture(different: bool) -> Fixture {
         .await
         .unwrap();
 
+    if variant.is_some() {
+        later_placement(db).await;
+    }
     let completed_job = json!({"NZBID":11,"NZBName":keep.release,"Kind":"NZB","Category":"anime",
         "DupeKey":keep.job_key,"Status":"SUCCESS/PAR","DeleteStatus":"NONE",
         "ParStatus":"SUCCESS","UnpackStatus":"NONE","DestDir":keep.source_root});
@@ -216,7 +235,7 @@ async fn preview_and_apply_only_remove_the_retired_copy() {
     let library = identity(&t.f.library_file).await.unwrap();
     assert_eq!(t.run(false).await.unwrap(), "preview");
     assert!(t.source.is_file());
-    assert_eq!(t.run(true).await.unwrap(), "removed");
+    assert_eq!(t.cut(Mode::Apply).await.unwrap(), "removed");
     assert!(!t.source.exists());
     assert_eq!(identity(&t.f.source).await, Some(keeper));
     assert_eq!(identity(&t.f.library_file).await, Some(library));
@@ -436,4 +455,161 @@ async fn incomplete_or_nested_retirement_manifest_cannot_identify_a_source() {
             .unwrap();
         assert!(load(&mut db, t.id, &t.root).await.is_err(), "{field}");
     }
+}
+
+impl Fixture {
+    async fn cut(&self, mode: Mode) -> Result<String, String> {
+        exercise_mode(
+            &self.f.state,
+            self.id,
+            &self.root,
+            &self.completed,
+            true,
+            false,
+            mode,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn retired_cut_requires_opt_in_and_only_removes_rejected_source() {
+    if !super::super::preservation::fixture::tools_available() {
+        return;
+    }
+    let t = build_fixture(false, Some(Variant::Standard)).await;
+    let db = &t.f.state.db;
+    let seed = t.root.join("protected.mkv");
+    fs::hard_link(&t.f.library_file, &seed).unwrap();
+    let before = fs::read(&seed).unwrap();
+    assert!(t.cut(Mode::Off).await.is_err());
+    sqlx::query("UPDATE download_residue SET due=0")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(t.cut(Mode::Preview).await.unwrap(), "preview");
+    assert!(t.source.is_file());
+    // An enabled duplicate sweep must not spin on preview-only video checks.
+    sqlx::query("UPDATE download_residue SET checked=42")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(t.cut(Mode::Preview).await.unwrap(), "preview");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT checked FROM download_residue")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        42
+    );
+    assert_eq!(t.cut(Mode::Apply).await.unwrap(), "removed");
+    assert!(!t.source.exists());
+    assert_eq!(fs::read(&seed).unwrap(), before);
+    assert_eq!(fs::read(&t.f.library_file).unwrap(), before);
+    assert!(t.f.source.is_file());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT detail->>'$.files.comparison.cut.frames' FROM library_activity WHERE action='Failed download source cleaned'").fetch_one(db).await.unwrap(),50);
+}
+
+#[tokio::test]
+async fn retired_cut_holds_an_edit_with_the_same_duration() {
+    if !super::super::preservation::fixture::tools_available() {
+        return;
+    }
+    let t = build_fixture(false, Some(Variant::Edit)).await;
+    let reason = t.cut(Mode::Apply).await.unwrap_err();
+    assert!(reason.contains("frame 38"), "{reason}");
+    assert!(t.source.is_file() && t.f.library_file.is_file());
+}
+
+#[tokio::test]
+async fn retired_cut_rechecks_ownership_policy_and_native_inventory() {
+    if !super::super::preservation::fixture::tools_available() {
+        return;
+    }
+    let t = build_fixture(false, Some(Variant::Standard)).await;
+    let state = &t.f.state;
+    let (plan, _) = installed::inspect(state, t.id, &t.root)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut conn = state.db.acquire().await.unwrap();
+    installed::confirm(state, &mut conn, &plan).await.unwrap();
+    for sql in [
+        "UPDATE episode_quality_tags SET needs_review=1",
+        "UPDATE library_activity SET detail=json_set(detail,'$.episodes',json('[2]')) WHERE action='Imported'",
+        "UPDATE failed_source_checks SET status='held'",
+        "UPDATE torrent_seed_reviews SET unblocked_at=CURRENT_TIMESTAMP",
+    ] {
+        sqlx::query("SAVEPOINT change")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(sql).execute(&mut *conn).await.unwrap();
+        assert!(
+            installed::confirm(state, &mut conn, &plan).await.is_err(),
+            "{sql}"
+        );
+        sqlx::raw_sql("ROLLBACK TO change; RELEASE change;")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+    drop(conn);
+    sqlx::query("UPDATE config SET target_resolution='2160'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert!(
+        installed::confirm(state, &mut state.db.acquire().await.unwrap(), &plan)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE config SET target_resolution='1080'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    Mock::given(method("GET")).and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"hash":"a".repeat(40),"save_path":t.root,"content_path":t.source,"name":"returned"}])))
+        .with_priority(1).mount(&t.server).await;
+    assert!(installed::native(state, &plan).await.is_err());
+    assert!(t.source.is_file() && t.f.library_file.is_file());
+}
+
+#[tokio::test]
+async fn retired_cut_unknown_audio_alone_is_not_a_confirmed_rejection() {
+    let t = fixture(false).await;
+    let db = &t.f.state.db;
+    later_placement(db).await;
+    sqlx::query("UPDATE media_probe_cache SET probe_json=json_remove(probe_json,'$.streams[1].tags.language');").execute(db).await.unwrap();
+    let reason = t.cut(Mode::Apply).await.unwrap_err();
+    assert!(reason.contains("no confirmed minimum failure"), "{reason}");
+    assert!(t.source.is_file() && t.f.library_file.is_file());
+}
+
+async fn later_placement(db: &SqlitePool) {
+    sqlx::raw_sql("UPDATE library_activity SET occurred_at='2026-03-10 11:00:00' WHERE action='Failed';
+           UPDATE grabbed_torrents SET imported_episode_coverage=json_object(CAST(series_id AS TEXT),json('[1]')) WHERE state='imported';
+           UPDATE library_activity SET detail=json_set(detail,'$.release','New release') WHERE action='Imported';
+           UPDATE failed_source_checks SET status='removed';").execute(db).await.unwrap();
+}
+
+#[tokio::test]
+async fn retired_cut_requires_the_failure_to_still_exist_after_retagging() {
+    if !super::super::preservation::fixture::tools_available() {
+        return;
+    }
+    let t = build_fixture(false, Some(Variant::Standard)).await;
+    // Keep size, name, inode and mtime identical to the rejected file.
+    let before = fs::metadata(&t.source).unwrap();
+    let mut data = fs::read(&t.source).unwrap();
+    let start = data.windows(3).position(|w| w == b"deu").unwrap();
+    data[start..start + 3].copy_from_slice(b"eng");
+    fs::write(&t.source, data).unwrap();
+    fs::File::open(&t.source)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
+        .unwrap();
+    let reason = t.cut(Mode::Apply).await.unwrap_err();
+    assert!(reason.contains("current streams"), "{reason}");
+    assert!(t.source.is_file() && t.f.library_file.is_file());
 }

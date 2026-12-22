@@ -46,7 +46,7 @@ async fn setup_with_path(real_media: bool, mapped: bool) -> (NzbgetCleanupFixtur
     .await
 }
 
-async fn setup_files(
+pub(super) async fn setup_files(
     mapped: bool,
     write: impl FnOnce(&NzbgetCleanupFixture),
 ) -> (NzbgetCleanupFixture, i64, Rejection) {
@@ -834,7 +834,7 @@ async fn collector_ignores_changed_failure_records_and_reports_reused_attempts()
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Variant {
+pub(super) enum Variant {
     Standard,
     Edit,
     Sparse,
@@ -844,7 +844,7 @@ enum Variant {
     Offset,
 }
 
-fn other_encode(f: &NzbgetCleanupFixture, variant: Variant) {
+pub(super) fn other_encode(f: &NzbgetCleanupFixture, variant: Variant) {
     let inputs = tempfile::tempdir().unwrap();
     let sub = inputs.path().join("line.srt");
     let mut cues = String::new();

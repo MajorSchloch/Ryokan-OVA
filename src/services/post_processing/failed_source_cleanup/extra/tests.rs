@@ -9,6 +9,7 @@ fn fixture(root: &Path) -> (Scope, Plan) {
         root: root.join("work"),
         completed: root.join("done"),
         apply: true,
+        cut: Mode::Off,
     };
     let source = scope.root.join("Release.#9");
     let keeper = root.join("library/E01.mkv");
@@ -45,7 +46,7 @@ fn age(p: &Path) {
 }
 
 async fn inspect(scope: &Scope, p: &Plan) -> Result<files::Proof, String> {
-    files::Proof::prepare(scope, p, p.keeper.parent().unwrap()).await
+    files::Proof::prepare(scope, p, p.keeper.parent().unwrap(), None).await
 }
 
 #[tokio::test]

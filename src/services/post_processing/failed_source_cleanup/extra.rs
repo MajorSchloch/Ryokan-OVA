@@ -64,11 +64,15 @@ impl Kind {
             root: paths::env_nonblank(path)?.into(),
             completed: paths::env_nonblank("RYOKAN_FAILED_NZBGET_ROOT")?.into(),
             apply: master == Mode::Apply && mode == Mode::Apply,
+            cut: Mode::from_setting("RYOKAN_RETIRED_QBIT_CUT_CLEANUP"),
         })
     }
 
     async fn native(self, state: &AppState, plan: &Plan) -> Result<(), String> {
         match self {
+            Self::Duplicate if plan.evidence.get("installed").is_some() => {
+                cross_client::installed::native(state, plan).await
+            }
             Self::Duplicate => cross_client::native(state, plan).await,
             Self::Intermediate => intermediate::native(state, plan).await,
         }
@@ -80,6 +84,7 @@ struct Scope {
     root: PathBuf,
     completed: PathBuf,
     apply: bool,
+    cut: Mode,
 }
 
 fn error(e: impl std::fmt::Display) -> String {
@@ -125,7 +130,9 @@ impl Outcome {
 
 pub(crate) async fn report(db: &SqlitePool) -> Result<Vec<Outcome>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT r.kind,r.grab,r.status,r.reason,r.bytes,coalesce(s.title,'') title,
+        "SELECT CASE WHEN json_type(CASE WHEN json_valid(r.receipt) THEN r.receipt END,'$.plan.evidence.installed') IS NOT NULL
+                    THEN 'Retired torrent with verified library replacement' ELSE r.kind END kind,
+                r.grab,r.status,r.reason,r.bytes,coalesce(s.title,'') title,
                 CASE WHEN r.status='interrupted' THEN r.stage ELSE '' END stage
          FROM download_residue r LEFT JOIN grabbed_torrents g ON g.id=r.grab AND g.grabbed_at=r.attempt
          LEFT JOIN series s ON s.id=g.series_id
@@ -214,11 +221,13 @@ impl Scope {
         sqlx::query_as(
             "SELECT grab,attempt,status,receipt,checked FROM download_residue
             WHERE kind=? AND status NOT IN ('removed','interrupted')
-             AND (due<=unixepoch() OR (? AND status='preview'))
+             AND (due<=unixepoch() OR (? AND status='preview' AND
+                  (? OR json_type(CASE WHEN json_valid(receipt) THEN receipt END,'$.plan.evidence.installed') IS NULL)))
             ORDER BY CASE WHEN status='preview' AND ? THEN checked ELSE due END,grab LIMIT 1",
         )
         .bind(self.kind.name())
         .bind(self.apply)
+        .bind(self.cut == Mode::Apply)
         .bind(self.apply)
         .fetch_optional(db)
         .await
@@ -259,9 +268,18 @@ impl Scope {
     }
 
     async fn check(&self, state: &AppState, cfg: &config::Config, job: &Due) -> Result<(), String> {
+        let mut policy = None;
         let plan = match self.kind {
             Kind::Duplicate => {
-                cross_client::inspect(state, job.grab, &self.root, &self.completed).await?
+                if self.cut != Mode::Off
+                    && let Some((plan, current)) =
+                        cross_client::installed::inspect(state, job.grab, &self.root).await?
+                {
+                    policy = Some(current);
+                    plan
+                } else {
+                    cross_client::inspect(state, job.grab, &self.root, &self.completed).await?
+                }
             }
             Kind::Intermediate => intermediate::inspect(state, job.grab, &self.root).await?,
         };
@@ -280,7 +298,9 @@ impl Scope {
             return Err("The job, attempt or download location changed".into());
         }
         self.kind.native(state, &plan).await?;
-        let proof = files::Proof::prepare(self, &plan, Path::new(&cfg.media_root)).await?;
+        let apply = self.apply && (policy.is_none() || self.cut == Mode::Apply);
+        let proof =
+            files::Proof::prepare(self, &plan, Path::new(&cfg.media_root), policy.as_ref()).await?;
         let receipt =
             serde_json::json!({"version":1,"plan":plan,"files":proof.detail()}).to_string();
         let bytes = i64::try_from(proof.bytes()).map_err(error)?;
@@ -289,7 +309,7 @@ impl Scope {
         }
         // Do the slow second client inventory before reserving either job.
         // A temporary network error remains retryable with both files in place.
-        let _guards = if self.apply {
+        let _guards = if apply {
             Some(tokio::select! {
                 _=shutdown::requested()=>return Ok(()),
                 result=async {
@@ -310,7 +330,7 @@ impl Scope {
             .map_err(error)?;
         self.confirm(state, &mut tx, cfg, &plan).await?;
         proof.recheck(&plan)?;
-        let ready = self.apply
+        let ready = apply
             && (self.kind == Kind::Duplicate
                 || (matches!(job.status.as_str(), "observing" | "preview")
                     && job.receipt == receipt
@@ -325,11 +345,17 @@ impl Scope {
                 "Cleanup started. Check the original and the private staging path before taking further action.",
                 0,
             )
-        } else if self.apply {
+        } else if apply {
             (
                 "observing",
                 "Waiting for a second unchanged inspection of the failed job.",
                 300,
+            )
+        } else if policy.is_some() {
+            (
+                "preview",
+                "Verified the library episode, cut and required tracks. Only the retired download would be removed.",
+                86400,
             )
         } else {
             (
@@ -359,6 +385,10 @@ impl Scope {
             .map_err(error)?;
         self.confirm(state, &mut tx, cfg, &plan).await?;
         let reason = match self.kind {
+            Kind::Duplicate if policy.is_some() => format!(
+                "Removed a retired torrent file after verifying the same episode and cut in library import #{}.",
+                plan.keeper_grab
+            ),
             Kind::Duplicate => format!(
                 "Removed a byte-identical retired torrent file. Kept download #{} for review.",
                 plan.keeper_grab
@@ -420,6 +450,9 @@ impl Scope {
             &cfg.recycle_bin_path,
         )?;
         match self.kind {
+            Kind::Duplicate if plan.evidence.get("installed").is_some() => {
+                cross_client::installed::confirm(state, db, plan).await
+            }
             Kind::Duplicate => cross_client::confirm(db, plan).await,
             Kind::Intermediate => intermediate::confirm(state, db, plan).await,
         }
@@ -435,6 +468,19 @@ pub(super) async fn exercise(
     apply: bool,
     intermediate: bool,
 ) -> Result<String, String> {
+    exercise_mode(state, id, root, completed, apply, intermediate, Mode::Off).await
+}
+
+#[cfg(all(test, unix))]
+pub(super) async fn exercise_mode(
+    state: &AppState,
+    id: i64,
+    root: &Path,
+    completed: &Path,
+    apply: bool,
+    intermediate: bool,
+    cut: Mode,
+) -> Result<String, String> {
     let kind = if intermediate {
         Kind::Intermediate
     } else {
@@ -445,6 +491,7 @@ pub(super) async fn exercise(
         root: root.into(),
         completed: completed.into(),
         apply,
+        cut,
     };
     scope.run(state, true).await?;
     let (status, reason): (String, String) =

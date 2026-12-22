@@ -3,7 +3,7 @@ use crate::{models::removal_sources, services::download_client::nzbget};
 use std::path::Path;
 
 #[derive(sqlx::FromRow, serde::Serialize)]
-pub(super) struct Receipt {
+pub(in super::super) struct Receipt {
     pub grab_id: i64,
     pub series_id: i64,
     pub provider_id: i64,
@@ -18,6 +18,7 @@ pub(super) struct Receipt {
     pub client_id: i64,
     recorded_path: Option<String>,
     pub keeper_grab: i64,
+    pub keeper_release: String,
     keeper_attempt: String,
     keeper_key: String,
     pub imported_time: i64,
@@ -29,12 +30,21 @@ pub(super) struct Receipt {
 
 impl Receipt {
     pub(super) async fn read(db: &mut SqliteConnection, id: i64) -> Result<Self, String> {
+        Self::lookup(db, id, None).await
+    }
+
+    pub(in super::super) async fn lookup(
+        db: &mut SqliteConnection,
+        id: i64,
+        retired_failure: Option<i64>,
+    ) -> Result<Self, String> {
         let sql = format!(
             include_str!("ownership.sql"),
             since = download_clients::CLEANUP_ROUTE_SINCE
         );
         let mut rows = sqlx::query_as::<_, Self>(sqlx::AssertSqlSafe(sql))
             .bind(id)
+            .bind(retired_failure)
             .fetch_all(db)
             .await
             .map_err(error)?;
@@ -45,7 +55,7 @@ impl Receipt {
             );
         }
         let receipt = rows.remove(0);
-        if !nzbget::owns_job_key(&receipt.job_key, receipt.client_id)
+        if (retired_failure.is_none() && !nzbget::owns_job_key(&receipt.job_key, receipt.client_id))
             || receipt.installed_identity.is_empty()
             || receipt.file.is_empty()
         {

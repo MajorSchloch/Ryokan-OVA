@@ -2,11 +2,12 @@
 //! removal. The private stage is journalled before any name is moved.
 #[cfg(target_os = "linux")]
 use super::super::collection;
-use super::super::transfer;
+use super::super::{Policy, preservation, transfer};
 use super::{Kind, Plan, Scope, error};
 use crate::services::{
-    media_info::FileIdentity,
+    media_info::{self, FileIdentity},
     post_processing::nzbget_cleanup_files::{DownloadCopy, VerifiedBatch, snapshot_retained},
+    source_ffprobe,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,6 +55,11 @@ fn stamp(_: &Path, _: bool) -> Result<Stamp, String> {
 }
 
 pub(super) enum Proof {
+    Installed {
+        batch: VerifiedBatch,
+        bytes: u64,
+        comparison: Value,
+    },
     Duplicate {
         batch: VerifiedBatch,
         bytes: u64,
@@ -66,8 +72,56 @@ pub(super) enum Proof {
 }
 
 impl Proof {
-    pub(super) async fn prepare(scope: &Scope, p: &Plan, media: &Path) -> Result<Self, String> {
+    pub(super) async fn prepare(
+        scope: &Scope,
+        p: &Plan,
+        media: &Path,
+        policy: Option<&Policy>,
+    ) -> Result<Self, String> {
         same_mount(&scope.root, &p.source)?;
+        if let Some(policy) = policy {
+            let copy = DownloadCopy {
+                source: p.source.clone(),
+                library: p.keeper.clone(),
+            };
+            let (batch, current) = snapshot_retained(&scope.root, media, copy, &p.source_identity)?;
+            if current.cache_key() != p.keeper_identity || p.keeper_identity == p.source_identity {
+                return Err("The replacement changed before verification".into());
+            }
+            let bytes = stamp(&p.source, true)?.size;
+            // The retirement probe binds the original identity. Re-read the
+            // actual streams under the snapshot before discarding a file.
+            let raw = source_ffprobe::run_ffprobe(&p.source)
+                .await
+                .map_err(|_| "Cannot inspect current retired source")?;
+            let fresh =
+                media_info::parse_probe_json(&raw, preservation::stamp(&p.source).await?, false)
+                    .map_err(error)?;
+            if fresh.identity.cache_key() != p.source_identity
+                || !policy.minimum_failure_is_content_rejection(&fresh)
+            {
+                return Err("The current streams do not confirm a minimum failure".into());
+            }
+            // Same-video remuxes must preserve existing tracks, too. Even a
+            // strict packet match cannot prove dialogue in an added track.
+            let comparison = tokio::select! {
+                _=crate::services::shutdown::requested()=>return Err("Cleanup stopping".into()),
+                proof=async {
+                    let different = preservation::cut::different_video(&p.source,&p.keeper).await?;
+                    if !different {
+                        preservation::verify_independent(&p.source,&p.keeper,policy).await?;
+                    }
+                    let cut = preservation::cut::verify(&p.source,&p.keeper,policy).await?;
+                    Ok::<_,String>(json!({"cut":cut,"strict_preservation":!different}))
+                }=>proof?
+            };
+            batch.recheck()?;
+            return Ok(Self::Installed {
+                batch,
+                bytes,
+                comparison,
+            });
+        }
         match scope.kind {
             Kind::Duplicate => {
                 let copy = DownloadCopy {
@@ -116,6 +170,9 @@ impl Proof {
 
     pub(super) fn detail(&self) -> Value {
         match self {
+            Self::Installed {
+                bytes, comparison, ..
+            } => json!({"bytes":bytes,"comparison":comparison}),
             Self::Duplicate { digest, bytes, .. } => json!({"sha256":digest,"bytes":bytes}),
             Self::Work { job, keeper } => json!({"folder":job,"replacement":keeper}),
         }
@@ -123,7 +180,7 @@ impl Proof {
 
     pub(super) fn bytes(&self) -> u64 {
         match self {
-            Self::Duplicate { bytes, .. } => *bytes,
+            Self::Duplicate { bytes, .. } | Self::Installed { bytes, .. } => *bytes,
             Self::Work { job, .. } => job.files.values().map(|f| f.size).sum(),
         }
     }
@@ -131,7 +188,7 @@ impl Proof {
     pub(super) fn recheck(&self, p: &Plan) -> Result<(), String> {
         same_mount(p.source.parent().ok_or("Missing root")?, &p.source)?;
         match self {
-            Self::Duplicate { batch, .. } => batch.recheck(),
+            Self::Duplicate { batch, .. } | Self::Installed { batch, .. } => batch.recheck(),
             Self::Work { job, keeper } => {
                 if &stamp(&p.keeper, false)? != keeper || &Folder::read(&p.source, p)? != job {
                     return Err("The failed job or its replacement changed".into());
@@ -143,7 +200,9 @@ impl Proof {
 
     pub(super) fn retire(self, p: &Plan, stage: &Path) -> Result<(), String> {
         match self {
-            Self::Duplicate { batch, .. } => batch.retire_isolated(stage),
+            Self::Duplicate { batch, .. } | Self::Installed { batch, .. } => {
+                batch.retire_isolated(stage)
+            }
             Self::Work { job, keeper } => job.retire(p, &keeper, stage),
         }
     }

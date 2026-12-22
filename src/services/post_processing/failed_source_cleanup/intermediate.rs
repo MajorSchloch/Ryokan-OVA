@@ -23,7 +23,7 @@ use crate::{
         post_processing::{content_guard, retained_cleanup},
     },
 };
-use ownership::Receipt;
+pub(super) use ownership::Receipt;
 
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -64,17 +64,17 @@ pub(super) async fn candidates(state: &AppState, root: &Path) -> Result<Vec<i64>
         .collect())
 }
 
-struct Library {
+pub(super) struct Library {
     config: config::Config,
     folder: String,
     files: Vec<media::EpisodeFile>,
-    keeper: PathBuf,
-    identity: String,
-    policy: Policy,
+    pub keeper: PathBuf,
+    pub identity: String,
+    pub policy: Policy,
 }
 
 impl Library {
-    async fn read(state: &AppState, receipt: &Receipt) -> Result<Self, String> {
+    pub(super) async fn read(state: &AppState, receipt: &Receipt) -> Result<Self, String> {
         let cfg = config::get_config(&state.db)
             .await
             .map_err(error)?
@@ -133,7 +133,7 @@ impl Library {
         })
     }
 
-    async fn inspect(&self, state: &AppState, episode: i32) -> Result<(), String> {
+    pub(super) async fn inspect(&self, state: &AppState, episode: i32) -> Result<(), String> {
         let mut info = media_info::inspect(&state.db, &self.keeper)
             .await
             .map_err(error)?;
@@ -169,7 +169,7 @@ impl Library {
         Ok(())
     }
 
-    fn policy_stamp(&self) -> Value {
+    pub(super) fn policy_stamp(&self) -> Value {
         let p = &self.policy;
         json!({
             "minimum":p.minimum_resolution.as_str(), "target":p.target_resolution.as_str(),
