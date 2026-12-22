@@ -10,7 +10,7 @@ WITH failed AS (
     JOIN library_activity a ON a.operation_key='failed:'||g.id||':'||g.grabbed_at||':client_error'
         AND a.action='Failed' AND a.reason='client_error' AND a.detail=g.torrent_name
         AND a.grab_id=g.id AND a.series_id=g.series_id AND a.provider_id=s.anilist_id
-    WHERE g.id=?1 AND g.state='failed' AND g.failure_reason='client_error'
+    WHERE ?2 IS NULL AND g.id=?1 AND g.state='failed' AND g.failure_reason='client_error'
         AND {since} <= unixepoch(g.grabbed_at,'auto')
         AND g.is_batch=0 AND g.torrent_name!='' AND g.hash!=''
         AND json_type(g.episode_numbers)='array' AND json_array_length(g.episode_numbers)=1
@@ -31,6 +31,21 @@ WITH failed AS (
         AND NOT EXISTS(SELECT 1 FROM release_removal_requests WHERE series_id=g.series_id)
         AND NOT EXISTS(SELECT 1 FROM series_metadata_mapping_holds WHERE series_id=g.series_id)
         AND NOT EXISTS(SELECT 1 FROM source_numbering_decisions WHERE info_hash=g.hash COLLATE NOCASE)
+    UNION ALL
+    -- This branch takes the exact failure event from the fully validated
+    -- torrent retirement. Its own hash must stay blocked. The replacement's
+    -- hash may never be blocked, regardless of which client failed.
+    SELECT g.*, s.anilist_id, d.label, a.id, unixepoch(a.occurred_at,'auto'),
+           json_extract(g.episode_numbers,'$[0]')
+    FROM grabbed_torrents g
+    JOIN series s ON s.id=g.series_id
+    JOIN download_clients d ON d.id=g.download_client_id AND d.enabled=1 AND d.kind='qbittorrent'
+    JOIN library_activity a ON a.id=?2 AND a.grab_id=g.id AND a.series_id=g.series_id AND a.action='Failed'
+    WHERE g.id=?1 AND g.state='failed' AND g.failure_reason='requirements_rejected'
+        AND NOT EXISTS(SELECT 1 FROM grabbed_torrents o WHERE o.state='pending' AND
+            (o.series_id=g.series_id OR o.torrent_name=g.torrent_name COLLATE NOCASE))
+        AND NOT EXISTS(SELECT 1 FROM release_removal_requests WHERE series_id=g.series_id)
+        AND NOT EXISTS(SELECT 1 FROM series_metadata_mapping_holds WHERE series_id=g.series_id)
 ), placements AS MATERIALIZED (
     SELECT id, series_id, provider_id, grab_id, occurred_at, operation_key,
            CASE WHEN json_valid(detail) THEN detail END AS detail
@@ -42,7 +57,7 @@ SELECT f.id AS grab_id, f.series_id, f.provider_id, f.torrent_name AS release,
     f.episode, f.hash AS job_key, f.category, f.download_client_id AS client_id,
     f.client_content_path AS recorded_path, r.id AS keeper_grab, r.grabbed_at AS keeper_attempt,
     r.hash AS keeper_key, unixepoch(r.imported_at,'auto') AS imported_time,
-    i.id AS import_event, i.detail->>'$.file' AS file,
+    i.id AS import_event, r.torrent_name AS keeper_release, i.detail->>'$.file' AS file,
     coalesce(i.detail->>'$.installed_path',rf.library) AS installed_path,
     coalesce(i.detail->>'$.installed_identity',rf.library_identity) AS installed_identity
 FROM failed f
@@ -84,6 +99,7 @@ WHERE (rf.id IS NULL OR (rf.hash=r.hash AND rf.series_id=f.series_id AND rf.clie
     AND NOT EXISTS(SELECT 1 FROM reviewed_pack_plans WHERE grab_id IN (f.id,r.id))
     AND NOT EXISTS(SELECT 1 FROM episode_edition_reviews WHERE decision IS NULL AND
         (grab_id IN (f.id,r.id) OR (series_id=f.series_id AND episode=f.episode)))
-    AND NOT EXISTS(SELECT 1 FROM torrent_seed_reviews WHERE hash COLLATE NOCASE IN (f.hash,r.hash)
+    AND NOT EXISTS(SELECT 1 FROM torrent_seed_reviews WHERE
+        (hash=r.hash COLLATE NOCASE OR (?2 IS NULL AND hash=f.hash COLLATE NOCASE))
         AND blocked_at IS NOT NULL AND unblocked_at IS NULL)
 LIMIT 2

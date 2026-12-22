@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
+pub(super) mod installed;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -59,6 +60,23 @@ struct Retired {
 }
 
 impl Retired {
+    fn candidate(&self, root: &Path) -> Candidate {
+        Candidate {
+            id: 0,
+            grab_id: self.id,
+            hash: self.hash.clone(),
+            grabbed_at: self.grabbed_at.clone(),
+            series_id: self.series_id,
+            client_id: self.client_id,
+            episodes_json: self.episodes.clone(),
+            source_root: root.display().to_string(),
+            source: self.source.clone(),
+            source_identity: self.identity.clone(),
+            library: String::new(),
+            library_identity: String::new(),
+        }
+    }
+
     fn validate(&self, root: &Path) -> Result<i32, String> {
         let [episode]: [i32; 1] = serde_json::from_str(&self.episodes)
             .map_err(|_| "The retired job does not identify a single episode")?;
@@ -189,7 +207,11 @@ struct Pair {
 
 // Count independent receipts before comparing files. Never pick the first of
 // several possible keepers or silently substitute another one during apply.
-async fn load(db: &mut SqliteConnection, id: i64, root: &Path) -> Result<Pair, String> {
+async fn shortlist(
+    db: &mut SqliteConnection,
+    id: i64,
+    root: &Path,
+) -> Result<(Retired, i32, Vec<Keeper>), String> {
     let query = format!(
         include_str!("cross_client/retired.sql"),
         since = download_clients::CLEANUP_ROUTE_SINCE
@@ -209,7 +231,7 @@ async fn load(db: &mut SqliteConnection, id: i64, root: &Path) -> Result<Pair, S
     // A single-file torrent's ownership boundary is its file, not the
     // shared save directory containing unrelated jobs.
     removal_sources::guard_source(db, &r.hash, source, source, &r.identity, None).await?;
-    let mut keepers = sqlx::query_as::<_, Keeper>(
+    let keepers = sqlx::query_as::<_, Keeper>(
         "SELECT c.rejection_id,a.operation_key,a.detail,
                 EXISTS(SELECT 1 FROM download_residue o WHERE o.keeper=g.id
                     AND o.status='interrupted' AND (o.grab!=?5 OR o.attempt!=?6 OR o.kind!=?7)) reserved
@@ -235,6 +257,12 @@ async fn load(db: &mut SqliteConnection, id: i64, root: &Path) -> Result<Pair, S
     .fetch_all(&mut *db)
     .await
     .map_err(error)?;
+    Ok((r, episode, keepers))
+}
+
+async fn load(db: &mut SqliteConnection, id: i64, root: &Path) -> Result<Pair, String> {
+    let (r, episode, mut keepers) = shortlist(db, id, root).await?;
+    let source = Path::new(&r.source);
     if keepers.len() != 1 {
         return Err(
             "Expected one independent, held NZBGet rejection of the same episode and size".into(),
@@ -278,20 +306,7 @@ async fn load(db: &mut SqliteConnection, id: i64, root: &Path) -> Result<Pair, S
             );
         }
     }
-    let torrent = Candidate {
-        id: 0,
-        grab_id: id,
-        hash: r.hash.clone(),
-        grabbed_at: r.grabbed_at.clone(),
-        series_id: r.series_id,
-        client_id: r.client_id,
-        episodes_json: r.episodes,
-        source_root: root.display().to_string(),
-        source: r.source.clone(),
-        source_identity: r.identity.clone(),
-        library: String::new(),
-        library_identity: String::new(),
-    };
+    let torrent = r.candidate(root);
     let plan = Plan {
         grab_id: id,
         grabbed_at: r.grabbed_at,
@@ -411,6 +426,10 @@ pub(super) async fn native(state: &AppState, plan: &Plan) -> Result<(), String> 
     // Require one successful owned NZBGet history item, no competing job
     // using that video, and an independent exclusion for the retired file.
     retained_source_guard::native(state, &keep.source_owner()).await?;
+    exclude_retired(state, &pair.torrent).await
+}
+
+async fn exclude_retired(state: &AppState, torrent: &Candidate) -> Result<(), String> {
     let rows = download_clients::list_all(&state.db).await.map_err(error)?;
     let pool = state.download_clients.read().await.clone();
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -422,15 +441,11 @@ pub(super) async fn native(state: &AppState, plan: &Plan) -> Result<(), String> 
                 .ok_or("Cannot confirm all configured native clients")?;
             if row.kind == "qbittorrent" {
                 client
-                    .check_retired_torrent(
-                        &pair.torrent.source,
-                        &row.download_path,
-                        &pair.torrent.hash,
-                    )
+                    .check_retired_torrent(&torrent.source, &row.download_path, &torrent.hash)
                     .await?;
             } else {
                 client
-                    .check_retained_source(&pair.torrent.source, &row.download_path, None)
+                    .check_retained_source(&torrent.source, &row.download_path, None)
                     .await?;
             }
         }

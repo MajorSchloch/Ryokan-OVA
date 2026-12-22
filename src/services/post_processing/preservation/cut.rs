@@ -1,4 +1,4 @@
-//! Independent, rejected NZBGet encodes only. This is intentionally separate
+//! Independent, rejected download encodes only. This is intentionally separate
 //! from packet preservation and must never establish a Tdarr lineage.
 use super::{Policy, coverage, inspect, no_errors, sha256, target, tool};
 use std::{path::Path, time::Duration};

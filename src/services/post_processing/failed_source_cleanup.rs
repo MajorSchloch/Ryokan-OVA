@@ -613,7 +613,11 @@ fn check_episode_number(r: &Rejection) -> Result<(), String> {
 // A policy-only comparison of different encodes cannot resolve a cut label.
 fn check_episode(r: &Rejection, release: &str, file: &str) -> Result<(), String> {
     check_episode_number(r)?;
-    for name in [r.release.as_str(), &r.relative_path, release, file] {
+    check_cut_labels([&r.release, &r.relative_path, release, file])
+}
+
+fn check_cut_labels(names: [&str; 4]) -> Result<(), String> {
+    for name in names {
         let compact: String = name
             .chars()
             .filter(char::is_ascii_alphanumeric)
