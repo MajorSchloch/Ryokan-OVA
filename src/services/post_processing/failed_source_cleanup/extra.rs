@@ -30,6 +30,8 @@ pub(super) struct Plan {
     pub evidence: serde_json::Value,
 }
 
+pub(super) const DUPLICATE_KIND: &str = "Retired torrent duplicate";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Duplicate,
@@ -39,7 +41,7 @@ enum Kind {
 impl Kind {
     fn name(self) -> &'static str {
         match self {
-            Self::Duplicate => "Retired torrent duplicate",
+            Self::Duplicate => DUPLICATE_KIND,
             Self::Intermediate => "NZBGet intermediate files",
         }
     }

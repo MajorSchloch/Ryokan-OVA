@@ -49,7 +49,7 @@ pub(super) async fn confirm_rejection(
 
 /// Bind to the exact rejection and (for the second endpoint) the complete
 /// import receipt, including the attempt, client job and installed identity.
-async fn binding(
+pub(super) async fn binding(
     db: &mut SqliteConnection,
     id: i64,
     r: &Rejection,

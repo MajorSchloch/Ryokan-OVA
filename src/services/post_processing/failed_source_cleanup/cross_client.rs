@@ -4,7 +4,7 @@
 use super::{
     AppState, Path, Rejection, SqliteConnection, SqlitePool, check_episode_number, config,
     download_clients, download_root, duplicates, exact_folder, extra::Plan, media, media_info,
-    retained_cleanup::Candidate, retained_source_guard,
+    replacement_for, retained_cleanup::Candidate, retained_source_guard, transfer,
 };
 use crate::{
     models::{grabbed_torrents::REQUIREMENTS_FAILURE, removal_sources},
@@ -120,7 +120,65 @@ struct Keeper {
     rejection_id: i64,
     operation_key: String,
     detail: String,
-    digest: Option<String>,
+    reserved: bool,
+}
+
+// An NZBGet rejection can have a second fingerprint for the installed
+// replacement. Only the download's digest is comparable to the torrent.
+// Validate both roles on every read and pin both in the retirement plan.
+async fn fingerprints(
+    db: &mut SqliteConnection,
+    retired: &Retired,
+    keeper: &Keeper,
+    keep: &Rejection,
+) -> Result<(Option<String>, Option<Value>), String> {
+    let rows: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT binding,identity,digest FROM failed_source_fingerprints
+         WHERE rejection_id=? ORDER BY binding LIMIT 3",
+    )
+    .bind(keeper.rejection_id)
+    .fetch_all(&mut *db)
+    .await
+    .map_err(error)?;
+    if rows.is_empty() {
+        return Ok((None, None));
+    }
+    let conflict = "The saved download and replacement fingerprints cannot be verified";
+    let mut download = None;
+    let mut installed = None;
+    for (binding, identity, digest) in rows {
+        if digest.len() != 32 {
+            return Err(conflict.into());
+        }
+        if binding == keeper.operation_key {
+            if identity != keep.source_identity {
+                return Err(conflict.into());
+            }
+            download = Some(hex::encode(digest));
+        } else {
+            if installed.is_some()
+                || identity == keep.source_identity
+                || identity == retired.identity
+            {
+                return Err(conflict.into());
+            }
+            let file = replacement_for(
+                db,
+                keeper.rejection_id,
+                keep,
+                Some((retired.id, &retired.grabbed_at)),
+            )
+            .await?;
+            if file.library_identity != identity
+                || transfer::binding(db, keeper.rejection_id, keep, Some(&file), true).await?
+                    != binding
+            {
+                return Err(conflict.into());
+            }
+            installed = Some(json!([binding, identity, hex::encode(digest)]));
+        }
+    }
+    Ok((Some(download.ok_or(conflict)?), installed))
 }
 
 struct Pair {
@@ -153,31 +211,39 @@ async fn load(db: &mut SqliteConnection, id: i64, root: &Path) -> Result<Pair, S
     removal_sources::guard_source(db, &r.hash, source, source, &r.identity, None).await?;
     let mut keepers = sqlx::query_as::<_, Keeper>(
         "SELECT c.rejection_id,a.operation_key,a.detail,
-                CASE WHEN f.digest IS NOT NULL THEN lower(hex(f.digest)) END digest
+                EXISTS(SELECT 1 FROM download_residue o WHERE o.keeper=g.id
+                    AND o.status='interrupted' AND (o.grab!=?5 OR o.attempt!=?6 OR o.kind!=?7)) reserved
          FROM failed_source_checks c
          JOIN library_activity a ON a.id=c.rejection_id AND a.action='Download file rejected'
          JOIN grabbed_torrents g ON g.id=a.grab_id AND g.state='failed'
            AND g.failure_reason='requirements_rejected' AND g.client_removed_at IS NULL
          JOIN download_clients d ON d.id=g.download_client_id AND d.kind='nzbget'
-         LEFT JOIN failed_source_fingerprints f ON f.rejection_id=a.id
-         WHERE c.status='held' AND c.stage='' AND a.series_id=? AND a.provider_id=?
+         WHERE c.status='held' AND c.stage='' AND a.series_id=?1 AND a.provider_id=?2
            AND CASE WHEN json_valid(a.detail) THEN
-               a.detail->'$.episodes'=json_array(?) AND a.detail->>'$.grabbed_at'=g.grabbed_at
+               a.detail->'$.episodes'=json_array(?3) AND a.detail->>'$.grabbed_at'=g.grabbed_at
                AND a.detail->>'$.job_key'=g.hash AND a.detail->>'$.failure'=a.reason
-               AND a.detail->>'$.source_identity' LIKE 'v2:'||?||':%'
-               AND NOT EXISTS(SELECT 1 FROM failed_source_fingerprints p WHERE p.rejection_id=a.id
-                   AND (p.binding!=a.operation_key OR p.identity IS NOT a.detail->>'$.source_identity')) END
-           AND NOT EXISTS(SELECT 1 FROM download_residue o WHERE o.keeper=g.id
-                    AND o.status='interrupted' AND (o.grab!=? OR o.attempt!=?))
+               AND a.detail->>'$.source_identity' LIKE 'v2:'||?4||':%' END
          LIMIT 2",
-    ).bind(r.series_id).bind(r.provider_id).bind(episode).bind(r.size).bind(id).bind(&r.grabbed_at)
-        .fetch_all(&mut *db).await.map_err(error)?;
+    )
+    .bind(r.series_id)
+    .bind(r.provider_id)
+    .bind(episode)
+    .bind(r.size)
+    .bind(id)
+    .bind(&r.grabbed_at)
+    .bind(super::extra::DUPLICATE_KIND)
+    .fetch_all(&mut *db)
+    .await
+    .map_err(error)?;
     if keepers.len() != 1 {
         return Err(
             "Expected one independent, held NZBGet rejection of the same episode and size".into(),
         );
     }
     let k = keepers.remove(0);
+    if k.reserved {
+        return Err("Another cleanup has reserved the rejected NZBGet copy".into());
+    }
     let keep = Rejection::parse(&k.operation_key, &k.detail)?;
     if keep.recovered_from.is_some()
         || keep.source_identity == r.identity
@@ -191,6 +257,7 @@ async fn load(db: &mut SqliteConnection, id: i64, root: &Path) -> Result<Pair, S
     }
     duplicates::owner(db, k.rejection_id, &keep).await?;
     check_episode_number(&keep)?;
+    let (digest, installed) = fingerprints(db, &r, &k, &keep).await?;
     let keeper = Path::new(&keep.source_root).join(&keep.relative_path);
     for (path, identity) in [(source, &r.identity), (&keeper, &keep.source_identity)] {
         let valid: bool = sqlx::query_scalar(
@@ -242,7 +309,8 @@ async fn load(db: &mut SqliteConnection, id: i64, root: &Path) -> Result<Pair, S
             "blocked_at":r.blocked_at,"retired_at":r.retired_at,"failure_id":r.failure_id,
             "retirement_sha256":hex::encode(Sha256::digest(r.snapshot.as_bytes())),
             "rejection_id":k.rejection_id,"rejection_key":k.operation_key,
-            "keeper_client":keep.download_client_id,"keeper_sha256":k.digest
+            "keeper_client":keep.download_client_id,"keeper_sha256":digest,
+            "replacement_fingerprint":installed
         }),
     };
     Ok(Pair {
