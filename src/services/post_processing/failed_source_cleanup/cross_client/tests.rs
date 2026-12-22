@@ -26,6 +26,29 @@ struct Fixture {
 }
 
 impl Fixture {
+    async fn save_fingerprints(&self) {
+        let db = &self.f.state.db;
+        let pair = load(&mut db.acquire().await.unwrap(), self.id, &self.root)
+            .await
+            .unwrap();
+        let id = pair.plan.evidence["rejection_id"].as_i64().unwrap();
+        let keep = &pair.rejection;
+        let file = super::super::replacement(&mut db.acquire().await.unwrap(), id, keep)
+            .await
+            .unwrap();
+        let cfg = config::get_config(db).await.unwrap().unwrap();
+        let _ = transfer::verify(db, id, keep, &file, Path::new(&cfg.media_root))
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM failed_source_fingerprints")
+                .fetch_one(db)
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
     async fn run(&self, apply: bool) -> Result<String, String> {
         exercise(
             &self.f.state,
@@ -223,6 +246,97 @@ async fn preview_and_apply_only_remove_the_retired_copy() {
 }
 
 #[tokio::test]
+async fn installed_fingerprint_does_not_hide_an_identical_download() {
+    let t = fixture(false).await;
+    t.save_fingerprints().await;
+    let keeper = identity(&t.f.source).await.unwrap();
+    let library = identity(&t.f.library_file).await.unwrap();
+    assert_eq!(t.run(false).await.unwrap(), "preview");
+    assert!(t.source.is_file());
+    assert_eq!(t.run(true).await.unwrap(), "removed");
+    assert!(!t.source.exists());
+    assert_eq!(identity(&t.f.source).await.unwrap(), keeper);
+    assert_eq!(identity(&t.f.library_file).await.unwrap(), library);
+}
+
+#[tokio::test]
+async fn conflicting_or_changed_fingerprint_roles_keep_both_downloads() {
+    let t = fixture(false).await;
+    t.save_fingerprints().await;
+    let plan = inspect(&t.f.state, t.id, &t.root, &t.completed)
+        .await
+        .unwrap();
+    let mut db = t.f.state.db.acquire().await.unwrap();
+    confirm(&mut db, &plan).await.unwrap();
+    for sql in [
+        "DELETE FROM failed_source_fingerprints WHERE binding LIKE 'download_file_rejected:%'",
+        "UPDATE failed_source_fingerprints SET identity='wrong' WHERE binding LIKE 'download_file_rejected:%'",
+        "UPDATE failed_source_fingerprints SET binding=lower(hex(zeroblob(32))) WHERE length(binding)=64",
+        "UPDATE failed_source_fingerprints SET identity='wrong' WHERE length(binding)=64",
+        "UPDATE library_activity SET detail=json_set(detail,'$.changed',1) WHERE action='Imported'",
+        "INSERT INTO failed_source_fingerprints SELECT rejection_id,'unknown',identity,stamp,digest
+         FROM failed_source_fingerprints WHERE length(binding)=64",
+    ] {
+        sqlx::query("SAVEPOINT change")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        assert!(load(&mut db, t.id, &t.root).await.is_err(), "{sql}");
+        sqlx::query("ROLLBACK TO change")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        sqlx::query("RELEASE change")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "UPDATE failed_source_fingerprints SET digest=zeroblob(32) WHERE length(binding)=64",
+    )
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    assert!(confirm(&mut db, &plan).await.is_err());
+    sqlx::query("UPDATE failed_source_fingerprints SET digest=zeroblob(32) WHERE binding LIKE 'download_file_rejected:%'")
+        .execute(&mut *db).await.unwrap();
+    drop(db);
+    let reason = t.run(true).await.unwrap_err();
+    assert!(reason.contains("disagrees with current bytes"), "{reason}");
+    assert!(t.source.is_file() && t.f.source.is_file() && t.f.library_file.is_file());
+}
+
+#[tokio::test]
+async fn a_conflicting_fingerprint_cannot_hide_a_second_possible_keeper() {
+    let t = fixture(false).await;
+    let db = &t.f.state.db;
+    let other = sqlx::query(
+        "INSERT INTO library_activity(operation_key,occurred_at,action,series_id,provider_id,grab_id,title,reason,detail,note)
+         SELECT 'conflicting',occurred_at,action,series_id,provider_id,grab_id,title,reason,detail,note
+         FROM library_activity WHERE action='Download file rejected'",
+    ).execute(db).await.unwrap().last_insert_rowid();
+    sqlx::query("INSERT INTO failed_source_checks(rejection_id,status) VALUES(?,'held')")
+        .bind(other)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO failed_source_fingerprints VALUES(?,'unknown','wrong','',zeroblob(32))",
+    )
+    .bind(other)
+    .execute(db)
+    .await
+    .unwrap();
+    let reason = t.run(true).await.unwrap_err();
+    assert!(reason.contains("Expected one independent"), "{reason}");
+    assert!(t.source.is_file() && t.f.source.is_file());
+}
+
+#[tokio::test]
 async fn same_size_is_only_a_shortlist() {
     let t = fixture(true).await;
     let reason = t.run(true).await.unwrap_err();
@@ -253,6 +367,9 @@ async fn changed_owners_missing_inspections_and_companions_are_held() {
         "UPDATE failed_source_checks SET stage='claimed'",
         "INSERT INTO download_residue(kind,grab,attempt,keeper,status)
          SELECT 'test',12345,'other',grab_id,'interrupted' FROM library_activity WHERE action='Download file rejected'",
+        "INSERT INTO download_residue(kind,grab,attempt,keeper,status)
+         SELECT 'other kind',g.id,g.grabbed_at,a.grab_id,'interrupted' FROM library_activity a
+         JOIN grabbed_torrents g ON g.download_client_id=2 WHERE a.action='Download file rejected'",
         "UPDATE media_probe_cache SET cached_at='2000-01-01'",
         "UPDATE media_probe_cache SET probe_json='{}'",
         "INSERT INTO pending_grabs(preview_id,info_hash,created_at,heartbeat_at) SELECT 'a',hash,1,1 FROM torrent_seed_reviews",

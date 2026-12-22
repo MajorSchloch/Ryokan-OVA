@@ -234,6 +234,17 @@ async fn replacement(
     rejection_id: i64,
     r: &Rejection,
 ) -> Result<Replacement, String> {
+    replacement_for(db, rejection_id, r, None).await
+}
+
+// A duplicate retirement checks the NZBGet keeper again after reserving
+// it. Only that exact retirement may see through its own reservation.
+async fn replacement_for(
+    db: &mut SqliteConnection,
+    rejection_id: i64,
+    r: &Rejection,
+    retirement: Option<(i64, &str)>,
+) -> Result<Replacement, String> {
     if let Some(failure) = r.recovered_from {
         collection::revalidate(db, r, failure).await?;
     }
@@ -279,7 +290,8 @@ async fn replacement(
             AND NOT EXISTS(SELECT 1 FROM library_activity other WHERE other.action='Download file rejected'
                 AND other.grab_id=g.id AND other.id!=a.id AND
                     (CASE WHEN json_valid(other.detail) THEN other.detail->>'$.grabbed_at'=g.grabbed_at ELSE 1 END))
-            AND NOT EXISTS(SELECT 1 FROM download_residue WHERE keeper=g.id AND status='interrupted')
+            AND NOT EXISTS(SELECT 1 FROM download_residue WHERE keeper=g.id AND status='interrupted'
+                AND (?15 IS NULL OR kind!=?17 OR grab!=?15 OR attempt!=?16))
             AND NOT EXISTS(SELECT 1 FROM library_activity b WHERE b.operation_key=?14)
             LIMIT 2",
         matches = include_str!("failed_source_matches.sql"),
@@ -300,6 +312,9 @@ async fn replacement(
         .bind(source)
         .bind(&r.source_identity)
         .bind(r.key())
+        .bind(retirement.map(|(grab, _)| grab))
+        .bind(retirement.map(|(_, attempt)| attempt))
+        .bind(extra::DUPLICATE_KIND)
         .fetch_all(&mut *db)
         .await
         .map_err(|e| e.to_string())?;
