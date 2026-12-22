@@ -408,10 +408,12 @@ async fn check(
     let protected: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM failed_source_duplicates
          WHERE (survivor_id=? AND status IN ('interrupted','removed'))
-            OR (survivor_id=? AND status='interrupted'))",
+            OR (survivor_id=? AND status='interrupted'))
+         OR EXISTS(SELECT 1 FROM download_residue WHERE keeper=? AND status IN ('interrupted','removed'))",
     )
     .bind(id)
     .bind(keep_id)
+    .bind(r.grab_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(error)?;

@@ -38,6 +38,7 @@ struct StoragePage {
 #[template(path = "partials/downloads/storage.html")]
 struct Report {
     collection: Option<failed_source_cleanup::collection::Report>,
+    residue: Vec<failed_source_cleanup::extra::Outcome>,
     rows: Vec<Row>,
     exclusive: u64,
     shared: u64,
@@ -290,7 +291,30 @@ fn display_bytes(bytes: impl std::borrow::Borrow<u64>) -> String {
     crate::services::recycle::human_bytes(*bytes.borrow())
 }
 
+type Outcomes<'a> = std::collections::BTreeMap<
+    (&'a str, &'a str, &'a str),
+    Vec<&'a failed_source_cleanup::extra::Outcome>,
+>;
+
 impl Report {
+    fn residue_groups(&self) -> Outcomes<'_> {
+        let mut groups = Outcomes::new();
+        for row in &self.residue {
+            let status = match row.status.as_str() {
+                "interrupted" => "Check staging",
+                "held" => "Held",
+                "preview" => "Passed preview",
+                "removed" => "Removed",
+                _ => "Waiting",
+            };
+            groups
+                .entry((status, &row.kind, &row.reason))
+                .or_default()
+                .push(row);
+        }
+        groups
+    }
+
     fn build(mut files: Vec<Source>, live: Clients, scope: Scope, processing: bool) -> Self {
         let now = Utc::now();
         let mut out = Self {
@@ -442,6 +466,10 @@ pub(super) async fn page(state: &AppState, fragment: bool) -> Response {
     match tokio::time::timeout(Duration::from_secs(25), task).await {
         Ok(Ok(mut report)) => {
             report.collection = failed_source_cleanup::collection::latest(&state.db).await;
+            report.residue = match failed_source_cleanup::extra::report(&state.db).await {
+                Ok(results) => results,
+                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
             html(report)
         }
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),

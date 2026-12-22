@@ -5,9 +5,9 @@ mod legacy;
 mod mounts;
 mod walk;
 pub(super) use legacy::revalidate;
-pub(super) use walk::check_location;
 #[cfg(target_os = "linux")]
 pub(super) use walk::mount;
+pub(super) use walk::{check_location, validate};
 
 use super::super::historical;
 use crate::{models::config, services::paths};

@@ -1,0 +1,322 @@
+use super::*;
+use crate::{
+    models::{library_activity, seed_policy},
+    services::{
+        download_client::{DownloadClient, nzbget::NzbgetClient, qbittorrent::QbitClient},
+        post_processing::{
+            failed_source_cleanup::{extra::exercise, tests::setup},
+            retained_cleanup::identity,
+            tests::client_cleanup::NzbgetCleanupFixture,
+        },
+    },
+};
+use std::{fs, path::PathBuf, sync::Arc};
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{body_partial_json, method, path},
+};
+
+struct Fixture {
+    f: NzbgetCleanupFixture,
+    server: MockServer,
+    id: i64,
+    source: PathBuf,
+    root: PathBuf,
+    completed: PathBuf,
+}
+
+impl Fixture {
+    async fn run(&self, apply: bool) -> Result<String, String> {
+        exercise(
+            &self.f.state,
+            self.id,
+            &self.root,
+            &self.completed,
+            apply,
+            false,
+        )
+        .await
+    }
+}
+
+async fn fixture(different: bool) -> Fixture {
+    let (f, rejection_id, keep) = setup(false).await;
+    let db = &f.state.db;
+    let completed = f.source.parent().unwrap().parent().unwrap().to_path_buf();
+    let root = completed.parent().unwrap().join("torrents");
+    fs::create_dir(&root).unwrap();
+    // Different names, identical data. Neither resembles the library copy.
+    let name = "Example Anime S01E01 1080p.mkv";
+    let source = root.join(name);
+    let mut bytes = fs::read(&f.source).unwrap();
+    if different {
+        bytes[0] ^= 1;
+    }
+    fs::write(&source, &bytes).unwrap();
+    let identity = identity(&source).await.unwrap();
+    let server = MockServer::start().await;
+    let hash = "a".repeat(40);
+    let release = "[Other] Example Anime 01";
+    let reason = "Import state: failed. requirements_rejected";
+    sqlx::query(
+        "INSERT INTO download_clients(id,name,kind,url,label,updated_at,remove_completed)
+                 VALUES(2,'torrent','qbittorrent',?,'example',1,0)",
+    )
+    .bind(server.uri())
+    .execute(db)
+    .await
+    .unwrap();
+    let id = sqlx::query("INSERT INTO grabbed_torrents(series_id,state,hash,torrent_name,
+        client_content_path,grabbed_at,completed_seen_at,download_client_id,verification,episode_numbers,
+        failure_reason,imported_episode_coverage)
+        VALUES(?,'failed',?,?,?,?,?,2,'verified','[1]','requirements_rejected','{}')")
+        .bind(keep.series_id).bind(&hash).bind(release).bind(source.to_str())
+        .bind(&keep.grabbed_at).bind(&keep.completed_seen_at).execute(db).await.unwrap().last_insert_rowid();
+    sqlx::query("UPDATE failed_source_checks SET status='held' WHERE rejection_id=?")
+        .bind(rejection_id)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO media_probe_cache(path,mtime,size,identity,probe_json,cached_at)
+        SELECT ?,0,size,?,probe_json,? FROM media_probe_cache WHERE path=?",
+    )
+    .bind(source.to_str())
+    .bind(identity.cache_key())
+    .bind(&keep.completed_seen_at)
+    .bind(f.source.to_str())
+    .execute(db)
+    .await
+    .unwrap();
+    let mut event = library_activity::Event::new(
+        format!(
+            "verification:{id}:{}:{}:{}",
+            keep.grabbed_at, keep.completed_seen_at, keep.series_id
+        ),
+        "Failed",
+        Some(keep.series_id),
+        release,
+        REQUIREMENTS_FAILURE,
+    );
+    event.grab_id = Some(id);
+    event.provider_id = Some(keep.provider_id);
+    event.detail =
+        json!({"release":release,"completed_at":keep.completed_seen_at,"checks":{"1":"subtitles"}})
+            .to_string();
+    library_activity::try_append(db, event).await.unwrap();
+    let snapshot = json!({
+        "owner":{"id":id,"series_id":keep.series_id,"grabbed_at":keep.grabbed_at,
+            "state":"failed","failure_reason":"requirements_rejected","download_client_id":2,
+            "verification":"verified","imported_at":null,"import_mode":null,
+            "imported_source_paths":null,"imported_episode_coverage":"{}"},
+        "item":{"name":release,"size":identity.size,"hash":hash,
+            "content_path":source,"save_path":root,"category":"example"},
+        "files":[{"name":name,"size":identity.size,"progress":1.0,"wanted":true}]
+    })
+    .to_string();
+    seed_policy::save(
+        db,
+        &seed_policy::Review {
+            client_id: 2,
+            hash: hash.clone(),
+            name: release.into(),
+            verdict: "Rejected".into(),
+            reason: reason.into(),
+            control: "Removal requested".into(),
+            checked_at: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    seed_policy::request_retirement(db, 2, &hash, id, &keep.grabbed_at, reason, &snapshot)
+        .await
+        .unwrap();
+    seed_policy::finish_retirement(db, &seed_policy::retirements(db).await.unwrap()[0])
+        .await
+        .unwrap();
+
+    let completed_job = json!({"NZBID":11,"NZBName":keep.release,"Kind":"NZB","Category":"anime",
+        "DupeKey":keep.job_key,"Status":"SUCCESS/PAR","DeleteStatus":"NONE",
+        "ParStatus":"SUCCESS","UnpackStatus":"NONE","DestDir":keep.source_root});
+    for (name, result) in [
+        ("history", json!([completed_job])),
+        ("listgroups", json!([])),
+    ] {
+        Mock::given(body_partial_json(json!({"method":name})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"result":result})))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    let nzb = NzbgetClient::new(
+        1,
+        &server.uri(),
+        "",
+        "",
+        "anime",
+        completed.to_str().unwrap(),
+    );
+    let qbit = QbitClient::new(&server.uri(), "", "", "example");
+    *f.state.download_clients.write().await = Arc::new(crate::DownloadClientPool {
+        clients: [
+            (1, Arc::new(nzb) as Arc<dyn DownloadClient>),
+            (2, Arc::new(qbit)),
+        ]
+        .into(),
+        default_torrent_id: Some(2),
+        default_usenet_id: Some(1),
+    });
+    Fixture {
+        f,
+        server,
+        id,
+        source,
+        root,
+        completed,
+    }
+}
+
+#[tokio::test]
+async fn preview_and_apply_only_remove_the_retired_copy() {
+    let t = fixture(false).await;
+    let db = &t.f.state.db;
+    let keeper = identity(&t.f.source).await.unwrap();
+    let library = identity(&t.f.library_file).await.unwrap();
+    assert_eq!(t.run(false).await.unwrap(), "preview");
+    assert!(t.source.is_file());
+    assert_eq!(t.run(true).await.unwrap(), "removed");
+    assert!(!t.source.exists());
+    assert_eq!(identity(&t.f.source).await, Some(keeper));
+    assert_eq!(identity(&t.f.library_file).await, Some(library));
+    assert_eq!(seed_policy::retirements(db).await.unwrap().len(), 1);
+    let saved: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM grabbed_torrents WHERE state='failed'),
+         (SELECT count(*) FROM failed_source_checks WHERE status='held'),
+         (SELECT count(*) FROM library_activity WHERE action='Failed download source cleaned')",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(saved, (2, 1, 1));
+    for request in t.server.received_requests().await.unwrap() {
+        match request.url.path() {
+            "/jsonrpc" => {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert!(matches!(
+                    body["method"].as_str(),
+                    Some("history" | "listgroups")
+                ));
+            }
+            "/api/v2/auth/login" | "/api/v2/torrents/info" => {}
+            path => panic!("Unexpected native action: {path}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn same_size_is_only_a_shortlist() {
+    let t = fixture(true).await;
+    let reason = t.run(true).await.unwrap_err();
+    assert!(reason.contains("different file contents"), "{reason}");
+    assert!(t.source.is_file() && t.f.source.is_file());
+}
+
+#[tokio::test]
+async fn changed_owners_missing_inspections_and_companions_are_held() {
+    let t = fixture(false).await;
+    let plan = inspect(&t.f.state, t.id, &t.root, &t.completed)
+        .await
+        .unwrap();
+    let mut db = t.f.state.db.acquire().await.unwrap();
+    confirm(&mut db, &plan).await.unwrap();
+    for sql in [
+        "UPDATE torrent_seed_reviews SET verdict='Accepted'",
+        "UPDATE torrent_seed_reviews SET unblocked_at=CURRENT_TIMESTAMP",
+        "UPDATE torrent_seed_reviews SET retirement_attempt='other'",
+        "UPDATE grabbed_torrents SET verification='misgrab' WHERE download_client_id=2",
+        "UPDATE grabbed_torrents SET client_removed_at=NULL WHERE download_client_id=2",
+        "UPDATE grabbed_torrents SET is_batch=1 WHERE download_client_id=2",
+        "UPDATE grabbed_torrents SET imported_source_paths='[]' WHERE download_client_id=2",
+        "UPDATE download_clients SET updated_at=unixepoch() WHERE id=2",
+        "UPDATE library_activity SET detail='{}' WHERE action='Source retired'",
+        "UPDATE library_activity SET detail='{}' WHERE action='Failed'",
+        "UPDATE failed_source_checks SET status='interrupted'",
+        "UPDATE failed_source_checks SET stage='claimed'",
+        "INSERT INTO download_residue(kind,grab,attempt,keeper,status)
+         SELECT 'test',12345,'other',grab_id,'interrupted' FROM library_activity WHERE action='Download file rejected'",
+        "UPDATE media_probe_cache SET cached_at='2000-01-01'",
+        "UPDATE media_probe_cache SET probe_json='{}'",
+        "INSERT INTO pending_grabs(preview_id,info_hash,created_at,heartbeat_at) SELECT 'a',hash,1,1 FROM torrent_seed_reviews",
+        "INSERT INTO grabbed_torrents(series_id,client_content_path) SELECT series_id,client_content_path FROM grabbed_torrents WHERE download_client_id=2",
+    ] {
+        sqlx::query("SAVEPOINT change")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        assert!(confirm(&mut db, &plan).await.is_err(), "{sql}");
+        sqlx::query("ROLLBACK TO change")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        sqlx::query("RELEASE change")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+    }
+    fs::write(t.source.with_extension("en.srt"), "subtitle").unwrap();
+    assert!(confirm(&mut db, &plan).await.is_err());
+    assert!(t.source.is_file() && t.f.source.is_file());
+}
+
+#[tokio::test]
+async fn incomplete_or_nested_retirement_manifest_cannot_identify_a_source() {
+    let t = fixture(false).await;
+    let mut db = t.f.state.db.acquire().await.unwrap();
+    let snapshot: String =
+        sqlx::query_scalar("SELECT retirement_snapshot FROM torrent_seed_reviews")
+            .fetch_one(&mut *db)
+            .await
+            .unwrap();
+    for (field, change) in [
+        ("/owner/download_client_id", json!(1)),
+        ("/owner/series_id", json!(-1)),
+        ("/item/save_path", json!(t.completed)),
+        ("/item/hash", json!("b".repeat(40))),
+        ("/item/size", json!(1)),
+        (
+            "/files/0/name",
+            json!("nested/Example Anime S01E01 1080p.mkv"),
+        ),
+        ("/files/0/wanted", json!(false)),
+        ("/files/0/progress", json!(0.9)),
+        ("/files/0/size", json!(1)),
+        ("/files", json!([{}, {}])),
+    ] {
+        let mut edited: Value = serde_json::from_str(&snapshot).unwrap();
+        *edited.pointer_mut(field).unwrap() = change;
+        sqlx::query("UPDATE torrent_seed_reviews SET retirement_snapshot=?")
+            .bind(edited.to_string())
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE library_activity SET detail=? WHERE action='Source retired'")
+            .bind(edited.to_string())
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        assert!(load(&mut db, t.id, &t.root).await.is_err(), "{field}");
+    }
+}

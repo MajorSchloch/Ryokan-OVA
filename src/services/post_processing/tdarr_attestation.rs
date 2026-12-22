@@ -257,23 +257,39 @@ fn checked_output(
     Ok((record, snapshot))
 }
 
+#[derive(Clone, Copy)]
+enum Clock {
+    Exact,
+    FailedTransfer,
+}
+
 async fn check_job(
     db: &mut SqliteConnection,
     job: &Job,
     library: &str,
     footprint: &str,
     end: i64,
+    clock: Clock,
 ) -> Result<(), String> {
+    // The report basename records creation, which can slightly precede
+    // worker start. Only for a failed intermediate with an exact job ID,
+    // report filename, input, output and finish time, accept that ordering
+    // within 10 ms. Existing completed-source policies retain exact clocks.
+    let latest = match clock {
+        Clock::Exact => job.start,
+        Clock::FailedTransfer => job.start.saturating_add(10).min(end),
+    };
     // Query one primary key. Searching json_data for every stored job would
     // scan the entire Tdarr history once per download.
     let completed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobsjsondb WHERE id=?1
         AND json_extract(json_data,'$._id')=?1 AND json_extract(json_data,'$.job.jobId')=?1
         AND json_extract(json_data,'$.file')=?2 AND json_extract(json_data,'$.job.footprintId')=?3
         AND json_extract(json_data,'$.job.fileId')=?4 AND json_extract(json_data,'$.job.type')='transcode'
-        AND json_extract(json_data,'$.status')='Transcode success' AND json_extract(json_data,'$.start')=?5
+        AND json_extract(json_data,'$.status')='Transcode success'
+        AND json_type(json_data,'$.start')='integer' AND json_extract(json_data,'$.start') BETWEEN ?5 AND ?7
         AND json_extract(json_data,'$.end')=?6)")
         .bind(&job.id).bind(library).bind(footprint).bind(job.report.file_name().and_then(|v|v.to_str()))
-        .bind(job.start).bind(end).fetch_one(&mut *db).await.map_err(|_| "Cannot read the completed Tdarr job")?;
+        .bind(job.start).bind(end).bind(latest).fetch_one(&mut *db).await.map_err(|_| "Cannot read the completed Tdarr job")?;
     if !completed {
         return Err("The Tdarr report does not match the successful job".into());
     }
@@ -309,6 +325,48 @@ pub(super) async fn verify_inner(
     original_library_identity: &str,
     current_library_identity: &FileIdentity,
     history: Option<HistoricalImport<'_>>,
+) -> Result<Option<BTreeSet<u64>>, String> {
+    verify_with_clock(
+        db_path,
+        library,
+        original_library_identity,
+        current_library_identity,
+        history,
+        Clock::Exact,
+    )
+    .await
+}
+
+pub(super) async fn verify_intermediate(
+    db_path: &Path,
+    library: &Path,
+    original: &str,
+    current: &FileIdentity,
+    imported_ms: i64,
+) -> Result<(), String> {
+    let history = HistoricalImport {
+        renamed: None,
+        imported_ms,
+    };
+    verify_with_clock(
+        db_path,
+        library,
+        original,
+        current,
+        Some(history),
+        Clock::FailedTransfer,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn verify_with_clock(
+    db_path: &Path,
+    library: &Path,
+    original_library_identity: &str,
+    current_library_identity: &FileIdentity,
+    history: Option<HistoricalImport<'_>>,
+    clock: Clock,
 ) -> Result<Option<BTreeSet<u64>>, String> {
     let current = current_library_identity.cache_key();
     if original_library_identity == current {
@@ -400,11 +458,11 @@ pub(super) async fn verify_inner(
             if busy {
                 return Err("The former path is in Tdarr's work queue".into());
             }
-            check_job(&mut prior, &job, path, &footprint, end).await?;
+            check_job(&mut prior, &job, path, &footprint, end, clock).await?;
             worker_path = path;
         }
     }
-    check_job(&mut db, &job, worker_path, &footprint, end).await?;
+    check_job(&mut db, &job, worker_path, &footprint, end, clock).await?;
     let library = worker_path.to_owned();
     let original = original_library_identity.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -676,6 +734,53 @@ mod tests {
             assert_ne!(changed, original);
             std::fs::write(&file, changed).unwrap();
             assert_eq!(verify_plan().await, Ok(None), "unsupported evidence: {to}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_work_only_allows_a_bounded_worker_start_after_report_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let media = base.join("Episode.mkv");
+        let input = identity(1, 1000);
+        let current = identity(2, 700);
+        let original = input.cache_key();
+        let path = write_test_job(&base, &media, &input, &current).await;
+        let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+        for (start, allowed) in [
+            (99, false),
+            (100, true),
+            (103, true),
+            (110, true),
+            (111, false),
+        ] {
+            sqlx::query("UPDATE jobsjsondb SET json_data=json_set(json_data,'$.start',?)")
+                .bind(start)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(
+                verify_intermediate(&path, &media, &original, &current, 50)
+                    .await
+                    .is_ok(),
+                allowed
+            );
+            assert_eq!(
+                verify(&path, &media, &original, &current).await.is_ok(),
+                start == 100
+            );
+            assert!(
+                verify_intermediate(&path, &media, &original, &current, 101)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                verify_intermediate(&path, &media, "changed", &current, 50)
+                    .await
+                    .is_err()
+            );
         }
     }
 

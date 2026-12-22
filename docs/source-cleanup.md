@@ -175,6 +175,23 @@ To include additional directories in the report only, set `RYOKAN_GC_REPORT_ROOT
 
 Run `ryokan --audit-downloads` with the same database and root settings for a read-only JSON inventory. It uses no clients, makes no media changes and never schedules a cleanup. Jobs that still need live verification remain on hold.
 
+### Retired duplicates and failed transfers
+
+These two checks are **off by default**. Enable post-processing, set `RYOKAN_FAILED_NZBGET_CLEANUP=preview` and set `RYOKAN_FAILED_NZBGET_ROOT` to the dedicated completed category. Choose either or both checks below. Use absolute paths as seen by Ryokan. Keep each root separate from the other download roots, the library and recovery directories.
+
+| Check | Preview setting | Example root |
+|---|---|---|
+| Retired qBittorrent file with an identical NZBGet copy | `RYOKAN_CROSS_CLIENT_CLEANUP=preview` | `RYOKAN_RETIRED_QBIT_ROOT=/data/downloads/qbittorrent/completed` |
+| Incomplete work from a failed NZBGet job | `RYOKAN_FAILED_NZBGET_INTERMEDIATE_CLEANUP=preview` | `RYOKAN_FAILED_NZBGET_INTERMEDIATE_ROOT=/data/downloads/nzbget/intermediate` |
+
+Open **Downloads → Storage → Retired duplicates and failed transfers** to see previews, holds and removals from the last seven days. Discovery runs about a minute after startup and then hourly. Each queue checks one job per pass, normally once a minute. Ryokan retries holds after a day.
+
+For a **retired duplicate**, Ryokan checks that the blocked single-file torrent has already left qBittorrent. Both rejected downloads must have matching episode and inspection records and identical full SHA-256 digests. Ryokan removes only the retired file. The NZBGet copy stays available for review unless it independently qualifies for cleanup after a verified replacement. This check never stops, removes or changes a torrent.
+
+For **failed transfers**, the configured path must match NZBGet's native `InterDir`. Ryokan checks failed history at least a day old, a unique later import, the installed file identity and the current minimum requirements. A changed identity needs a matching Tdarr record. Only provably incomplete work, such as a sparse video with missing articles or a numbered archive with missing parts, and its matching repair files can qualify. Two identical inspections at least five minutes apart are required for removal. A complete video, an unexpected file or an uncertain owner keeps the entire job on hold.
+
+**Removal is permanent.** Set both the main failed-source switch and the desired check to `apply` to allow it. The main switch also controls ordinary failed-source cleanup. The intermediate check can discard the local pieces needed for manual repair even when failed-job removal is off. NZBGet history stays intact. Ryokan repeats the checks before removal, skips shared download files and records the staging path first. If interrupted during removal, inspect the recorded paths in Storage before taking further action. Ryokan will not automatically retry an interrupted removal.
+
 ## Rejected torrent files
 
 **Downloads → Storage** shows rejected single-file qBittorrent jobs when a blocked job has a retirement record and a file of the recorded size remains at that path. The path and size help locate the file. They do not prove ownership or make it eligible for automatic deletion.

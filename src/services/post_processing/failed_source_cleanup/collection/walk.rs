@@ -104,7 +104,11 @@ pub(in super::super) async fn check_location(
     .map_err(super::error)?
 }
 
-fn validate(roots: &[PathBuf], media: &str, recycle: &str) -> Result<(), String> {
+pub(in super::super) fn validate(
+    roots: &[PathBuf],
+    media: &str,
+    recycle: &str,
+) -> Result<(), String> {
     let mut protected = vec![PathBuf::from(media)];
     if !recycle.trim().is_empty() {
         protected.push(recycle.into());

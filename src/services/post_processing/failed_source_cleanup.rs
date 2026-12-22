@@ -3,7 +3,10 @@ use std::path::{Component, Path};
 
 pub mod collection;
 mod continuity;
+mod cross_client;
 mod duplicates;
+pub mod extra;
+mod intermediate;
 mod live_tdarr;
 mod sidecar;
 mod transfer;
@@ -108,6 +111,7 @@ pub(crate) async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
          SELECT id FROM library_activity WHERE action='Download file rejected';",
     )
     .execute(db).await?;
+    extra::migrate(db).await?;
     duplicates::migrate(db).await?;
     transfer::migrate(db).await?;
     Ok(())
@@ -275,6 +279,7 @@ async fn replacement(
             AND NOT EXISTS(SELECT 1 FROM library_activity other WHERE other.action='Download file rejected'
                 AND other.grab_id=g.id AND other.id!=a.id AND
                     (CASE WHEN json_valid(other.detail) THEN other.detail->>'$.grabbed_at'=g.grabbed_at ELSE 1 END))
+            AND NOT EXISTS(SELECT 1 FROM download_residue WHERE keeper=g.id AND status='interrupted')
             AND NOT EXISTS(SELECT 1 FROM library_activity b WHERE b.operation_key=?14)
             LIMIT 2",
         matches = include_str!("failed_source_matches.sql"),

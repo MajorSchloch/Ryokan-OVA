@@ -16,6 +16,24 @@
         {% endif %}
     </details>
     {% endif %}
+    {% if !residue.is_empty() %}
+    <details class="storage-notes">
+        <summary>Retired duplicates and failed transfers · {{ residue.len() }} checks</summary>
+        <p>These checks cover retired torrent copies and incomplete NZBGet jobs. Removed items stay here for seven days. File sizes can overlap the totals below.</p>
+        {% for ((status, kind, reason), group) in self.residue_groups() %}
+        <details>
+            <summary>{{ status }} · {{ kind }} ({{ group.len() }})</summary>
+            <p>{{ reason }}</p>
+            <ul>
+                {% for check in group %}
+                <li>{% if !check.title.is_empty() %}{{ check.title }} · {% endif %}Grab #{{ check.grab }}{% if check.bytes > 0 %} · {{ self::display_bytes(check.size()) }} of files{% endif %}
+                    {% if !check.stage.is_empty() %}<code>{{ check.stage }}</code>{% endif %}</li>
+                {% endfor %}
+            </ul>
+        </details>
+        {% endfor %}
+    </details>
+    {% endif %}
     {% if partial_clients %}<p class="alert alert-warn" role="status">Some torrent clients are unavailable. Seeding status may be incomplete.</p>{% endif %}
     {% if truncated %}<p class="alert alert-warn" role="status">Partial results. The disk check reached its time limit. Refresh when storage is less busy.</p>{% endif %}
     {% if rows.is_empty() %}
