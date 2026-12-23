@@ -6,7 +6,12 @@
 //! work lives in `services::recycle`; this module only shapes it for the
 //! template and maps outcomes to HTTP.
 
+mod assessment;
 mod comparison;
+#[cfg(test)]
+mod decision_tests;
+mod history;
+mod library;
 pub use comparison::compare;
 
 use askama::Template;
@@ -20,8 +25,12 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::models::{config, log::LogCategory, series};
+use crate::services::media_info;
 use crate::services::recycle::{self, RecycleEntry, RecycleKind, RestoreOutcome};
 use crate::services::{logger, media};
+use assessment::{Assessment, Check};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 #[derive(Template)]
 #[template(path = "recycle.html")]
@@ -37,8 +46,10 @@ struct RecycleTemplate {
     groups: Vec<DateGroup>,
     total_entries: usize,
     total_size: String,
-    /// `(series_id, title)` pairs present in the bin, for the filter.
-    series_options: Vec<(i64, String)>,
+    filtered: bool,
+    filter_title: String,
+    manual_only: bool,
+    filters: Vec<(&'static str, &'static str, usize)>,
     filter_series: String,
     filter_from: String,
     filter_to: String,
@@ -54,10 +65,15 @@ struct DateGroup {
 struct EntryView {
     entry_id: String,
     series_title: String,
+    series_key: String,
     /// `S01E07` for an episode, or "Entire series folder".
     label: String,
     kind_is_folder: bool,
     reason: String,
+    inferred: bool,
+    category: &'static str,
+    verdict: &'static str,
+    guidance: String,
     note: String,
     original_path: String,
     /// Unix seconds; rendered relative by base.js's `data-ts` hook.
@@ -71,6 +87,8 @@ struct EntryView {
 pub struct RecycleQuery {
     #[serde(default)]
     series: String,
+    #[serde(default)]
+    q: String,
     #[serde(default)]
     from: String,
     #[serde(default)]
@@ -86,7 +104,10 @@ fn entry_label(entry: &RecycleEntry) -> String {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             match media::parse_library_episode_span(&name.to_lowercase()) {
-                Some(span) => format!("S{:02}{}", span.season.unwrap_or(1), span.label()),
+                Some(span) => match span.season {
+                    Some(season) => format!("S{season:02}{}", span.label()),
+                    None => span.label(),
+                },
                 None => name,
             }
         }
@@ -135,28 +156,7 @@ pub async fn page(State(state): State<AppState>, Query(q): Query<RecycleQuery>) 
         (Vec::new(), String::new())
     };
 
-    // A restore or purge is a later action. Only an exact retirement event explains the move.
-    let entry_ids: Vec<_> = all_entries.iter().map(|entry| &entry.entry_id).collect();
-    let history: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT recycle_entry_id,reason,note FROM library_activity WHERE recycle_entry_id IN (SELECT value FROM json_each(?)) AND action IN ('Recycled','Deleted') ORDER BY id",
-    ).bind(serde_json::json!(entry_ids).to_string()).fetch_all(&state.db).await.unwrap_or_else(|error| {
-        tracing::warn!(%error, "Could not read recycle reasons"); Vec::new()
-    });
-    let history: std::collections::HashMap<_, _> = history
-        .into_iter()
-        .map(|(id, reason, note)| (id, (reason, note)))
-        .collect();
-    let mut series_options: Vec<(i64, String)> = all_entries
-        .iter()
-        .filter_map(|e| {
-            e.manifest
-                .series_id
-                .map(|id| (id, e.manifest.series_title.clone()))
-        })
-        .collect();
-    series_options.sort_by_key(|(_, title)| title.to_lowercase());
-    series_options.dedup_by_key(|(id, _)| *id);
-
+    let title = q.q.trim().to_lowercase();
     let filter_series_id: Option<i64> = q.series.trim().parse().ok();
     let from = q.from.trim().to_string();
     let to = q.to.trim().to_string();
@@ -165,31 +165,60 @@ pub async fn page(State(state): State<AppState>, Query(q): Query<RecycleQuery>) 
     let mut groups: Vec<DateGroup> = Vec::new();
     let mut total_entries = 0usize;
     let mut total_bytes = 0u64;
-    for entry in &all_entries {
-        if let Some(sid) = filter_series_id
-            && entry.manifest.series_id != Some(sid)
-        {
-            continue;
-        }
-        if !from.is_empty() && entry.date.as_str() < from.as_str() {
-            continue;
-        }
-        if !to.is_empty() && entry.date.as_str() > to.as_str() {
-            continue;
-        }
+    let filtered =
+        !title.is_empty() || !q.series.trim().is_empty() || !from.is_empty() || !to.is_empty();
+    let history = history::load(&state.db, &all_entries).await;
+    let entries: Vec<_> = all_entries
+        .into_iter()
+        .filter(|e| {
+            filter_series_id.is_none_or(|sid| e.manifest.series_id == Some(sid))
+                && (from.is_empty() || e.date >= from)
+                && (to.is_empty() || e.date <= to)
+                && (title.is_empty() || e.manifest.series_title.to_lowercase().contains(&title))
+        })
+        .collect();
+    let current = match &cfg {
+        Some(config) => library::lookup(&state.db, config, &entries).await,
+        None => HashMap::new(),
+    };
+    let facts = cached_facts(&state.db, &current).await;
+    let mut filters = vec![
+        ("all", "All", entries.len()),
+        ("check", "Needs attention", 0),
+        ("unknown", "Unverified", 0),
+        ("meets", "Meets minimum", 0),
+        ("folder", "Folders", 0),
+    ];
+    for entry in &entries {
         total_entries += 1;
         total_bytes += entry.manifest.size_bytes;
         let recorded = history.get(&entry.entry_id);
-        let reason = recorded
-            .map(|(reason, _)| reason.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                (!entry.manifest.reason.is_empty()).then_some(entry.manifest.reason.as_str())
-            })
-            .unwrap_or("Reason not recorded");
+        let live = current.get(&entry.entry_id);
+        let info = live
+            .and_then(|v| v.path.as_ref().ok())
+            .and_then(|path| facts.get(path));
+        let (category, verdict, guidance) = summary(entry, live, info);
+        for (key, _, n) in &mut filters {
+            if *key == category {
+                *n += 1;
+            }
+        }
         let view = EntryView {
-            reason: reason.into(),
-            note: recorded.map(|(_, note)| note.clone()).unwrap_or_default(),
+            series_key: entry
+                .manifest
+                .series_id
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            category,
+            verdict,
+            guidance,
+            reason: recorded
+                .map(|h| h.reason.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Reason not recorded")
+                .to_string(),
+            inferred: recorded.is_some_and(|h| h.inferred),
+            note: recorded.map(|h| h.note.clone()).unwrap_or_default(),
             entry_id: entry.entry_id.clone(),
             series_title: if entry.manifest.series_title.is_empty() {
                 "(unknown series)".to_string()
@@ -225,13 +254,83 @@ pub async fn page(State(state): State<AppState>, Query(q): Query<RecycleQuery>) 
         groups,
         total_entries,
         total_size: recycle::human_bytes(total_bytes),
-        series_options,
+        filters,
+        filtered,
+        manual_only: age_days <= 0,
+        filter_title: q.q.trim().to_owned(),
         filter_series: q.series.trim().to_string(),
         filter_from: from,
         filter_to: to,
         load_error,
     };
     Html(template.render().unwrap_or_default())
+}
+
+// Browsing never launches a probe. Opening Compare inspects only that pair.
+async fn cached_facts(
+    db: &sqlx::SqlitePool,
+    current: &HashMap<String, library::Current>,
+) -> HashMap<PathBuf, media_info::MediaInfo> {
+    let paths: HashSet<_> = current
+        .values()
+        .filter_map(|v| v.path.as_ref().ok().cloned())
+        .collect();
+    let names: Vec<_> = paths.iter().filter_map(|p| p.to_str()).collect();
+    let Ok(probes) = crate::models::media_probe_cache::get_many(db, &names).await else {
+        return HashMap::new();
+    };
+    media_info::inspect_cached_batch(paths.into_iter().collect(), std::sync::Arc::new(probes)).await
+}
+
+fn summary(
+    entry: &RecycleEntry,
+    current: Option<&library::Current>,
+    info: Option<&media_info::MediaInfo>,
+) -> (&'static str, &'static str, String) {
+    if entry.manifest.kind == RecycleKind::SeriesFolder {
+        return (
+            "folder",
+            "Entire folder",
+            "Restore puts the whole folder back. It does not re-add the release to Ryokan.".into(),
+        );
+    }
+    let Some(current) = current else {
+        return (
+            "unknown",
+            "Unverified",
+            "The original release could not be checked.".into(),
+        );
+    };
+    if let Err(reason) = &current.path {
+        return (
+            "check",
+            "No confirmed copy",
+            format!("{reason} Keep this copy until you check the library."),
+        );
+    }
+    let Some(info) = info else {
+        return (
+            "unknown",
+            "Copy found",
+            "Open Compare files to check the library tracks and quality.".into(),
+        );
+    };
+    let status = Assessment::new(current.policy.as_ref(), Some(info));
+    let category = match status.check {
+        Check::Target | Check::Minimum => "meets",
+        Check::Fails => "check",
+        Check::Unknown | Check::Off => "unknown",
+    };
+    let facts = crate::handlers::edition_review::FileFacts::from_info(info);
+    let mut description = format!(
+        "{} · Audio – {} · Subtitles – {}",
+        facts.quality, facts.audio, facts.subtitles
+    );
+    if status.check != Check::Target {
+        description.push_str(" · ");
+        description.push_str(&status.detail);
+    }
+    (category, status.label(), description)
 }
 
 fn json_err(status: axum::http::StatusCode, msg: &str) -> Response {

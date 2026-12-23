@@ -1,0 +1,7 @@
+<p class="recycle-guidance">
+    {% if videos.is_empty() && other == 0 %}This folder contains no files.
+    {% else %}{{ videos.len() }} video or stream file{% if videos.len() != 1 %}s{% endif %} · {{ other }} other file{% if other != 1 %}s{% endif %}. Both actions apply to the entire folder. No replacement check was performed.{% endif %}
+</p>
+{% if !videos.is_empty() %}
+<ul tabindex="0" aria-label="Recycled videos and stream links">{% for name in videos %}<li>{{ name }}</li>{% endfor %}</ul>
+{% endif %}
