@@ -1,4 +1,5 @@
 {# AniList / MAL search results for the existing HTMX endpoint. #}
+{% import "partials/provider_rating.html" as provider_rating %}
 {% if entries.is_empty() %}
 <p class="loading-text">No results found.</p>
 {% else %}
@@ -16,6 +17,7 @@
             <span class="tag tag-res">{{ r.format_display }}</span>
             <span class="tag tag-res">{{ r.episodes_display }}</span>
             <span class="tag tag-status-{{ r.status_class }}">{{ r.status_label }}</span>
+            {% if let Some(score) = r.rating %}{% call provider_rating::badge(score) %}{% endcall %}{% endif %}
             {% if let Some(href) = r.external_href %}<a href="{{ href }}" target="_blank" rel="noopener" title="Open on {{ r.source_label }}">{{ r.source_label }}</a>{% else %}<span>{{ r.source_label }}</span>{% endif %}
         </div>
     </div>

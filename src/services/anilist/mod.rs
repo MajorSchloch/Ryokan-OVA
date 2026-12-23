@@ -1538,7 +1538,7 @@ pub async fn find_anime_details_by_mal_id(mal_id: i64) -> Result<Vec<AnimeDetail
 /// 25 keeps us comfortably under the cap with full relations included,
 /// which matters for the BFS hydrator that needs the next layer of
 /// relations on every node it processes.
-const ANILIST_BATCH_SIZE: usize = 25;
+pub(crate) const ANILIST_BATCH_SIZE: usize = 25;
 
 /// Fetch full `AnimeDetail` payloads for many AniList ids in one
 /// `Page(media(id_in:[...]))` request — replacing the historical
@@ -1567,6 +1567,34 @@ const ANILIST_BATCH_SIZE: usize = 25;
 /// - Negative-result ids (AL had no Media for them) simply don't
 ///   appear in the output map — callers must check `map.get(id)`.
 pub async fn get_anime_details_batch(ids: &[i64]) -> Result<HashMap<i64, AnimeDetail>, String> {
+    detail_batch(ids, false).await
+}
+
+/// Initial follow exclusions must distinguish an empty list from missing
+/// relation data. Other consumers can still use a partial provider detail.
+pub(crate) async fn follow_snapshot_batch(
+    ids: &[i64],
+) -> Result<HashMap<i64, AnimeDetail>, String> {
+    detail_batch(ids, true).await
+}
+
+fn complete_relations(node: &serde_json::Value) -> bool {
+    node["relations"]["edges"].as_array().is_some_and(|edges| {
+        edges.iter().all(|edge| {
+            let Some(kind) = edge["relationType"].as_str().filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            !matches!(kind, "SEQUEL" | "ALTERNATIVE")
+                || (edge["node"]["id"].as_i64().is_some_and(|id| id > 0)
+                    && matches!(edge["node"]["type"].as_str(), Some("ANIME" | "MANGA")))
+        })
+    })
+}
+
+async fn detail_batch(
+    ids: &[i64],
+    require_relations: bool,
+) -> Result<HashMap<i64, AnimeDetail>, String> {
     // Dedup + drop non-positive ids (negative ids are MAL-fallback
     // synthetic markers and should hit the Jikan path, not AniList).
     let unique_ids: Vec<i64> = ids
@@ -1696,6 +1724,9 @@ pub async fn get_anime_details_batch(ids: &[i64]) -> Result<HashMap<i64, AnimeDe
             // `get_anime_detail` calls for these ids hit the cache.
             let mut cache = DETAIL_CACHE.write().await;
             for node in media {
+                if require_relations && !complete_relations(node) {
+                    return Err("Incomplete AniList relation list".into());
+                }
                 let Some(detail) = parse_media_node(node) else {
                     continue;
                 };

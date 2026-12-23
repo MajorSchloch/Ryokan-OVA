@@ -160,6 +160,7 @@
                     {% else %}
                     <div class="relation-card-placeholder">No Image</div>
                     {% endif %}
+                    {% if let Some(score) = card.provider_rating %}{% call provider_rating::badge(score) %}{% endcall %}{% endif %}
                 </div>
             </div>
             <div class="relation-card-info">

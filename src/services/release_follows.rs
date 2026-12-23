@@ -8,11 +8,11 @@ use crate::services::anilist::{self, RelatedEntry};
 pub static SETTINGS_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 impl Follow {
-    fn follows_edge(&self, entry: &RelatedEntry) -> bool {
+    fn follows_edge(entry: &RelatedEntry, alternatives: bool) -> bool {
         entry.id > 0
             && entry.media_type == "ANIME"
             && (entry.relation_type == "SEQUEL"
-                || (self.alternatives && entry.relation_type == "ALTERNATIVE"))
+                || (alternatives && entry.relation_type == "ALTERNATIVE"))
     }
 
     fn accepts_release(&self, entry: &RelatedEntry) -> bool {
@@ -30,6 +30,52 @@ impl Follow {
                     .as_ref()
                     .is_some_and(|date| date >= &self.started_on))
     }
+}
+
+/// Capture the same sequel graph that the worker can reach. A search result
+/// can omit later seasons, even announced ones. Do not start a follow from a
+/// partial response and then treat the missing entries as new on the next poll.
+pub(crate) async fn existing_releases(
+    follow: &Follow,
+    mut known: HashSet<i64>,
+) -> Result<HashSet<i64>, String> {
+    // Preload the visible entries in one request. Only the reachable
+    // sequel graph must be complete, not every unrelated side story.
+    let mut batch = vec![follow.anilist_id];
+    batch.extend(
+        known
+            .iter()
+            .copied()
+            .filter(|&id| id != follow.anilist_id)
+            .take(anilist::ANILIST_BATCH_SIZE - 1),
+    );
+    let mut graph = anilist::follow_snapshot_batch(&batch).await?;
+    let mut frontier = vec![follow.anilist_id];
+    let mut visited = HashSet::from([follow.anilist_id]);
+    while !frontier.is_empty() {
+        let missing: Vec<_> = frontier
+            .iter()
+            .copied()
+            .filter(|id| !graph.contains_key(id))
+            .collect();
+        if !missing.is_empty() {
+            graph.extend(anilist::follow_snapshot_batch(&missing).await?);
+        }
+        let mut next = Vec::new();
+        for id in frontier {
+            let detail = graph.remove(&id).ok_or("Incomplete franchise metadata")?;
+            known.insert(id);
+            for entry in &detail.relations {
+                // Include existing alternatives in the snapshot even if they
+                // are enabled later. Only the worker decides what to add.
+                if Follow::follows_edge(entry, true) && visited.insert(entry.id) {
+                    next.push(entry.id);
+                }
+            }
+        }
+        frontier = next;
+    }
+    Ok(known)
 }
 
 async fn check_follow(
@@ -72,7 +118,7 @@ async fn check_follow(
                 continue;
             };
             for entry in entries {
-                if !follow.follows_edge(entry) || !visited.insert(entry.id) {
+                if !Follow::follows_edge(entry, follow.alternatives) || !visited.insert(entry.id) {
                     continue;
                 }
                 // A skipped movie or an older season can lead to a new season.
@@ -208,7 +254,9 @@ mod tests {
             "format":"MOVIE", "status":"FINISHED", "status_display":"Finished", "relation_type":"ALTERNATIVE",
             "media_type":"ANIME", "start_date":"2026-05-10"
         })).unwrap();
-        let allowed = |f: &Follow, e: &RelatedEntry| f.follows_edge(e) && f.accepts_release(e);
+        let allowed = |f: &Follow, e: &RelatedEntry| {
+            Follow::follows_edge(e, f.alternatives) && f.accepts_release(e)
+        };
         follow.movies = true;
         assert!(!allowed(&follow, &entry));
         follow.movies = false;

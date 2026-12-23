@@ -59,6 +59,16 @@ pub async fn save(
     if super::preview::version(&follows) != super::preview::version(&plan.follows) {
         return Err(STALE);
     }
+    // A cold child form can lack the root in its cached metadata. Do
+    // not let it create another follow that bypasses the saved exclusions.
+    if follows.is_empty()
+        && release_follows::for_known_releases(&mut *tx, &known)
+            .await
+            .map_err(read_error)?
+            .is_some()
+    {
+        return Err(STALE);
+    }
     let layouts: HashSet<_> = follows
         .iter()
         .filter(|f| !f.library_folder.is_empty())
@@ -99,6 +109,15 @@ pub async fn save(
     {
         let since = follows.iter().map(|f| &f.started_on).min().unwrap();
         for other in follows.iter().filter(|f| f.id != primary.id) {
+            sqlx::query(
+                "INSERT OR IGNORE INTO release_follow_baseline(follow_id,anilist_id)
+                 SELECT ?,anilist_id FROM release_follow_baseline WHERE follow_id=?",
+            )
+            .bind(primary.id)
+            .bind(other.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(read_error)?;
             sqlx::query(
                 "INSERT OR IGNORE INTO followed_releases(follow_id,anilist_id,title)
                 SELECT ?,anilist_id,title FROM followed_releases WHERE follow_id=?",

@@ -144,6 +144,13 @@
     flex: 1;
 }
 
+.wanted-row-heading {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 13px;
+}
+
 .wanted-row-title {
     font-size: 14px;
     font-weight: 600;

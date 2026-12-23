@@ -1139,6 +1139,7 @@ async fn mocked_provider_results_and_save() {
     );
     assert_eq!(link.len(), 1);
     assert!(landing.contains("79%</span>"));
+    assert!(!landing.contains("Main release"));
     assert_eq!(link_id(&link[0], "franchise_id"), Some(UPCOMING));
     let saved_preview = html(request(&state, &request_uri(&link[0]), None).await).await;
     let saved_doc = scraper::Html::parse_document(&saved_preview);
@@ -1186,6 +1187,7 @@ async fn mocked_provider_results_and_save() {
     assert!(results.contains(ORIGINAL));
     assert!(results.contains(UNRELATED));
     assert!(results.contains("86%</span>"));
+    assert_eq!(results.matches("Main release").count(), 1);
     assert!(!results.contains("81%</span>"));
     let results_doc = scraper::Html::parse_document(&results);
     let genres = scraper::Selector::parse(".discover-poster-genres > span").unwrap();
@@ -1206,6 +1208,7 @@ async fn mocked_provider_results_and_save() {
     let franchise = html(request(&state, &request_uri(franchise_link), None).await).await;
     assert!(franchise.contains(&format!("<h2 id=\"add-anime-title\">{ORIGINAL}</h2>")));
     assert!(franchise.contains("The <em>original story</em> begins here."));
+    assert!(franchise.contains("class=\"discover-franchise-rating\">Main release"));
     assert!(!franchise.contains("unsafe_fixture_markup"));
     assert!(!franchise.contains("The sequel's own synopsis"));
     let franchise_doc = scraper::Html::parse_document(&franchise);

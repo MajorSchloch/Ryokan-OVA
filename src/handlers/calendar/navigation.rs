@@ -26,17 +26,14 @@ pub(super) struct Navigation {
     pub notice: Option<&'static str>,
 }
 
-fn valid_date(value: &str) -> Option<NaiveDate> {
+pub(super) fn valid_date(value: &str) -> Option<NaiveDate> {
     if value.len() != 10 || !value.is_ascii() {
         return None;
     }
-    value
-        .parse::<NaiveDate>()
-        .ok()
-        .filter(|date| (MIN_YEAR..=MAX_YEAR).contains(&date.year()))
+    value.parse::<NaiveDate>().ok().and_then(in_bounds)
 }
 
-fn in_bounds(date: NaiveDate) -> Option<NaiveDate> {
+pub(super) fn in_bounds(date: NaiveDate) -> Option<NaiveDate> {
     (MIN_YEAR..=MAX_YEAR).contains(&date.year()).then_some(date)
 }
 

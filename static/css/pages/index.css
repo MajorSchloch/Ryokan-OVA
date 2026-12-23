@@ -1538,7 +1538,8 @@ a.franchise-status:hover { border-color: currentColor; text-decoration: underlin
 }
 
 .discover-poster-franchise { color: var(--accent); font-size: 12px; }
-.discover-poster-art > .provider-rating {
+.discover-poster-art > .provider-rating,
+.relation-card-cover > .provider-rating {
     position: absolute;
     top: 6px;
     right: 6px;
@@ -1649,6 +1650,14 @@ html:has(.discover-preview-dialog[open]) { overflow: hidden; scrollbar-gutter: s
     .storyline-outline__kind { grid-column: 2; grid-row: 2; }
     .storyline-outline__count { grid-column: 3; grid-row: 2; }
 }
+.discover-future-follow { margin-block: 12px; padding: 12px 16px; border: 1px solid var(--border); border-radius: var(--radius); scroll-margin-top: 5rem; }
+.discover-future-follow summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.discover-future-follow form { margin-top: 12px; display: grid; gap: 12px; justify-items: start; overflow-wrap: anywhere; }
+.discover-future-follow fieldset { display: flex; flex-wrap: wrap; gap: 8px 18px; border: 0; min-width: 0; padding: 0; }
+.discover-future-follow legend { margin-bottom: 8px; font-weight: 600; }
+.discover-future-follow .checkbox-row { margin: 0; }
+.discover-future-follow button { white-space: normal; }
+.release-follow { scroll-margin-top: 5rem; }
 .discover-release-order, .discover-release-toolbar { display: flex; flex-wrap: wrap; gap: 6px; }
 .discover-release-order [aria-current="true"] { border-color: var(--accent); color: var(--accent); }
 .discover-branch-map {

@@ -1,3 +1,4 @@
+{% import "partials/provider_rating.html" as provider_rating %}
 {# Wanted list partial. Returned on its own for the tab swap
    (HX-Request without hx-boost) and embedded by wanted.html. #}
 {% if inventory_incomplete %}<p role="alert" class="form-hint">Ryokan could not check the whole library. Unchecked releases are omitted until the next successful scan.</p>{% endif %}
@@ -12,6 +13,7 @@
         <li class="wanted-row">
             <div class="wanted-row-content">
                 <a class="link-accent" href="/series/{{ job.series_id }}">{{ job.title }}</a>
+                {% if let Some(score) = provider_ratings.get(&job.anilist_id).copied() %}{% call provider_rating::badge(score) %}{% endcall %}{% endif %}
                 {% if !job.episodes.is_empty() %}<strong>{{ job.episodes }}</strong>{% endif %}
                 <p>{{ job.reason }}</p>
             </div>
@@ -51,7 +53,10 @@
                 <div class="wanted-row-cover wanted-row-cover-placeholder" aria-hidden="true"></div>
                 {% endif %}
                 <div class="wanted-row-meta">
-                    <div class="wanted-row-title">{{ row.title }}</div>
+                    <div class="wanted-row-heading">
+                        <div class="wanted-row-title">{{ row.title }}</div>
+                        {% if let Some(score) = provider_ratings.get(&row.anilist_id).copied() %}{% call provider_rating::badge(score) %}{% endcall %}{% endif %}
+                    </div>
                     <div class="wanted-row-slots">
                         {# Collapse chips past the first rows into a count.
                            The total sits beside the buttons. #}

@@ -396,6 +396,7 @@ pub struct RelationCard {
     pub format: String,
     pub status: String,
     pub episodes: Option<i32>,
+    pub provider_rating: Option<i32>,
 }
 
 /// `?by=anilist` on `/series/{id}` and `/api/series/{id}`: the id is an

@@ -1450,6 +1450,8 @@ mod handler_endpoints {
             "format underscore must render as space\n{html}"
         );
         assert!(html.contains("220 eps"), "episodes badge missing\n{html}");
+        assert_eq!(html.matches("class=\"provider-rating\"").count(), 1);
+        assert!(html.contains("78%</span>"));
         assert!(
             html.contains("tag-status-finished"),
             "status class must lowercase the AL enum\n{html}"

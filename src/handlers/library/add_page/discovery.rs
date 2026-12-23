@@ -30,6 +30,7 @@ pub(super) struct Franchise {
     pub alternate_titles: Vec<String>,
     pub cover: String,
     pub library_url: Option<String>,
+    pub future_owner: Option<i64>,
     pub future_follow_url: Option<String>,
     pub rating: Option<i32>,
     pub can_select: bool,
@@ -127,25 +128,37 @@ async fn search(state: &AppState, view: &AddPage) -> Result<Vec<AnimeSearchHit>,
     Ok(results)
 }
 
-fn representative(group: &Group) -> &Entry {
-    group
-        .owner
-        .and_then(|owner| {
-            group
-                .entries
-                .iter()
-                .find(|release| release.provider_id == owner)
-        })
-        .or_else(|| {
-            group
-                .entries
-                .iter()
-                .find(|e| matches!(e.format.as_str(), "TV" | "TV_SHORT" | "ONA"))
-        })
-        .unwrap_or(&group.entries[0])
+pub(super) fn representative(group: &Group) -> &Entry {
+    &group.entries[representative_index(group)]
 }
 
-fn display_title(group: &Group, main: &Entry) -> String {
+fn representative_index(group: &Group) -> usize {
+    // A picture drama can premiere on the very same day as its parent.
+    // Keep saved owners authoritative, otherwise prefer a series on the
+    // main path. The catalogue already orders peers by premiere.
+    group
+        .entries
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, entry)| {
+            let extra = entry.relationships().any(|(label, _, _)| {
+                // "Related to" is the reverse label of a parent-only edge.
+                matches!(
+                    label,
+                    "Side story of" | "Spin-off of" | "Summary of" | "Related to"
+                )
+            });
+            (
+                group.owner != Some(entry.provider_id),
+                extra,
+                !matches!(entry.format.as_str(), "TV" | "TV_SHORT" | "ONA"),
+            )
+        })
+        .expect("discovery groups are nonempty")
+        .0
+}
+
+pub(super) fn display_title(group: &Group, main: &Entry) -> String {
     if super::curated_guides::display_title(&group.entries).is_some()
         || group.page_id.is_some()
         || group
@@ -314,6 +327,7 @@ pub(super) async fn find_results(state: &AppState, view: &mut AddPage) -> Result
             cover: cover(main),
             facts: info,
             franchise: None,
+            grouped: group.entries.len() > 1,
             rating: main.rating,
             genres: poster_genres(&main.genres),
             preview_path: format!("/discover/preview/{}", main.provider_id),
@@ -402,6 +416,7 @@ fn release_sections(
                 cover: cover(entry),
                 facts: facts(&entry.format, entry.episodes, None),
                 franchise: None,
+                grouped: false,
                 rating,
                 genres: Vec::new(),
                 preview_path: String::new(),
@@ -563,15 +578,20 @@ pub(super) async fn project(
     resolved: ResolvedFranchise,
 ) -> Franchise {
     let ResolvedFranchise {
-        group,
+        mut group,
         tracked,
         detail,
         fetch_overview,
     } = resolved;
 
-    let main = representative(&group);
+    let index = representative_index(&group);
+    let main_detail =
+        representative_detail(&state.db, &group.entries[index], detail, fetch_overview).await;
+    if let Some(score) = main_detail.as_ref().and_then(anilist::detail_rating) {
+        group.entries[index].rating = Some(score);
+    }
+    let main = &group.entries[index];
     let title = display_title(&group, main);
-    let main_detail = representative_detail(&state.db, main, detail, fetch_overview).await;
     let storylines = groups::storylines::sections(&group.entries);
     let edges = groups::storylines::branches::timeline_edges(&group.entries, &storylines);
     let has_branch_map = group.entries.len() > 1;
@@ -598,6 +618,31 @@ pub(super) async fn project(
     } else {
         None
     };
+    let mut future_follow_url = group
+        .entries
+        .iter()
+        .find(|entry| entry.provider_id > 0 && entry.series_id.is_some())
+        .map(|entry| {
+            let page_id = group
+                .page_id
+                .as_deref()
+                .filter(|_| group.owner.unwrap_or(entry.provider_id) > 0);
+            follow_setup_path(entry.provider_id, page_id)
+        });
+    let mut future_owner = None;
+    if future_follow_url.is_none() && seed > 0 && main.provider_id > 0 {
+        let ids = group
+            .entries
+            .iter()
+            .map(|e| e.provider_id)
+            .filter(|id| *id > 0)
+            .collect();
+        match crate::models::release_follows::for_known_releases(&state.db, &ids).await {
+            Ok(Some(id)) => future_follow_url = Some(format!("/library/follows#follow-{id}")),
+            Ok(None) => future_owner = Some(main.provider_id),
+            Err(error) => tracing::warn!(%error, "Could not read franchise follows"),
+        }
+    }
     Franchise {
         synopsis: main_detail.as_ref().map_or_else(String::new, |detail| {
             sanitize_rich_description(&detail.description, true)
@@ -617,21 +662,9 @@ pub(super) async fn project(
             .unwrap_or_else(|| cover(main)),
         title,
         library_url: group.page_id.as_ref().map(|id| format!("/franchises/{id}")),
-        future_follow_url: group
-            .entries
-            .iter()
-            .find(|entry| entry.provider_id > 0 && entry.series_id.is_some())
-            .map(|entry| {
-                let page_id = group
-                    .page_id
-                    .as_deref()
-                    .filter(|_| group.owner.unwrap_or(entry.provider_id) > 0);
-                follow_setup_path(entry.provider_id, page_id)
-            }),
-        rating: main_detail
-            .as_ref()
-            .and_then(anilist::detail_rating)
-            .or(main.rating),
+        future_owner,
+        future_follow_url,
+        rating: main.rating,
         can_select: sections
             .iter()
             .flat_map(|section| &section.releases)

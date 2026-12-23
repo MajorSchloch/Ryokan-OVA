@@ -687,6 +687,7 @@ struct WantedPageTemplate {
     title_language: String,
     tab: String,
     rows: Vec<WantedRow>,
+    provider_ratings: HashMap<i64, i32>,
     library_is_empty: bool,
     /// `config.grab_preview_mode`, for the interactive search modal's
     /// batch grabs: `never` skips the file picker, as on the series page.
@@ -702,6 +703,7 @@ struct WantedPageTemplate {
 struct WantedListPartial {
     tab: String,
     rows: Vec<WantedRow>,
+    provider_ratings: HashMap<i64, i32>,
     library_is_empty: bool,
     requirements_enabled: bool,
     inventory_incomplete: bool,
@@ -744,6 +746,13 @@ pub async fn page(
         }
     });
     let inventory_incomplete = incomplete || load_failed;
+    let provider_ids: Vec<_> = rows
+        .iter()
+        .map(|row| row.anilist_id)
+        .chain(transfers.rows.iter().map(|job| job.anilist_id))
+        .collect();
+    let provider_ratings =
+        super::library::summary::provider_ratings(&state.db, &provider_ids).await;
     crate::handlers::navigation_timing::mark("inventory");
     let mut recovery_unavailable = false;
     if !rows.is_empty() {
@@ -771,6 +780,7 @@ pub async fn page(
         let partial = WantedListPartial {
             tab,
             rows,
+            provider_ratings,
             library_is_empty,
             requirements_enabled: cfg.media_requirements_enabled,
             inventory_incomplete,
@@ -784,6 +794,7 @@ pub async fn page(
         title_language: cfg.title_language.clone(),
         tab,
         rows,
+        provider_ratings,
         library_is_empty,
         grab_preview_mode: cfg.grab_preview_mode.clone(),
         requirements_enabled: cfg.media_requirements_enabled,
@@ -1177,6 +1188,7 @@ mod tests {
             WantedListPartial {
                 tab: "cutoff".into(),
                 rows,
+                provider_ratings: HashMap::new(),
                 library_is_empty: false,
                 requirements_enabled: true,
                 inventory_incomplete: false,
@@ -1306,6 +1318,7 @@ mod tests {
         let html = WantedListPartial {
             tab: "missing".into(),
             rows,
+            provider_ratings: HashMap::new(),
             library_is_empty: false,
             requirements_enabled: false,
             inventory_incomplete: false,
@@ -1329,6 +1342,57 @@ mod tests {
             "{html}"
         );
         assert!(!html.contains("Already imported"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn wanted_uses_exact_cached_release_ratings_for_rows_and_transfers() {
+        use crate::test_support::{
+            build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
+        };
+        let db = in_memory_pool().await;
+        for provider_id in [701, 702] {
+            let id = seed_series(&db, provider_id, &format!("Release {provider_id}")).await;
+            sqlx::query("UPDATE series SET monitor_mode='all', episodes=1 WHERE id=?")
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+            monitoring::set_episode_monitored(&db, id, 1, true)
+                .await
+                .unwrap();
+        }
+        let pending = seed_series(&db, 703, "Downloading").await;
+        seed_grabbed_torrent(&db, pending, "hash", "Downloading", &[1]).await;
+        for (id, score) in [(701, 84), (703, 91)] {
+            let detail = crate::services::anilist::parse_media_node(&serde_json::json!({
+                "id": id, "averageScore": score
+            }))
+            .unwrap();
+            crate::models::metadata_cache::upsert_provider(&db, id, None, &detail)
+                .await
+                .unwrap();
+        }
+
+        let state = build_test_app_state(db, None);
+        for partial in [false, true] {
+            let Html(html) = page(
+                State(state.clone()),
+                HxRequest(partial),
+                HxBoosted(false),
+                Query(WantedQuery::default()),
+            )
+            .await;
+            let document = scraper::Html::parse_document(&html);
+            let badges = |selector| {
+                document
+                    .select(&scraper::Selector::parse(selector).unwrap())
+                    .map(|badge| badge.text().last().unwrap().trim().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert!(html.contains("Release 702"));
+            assert_eq!(badges(".wanted-row-heading .provider-rating"), ["84%"]);
+            assert_eq!(badges(".wanted-transfers .provider-rating"), ["91%"]);
+        }
     }
 
     #[tokio::test]

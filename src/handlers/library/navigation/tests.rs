@@ -743,7 +743,7 @@ async fn library_ratings_use_the_main_release_and_omit_unknown_scores() {
         .unwrap();
     let Html(franchise) = page(
         State(build_test_app_state(db.clone(), None)),
-        Path(page_id),
+        Path(page_id.clone()),
         Query(Default::default()),
     )
     .await
@@ -754,6 +754,20 @@ async fn library_ratings_use_the_main_release_and_omit_unknown_scores() {
     );
     assert_eq!(
         badges(&franchise, ".franchise-release-row .provider-rating"),
+        ["84%", "97%"]
+    );
+    let Html(watch) = page(
+        State(build_test_app_state(db.clone(), None)),
+        Path(page_id),
+        Query(FranchiseFilters {
+            tab: "watch".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        badges(&watch, "[data-graph-node] .provider-rating"),
         ["84%", "97%"]
     );
 

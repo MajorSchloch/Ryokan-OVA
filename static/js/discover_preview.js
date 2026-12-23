@@ -21,7 +21,7 @@
         copy.className = 'discover-preview-copy';
         copy.querySelector('strong').remove();
         const rating = poster.querySelector('.provider-rating');
-        if (rating) copy.prepend(rating.cloneNode(true));
+        if (rating && !copy.querySelector('.provider-rating')) copy.prepend(rating.cloneNode(true));
         snapshot.append(copy);
         return snapshot;
     }

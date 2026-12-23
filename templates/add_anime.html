@@ -11,13 +11,14 @@
             <div class="discover-poster-art">
                 {% if !entry.cover.is_empty() %}<img src="{{ entry.cover }}" alt="" width="320" height="480" loading="lazy" decoding="async">{% endif %}
                 {% if entry.existing %}<span class="discover-poster-library">In library</span>{% endif %}
-                {% if let Some(score) = entry.rating %}{% call provider_rating::badge(score) %}{% endcall %}{% endif %}
+                {% if !entry.grouped %}{% if let Some(score) = entry.rating %}{% call provider_rating::badge(score) %}{% endcall %}{% endif %}{% endif %}
             </div>
             <div class="discover-poster-copy">
                 <strong>{{ entry.title }}</strong>
                 {% if !entry.subtitle.is_empty() %}<span class="discover-poster-subtitle" title="{{ entry.subtitle }}">{{ entry.subtitle }}</span>{% endif %}
                 {% if let Some(franchise) = entry.franchise %}<span class="discover-poster-franchise" title="{{ franchise.title }}">{{ franchise.label }} · {{ franchise.title }}</span>{% endif %}
                 {% if !entry.facts.is_empty() %}<span class="discover-poster-facts">{{ entry.facts }}</span>{% endif %}
+                {% if entry.grouped %}{% if let Some(score) = entry.rating %}<span class="discover-poster-facts">Main release {% call provider_rating::badge(score) %}{% endcall %}</span>{% endif %}{% endif %}
                 {% if !entry.genres.is_empty() %}<span class="discover-poster-genres">{% for genre in entry.genres.iter().take(2) %}<span>{{ genre }}</span>{% if !loop.last %} · {% endif %}{% endfor %}</span>{% endif %}
             </div>
         </a>
@@ -186,7 +187,7 @@
     <div class="add-anime-franchise">
         {% if !group.cover.is_empty() %}<img class="discover-franchise-art" src="{{ group.cover }}" alt="" width="320" height="480">{% endif %}
         <div class="discover-franchise-copy">
-            {% if let Some(score) = group.rating %}<p class="discover-franchise-rating">{% call provider_rating::badge(score) %}{% endcall %}</p>{% endif %}
+            {% if let Some(score) = group.rating %}<p class="discover-franchise-rating">{% if group.has_multiple %}Main release {% endif %}{% call provider_rating::badge(score) %}{% endcall %}</p>{% endif %}
             {% if !group.synopsis.is_empty() %}
             <h3>Synopsis</h3>
             <div class="synopsis-body">{{ group.synopsis|safe }}</div>
@@ -216,6 +217,29 @@
             </div>
             {% endif %}
         </div>
+        {% if guide_input.is_none() %}
+        {% if let Some(owner) = group.future_owner %}
+        <details class="discover-future-follow" id="discover-future-follow"{% if configure_follow && selected_releases.is_empty() %} open{% endif %}>
+            <summary>Follow future releases only</summary>
+            <form action="/discover/follow" method="post" hx-boost="false">
+                {% if let Some(seed) = franchise_id %}<input type="hidden" name="franchise_id" value="{{ seed }}">{% endif %}
+                <input type="hidden" name="owner" value="{{ owner }}">
+                <input type="hidden" name="source" value="{{ source }}">
+                <input type="hidden" name="q" value="{{ q }}">
+                <p>Skip all existing releases, including those already announced. Ryokan will add and monitor new sequels in the formats you choose.</p>
+                <fieldset>
+                    <legend>Follow new releases of {{ group.title }}</legend>
+                    <label class="checkbox-row"><input type="checkbox" name="tv" value="true" checked> TV and online series</label>
+                    <label class="checkbox-row"><input type="checkbox" name="movies" value="true"> Movies</label>
+                    <label class="checkbox-row"><input type="checkbox" name="ovas" value="true"> OVAs</label>
+                </fieldset>
+                <label class="checkbox-row"><input type="checkbox" name="alternatives" value="true"> Include alternative versions in these formats</label>
+                <button class="btn btn-primary" type="submit">Follow future releases only</button>
+                <p class="form-hint">This won’t add or download anything now. Manage this later in Library → Release follows.</p>
+            </form>
+        </details>
+        {% endif %}
+        {% endif %}
         {% if !selection_notice.is_empty() %}<p class="alert alert-warn" role="alert">{{ selection_notice }}</p>{% endif %}
         {% if let Some(input) = guide_input %}
         {% call watch_guide_editor(input) %}{% endcall %}
@@ -277,8 +301,10 @@
                 <p class="form-hint" id="discover-monitor-hint">Ryokan checks monitored episodes on its usual schedule.</p>
             </div>
             {% if self.can_preview_guide() %}
+            <div data-discover-follow-after-add>
             <label class="checkbox-row add-anime-search-toggle"><input type="checkbox" name="configure_follow" value="true" aria-describedby="add-anime-follow-hint"{% if configure_follow %} checked{% endif %}><span>Set up franchise follow after adding</span></label>
             <p class="form-hint" id="add-anime-follow-hint">Choose which future seasons, movies, or OVAs to add automatically.</p>
+            </div>
             {% endif %}
             <details class="discover-selection-review" id="discover-selection-review" tabindex="-1" open hidden>
                 <summary><span data-discover-selection-count aria-live="polite"></span></summary>

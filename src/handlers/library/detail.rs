@@ -29,6 +29,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/discover", get(super::add_page::page))
         .route(
+            "/discover/follow",
+            axum::routing::post(super::add_page::future::save),
+        )
+        .route(
             "/discover/preview/{id}",
             get(super::add_page::preview::page),
         )

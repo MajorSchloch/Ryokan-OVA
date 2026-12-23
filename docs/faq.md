@@ -17,11 +17,17 @@ No. Different language (Rust vs C#), different architecture, different release e
 
 No. Ryokan only manages anime in the current 1.x line. Manga, light novels, and webtoons were going to be the focus of 2.x, but that work has been pushed back to concentrate on making Ryokan a true Sonarr replacement for anime first. They need different metadata sources, naming conventions, and file layouts, so they won't be grafted on partially.
 
+## Can I follow a franchise without adding its existing releases?
+
+Yes. Open the franchise in **Add Anime**, choose **Follow future releases only**, select the formats you want, and save. This skips existing releases, including sequels already announced. Ryokan checks for new matching sequels every six hours. It adds and monitors them when it finds them. You can edit the formats or stop following under **Library → Release follows**, even with an empty library.
+
+If Ryokan cannot verify the current sequel list, it leaves the follow unsaved so you can retry safely. You can still add any skipped release yourself.
+
 ## How do I follow future releases after I remove a series?
 
 Open the franchise poster and select **Choose releases & follow** or **Manage releases & follow**. Choose the releases and future formats you want, then select **Save selection and follow**. A standalone title starts with one release. Release details link to the parent with **Part of [franchise]**. For an anime with no saved parent, select **Explore franchise**. Open **Library → Release follows** to edit or stop a follow, even after you remove the series.
 
-Ryokan saves the UTC date when you start the follow. It checks AniList when you save, at startup, and every six hours. An upcoming sequel qualifies even if AniList announced it before you started the follow. For a sequel that has aired, its first air date must be on or after your follow date. If AniList gives only a month or year, the whole period must qualify.
+Ryokan saves the UTC date when you start the follow. It checks AniList when you save, at startup, and every six hours. When you choose existing releases and follow together, an upcoming sequel can qualify even if AniList announced it before you started the follow. For a sequel that has aired, its first air date must be on or after your follow date. If AniList gives only a month or year, the whole period must qualify.
 
 TV series, short TV series, and online series qualify by default. Movies and OVAs have separate switches. **Alternative versions** lets Ryokan follow that relationship. An alternative movie requires both **Movies** and **Alternative versions**. An excluded sequel movie can still lead Ryokan to a qualifying TV season.
 

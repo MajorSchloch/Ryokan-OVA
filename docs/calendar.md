@@ -12,13 +12,15 @@ Day buckets use UTC, as before. Episode times use your browser's local timezone.
 
 ## Upcoming anime
 
-Select **Upcoming anime** to browse announced titles, including titles outside your library. The background job checks up to 200 upcoming AniList entries by popularity every 12 hours. A sequel has its own card. Cards show a provider rating and a franchise link when the saved metadata supplies them.
+Select **Upcoming anime** to browse premieres, including titles outside your library. **All upcoming** shows the next known dates in order. **Announced** lists titles that have only a month, season, year, or **Date TBA**. Ryokan refreshes this list from up to 200 popular upcoming AniList entries every 12 hours.
 
-Exact dates appear in calendar order. The **Announced** section shows a month, season, year, or **Date TBA**, depending on what AniList supplies. A premiere date has no time zone.
+Choose **Previous** to see the four weeks through yesterday, or **Next** for the four weeks starting today. **Go to date** starts a four-week range on the date you choose. Once you pick a range, **Previous** and **Next** move four weeks at a time and **Today** returns to the range starting today. Ryokan uses UTC to determine today and displays premiere dates as supplied by AniList. **All upcoming** brings back announcements that have no exact date.
 
-Combine **Title**, **Format**, and **Library**, then select **Apply filters**. **Open in library** opens the tracked entry. **Add to library** opens the release setup page. Filters use saved data.
+On narrow screens, open **Filters** to see your selections. Combine **Title**, **Library**, **Format**, and **Min. rating (%)**, then select **Apply filters**. Select several formats to include any of them, or leave all unchecked to include every format. A minimum rating excludes unrated entries. Each release has its own provider rating when available. A sequel never inherits another release's rating.
 
-The page shows the time of the last successful refresh. If a refresh fails, Ryokan keeps that snapshot and retries after 15 minutes. The iCal feed continues to show library episodes.
+Date changes keep your filters. **Reset filters** keeps the selected dates. Open a title for details, **Open in library** for a tracked release, or **Set up** to add it. Browser Back returns to your position in the list.
+
+Ryokan looks up each four-week range on demand and saves up to 200 entries for 12 hours. Changing filters uses that saved list. If the lookup fails, the page shows any saved results and a warning. A failed lookup can retry after 15 minutes. The iCal feed still covers library episodes only.
 
 ## What you'll see on each episode
 

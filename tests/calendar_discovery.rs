@@ -490,3 +490,175 @@ async fn manual_add_promotes_a_verified_unique_mal_match() {
     assert_eq!(rows[0].monitor_mode, "none");
     assert!(rows[0].monitor_mode_manual_override);
 }
+
+#[tokio::test]
+async fn dated_premieres_include_boundary_dates_and_keep_filters_without_refetching() {
+    let _gate = PROVIDER_LOCK.lock().await;
+    let server = MockServer::start().await;
+    use_fixture_providers(&server);
+    let db = test_support::in_memory_pool().await;
+    let app = Router::new()
+        .route("/calendar/upcoming", get(calendar::discovery::page))
+        .with_state(test_support::build_test_app_state(db.clone(), None));
+    sqlx::query(
+        "INSERT INTO series(anilist_id, title, folder_name) VALUES(14, 'Tracked', 'Tracked')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let detail = serde_json::from_value(json!({
+        "id":13, "title_romaji":"", "title_english":"", "title_native":"",
+        "cover_url":"", "banner_url":"", "format":"OVA", "status":"FINISHED",
+        "status_display":"Finished", "season":"WINTER", "description":"",
+        "genres":[], "score_is_ten_point":false, "score_class":"", "average_score":88,
+        "synonyms":["Orbit & Stars"], "streaming_episodes":[], "relations":[]
+    }))
+    .unwrap();
+    ryokan::models::metadata_cache::upsert_provider(&db, 13, None, &detail)
+        .await
+        .unwrap();
+
+    let first = json!({"year":2023,"month":12,"day":20});
+    let last = json!({"year":2024,"month":1,"day":16});
+    let mut tv = media(12, "TV", first.clone());
+    tv["averageScore"] = json!(82);
+    tv["title"]["english"] = json!("Orbit & Stars");
+    tv["status"] = json!("FINISHED");
+    let mut ova = media(13, "OVA", last.clone());
+    ova["averageScore"] = json!(75);
+    ova["status"] = json!("RELEASING");
+    let mut tracked = media(14, "TV", first.clone());
+    tracked["averageScore"] = json!(90);
+    tracked["title"]["english"] = json!("Orbit & Stars");
+    let mut unknown = media(15, "TV", last.clone());
+    unknown["title"]["english"] = json!("Orbit & Stars");
+    let mut movie = media(16, "MOVIE", last.clone());
+    movie["title"]["english"] = json!("Orbit & Stars");
+    movie["averageScore"] = json!(96);
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"variables":{
+            "page":1,"perPage":50,"after":20231219,"before":20240117
+        }})))
+        .respond_with(page(
+            false,
+            json!([
+                tv,
+                ova,
+                tracked,
+                unknown,
+                movie,
+                media(17, "TV", Value::Null),
+                media(18, "TV", json!({"year":2024,"month":1})),
+                media(19, "TV", json!({"year":2024,"month":1,"day":17})),
+                media(20, "TV", json!({"year":2023,"month":12,"day":19}))
+            ]),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let path = "/calendar/upcoming?date=2023-12-20";
+    let html = fetch(&app, path, None).await;
+    let doc = Html::parse_document(&html);
+    let select = |q| Selector::parse(q).unwrap();
+    assert_eq!(doc.select(&select(".discovery-card")).count(), 5);
+    assert_eq!(doc.select(&select(".discovery-announced")).count(), 0);
+    assert_eq!(
+        doc.select(&select("time"))
+            .map(|d| d.attr("datetime").unwrap())
+            .collect::<Vec<_>>(),
+        ["2023-12-20", "2024-01-16"]
+    );
+    assert!(html.contains("Dec 20, 2023 – Jan 16, 2024"));
+    assert_eq!(
+        doc.select(&select("#premiere-15 .provider-rating")).count(),
+        0
+    );
+
+    let filtered = fetch(
+        &app,
+        &format!(
+            "{path}&search=Orbit%20%26%20Stars&format=TV&format=OVA&library=outside&min_rating=82"
+        ),
+        None,
+    )
+    .await;
+    let doc = Html::parse_document(&filtered);
+    assert_eq!(
+        doc.select(&select(".discovery-card"))
+            .map(|d| d.attr("data-anilist-id").unwrap())
+            .collect::<Vec<_>>(),
+        ["12", "13"]
+    );
+    assert!(
+        doc.select(&select("#premiere-13 .provider-rating"))
+            .next()
+            .unwrap()
+            .text()
+            .collect::<String>()
+            .contains("88%")
+    );
+    assert_eq!(
+        doc.select(&select(".discovery-filters [name=format][checked]"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        doc.select(&select(".calendar-date-form [name=format]"))
+            .count(),
+        2
+    );
+    for link in doc.select(&select(".calendar-period a")) {
+        let href = link.attr("href").unwrap();
+        let url = reqwest::Url::parse(&format!("http://localhost{href}")).unwrap();
+        let pairs = url.query_pairs().into_owned().collect::<Vec<_>>();
+        for (key, value) in [
+            ("search", "Orbit & Stars"),
+            ("format", "TV"),
+            ("format", "OVA"),
+            ("library", "outside"),
+            ("min_rating", "82"),
+        ] {
+            assert!(pairs.contains(&(key.into(), value.into())), "{href}");
+        }
+    }
+    assert_eq!(
+        doc.select(&select(".discovery-filters a"))
+            .next()
+            .unwrap()
+            .attr("href"),
+        Some(path)
+    );
+    let tracked = fetch(&app, &format!("{path}&library=tracked"), None).await;
+    assert!(tracked.contains("premiere-14") && !tracked.contains("premiere-12"));
+    let empty = fetch(&app, &format!("{path}&min_rating=99"), None).await;
+    assert!(empty.contains("No saved premieres match these filters"));
+    let local = fetch(&app, "/calendar/upcoming?date=2023-02-29", None).await;
+    assert!(local.contains("Choose a valid date"));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: Value = requests[0].body_json().unwrap();
+    let query = body["query"].as_str().unwrap();
+    assert!(query.contains("startDate_greater") && query.contains("startDate_lesser"));
+    assert!(!query.contains("NOT_YET_RELEASED"));
+}
+
+#[tokio::test]
+async fn dated_premiere_error_is_distinct_from_an_empty_range() {
+    let _gate = PROVIDER_LOCK.lock().await;
+    let server = MockServer::start().await;
+    use_fixture_providers(&server);
+    let db = test_support::in_memory_pool().await;
+    let app = Router::new()
+        .route("/calendar/upcoming", get(calendar::discovery::page))
+        .with_state(test_support::build_test_app_state(db, None));
+    mock_page(&server, 1, page(false, json!([]))).await;
+    let empty = fetch(&app, "/calendar/upcoming?date=2024-02-02", None).await;
+    assert!(empty.contains("No saved premieres in this date range"));
+    assert!(!empty.contains("temporarily unavailable"));
+    server.reset().await;
+    mock_page(&server, 1, ResponseTemplate::new(503)).await;
+    let unavailable = fetch(&app, "/calendar/upcoming?date=2024-03-01", None).await;
+    assert!(unavailable.contains("temporarily unavailable for this range"));
+    assert!(!unavailable.contains("No saved premieres"));
+    assert!(unavailable.contains("All upcoming"));
+}

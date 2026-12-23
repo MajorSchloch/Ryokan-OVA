@@ -3163,6 +3163,19 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await?;
 
+    // Dated windows can include already-aired premieres. Keep them separate
+    // from the scheduled announcement snapshot, including on failed requests.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS premiere_history (
+        start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+        entries TEXT, refreshed_at INTEGER, attempted_at INTEGER NOT NULL,
+        failed BOOLEAN NOT NULL DEFAULT 0, truncated BOOLEAN NOT NULL DEFAULT 0,
+        PRIMARY KEY(start_date, end_date)
+    )",
+    )
+    .execute(db)
+    .await?;
+
     // Keep the provider identities when a title leaves the bounded discovery
     // snapshot. An Add button in an older tab can still refer to that title.
     sqlx::query(
@@ -3220,6 +3233,16 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .await?;
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_franchise_choices_follow ON franchise_choices(follow_id)",
+    )
+    .execute(db)
+    .await?;
+    // A future-only follow leaves known releases untouched, including undated
+    // announcements. These IDs neither claim ownership nor count as matches.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS release_follow_baseline (
+         follow_id INTEGER NOT NULL REFERENCES release_follows(id) ON DELETE CASCADE,
+         anilist_id INTEGER NOT NULL CHECK(anilist_id > 0),
+         PRIMARY KEY(follow_id, anilist_id))",
     )
     .execute(db)
     .await?;
