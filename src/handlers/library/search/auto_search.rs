@@ -22,6 +22,7 @@ use axum::{
 };
 use serde::Deserialize;
 use sqlx::SqlitePool;
+use std::collections::{HashSet, VecDeque};
 
 use crate::AppState;
 use crate::models::log::LogCategory;
@@ -242,6 +243,7 @@ pub(crate) async fn run_recent_missing_target(
     check_finished_pack: bool,
     repeat_check: bool,
     recovery_responses: Option<std::sync::Arc<auto_search::ProviderResponses>>,
+    pack_timeouts: &mut PackTimeouts,
 ) -> Result<auto_search::AutoSearchReport, String> {
     let sid = target.series_id;
     let ep = target.episode;
@@ -283,6 +285,7 @@ pub(crate) async fn run_recent_missing_target(
         UpgradeContext {
             recent_demand: Some(demand),
             recovery_responses,
+            pack_timeouts: Some(pack_timeouts),
             check_finished_pack,
             repeat_check,
             ..Default::default()
@@ -296,10 +299,11 @@ pub(crate) async fn run_recent_missing_target(
 /// against the file on disk, built by the handler that scanned the
 /// series folder; empty for a search with no upgrade targets.
 #[derive(Default)]
-pub(crate) struct UpgradeContext {
+pub(crate) struct UpgradeContext<'a> {
     pub recent_demand: Option<crate::services::recent_episodes::Demand>,
     check_finished_pack: bool,
     recovery_responses: Option<std::sync::Arc<auto_search::ProviderResponses>>,
+    pack_timeouts: Option<&'a mut PackTimeouts>,
     // A previous check can exhaust its sources before creating a grab.
     repeat_check: bool,
     added_release: Option<(i64, i64)>,
@@ -487,16 +491,58 @@ async fn emit_auto_search_terminal(
 const SOURCE_ALREADY_PRESENT: &str =
     "source already exists in the client; its ownership and selection were preserved";
 
+/// At most two metadata timeouts per release in a pass, even if different
+/// indexers list the same pack or many episodes are due. Never persisted.
+#[derive(Default)]
+pub(crate) struct PackTimeouts {
+    hashes: Vec<String>,
+}
+
+impl PackTimeouts {
+    fn contains(&self, hash: &str) -> bool {
+        self.hashes.iter().any(|h| h.eq_ignore_ascii_case(hash))
+    }
+
+    fn exhausted(&self) -> bool {
+        self.hashes.len() >= 2
+    }
+}
+
 #[derive(Default)]
 struct EpisodeChoices {
     backfill_episodes: Vec<i32>,
-    packs: std::vec::IntoIter<crate::services::nyaa::SearchResult>,
+    packs: VecDeque<crate::services::nyaa::SearchResult>,
+    deferred_single: Option<Box<auto_search::verified_source::Selection>>,
     mirrors: Vec<crate::services::nyaa::SearchResult>,
     ranked: Option<auto_search::verified_source::RankedSources>,
     fuzzy_titles: Vec<String>,
     batch_lookups: auto_search::BatchLookups,
     occupied: Vec<String>,
-    range_hold: Option<String>,
+    fallback_hold: Option<String>,
+}
+
+impl EpisodeChoices {
+    /// Prefer the remaining verified packs. Keep one retry of the first pack
+    /// behind them in case every alternative is already in the client.
+    fn after_pack_timeout(
+        &mut self,
+        pack: crate::services::nyaa::SearchResult,
+        timed_out: &mut PackTimeouts,
+    ) -> &'static str {
+        timed_out.hashes.push(pack.info_hash.clone());
+        if timed_out.exhausted() {
+            self.packs.clear();
+            return "checking individual episodes";
+        }
+        self.packs.retain(|p| !timed_out.contains(&p.info_hash));
+        let alternate = !self.packs.is_empty();
+        self.packs.push_back(pack);
+        if alternate {
+            "trying the next verified pack"
+        } else {
+            "retrying the verified pack"
+        }
+    }
 }
 
 /// `by_anilist` says `request_id` is an AniList id (`?by=anilist`, see
@@ -508,7 +554,7 @@ async fn run_auto_search_targets_with_upgrades(
     targets: Vec<auto_search::SearchTarget>,
     allow_batch: bool,
     series_id: Option<i64>,
-    mut upgrades: UpgradeContext,
+    mut upgrades: UpgradeContext<'_>,
 ) -> Result<auto_search::AutoSearchReport, (axum::http::StatusCode, String)> {
     // Up-front configuration check — fail fast if NO client is
     // configured at all. The per-release dispatch below resolves the
@@ -721,7 +767,9 @@ async fn run_auto_search_targets_with_upgrades(
     // Clone the compiled-CF Arc out from under the read lock so the
     // scoring loop below runs without holding it.
     let cfs = state.custom_formats.read().await.clone();
-    let mut pack_covered = std::collections::HashSet::new();
+    let mut pack_covered = HashSet::new();
+    let mut local_timeouts = PackTimeouts::default();
+    let pack_timeouts = upgrades.pack_timeouts.take().unwrap_or(&mut local_timeouts);
     let mut choices = EpisodeChoices::default();
     let mut targets = targets.into_iter().enumerate();
     let requested_missing = series_pack
@@ -890,6 +938,7 @@ async fn run_auto_search_targets_with_upgrades(
             |result: &crate::services::nyaa::SearchResult,
              incoming: &crate::services::source::ClassificationResult| {
                 if !transport_ok(result)
+                    || pack_timeouts.contains(&result.info_hash)
                     || upgrades
                         .observed
                         .is_installed_special(target_episode, result)
@@ -973,7 +1022,10 @@ async fn run_auto_search_targets_with_upgrades(
                 }
                 eligible(result, incoming)
             };
-        if choices.occupied.is_empty() {
+        if choices.occupied.is_empty()
+            && choices.backfill_episodes.is_empty()
+            && !pack_timeouts.exhausted()
+        {
             choices.backfill_episodes = if let Some(demand) = &mut upgrades.recent_demand
                 && trial_sources.is_none()
                 && std::mem::take(&mut upgrades.check_finished_pack)
@@ -994,7 +1046,7 @@ async fn run_auto_search_targets_with_upgrades(
             } else if let Some(pack) = &series_pack
                 && series_pack_pending
                 && !is_upgrade
-                && pack.backfill_episodes().contains(&target_episode)
+                && pack.covers(target_episode)
             {
                 series_pack_pending = false;
                 pack.backfill_episodes()
@@ -1023,12 +1075,12 @@ async fn run_auto_search_targets_with_upgrades(
                     .await;
                 }
                 choices.mirrors.retain(transport_ok);
-                packs.retain(transport_ok);
-                choices.packs = packs.into_iter();
+                packs.retain(|p| transport_ok(p) && !pack_timeouts.contains(&p.info_hash));
+                choices.packs = packs.into();
             }
         }
         let mut backfill_episodes = choices.backfill_episodes.clone();
-        let mut best_pick = choices.packs.next();
+        let mut best_pick = choices.packs.pop_front();
         let prefer_metainfo = |result: &crate::services::nyaa::SearchResult| {
             retry_series.is_none()
                 && !result.info_hash.is_empty()
@@ -1041,6 +1093,13 @@ async fn run_auto_search_targets_with_upgrades(
         let mut verified_url = None;
         let mut resolved_at_retry = false;
         let mut source_hold = None;
+        if best_pick.is_none()
+            && let Some(single) = choices.deferred_single.take()
+        {
+            best_pick = single.candidate;
+            verified_url = single.verified_url;
+            resolved_at_retry = single.resolved_at_retry;
+        }
         if best_pick.is_none() {
             let retrying =
                 upgrades.repeat_check || retry.latest_grab_id.is_some() || trial_sources.is_some();
@@ -1161,7 +1220,12 @@ async fn run_auto_search_targets_with_upgrades(
                     .await
                     .map_err(|reason| (axum::http::StatusCode::SERVICE_UNAVAILABLE, reason))?;
             }
-            if best_pick.is_none() || backfill_episodes.len() >= 2 {
+            let check_pack = if backfill_episodes.len() >= 2 {
+                !pack_timeouts.exhausted()
+            } else {
+                best_pick.is_none()
+            };
+            if check_pack {
                 let mut ranges = Vec::new();
                 let (pack, diagnostics) = auto_search::find_single_episode_batch_fallback(
                     &state.db,
@@ -1186,9 +1250,16 @@ async fn run_auto_search_targets_with_upgrades(
                                 .as_ref()
                                 .is_some_and(|m| m.missing_backfill())))
                 {
+                    if best_pick.is_some() {
+                        choices.deferred_single =
+                            Some(Box::new(auto_search::verified_source::Selection {
+                                candidate: best_pick,
+                                verified_url: verified_url.take(),
+                                resolved_at_retry: std::mem::take(&mut resolved_at_retry),
+                                hold: None,
+                            }));
+                    }
                     best_pick = Some(pack);
-                    verified_url = None;
-                    resolved_at_retry = false;
                     used_batch_fallback = true;
                 } else if best_pick.is_none() {
                     // This is an inspection candidate only. No ordinary add is
@@ -1199,6 +1270,7 @@ async fn run_auto_search_targets_with_upgrades(
                         .into_iter()
                         .filter(|c| {
                             transport_ok(c)
+                                && !pack_timeouts.contains(&c.info_hash)
                                 && !choices
                                     .occupied
                                     .iter()
@@ -1242,11 +1314,14 @@ async fn run_auto_search_targets_with_upgrades(
                     .release_mapping
                     .as_ref()
                     .is_some_and(|mapping| mapping.missing_backfill());
-                let demand = if is_backfill {
-                    series_pack.as_ref().or(upgrades.recent_demand.as_ref())
-                } else {
-                    upgrades.recent_demand.as_ref()
-                };
+                let demand = upgrades.recent_demand.as_ref().or_else(|| {
+                    series_pack.as_ref().filter(|pack| {
+                        is_backfill
+                            || (!pack_timeouts.hashes.is_empty()
+                                && !is_upgrade
+                                && pack.covers(target_episode))
+                    })
+                });
                 let label = if is_backfill {
                     format!("Season pack ({} missing episodes)", backfill_episodes.len())
                 } else {
@@ -1414,7 +1489,8 @@ async fn run_auto_search_targets_with_upgrades(
                     }
                 }
                 if let Some(demand) = demand {
-                    if let Err(reason) = demand.recheck(state, is_backfill).await {
+                    let single = (!is_backfill).then_some(target_episode);
+                    if let Err(reason) = demand.recheck(state, single).await {
                         skipped.push(format!("{label}: {reason}"));
                         continue;
                     }
@@ -1659,7 +1735,7 @@ async fn run_auto_search_targets_with_upgrades(
                             .await;
                             choices.occupied.push(result.info_hash.clone());
                             if choices.occupied.len() < auto_search::MAX_OCCUPIED_SOURCES {
-                                choices.range_hold = Some(reason);
+                                choices.fallback_hold = Some(reason);
                                 retry_target = Some((idx, target));
                             } else {
                                 skipped.push(format!("{label}: {reason}"));
@@ -1785,6 +1861,27 @@ async fn run_auto_search_targets_with_upgrades(
                             .await
                             .map(Some)
                         };
+                        // Only retry a verified missing-season selection before any
+                        // payload or grab. Re-enter dispatch so ownership, demand and
+                        // settings are checked again without holding locks between tries.
+                        if is_backfill
+                            && demand.is_some()
+                            && let Err(reason) = &prepared
+                            && crate::services::source_numbering_grab::is_metadata_retryable(reason)
+                        {
+                            choices.backfill_episodes = backfill_episodes;
+                            choices.fallback_hold = Some(format!("{label}: {reason}"));
+                            let action = choices.after_pack_timeout(result, pack_timeouts);
+                            logger::info(
+                                &state.db,
+                                LogCategory::AutoSearch,
+                                &format!("{label}: metadata unavailable, {action}"),
+                                reason,
+                            )
+                            .await;
+                            retry_target = Some((idx, target));
+                            continue;
+                        }
                         prepared.map(|prepared| {
                             if let Some(prepared) = prepared {
                                 let outcome = (prepared.kept.clone(), prepared.info_hash.clone());
@@ -1857,7 +1954,7 @@ async fn run_auto_search_targets_with_upgrades(
                     Ok((kept, effective_hash)) => {
                         if is_backfill
                             && let Some(demand) = demand
-                            && let Err(reason) = demand.recheck(state, true).await
+                            && let Err(reason) = demand.recheck(state, None).await
                         {
                             skipped.push(format!(
                                 "{label}: pack stayed paused because its episode demand changed: {reason}"
@@ -2219,7 +2316,7 @@ async fn run_auto_search_targets_with_upgrades(
                     )
                     .await;
                 }
-                if let Some(reason) = choices.range_hold.as_ref().or(source_hold.as_ref()) {
+                if let Some(reason) = choices.fallback_hold.as_ref().or(source_hold.as_ref()) {
                     skipped.push(format!("{label}: {reason}"));
                 } else if !choices.occupied.is_empty() {
                     skipped.push(format!(
@@ -2530,6 +2627,7 @@ async fn search_series(
     let upgrades = UpgradeContext {
         recent_demand: None,
         recovery_responses: None,
+        pack_timeouts: None,
         check_finished_pack: false,
         repeat_check: false,
         added_release: expected,

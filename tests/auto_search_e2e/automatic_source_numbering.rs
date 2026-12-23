@@ -18,6 +18,8 @@ mod finished_add_backfill;
 mod indexed_range;
 #[path = "root_pack_discovery.rs"]
 mod root_pack_discovery;
+#[path = "season_pack_timeout.rs"]
+mod season_pack_timeout;
 
 #[derive(Clone)]
 struct Source {
@@ -145,6 +147,7 @@ struct StrictAutomaticClient {
     files: Mutex<Vec<DownloadFile>>,
     added: AtomicBool,
     paused: AtomicBool,
+    timeout_once: Mutex<Option<String>>,
     metadata_unavailable: AtomicBool,
     ignore_priority: AtomicBool,
     adds: AtomicUsize,
@@ -171,8 +174,12 @@ impl DownloadClient for StrictAutomaticClient {
         panic!("automatic bound source cannot fall back to optional selection")
     }
     async fn add_torrent_metadata_only(&self, hash: &str) -> Result<AddOutcome, String> {
-        assert_eq!(hash, self.hash);
         self.adds.fetch_add(1, Ordering::SeqCst);
+        if let Some(first) = self.timeout_once.lock().unwrap().take() {
+            assert_eq!(hash, first);
+            return Err("Metadata-only preparation timed out.".into());
+        }
+        assert_eq!(hash, self.hash);
         if self.metadata_unavailable.load(Ordering::SeqCst) {
             return Err("Metadata-only preparation timed out.".into());
         }
@@ -382,6 +389,7 @@ async fn install_client(
         ),
         added: AtomicBool::new(false),
         paused: AtomicBool::new(true),
+        timeout_once: Mutex::new(None),
         metadata_unavailable: AtomicBool::new(false),
         ignore_priority: AtomicBool::new(false),
         adds: AtomicUsize::new(0),
