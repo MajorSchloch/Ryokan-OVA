@@ -66,6 +66,31 @@ pub(super) fn identity_allows(
     !sibling_match_rejects(&normalized, &token_set(&normalized), siblings)
 }
 
+/// Use titles to schedule file-list checks only. An explicit short range
+/// might still contain the full season, and a franchise pack can prove
+/// multiple releases, so neither is excluded here.
+pub(super) fn backfill_priority(
+    detail: &AnimeDetail,
+    candidate: &SearchResult,
+    aliases: &[String],
+    siblings: &SiblingRejectPrecompute,
+    config: &crate::models::config::Config,
+) -> (bool, bool, bool) {
+    let range = crate::services::release_numbering::episode_pack_range(&candidate.title)
+        .or_else(|| nyaa::batch_range_hint(&candidate.title));
+    // A ten-episode cour can be advertised as 13–22. Only compare
+    // lengths here. Numbering and ownership still come from the proof.
+    let coverage = range
+        .zip(detail.episodes)
+        .map(|((first, last), count)| (last - first + 1).cmp(&count));
+    let partial = coverage.is_some_and(|size| size.is_lt());
+    let full = coverage.is_some_and(|size| size.is_eq());
+    let direct = identity_allows(detail, candidate, aliases, siblings);
+    let below_target = config.media_requirements_enabled
+        && super::requirements_resolution_priority(config, &candidate.resolution).0 != 0;
+    (partial || !direct, below_target, !full)
+}
+
 fn full_own_title(
     title: &str,
     aliases: &[String],

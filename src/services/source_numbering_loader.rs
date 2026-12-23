@@ -327,6 +327,28 @@ impl Resolver {
         evidence.get(hash).expect("inserted evidence").clone()
     }
 
+    /// Report actual file-list lookups, including failed fetches. Keep the
+    /// cache keys (hashes and URLs) out of the search log.
+    pub(crate) async fn publication_summary(&self) -> Option<String> {
+        let publications = self.publications.lock().await;
+        if publications.is_empty() {
+            return None;
+        }
+        let mut titles: Vec<String> = publications
+            .values()
+            .map(|result| match result {
+                Ok(page) => page.title.chars().take(160).collect(),
+                Err(_) => "(file list unavailable)".into(),
+            })
+            .collect();
+        titles.sort();
+        Some(format!(
+            "{}/{MAX_PUBLICATIONS} lookups · {}",
+            titles.len(),
+            titles.join(" · ")
+        ))
+    }
+
     async fn publication(&self, hash: &str, url: &str) -> Result<nyaa::PublishedFiles, String> {
         let key = (hash.to_owned(), url.to_owned());
         let mut publications = self.publications.lock().await;

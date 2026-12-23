@@ -1,4 +1,4 @@
-//! Keep the complete season together through a client metadata timeout.
+//! Keep the complete season together during discovery and client metadata timeouts.
 use super::*;
 use ryokan::models::config;
 use serde_json::json;
@@ -244,5 +244,110 @@ async fn iruma_season_three_rechecks_the_disk_before_falling_back_to_a_single() 
         report.skipped
     );
     assert_eq!(client.add_calls(), vec![("metadata".into(), pack.hash); 2]);
+    unset_nyaa_base();
+}
+
+// The partial remuxes score higher. Without a separate inspection order they
+// use every lookup, and the complete pack is never even examined.
+#[rstest::rstest]
+#[case::complete("(01-23)", true)]
+#[case::season_label("S01", true)]
+#[case::misleading_range("(01-23)", false)]
+#[tokio::test]
+async fn iruma_season_one_inspects_full_packs_before_partials(
+    #[case] heading: &str,
+    #[case] complete: bool,
+) {
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let title = "Welcome to Demon School! Iruma-kun";
+    let pack = Source {
+        hash: "af".repeat(20),
+        view: 990071,
+        title: format!("[Fixture] {title} {heading} [BD 1080p] [Batch]"),
+        files: (1..=23)
+            .map(|ep| format!("[Fixture] {title} - {ep:02} [1080p].mkv"))
+            .chain(std::iter::once("NCOP.mkv".into()))
+            .collect(),
+        entries: vec![(107693, title.into(), 23, 0)],
+        root: 107693,
+        description: "Blu-ray with Japanese audio and English subtitles",
+    };
+    let mut rows = String::new();
+    for i in 1..=4 {
+        let mut candidate = pack.clone();
+        if i < 4 {
+            candidate.view += i;
+            candidate.hash = format!("b{i}").repeat(20);
+            candidate.title = format!("[Other{i}] {title} (01-12) [BD Remux 1080p] [Batch]");
+        }
+        if i < 4 || !complete {
+            candidate.files = (1..=12)
+                .map(|ep| format!("{title} - {ep:02}.mkv"))
+                .collect();
+        }
+        rows += &nyaa_row(
+            &candidate.hash,
+            candidate.view,
+            &candidate.title,
+            "32 GiB",
+            500 - i as i32,
+        );
+        Mock::given(method("GET"))
+            .and(path(format!("/view/{}", candidate.view)))
+            .respond_with(ResponseTemplate::new(200).set_body_string(published_page(
+                &candidate,
+                &candidate.hash,
+                &candidate.files,
+            )))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let wanted = (1..=23).collect::<Vec<_>>();
+    let (_temp, state, _sid, client) =
+        fixture(&pack, pack.root, &wanted, &(1..=23).collect::<Vec<_>>()).await;
+    enable_season_checks(&state).await;
+    let summary = ryokan::services::recent_episodes::run_once(&state, &mut Default::default())
+        .await
+        .unwrap();
+    let views: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.url.path().to_string())
+        .filter(|p| p.starts_with("/view/"))
+        .collect();
+    assert_eq!(views.first(), Some(&format!("/view/{}", pack.view)));
+    if !complete {
+        let log = dump_logs(&state.db).await;
+        assert!(
+            log.contains("Release packs for 107693 · 3/3 lookups"),
+            "{log}"
+        );
+        assert!(
+            log.contains("automatic source evidence budget reached"),
+            "{log}"
+        );
+        assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+        unset_nyaa_base();
+        return;
+    }
+    assert!(views.len() <= 3, "{views:?}");
+    assert!(
+        summary.contains("1 queued, 0 held, 0 errors"),
+        "{summary} {views:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.adds.load(Ordering::SeqCst), 1);
+    assert_eq!(client.resumes.load(Ordering::SeqCst), 1);
+    let mapping = pending_mapping(&state, &wanted).await;
+    assert_eq!(mapping.bound_source().unwrap().info_hash, pack.hash);
     unset_nyaa_base();
 }

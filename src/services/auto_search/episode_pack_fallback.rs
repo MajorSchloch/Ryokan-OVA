@@ -49,7 +49,7 @@ pub(crate) async fn find_finished_backfill_packs(
         &SearchTarget::Single,
         cfs,
         indexers_cache,
-        BatchSearchMode::UpgradeFallback,
+        BatchSearchMode::FinishedBackfill,
         None,
         Some(&lookups),
         config.media_requirements_enabled.then_some(mirrors),
@@ -105,6 +105,13 @@ pub(crate) async fn find_finished_backfill_packs(
         candidate.is_batch = true;
         candidate.release_mapping = Some(mapping);
         packs.push(candidate);
+    }
+    if packs.is_empty() {
+        for (root, label) in [(true, "Franchise packs"), (false, "Release packs")] {
+            if let Some(summary) = lookups.upgrade_proofs(root).publication_summary().await {
+                diagnostics.insert(0, format!("{label} for {} · {summary}", detail.id));
+            }
+        }
     }
     prefer_target_packs(&mut packs, config);
     (packs, super::dedupe_strings(diagnostics))
