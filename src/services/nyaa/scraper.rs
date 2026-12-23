@@ -378,7 +378,7 @@ fn detect_batch(title: &str) -> bool {
     // title's own, the shape every weekly of such a series has. The
     // dash between a title and its episode is spaced; a pack's range
     // is `01-12` or `01 - 12`.
-    if has_plausible_range(&SEASON_MARKER_RE.replace_all(&lower, " ")) {
+    if batch_range_hint(&lower).is_some() {
         return true;
     }
 
@@ -395,20 +395,16 @@ fn detect_batch(title: &str) -> bool {
     has_season_marker && !SINGLE_EP_RE.is_match(&lower)
 }
 
-/// See the range rule in `detect_batch`.
-fn has_plausible_range(text: &str) -> bool {
-    BATCH_RANGE_RE.find_iter(text).any(|m| {
+/// A listing hint only. The published file list must prove coverage.
+pub(crate) fn batch_range_hint(title: &str) -> Option<(i32, i32)> {
+    let text = SEASON_MARKER_RE.replace_all(title, " ");
+    BATCH_RANGE_RE.find_iter(&text).find_map(|m| {
         let found = m.as_str();
         let spaced = found.contains(char::is_whitespace);
-        let mut parts = found.split(['-', '~']);
-        let (Some(left), Some(right)) = (parts.next(), parts.next()) else {
-            return false;
-        };
+        let (left, right) = found.split_once(['-', '~'])?;
         let (left, right) = (left.trim(), right.trim());
-        let (Ok(l), Ok(r)) = (left.parse::<u32>(), right.parse::<u32>()) else {
-            return false;
-        };
-        l < r && (!spaced || left.len() == right.len())
+        let (l, r) = (left.parse().ok()?, right.parse().ok()?);
+        (l < r && (!spaced || left.len() == right.len())).then_some((l, r))
     })
 }
 

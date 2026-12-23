@@ -845,6 +845,7 @@ enum BatchSearchMode {
     Interactive,
     EpisodeFallback,
     UpgradeFallback,
+    FinishedBackfill,
 }
 
 fn is_single_episode_pack(candidate: &SearchResult) -> bool {
@@ -868,6 +869,10 @@ async fn collect_scored_batches_for_target_filtered(
     mirrors: Option<&mut Vec<SearchResult>>,
     range_checks: Option<&mut Vec<SearchResult>>,
 ) -> (Vec<SearchResult>, Vec<String>) {
+    let verify_packs = matches!(
+        mode,
+        BatchSearchMode::UpgradeFallback | BatchSearchMode::FinishedBackfill
+    );
     let require_verbatim = mode != BatchSearchMode::Interactive;
     let allow_single_episode_pack = mode != BatchSearchMode::Automatic;
     let availability =
@@ -978,8 +983,7 @@ async fn collect_scored_batches_for_target_filtered(
     let ctx = AutoQueryCtx {
         responses: lookups.map(|l| l.responses.as_ref()),
         receive_only_backfill: lookups.is_some_and(|l| l.receive_only_backfill),
-        direct_pack_aliases: (mode == BatchSearchMode::UpgradeFallback)
-            .then_some(direct_pack_aliases.as_slice()),
+        direct_pack_aliases: verify_packs.then_some(direct_pack_aliases.as_slice()),
         provider_numbering: None,
         allow_single_episode_pack,
         automatic_sources: &automatic_sources,
@@ -994,11 +998,7 @@ async fn collect_scored_batches_for_target_filtered(
             .media_requirements_enabled
             .then(|| Resolution::from_str(&config.minimum_resolution)),
         fuzzy_rejected: &fuzzy_rejected,
-        eligible: if mode == BatchSearchMode::UpgradeFallback {
-            None
-        } else {
-            eligible
-        },
+        eligible: if verify_packs { None } else { eligible },
         aliases: &aliases,
         canonical_owner_aliases: &canonical_aliases,
         indexer_categories: &indexer_categories,
@@ -1094,7 +1094,7 @@ async fn collect_scored_batches_for_target_filtered(
             phase: MatchPhase::Franchise,
             ..ctx
         };
-        if mode == BatchSearchMode::UpgradeFallback {
+        if verify_packs {
             root_ctx.direct_pack_aliases = Some(&series_ctx.franchise_aliases);
         }
         run_queries(&root_queries, root_ctx, &mut seen, &mut candidates).await;
@@ -1112,7 +1112,7 @@ async fn collect_scored_batches_for_target_filtered(
         {
             continue;
         }
-        if (mode == BatchSearchMode::UpgradeFallback
+        if (verify_packs
             && candidate
                 .match_provenance
                 .as_ref()
@@ -1287,6 +1287,20 @@ async fn collect_scored_batches_for_target_filtered(
         });
     }
     let mut diagnostics = fuzzy_rejected.into_inner().unwrap_or_default();
+    if mode == BatchSearchMode::FinishedBackfill {
+        // The resolver can inspect only a few publications. Spend those
+        // lookups on plausible whole seasons before partial or sibling packs.
+        // Ties retain the existing resolution, score and seeder order.
+        scored.sort_by_cached_key(|candidate| {
+            published_packs::backfill_priority(
+                detail,
+                candidate,
+                &aliases,
+                &sibling_precompute,
+                config,
+            )
+        });
+    }
     if require_verbatim {
         scored =
             crate::services::release_numbering::filter_automatic_candidates_with_pack_mappings(
@@ -1297,10 +1311,14 @@ async fn collect_scored_batches_for_target_filtered(
                 scored,
                 &pack_mappings,
                 lookups
-                    .filter(|_| mode == BatchSearchMode::UpgradeFallback)
+                    .filter(|_| verify_packs)
                     .map(|lookups| (lookups, &mut diagnostics)),
             )
             .await;
+    }
+    if mode == BatchSearchMode::FinishedBackfill {
+        // Listing hints affect inspection only, never the winning proof.
+        sort_automatic_candidates(&mut scored, config);
     }
     if !allow_single_episode_pack {
         scored.retain(|candidate| !is_single_episode_pack(candidate));
@@ -4029,7 +4047,7 @@ mod tests {
         assert!(retry_indexer_queries(&series, &episode, 2).is_empty());
     }
 
-    fn detail(id: i64, romaji: &str, english: &str, native: &str) -> AnimeDetail {
+    pub(super) fn detail(id: i64, romaji: &str, english: &str, native: &str) -> AnimeDetail {
         AnimeDetail {
             country_of_origin: None,
             release_date: None,
@@ -4762,6 +4780,29 @@ mod episode_set_tests {
             indexer_id: None,
             indexer_name: String::new(),
         }
+    }
+
+    #[test]
+    fn backfill_priority_respects_shifted_ranges_seasons_and_target_quality() {
+        let detail = super::tests::detail(1, "Quiet Horizon", "", "");
+        let aliases = collect_aliases(&detail);
+        let siblings = SiblingRejectPrecompute::build(&aliases, &[]);
+        let cfg = Config {
+            media_requirements_enabled: true,
+            target_resolution: "1080".into(),
+            ..Config::default()
+        };
+        let priority = |label: &str, resolution: &str| {
+            let mut candidate = hit(&format!("Quiet Horizon {label}"), 1, true);
+            candidate.resolution = resolution.into();
+            published_packs::backfill_priority(&detail, &candidate, &aliases, &siblings, &cfg)
+        };
+        let full = priority("(01-12)", "1080");
+        assert_eq!(priority("13 ~ 24", "1080"), full);
+        assert_eq!(priority("S01E01-E12", "1080"), full);
+        assert!(full < priority("S01", "720"));
+        assert!(priority("S01", "1080") < priority("Season 2", "1080"));
+        assert!(priority("S01", "1080") < priority("(01-06)", "1080"));
     }
 
     #[test]
