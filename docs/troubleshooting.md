@@ -120,8 +120,16 @@ If you would rather decide yourself, turn off "Remove and blocklist detected mis
 
 ## I deleted an episode or series by accident
 
-If a recycle bin path is configured under Settings → General, nothing is gone yet: open the Library page and click the recycle-bin icon in the toolbar (it appears once the bin has items), or go to `/library/recycle`. Each deleted episode (with its NFO, subtitles, and thumbnail) or series folder is listed by the day it was deleted with a **Restore** button that puts it back exactly where it came from. Restoring a series folder brings the files back but not the library entry. Re-add the series from Search afterwards and Ryokan will pick the files up on disk. Entries purge automatically after the configured number of days (14 by default), so restore before then. If the path was empty at the time of the delete, the files were removed permanently. If the path was set but not writable, the delete was refused and the file is still where it was.
+Open **Library → Recycle Bin** or go to `/library/recycle`. **Restore** returns the copy and its companion files to their original location. It refuses to overwrite an existing file. If the replacement has a different name, you may end up with two copies. After restoring a whole folder, re-add the series from Search so Ryokan can track it again.
+
+Check the purge date on the entry. Under Settings → General you can change the retention period or set it to zero to turn off automatic purging. If the bin path was empty when you deleted a file, the deletion was permanent. Ryokan refuses a deletion if the configured bin is unwritable.
+
+## Which recycled copies should I keep?
+
+Start with **Needs attention**. Keep the recovery copy if a replacement is missing, ambiguous or fails your minimum requirements. For **Unverified** entries, open **Compare files** to inspect the tracks, runtime and resolution. A copy that **Meets minimum** can still be a different cut or lack an optional language. Check **Folders** separately because deleting one entry can remove multiple videos.
+
+The reason explains how a file got into the bin. For older entries, **Inferred from import history** means Ryokan found one matching import for the same release and original file path within ten minutes after recycling. **Reason not recorded** means the evidence was insufficient. Comparisons always use your current settings. Deleting a recycled copy permanently removes that opportunity to restore it.
 
 ---
 
-*Last updated: 2026-08-29.*
+*Last updated: 2026-12-23.*

@@ -128,12 +128,24 @@ pub(crate) struct FileFacts {
 }
 
 impl FileFacts {
+    pub(crate) fn dialogue(info: &MediaInfo) -> std::collections::BTreeSet<&str> {
+        info.audio
+            .iter()
+            .filter(|a| !a.commentary && !a.audio_description && a.channels != Some(0))
+            .map(|a| language_name(a.language.as_deref().unwrap_or("Unknown language")))
+            .collect()
+    }
+
+    pub(crate) fn selectable(info: &MediaInfo) -> std::collections::BTreeSet<&str> {
+        info.subtitles
+            .iter()
+            .filter(|s| s.valid && !s.forced && !s.signs_only)
+            .map(|s| language_name(s.language.as_deref().unwrap_or("Unknown language")))
+            .collect()
+    }
+
     pub(crate) fn from_info(info: &MediaInfo) -> Self {
-        let names = |languages: Vec<&str>, empty: &str| {
-            let names = languages
-                .into_iter()
-                .map(language_name)
-                .collect::<std::collections::BTreeSet<_>>();
+        let names = |names: std::collections::BTreeSet<&str>, empty: &str| {
             if names.is_empty() {
                 empty.to_string()
             } else {
@@ -151,26 +163,13 @@ impl FileFacts {
             quality: info
                 .video
                 .iter()
-                .filter_map(|stream| Some((stream.width?, stream.height?)))
-                .max()
+                .find(|stream| stream.default)
+                .or_else(|| info.video.first())
+                .and_then(|stream| Some((stream.width?, stream.height?)))
                 .map(|(w, h)| format!("{w} × {h}"))
                 .unwrap_or_else(|| "Unknown".into()),
-            audio: names(
-                info.audio
-                    .iter()
-                    .filter(|a| !a.commentary && !a.audio_description)
-                    .map(|a| a.language.as_deref().unwrap_or("Unknown language"))
-                    .collect(),
-                "No dialogue tracks found",
-            ),
-            subtitles: names(
-                info.subtitles
-                    .iter()
-                    .filter(|s| s.valid && !s.forced && !s.signs_only)
-                    .map(|s| s.language.as_deref().unwrap_or("Unknown language"))
-                    .collect(),
-                "No full selectable tracks found",
-            ),
+            audio: names(Self::dialogue(info), "No dialogue tracks found"),
+            subtitles: names(Self::selectable(info), "No full selectable tracks found"),
         }
     }
 }

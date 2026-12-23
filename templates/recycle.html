@@ -26,81 +26,86 @@
 </div>
 {% endif %}
 
-<div class="recycle-summary">
-    <div class="recycle-summary-main">
-        <span class="recycle-summary-text">
-            <strong id="recycle-total-entries">{{ total_entries }}</strong> item{% if total_entries != 1 %}s{% endif %},
-            <strong id="recycle-total-size">{{ total_size }}</strong>
-        </span>
-        <span class="recycle-summary-path" title="{{ bin_path }}"><code>{{ bin_path }}</code></span>
+<div id="recycle-review">
+    <div class="recycle-summary">
+        <p aria-live="polite">
+            <strong id="recycle-total-entries">{{ total_entries }}</strong> <span id="recycle-unit">item{% if total_entries != 1 %}s{% endif %}</span> shown
+            · <strong id="recycle-total-size">{{ total_size }}</strong> stored
+            {% if manual_only %} · Auto-purge off{% endif %}
+        </p>
+        <p>Check what’s in your library before deleting a recovery copy. A matching episode can still have a different cut or fewer tracks.</p>
     </div>
-    {% if filter_series.is_empty() && filter_from.is_empty() && filter_to.is_empty() %}
-    <button type="button" id="recycle-empty-btn" class="btn btn-danger" onclick="recycleEmpty(this)" {% if total_entries == 0 %}disabled{% endif %}>Empty recycle bin</button>
-    {% endif %}
-</div>
 
-<form method="get" action="/library/recycle" class="recycle-filters">
-    <div class="form-group">
-        <label for="recycle-filter-series">Series</label>
-        <select name="series" id="recycle-filter-series" onchange="this.form.requestSubmit()">
-            <option value="">All series</option>
-            {% for opt in series_options %}
-            <option value="{{ opt.0 }}" {% if filter_series == opt.0.to_string() %}selected{% endif %}>{{ opt.1 }}</option>
-            {% endfor %}
-        </select>
-    </div>
-    <div class="form-group">
-        <label for="recycle-filter-from">Deleted from</label>
-        <input type="date" name="from" id="recycle-filter-from" value="{{ filter_from }}" onchange="this.form.requestSubmit()">
-    </div>
-    <div class="form-group">
-        <label for="recycle-filter-to">to</label>
-        <input type="date" name="to" id="recycle-filter-to" value="{{ filter_to }}" onchange="this.form.requestSubmit()">
-    </div>
-    {# Filters submit themselves on change; the button only exists for
-       keyboard users and no-JS. #}
-    <button type="submit" class="btn btn-secondary recycle-filter-apply">Apply</button>
-    {% if !filter_series.is_empty() || !filter_from.is_empty() || !filter_to.is_empty() %}
-    <a href="/library/recycle" class="btn btn-secondary">Clear</a>
-    {% endif %}
-</form>
-
-{% if groups.is_empty() %}
-<div class="empty-state" id="recycle-empty-state">
-    {% if !filter_series.is_empty() || !filter_from.is_empty() || !filter_to.is_empty() %}
-    <p>Nothing matches these filters.</p>
-    {% else %}
-    <p>The recycle bin is empty.</p>
-    {% endif %}
-</div>
-{% endif %}
-
-<div id="recycle-groups" data-filtered="{{ !filter_series.is_empty() || !filter_from.is_empty() || !filter_to.is_empty() }}">
-{% for g in groups %}
-<section class="recycle-group" data-date="{{ g.date }}">
-    <h3>{{ g.date }}</h3>
-    {% for e in g.entries %}
-    <article id="recycle-{{ e.entry_id }}" class="recycle-entry" data-bytes="{{ e.size_bytes }}" data-bytes-label="{{ e.size }}">
-        <div class="recycle-entry-head">
-            <div><h4>{{ e.series_title }} · {{ e.label }}</h4>
-                <p>{{ e.reason }}</p>
-                {% if !e.note.is_empty() %}<p class="muted">Your note · {{ e.note }}</p>{% endif %}
-                <small>{{ e.size }} · <span data-ts="{{ e.recycled_at }}"></span> · Purge {{ e.purge_in }}</small>
-            </div>
-            <div class="recycle-actions">
-                <button type="button" class="btn btn-secondary btn-sm" onclick="recycleRestore('{{ e.entry_id }}', this)">Restore</button>
-                <button type="button" class="btn btn-danger btn-sm" onclick="recycleDeleteNow('{{ e.entry_id }}', this)">Delete now</button>
-            </div>
+    <form method="get" action="/library/recycle" class="recycle-filters">
+        <div class="form-group">
+            <label for="recycle-filter-title">Series</label>
+            <input id="recycle-filter-title" type="search" name="q" value="{{ filter_title }}" placeholder="Search titles">
         </div>
-        <details class="recycle-details" {% if !e.kind_is_folder %}ontoggle="recycleCompare(this)" data-url="/library/recycle/{{ e.entry_id }}/comparison"{% endif %}>
-            <summary>{% if e.kind_is_folder %}Folder details{% else %}Compare files{% endif %}</summary>
-            {% if !e.kind_is_folder %}<div class="recycle-comparison" aria-live="polite"></div>{% endif %}
-            <p class="recycle-original">Original location · <code>{{ e.original_path }}</code></p>
-        </details>
-    </article>
+        {% if !filter_series.is_empty() %}
+        <label><input type="checkbox" name="series" value="{{ filter_series }}" checked> Only series #{{ filter_series }}</label>
+        {% endif %}
+        <div class="form-group">
+            <label for="recycle-filter-from">Recycled from</label>
+            <input type="date" name="from" id="recycle-filter-from" value="{{ filter_from }}">
+        </div>
+        <div class="form-group">
+            <label for="recycle-filter-to">Through</label>
+            <input type="date" name="to" id="recycle-filter-to" value="{{ filter_to }}">
+        </div>
+        <button type="submit" class="btn btn-secondary">Apply</button>
+        {% if filtered %}<a href="/library/recycle" class="btn btn-secondary">Clear</a>{% endif %}
+    </form>
+
+    <div class="recycle-choices" role="group" aria-label="Current library copy">
+        {% for choice in filters %}
+        <button type="button" class="btn btn-sm" aria-pressed="{{ choice.0 == "all" }}" data-filter="{{ choice.0 }}" onclick="recycleFilter(this)">{{ choice.1 }} <span>{{ choice.2 }}</span></button>
+        {% endfor %}
+    </div>
+    {% if load_error.is_empty() %}
+    <div class="empty-state" id="recycle-empty-state" {% if !groups.is_empty() %}hidden{% endif %}>
+        <p>{% if filtered %}Nothing matches these filters.{% else %}The recycle bin is empty.{% endif %}</p>
+    </div>
+    {% endif %}
+
+    <div id="recycle-groups" data-filtered="{{ filtered }}">
+    {% for g in groups %}
+    <section class="recycle-group" data-date="{{ g.date }}">
+        <h3>{{ g.date }}</h3>
+        {% for e in g.entries %}
+        <article id="recycle-{{ e.entry_id }}" class="recycle-entry" data-series="{{ e.series_key }}" data-category="{{ e.category }}" data-bytes="{{ e.size_bytes }}" data-bytes-label="{{ e.size }}">
+            <div class="recycle-entry-head">
+                <div>
+                    <h4>{{ e.series_title }}{% if !e.kind_is_folder %} · {{ e.label }}{% endif %}</h4>
+                    <p class="recycle-reason">{{ e.reason }}{% if e.inferred %} <span title="One import for this release listed this exact old path within ten minutes of recycling.">Inferred from import history</span>{% endif %}</p>
+                    {% if !e.note.is_empty() %}<p>Your note · {{ e.note }}</p>{% endif %}
+                    <small>{{ e.size }} · <span data-ts="{{ e.recycled_at }}"></span>{% if !manual_only %} · Purge {{ e.purge_in }}{% endif %}</small>
+                </div>
+                <div class="recycle-current">
+                    <strong>{% if !e.kind_is_folder %}Library · {% endif %}{{ e.verdict }}</strong>
+                    <p>{{ e.guidance }}</p>
+                </div>
+            </div>
+            <details class="recycle-details" ontoggle="recycleCompare(this)" data-url="/library/recycle/{{ e.entry_id }}/comparison">
+                <summary>{% if e.kind_is_folder %}Folder details{% else %}Compare files{% endif %}</summary>
+                <div class="recycle-comparison" aria-live="polite"></div>
+                <p class="recycle-original">Original location · <code>{{ e.original_path }}</code></p>
+            </details>
+            <div class="recycle-actions">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="recycleRestore('{{ e.entry_id }}', this)">Restore{% if e.kind_is_folder %} folder{% endif %}</button>
+                <button type="button" class="btn btn-secondary btn-sm recycle-delete" onclick="recycleDeleteNow('{{ e.entry_id }}', this)">Delete permanently</button>
+            </div>
+        </article>
+        {% endfor %}
+    </section>
     {% endfor %}
-</section>
-{% endfor %}
+    </div>
+
+    <div class="recycle-footer">
+        <span>Bin location · <code>{{ bin_path }}</code></span>
+        {% if !filtered && load_error.is_empty() %}
+        <button type="button" id="recycle-empty-btn" class="btn btn-secondary recycle-delete" onclick="recycleEmpty(this)" {% if total_entries == 0 %}disabled{% endif %}>Empty recycle bin</button>
+        {% endif %}
+    </div>
 </div>
 {% endif %}
 {% endblock %}

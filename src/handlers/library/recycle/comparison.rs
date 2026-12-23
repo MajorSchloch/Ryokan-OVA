@@ -1,7 +1,9 @@
 //! Inspect one recycle entry only when the user opens it.
+use super::assessment::{self, Assessment};
 use super::*;
 use crate::handlers::edition_review::FileFacts;
 use crate::services::media_info;
+use crate::services::media_requirements::Policy;
 use axum::http::StatusCode;
 use std::path::{Path as FsPath, PathBuf};
 use tokio::fs;
@@ -34,14 +36,18 @@ impl Row {
 #[derive(Template)]
 #[template(path = "partials/library/recycle_comparison.html")]
 struct Comparison {
+    summary: (&'static str, &'static str, String),
+    guidance: String,
+    requirements: String,
     rows: Vec<Row>,
     old: FileColumn,
     current: FileColumn,
     companions: Vec<String>,
 }
 
-#[derive(Default)]
 struct FileColumn {
+    assessment: Assessment,
+    info: Option<media_info::MediaInfo>,
     name: String,
     size: String,
     facts: Option<FileFacts>,
@@ -52,11 +58,19 @@ impl FileColumn {
     fn unavailable(message: &str) -> Self {
         Self {
             message: message.into(),
-            ..Default::default()
+            assessment: Assessment::new(None, None),
+            info: None,
+            facts: None,
+            name: String::new(),
+            size: String::new(),
         }
     }
 
-    async fn inspect(db: &sqlx::SqlitePool, path: Result<PathBuf, &'static str>) -> Self {
+    async fn inspect(
+        db: &sqlx::SqlitePool,
+        path: Result<PathBuf, &'static str>,
+        policy: Option<&Policy>,
+    ) -> Self {
         let path = match path {
             Ok(path) => path,
             Err(reason) => return Self::unavailable(reason),
@@ -67,12 +81,14 @@ impl FileColumn {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            ..Default::default()
+            ..Self::unavailable("")
         };
         match media_info::inspect(db, &path).await {
             Ok(info) => {
                 column.size = recycle::human_bytes(info.identity.size);
                 column.facts = Some(FileFacts::from_info(&info));
+                column.assessment = Assessment::new(policy, Some(&info));
+                column.info = Some(info);
             }
             Err(_) => column.message = "Could not verify the media tracks.".into(),
         }
@@ -81,11 +97,14 @@ impl FileColumn {
 }
 
 pub async fn compare(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let (bin, root) = match bin_path(&state).await {
-        Ok(paths) => paths,
-        Err(response) => return *response,
+    let Ok(Some(cfg)) = config::get_config(&state.db).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let entry = match recycle::find_entry(&bin, &id).await {
+    let bin = &cfg.recycle_bin_path;
+    if bin.trim().is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let entry = match recycle::find_entry(bin, &id).await {
         Ok(Some(entry)) => entry,
         Ok(None) => {
             return (
@@ -99,15 +118,30 @@ pub async fn compare(State(state): State<AppState>, Path(id): Path<String>) -> R
         }
     };
     if entry.manifest.kind == RecycleKind::SeriesFolder {
-        return Html("This entry contains a release folder. Restore applies to the entire folder.")
-            .into_response();
+        let bin = PathBuf::from(bin);
+        return match tokio::task::spawn_blocking(move || folder_details(&bin, &entry)).await {
+            Ok(Some(contents)) => match contents.render() {
+                Ok(html) => Html(html).into_response(),
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            },
+            _ => Html(
+                "Could not verify every file in this folder. Keep it until you can check its contents."
+            ).into_response(),
+        };
     }
     let original = FsPath::new(&entry.manifest.original_path);
-    let old_path = recycled_video(FsPath::new(&bin), &entry).await;
-    let current_path = current_video(&state.db, FsPath::new(&root), &entry).await;
+    let old_path = recycled_video(FsPath::new(bin), &entry).await;
+    let live = library::lookup(&state.db, &cfg, std::slice::from_ref(&entry))
+        .await
+        .remove(&id);
+    let policy = live.as_ref().and_then(|v| v.policy.as_ref());
+    let current_path = live
+        .as_ref()
+        .map(|v| v.path.clone())
+        .unwrap_or(Err("Could not identify the original release."));
     let (old, current) = tokio::join!(
-        FileColumn::inspect(&state.db, old_path),
-        FileColumn::inspect(&state.db, current_path)
+        FileColumn::inspect(&state.db, old_path, policy),
+        FileColumn::inspect(&state.db, current_path, policy)
     );
     let rows = vec![
         Row::media("Runtime", &old, &current, |f| &f.duration),
@@ -116,6 +150,9 @@ pub async fn compare(State(state): State<AppState>, Path(id): Path<String>) -> R
         Row::media("Selectable subtitles", &old, &current, |f| &f.subtitles),
     ];
     let view = Comparison {
+        summary: summary(&entry, live.as_ref(), current.info.as_ref()),
+        guidance: assessment::guidance(old.info.as_ref(), current.info.as_ref(), policy),
+        requirements: policy.map(assessment::requirements).unwrap_or_default(),
         rows,
         old,
         current,
@@ -161,115 +198,102 @@ async fn recycled_video(bin: &FsPath, entry: &RecycleEntry) -> Result<PathBuf, &
     Ok(path)
 }
 
-async fn current_video(
-    db: &sqlx::SqlitePool,
-    root: &FsPath,
-    entry: &RecycleEntry,
-) -> Result<PathBuf, &'static str> {
-    let untracked = "The original release is no longer tracked.";
-    let id = entry
-        .manifest
-        .series_id
-        .ok_or("The original release was not recorded.")?;
-    let series = series::get_by_id(db, id)
-        .await
-        .map_err(|_| "Could not read the library.")?
-        .ok_or(untracked)?;
-    if !media::valid_library_location(root, &series.folder_name)
-        || series::other_series_in_folder(db, id, &series.folder_name)
-            .await
-            .map_err(|_| "Could not check folder ownership.")?
-            .is_some()
-    {
-        return Err("The library folder does not identify one release.");
-    }
-    let root = root.to_owned();
-    let original = PathBuf::from(&entry.manifest.original_path);
-    tokio::task::spawn_blocking(move || {
-        match_current(&root, &series.folder_name, &(&series).into(), &original)
-    })
-    .await
-    .map_err(|_| "Could not inspect the library folder.")?
+#[derive(Template)]
+#[template(path = "partials/library/recycle_folder.html")]
+struct FolderDetails {
+    videos: Vec<String>,
+    other: usize,
 }
 
-fn match_current(
-    root: &FsPath,
-    folder: &str,
-    release: &media::LibraryFolder,
-    original: &FsPath,
-) -> Result<PathBuf, &'static str> {
-    let missing = "No current copy found in the original library folder.";
-    let unclear = "The episode could not be matched to one current file.";
-    let base = root.join(folder);
-    let parent = original.parent().ok_or(missing)?;
-    if !parent.starts_with(&base) {
-        return Err(missing);
+// Show the full scope of a folder action. Never descend through links, or
+// report a partial scan as an empty folder.
+fn folder_details(bin: &FsPath, entry: &RecycleEntry) -> Option<FolderDetails> {
+    let name = FsPath::new(&entry.manifest.original_path)
+        .file_name()?
+        .to_str()?;
+    if entry.manifest.files.len() != 1 || entry.manifest.files[0] != name {
+        return None;
     }
-    let root = root.canonicalize().map_err(|_| missing)?;
-    let real_base = base.canonicalize().map_err(|_| missing)?;
-    let real_parent = parent.canonicalize().map_err(|_| missing)?;
-    if real_base == root || !real_base.starts_with(&root) || !real_parent.starts_with(&real_base) {
-        return Err(missing);
+    let expected = bin
+        .canonicalize()
+        .ok()?
+        .join(&entry.date)
+        .join(&entry.entry_id)
+        .join(name);
+    let base = entry.dir.join(name).canonicalize().ok()?;
+    if base != expected {
+        return None;
     }
-    let retired = media::parse_tracked_episode_file(original, &base, release).ok_or(unclear)?;
-    let mut found = None;
-    for node in parent.read_dir().map_err(|_| missing)? {
-        let path = node.map_err(|_| unclear)?.path();
-        if !media::is_library_file(&path) {
-            continue;
+    let mut stack = vec![base.clone()];
+    let mut budget = 5000usize;
+    let mut videos = Vec::new();
+    let mut other = 0;
+    while let Some(dir) = stack.pop() {
+        if dir.strip_prefix(&base).ok()?.components().count() > 10 {
+            return None;
         }
-        let Some(current) = media::parse_tracked_episode_file(&path, &base, release) else {
-            continue;
-        };
-        if retired.season_number.unwrap_or(1) != current.season_number.unwrap_or(1)
-            || retired.is_special != current.is_special
-            || current.episode_last < retired.episode_number
-            || current.episode_number > retired.episode_last
-        {
-            continue;
+        for item in dir.read_dir().ok()? {
+            budget = budget.checked_sub(1)?;
+            let item = item.ok()?;
+            let ty = item.file_type().ok()?;
+            if ty.is_dir() {
+                stack.push(item.path());
+            } else if !ty.is_file() {
+                return None;
+            } else if media::is_library_file(&item.path()) {
+                videos.push(
+                    item.path()
+                        .strip_prefix(&base)
+                        .ok()?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            } else {
+                other += 1
+            }
         }
-        let real = path.canonicalize().map_err(|_| unclear)?;
-        if path.is_symlink()
-            || found.is_some()
-            || !real.starts_with(&real_base)
-            || !real.is_file()
-            || media::is_stream_stub(&current.filename)
-            || retired.episodes() != current.episodes()
-        {
-            return Err(unclear);
-        }
-        found = Some(real);
     }
-    found.ok_or(missing)
+    videos.sort();
+    Some(FolderDetails { videos, other })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
     #[test]
-    fn compares_renamed_episodes_and_refuses_overlapping_editions() {
-        let tmp = tempfile::tempdir().unwrap();
-        let folder = "Franchise/Season Two";
-        let release = media::LibraryFolder::from(folder);
-        let dir = tmp.path().join(folder).join("Season 01");
-        std::fs::create_dir_all(&dir).unwrap();
-        let old = dir.join("Example - S01E06 - Original.mkv");
-        let new = dir.join("Example - E06 - New.mkv");
-        std::fs::write(&new, b"video").unwrap();
-        assert_eq!(
-            match_current(tmp.path(), folder, &release, &old).unwrap(),
-            new.canonicalize().unwrap()
-        );
-        std::fs::write(dir.join("Example - S01E05-E06.mkv"), b"other").unwrap();
-        assert!(match_current(tmp.path(), folder, &release, &old).is_err());
-        assert!(
-            match_current(
-                tmp.path(),
-                folder,
-                &release,
-                &tmp.path().join("Other/Example - E06.mkv")
-            )
-            .is_err()
-        );
+    fn folder_scope_distinguishes_empty_nested_and_unreadable_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = RecycleEntry {
+            entry_id: "abcd1234".into(),
+            date: "2026-01-01".into(),
+            dir: temp.path().join("2026-01-01/abcd1234"),
+            manifest: recycle::RecycleManifest {
+                kind: RecycleKind::SeriesFolder,
+                series_id: None,
+                series_title: "Example".into(),
+                original_path: "/media/Example".into(),
+                reason: String::new(),
+                recycled_at: 0,
+                size_bytes: 0,
+                files: vec!["Example".into()],
+            },
+        };
+        let dir = entry.dir.join("Example/Season 01");
+        assert!(folder_details(temp.path(), &entry).is_none());
+        fs::create_dir_all(&dir).unwrap();
+        let empty = folder_details(temp.path(), &entry).unwrap();
+        assert!(empty.videos.is_empty() && empty.other == 0);
+        fs::write(dir.join("E02.mkv"), b"").unwrap();
+        fs::write(dir.join("E02.en.srt"), b"").unwrap();
+        let list = folder_details(temp.path(), &entry).unwrap();
+        assert_eq!(list.videos, vec!["Season 01/E02.mkv"]);
+        assert_eq!(list.other, 1);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(temp.path(), dir.join("link")).unwrap();
+            assert!(folder_details(temp.path(), &entry).is_none());
+        }
     }
 }
