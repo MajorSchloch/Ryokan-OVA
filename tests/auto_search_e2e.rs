@@ -1024,6 +1024,7 @@ struct AutoSearchRecordingClient {
     completed_for_import: StdMutex<Vec<(DownloadItem, Vec<DownloadFile>)>>,
     import_file_gate: StdMutex<Option<std::sync::Arc<ImportFileGate>>>,
     supports_selection: std::sync::atomic::AtomicBool,
+    metadata_timeout: std::sync::atomic::AtomicBool,
 }
 
 struct AddTorrentGate {
@@ -1045,6 +1046,7 @@ impl AutoSearchRecordingClient {
             completed_for_import: StdMutex::new(Vec::new()),
             import_file_gate: StdMutex::new(None),
             supports_selection: std::sync::atomic::AtomicBool::new(false),
+            metadata_timeout: std::sync::atomic::AtomicBool::new(false),
         }
     }
     fn add_calls(&self) -> Vec<(String, String)> {
@@ -1058,6 +1060,13 @@ impl DownloadClient for AutoSearchRecordingClient {
         Ok("mock".into())
     }
     async fn add_torrent_metadata_only(&self, hash: &str) -> Result<AddOutcome, String> {
+        if self
+            .metadata_timeout
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.add_torrent("metadata", hash).await?;
+            return Err("Metadata-only preparation timed out.".into());
+        }
         if !self
             .supports_selection
             .load(std::sync::atomic::Ordering::SeqCst)

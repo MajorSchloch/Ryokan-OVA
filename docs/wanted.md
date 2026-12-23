@@ -8,6 +8,8 @@ Every monitored episode that has already aired and is not on disk or downloading
 
 With **Monitor all**, an episode can appear here before the provider announces a season total. Ryokan uses confirmed calendar airings and respects individual episode switches. A gap in the published schedule does not create missing episodes. The Library shows **air dates pending** for later episodes beyond the published schedule of an ongoing release.
 
+When a finished season has several gaps, Ryokan looks for a complete pack and selects only the missing episodes. If the client times out while fetching the file list, Ryokan tries another verified pack or retries the original once before looking for individual episodes. It remembers timed-out sources for the rest of that search. Existing client selections stay intact, and every file still has to meet your import requirements.
+
 ## Upgrade targets
 
 The tab is **Below good enough target** in requirements mode and **Quality cutoff unmet** in advanced mode. It lists every episode on disk that is below the selected upgrade target (Settings → Quality & Releases), for series that allow upgrades. In Minimum + good enough mode, actual resolution and selectable subtitle languages determine this status. In advanced mode, the existing source and resolution cutoff applies. Each entry shows the quality of the file you have. This is the same list the daily upgrade search works through.

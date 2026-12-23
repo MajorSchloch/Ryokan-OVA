@@ -537,6 +537,10 @@ impl Demand {
         self.backfill.iter().map(|target| target.episode).collect()
     }
 
+    pub(crate) fn covers(&self, episode: i32) -> bool {
+        self.backfill.iter().any(|t| t.episode == episode)
+    }
+
     /// One due episode can start a pack search for a finished release.
     /// The verified pack can fill other missing slots without a search
     /// for each one. Media-failure retries still use one-file trials.
@@ -642,7 +646,7 @@ impl Demand {
     pub(crate) async fn recheck(
         &self,
         state: &AppState,
-        backfill: bool,
+        single_episode: Option<i32>,
     ) -> Result<config::Config, String> {
         let cfg = config::get_config(&state.db)
             .await
@@ -672,7 +676,15 @@ impl Demand {
                     .into(),
             );
         }
-        if backfill {
+        if let Some(episode) = single_episode {
+            // A series search can fall back to a different episode than the
+            // one that started the pack check. Validate the actual selection.
+            let target = std::iter::once(&self.target)
+                .chain(&self.backfill)
+                .find(|t| t.episode == episode)
+                .ok_or("Episode is outside the original search")?;
+            demand(&state.db, &cfg, target, self.origin).await?;
+        } else {
             self.origin.check(&cfg)?;
             let slots = DemandSlots::load(&state.db, &cfg, &self.target).await?;
             for t in &self.backfill {
@@ -680,8 +692,6 @@ impl Demand {
                     return Err("An episode now needs a single-file retry".into());
                 }
             }
-        } else {
-            demand(&state.db, &cfg, &self.target, self.origin).await?;
         }
         Ok(cfg)
     }
@@ -800,6 +810,9 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
     let mut errors = 0;
     let mut cooldown_series = HashSet::new();
     let mut pack_checks = HashSet::new();
+    // A season can have many due episodes. A metadata timeout should only
+    // spend its retry once for this release in this pass.
+    let mut pack_timeouts = HashMap::new();
     // One older release can trigger a season search followed by multiple
     // individual fallbacks. Never reuse results for new airings or another pass.
     let mut responses = HashMap::new();
@@ -887,6 +900,7 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
             check_finished_pack,
             checks.contains_key(&(t.series_id, t.episode)),
             shared,
+            pack_timeouts.entry(release).or_default(),
         )
         .await;
         let (status, reason) = match outcome {
