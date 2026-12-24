@@ -80,6 +80,7 @@ pub struct Catalog {
     folders: Vec<(i64, String)>,
     disk: HashSet<String>,
     planned: HashMap<i64, Assignment>,
+    follow_owner: Option<i64>,
     error: Option<String>,
 }
 
@@ -253,6 +254,14 @@ impl Catalog {
         self.connect(owner, peer);
     }
 
+    /// A future-only follow has no library row or folder for the main
+    /// title. Use it as the owner of the first new member so subsequent
+    /// seasons can reuse the saved layout even before metadata refresh.
+    pub(super) fn prefer_follow_owner(&mut self, owner: i64, title: String) {
+        self.follow_owner = Some(owner);
+        self.names.entry(owner).or_insert((title, None));
+    }
+
     pub(super) fn connect(&mut self, owner: i64, peer: i64) {
         if owner > 0 && peer > 0 {
             self.edges.entry(owner).or_default().insert(peer);
@@ -324,6 +333,7 @@ impl Catalog {
                     .min_by_key(|id| {
                         let (title, year) = &self.names[id];
                         (
+                            self.follow_owner != Some(**id),
                             self.extras.contains(id),
                             year.is_none(),
                             year.unwrap_or(i32::MAX),

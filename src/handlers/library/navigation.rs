@@ -694,7 +694,7 @@ pub async fn page(
     let loaded = groups::load_groups(&state.db, false, None)
         .await
         .map_err(read_error)?;
-    let group = loaded
+    let mut group = loaded
         .groups
         .into_iter()
         .find(|g| g.page_id.as_deref() == Some(id.as_str()))
@@ -793,6 +793,9 @@ pub async fn page(
     let provider_ratings = super::summary::provider_ratings(&state.db, &provider_ids).await;
     let provider_rating = super::summary::franchise_title_provider(&group)
         .and_then(|id| provider_ratings.get(&id).copied());
+    for entry in &mut group.entries {
+        entry.rating = provider_ratings.get(&entry.provider_id).copied();
+    }
     let inherited =
         crate::services::language_preferences::franchise_config(&state.db, &cfg, &id).await;
     filters.normalize();
@@ -870,7 +873,7 @@ pub async fn page(
                 }),
             allow_upgrades: tracked.is_some_and(|s| s.allow_upgrades),
             title: e.title.clone(),
-            provider_rating: provider_ratings.get(&e.provider_id).copied(),
+            provider_rating: e.rating,
             cover_url: tracked
                 .map(|s| s.cover_url.clone())
                 .or_else(|| e.related.as_ref().map(|r| r.cover_url.clone()))

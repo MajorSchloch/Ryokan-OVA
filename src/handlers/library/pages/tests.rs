@@ -51,6 +51,35 @@ fn empty_anime_detail(id: i64, title_english: &str, episodes: Option<i32>) -> an
 }
 
 #[tokio::test]
+async fn relation_cards_use_exact_provider_ratings_for_tracked_and_untracked_releases() {
+    let db = crate::test_support::in_memory_pool().await;
+    let tracked = crate::test_support::seed_series(&db, 502, "Second").await;
+    let main = anilist::parse_media_node(&serde_json::json!({
+        "id": 501, "averageScore": 90,
+        "relations": {"edges": [
+            {"relationType": "SEQUEL", "node": {"id": 502, "type": "ANIME", "title": {"english": "Second"}}},
+            {"relationType": "SEQUEL", "node": {"id": 503, "type": "ANIME", "title": {"english": "Third"}}},
+            {"relationType": "SEQUEL", "node": {"id": 504, "type": "ANIME", "title": {"english": "Unrated"}}}
+        ]}
+    }))
+    .unwrap();
+    for (id, score) in [(502, 82), (503, 71)] {
+        let mut detail = empty_anime_detail(id, "Related", None);
+        detail.average_score = Some(score);
+        crate::models::metadata_cache::upsert_provider(&db, id, None, &detail)
+            .await
+            .unwrap();
+    }
+
+    let groups = build_relation_groups(&db, None, &main).await;
+    let cards = &groups[0].entries;
+    assert_eq!(cards[0].id, tracked);
+    assert_eq!(cards[0].provider_rating, Some(82));
+    assert_eq!(cards[1].provider_rating, Some(71));
+    assert_eq!(cards[2].provider_rating, None);
+}
+
+#[tokio::test]
 async fn calendar_only_monitoring_release_shows_sparse_airings_and_switches() {
     let db = crate::test_support::in_memory_pool().await;
     let id = crate::test_support::seed_series(&db, 500, "Example").await;

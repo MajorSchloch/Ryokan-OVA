@@ -6,33 +6,83 @@
     <h2>Upcoming anime</h2>
     <a class="btn btn-secondary" href="/calendar">Library episode calendar</a>
 </header>
-<div class="calendar-toolbar">
-    <form class="calendar-filters" action="/calendar/upcoming" method="get">
+<div id="premieres" hx-sync:inherited="#premieres:replace">
+    <div class="calendar-period" data-date="{{ navigation.start }}"{% if let Some(end) = navigation.end %} data-end="{{ end }}"{% endif %}>
+        <nav class="calendar-period-controls" aria-label="Premiere dates">
+            {% if let Some(url) = navigation.previous %}
+            <a class="btn btn-secondary" href="{{ url }}">Previous</a>
+            {% else %}<span class="btn btn-secondary" aria-disabled="true">Previous</span>{% endif %}
+            <a class="btn btn-secondary" href="{{ navigation.today }}">Today</a>
+            {% if let Some(url) = navigation.next %}
+            <a class="btn btn-secondary" href="{{ url }}">Next</a>
+            {% else %}<span class="btn btn-secondary" aria-disabled="true">Next</span>{% endif %}
+        </nav>
+        <div class="calendar-period-heading">
+            {% if let Some(end) = navigation.end %}
+            <h3 class="calendar-period-label">{{ navigation.start.format("%b %-d, %Y") }} – {{ end.format("%b %-d, %Y") }}</h3>
+            <small class="form-hint">4 weeks · <a class="link-accent" href="{{ navigation.upcoming }}">All upcoming</a></small>
+            {% else %}
+            <h3 class="calendar-period-label">From {{ navigation.start.format("%B %-d, %Y") }}</h3>
+            <small class="form-hint">Up to 200 popular titles · Browse 4 weeks at a time</small>
+            {% endif %}
+        </div>
+        <form class="calendar-date-form" action="/calendar/upcoming" method="get">
+            {% for p in navigation.parameters %}<input type="hidden" name="{{ p.name }}" value="{{ p.value }}">{% endfor %}
+            <label for="premiere-date">Go to date</label>
+            <input id="premiere-date" type="date" name="date" value="{{ navigation.start }}" min="1970-01-01" max="2100-12-31" required>
+            <button type="submit" class="btn btn-secondary">Go</button>
+        </form>
+    </div>
+    {% if navigation.invalid_date %}<p role="status">Choose a valid date from 1970 to 2100. Showing upcoming anime.</p>{% endif %}
+    <button class="btn btn-secondary discovery-filter-toggle" type="button" aria-controls="premiere-filters" aria-expanded="false" hidden>
+        <span>Filters{% if !navigation.parameters.is_empty() %} · {{ navigation.parameters.len() }} active{% endif %}</span>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <form id="premiere-filters" class="calendar-toolbar discovery-filters" action="/calendar/upcoming" method="get" aria-label="Filter premieres">
+        {% if navigation.end.is_some() %}<input type="hidden" name="date" value="{{ navigation.start }}">{% endif %}
         <label class="calendar-filter-field" for="upcoming-search">Title
             <input class="calendar-series-search" type="search" id="upcoming-search" name="search" value="{{ filters.search }}" maxlength="128" autocomplete="off">
         </label>
-        <label class="calendar-filter-field" for="upcoming-format">Format <select id="upcoming-format" name="format">
-            <option value="">All formats</option>
-            {% for f in formats %}<option value="{{ f }}"{% if f.as_str() == filters.format %} selected{% endif %}>{{ f.replace("_", " ") }}</option>{% endfor %}
-        </select></label>
-        <label class="calendar-filter-field" for="upcoming-library">Library <select id="upcoming-library" name="library">
-            <option value="all"{% if filters.library == "all" %} selected{% endif %}>All titles</option>
-            <option value="tracked"{% if filters.library == "tracked" %} selected{% endif %}>In library</option>
-            <option value="outside"{% if filters.library == "outside" %} selected{% endif %}>Outside library</option>
-        </select></label>
+        <label class="calendar-filter-field" for="upcoming-rating">Min. rating (%)
+            <input class="calendar-series-search" type="number" id="upcoming-rating" name="min_rating" min="1" max="100" placeholder="Any"{% if let Some(min) = filters.min_rating %} value="{{ min }}"{% endif %}>
+        </label>
+        <div role="group" class="calendar-filter-field" aria-labelledby="upcoming-library">
+            <span id="upcoming-library">Library</span>
+            <div class="discovery-options">
+                <label class="checkbox-row"><input type="radio" name="library" value="all"{% if filters.library == "all" %} checked{% endif %}>All titles</label>
+                <label class="checkbox-row"><input type="radio" name="library" value="tracked"{% if filters.library == "tracked" %} checked{% endif %}>In library</label>
+                <label class="checkbox-row"><input type="radio" name="library" value="outside"{% if filters.library == "outside" %} checked{% endif %}>Outside library</label>
+            </div>
+        </div>
+        <div role="group" class="calendar-filter-field" aria-labelledby="upcoming-format">
+            <span id="upcoming-format">Format · leave blank for all</span>
+            <div class="discovery-options">
+                {% for f in FORMATS %}
+                <label class="checkbox-row"><input type="checkbox" name="format" value="{{ f }}"{% if filters.formats.contains(&f) %} checked{% endif %}>{{ f.replace("_", " ") }}</label>
+                {% endfor %}
+            </div>
+        </div>
         <div class="calendar-filter-actions">
             <button class="btn btn-secondary" type="submit">Apply filters</button>
-            {% if has_filters %}<a class="btn btn-ghost" href="/calendar/upcoming">Reset filters</a>{% endif %}
+            {% if !navigation.parameters.is_empty() %}<a class="btn btn-ghost" href="{{ navigation.reset }}">Reset filters</a>{% endif %}
         </div>
     </form>
-    {% if let Some(at) = refreshed %}<small>Last refreshed {{ at }}</small>{% endif %}
+    <p class="form-hint discovery-loading" role="status">Loading premieres…</p>
+    {% if let Some(at) = refreshed %}<p class="form-hint">Last refreshed {{ at }}</p>{% endif %}
 </div>
 <div id="discovery-results">
 {% if refreshed.is_none() %}
-    <p>Upcoming anime discovery is temporarily unavailable. Ryokan has no saved results yet.</p>
+    {% if navigation.end.is_some() %}
+    <p role="status">Premiere dates are temporarily unavailable for this range. Try again later or choose another date.</p>
+    {% else %}
+    <p role="status">Upcoming anime discovery is temporarily unavailable. Ryokan has no saved results yet.</p>
+    {% endif %}
 {% else %}
     {% if failed %}<p role="status">AniList is temporarily unavailable. Showing the last saved premieres.</p>{% endif %}
-    {% if days.is_empty() && announced.is_empty() %}<p>No upcoming titles match these filters.</p>{% endif %}
+    {% if truncated %}<p role="status">Only some premieres are available for this range.</p>{% endif %}
+    {% if days.is_empty() && announced.is_empty() %}
+    <p class="calendar-empty" role="status">No saved premieres{% if !navigation.parameters.is_empty() %} match these filters{% endif %}{% if navigation.end.is_some() %} in this date range{% endif %}.</p>
+    {% endif %}
     {% for day in days %}
     <section class="discovery-day">
         <h3 class="calendar-day-label"><time datetime="{{ day.date }}">{{ day.date.format("%A, %B %-d, %Y") }}</time></h3>
@@ -52,3 +102,4 @@
 {% endif %}
 </div>
 {% endblock %}
+{% block page_js %}<script src="/static/js/calendar_discovery.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}

@@ -1808,6 +1808,9 @@ async fn build_relation_groups(
         });
     }
 
+    // Links and scores use the provider ID. A tracked card's id is a library row ID.
+    let provider_ids: Vec<_> = relations.iter().map(|related| related.id).collect();
+    let ratings = super::summary::provider_ratings(db, &provider_ids).await;
     let mut resolved: HashMap<usize, (i64, bool, String)> = HashMap::new();
     while let Some(joined) = join_set.join_next().await {
         match joined {
@@ -1853,6 +1856,7 @@ async fn build_relation_groups(
             format: related.format.clone(),
             status: related.status.clone(),
             episodes: related.episodes,
+            provider_rating: ratings.get(&related.id).copied(),
         });
     }
 

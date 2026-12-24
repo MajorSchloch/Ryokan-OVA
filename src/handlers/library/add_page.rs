@@ -132,6 +132,7 @@ struct ResultRow {
     cover: String,
     facts: String,
     franchise: Option<FranchiseLink>,
+    grouped: bool,
     rating: Option<i32>,
     genres: Vec<String>,
     preview_path: String,
@@ -156,6 +157,7 @@ pub(super) mod branch_map;
 pub(super) mod bulk;
 pub(super) mod curated_guides;
 mod discovery;
+pub(super) mod future;
 pub(super) mod graph_view;
 use graph_view::Timeline;
 mod guide;

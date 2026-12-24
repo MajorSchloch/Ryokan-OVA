@@ -20,6 +20,11 @@
             return item;
         });
         const count = picks.length;
+        const afterAdd = form.querySelector('[data-discover-follow-after-add]');
+        if (afterAdd && document.getElementById('discover-future-follow')) {
+            afterAdd.hidden = count === 0;
+            form.querySelector('button[type="submit"]').disabled = count === 0;
+        }
         review.querySelector('[data-discover-selection-count]').textContent = `${count} release${count === 1 ? '' : 's'} selected`;
         const list = review.querySelector('ul');
         list.replaceChildren(...items);

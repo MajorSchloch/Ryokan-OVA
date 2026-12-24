@@ -548,7 +548,7 @@ pub(super) fn franchise_title_provider(group: &super::groups::Group) -> Option<i
     }
 }
 
-pub(super) async fn provider_ratings(db: &SqlitePool, provider_ids: &[i64]) -> HashMap<i64, i32> {
+pub(crate) async fn provider_ratings(db: &SqlitePool, provider_ids: &[i64]) -> HashMap<i64, i32> {
     match metadata_cache::exact_cached_details(db, provider_ids).await {
         Ok(details) => details
             .into_iter()

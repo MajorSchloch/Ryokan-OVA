@@ -6,16 +6,21 @@
     <a href="/" class="btn btn-secondary">Back to library</a>
 </div>
 <p class="cf-section-desc">Ryokan checks AniList for sequels when you save a follow, at startup, and every six hours.
-It monitors new entries that start on or after your follow date. Following a title does not search its episodes.</p>
+A future-only follow skips releases already known when you started it. New matching releases are added and monitored automatically.</p>
 {% if follows.is_empty() %}
-<p>Open a library title and select <strong>Franchise</strong> to start a follow.</p>
+<p>Open a franchise in <a href="/discover">Add Anime</a> and choose <strong>Follow future releases only</strong> to skip its existing releases.</p>
 {% endif %}
 {% for follow in follows %}
-<section class="cf-section release-follow">
+<section class="cf-section release-follow" id="follow-{{ follow.id }}">
     <h3><a href="{{ crate::handlers::library::detail::path(follow.anilist_id) }}">{{ follow.title }}</a></h3>
     {% if follow.id > 0 %}
     <div class="follow-check">
         <a href="/library/groups/{{ follow.anilist_id }}/preview">Manage franchise follow</a>
+        {% if follow.revision > 0 %}
+        {% if follow.baseline_count > 0 %}<p>Future only · {{ follow.baseline_count }} existing release{% if follow.baseline_count != 1 %}s{% endif %} skipped</p>{% endif %}
+        <p>Automatically add{% if follow.tv %} · TV and online series{% endif %}{% if follow.movies %} · Movies{% endif %}{% if follow.ovas %} · OVAs{% endif %}{% if follow.alternatives %} · Alternative versions{% endif %}{% if !follow.tv && !follow.movies && !follow.ovas %} · Off{% endif %}</p>
+        <a href="/library/groups/{{ follow.anilist_id }}/preview?future=1">Edit future releases</a>
+        {% endif %}
         <p>Followed since <time datetime="{{ follow.started_on }}">{{ follow.started_on }}</time> (UTC)</p>
         {% if let Some(at) = follow.last_success_at %}
         <p>Last successful AniList check: <time datetime="{{ at.replace(" ", "T") }}Z">{{ at }} UTC</time></p>

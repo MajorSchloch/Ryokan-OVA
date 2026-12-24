@@ -42,6 +42,10 @@ pub(super) struct Preview {
 }
 
 impl Preview {
+    fn skips_known_releases(&self) -> bool {
+        self.follows.iter().any(|f| f.baseline_count > 0)
+    }
+
     fn future_enabled(&self) -> bool {
         !self.follows.is_empty() && (self.policy.tv || self.policy.movies || self.policy.ovas)
     }

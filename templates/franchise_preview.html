@@ -53,7 +53,11 @@
     {% endif %}
     <fieldset class="follow-editor-section" id="follow-future-releases">
         <legend>{% if !future_only %}<span class="follow-step" aria-hidden="true">2</span> {% endif %}Follow future releases</legend>
+        {% if self.skips_known_releases() %}
+        <p class="form-hint">Only new matching releases will be added automatically. Releases known when you started this follow on <time datetime="{{ follow_started_on }}">{{ follow_started_on }}</time> stay excluded from automatic adds.</p>
+        {% else %}
         <p class="form-hint">Automatically add new matching releases. Includes upcoming releases and releases that start on or after <time datetime="{{ follow_started_on }}">{{ follow_started_on }}</time>.</p>
+        {% endif %}
         {% if follows.len() > 1 %}<p class="follow-editor-merge-note">Your current follows will combine into one. Review the future formats below; the earliest follow date will be kept.</p>{% endif %}
         {% if future_only %}<label class="checkbox-row"><input type="checkbox" name="future_enabled"{% if self.future_enabled() %} checked{% endif %}> Automatically add future releases</label>{% endif %}
         <div class="follow-editor-formats">

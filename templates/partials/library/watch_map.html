@@ -1,9 +1,11 @@
+{% import "partials/provider_rating.html" as provider_rating %}
 {% macro release_node(release) %}
 <a class="discover-map-release" href="{{ release.focus_href }}"{% if release.active %} aria-current="true"{% endif %} hx-boost="false">
     {% if !release.cover.is_empty() %}<img src="{{ release.cover }}" alt="" width="28" height="42" loading="lazy" decoding="async">{% endif %}
     <span class="discover-map-release-copy">
         <strong>{{ release.title }}</strong>
         {% if !release.facts.is_empty() || !release.date.is_empty() %}<small>{{ release.facts }}{% if !release.facts.is_empty() && !release.date.is_empty() %} · {% endif %}{{ release.date }}</small>{% endif %}
+        {% if let Some(score) = release.rating %}<small>{% call provider_rating::badge(score) %}{% endcall %}</small>{% endif %}
     </span>
     {% if release.active %}<span class="discover-map-active">Selected</span>{% endif %}
 </a>
@@ -67,7 +69,7 @@
               {% if let Some(step) = node.step %}data-graph-step="{{ step }}"{% endif %}
               {% if let Some(next) = node.next %}data-graph-next-id="{{ next }}"{% endif %}
               {% if !node.role.is_empty() %}data-graph-role="{{ node.role }}"{% endif %}
-              {% if !node.note.is_empty() %}data-graph-step-note="{{ node.note }}"{% endif %}></span>
+              {% if !node.note.is_empty() %}data-graph-step-note="{{ node.note }}"{% endif %}>{% if let Some(score) = node.release.rating %}{% call provider_rating::badge(score) %}{% endcall %}{% endif %}</span>
         {% endfor %}
         {% for edge in map.graph.edges %}
         <span data-graph-edge data-graph-from="{{ edge.from }}" data-graph-to="{{ edge.to }}"

@@ -11,6 +11,8 @@ pub struct Follow {
     pub started_on: String,
     pub tv: bool,
     pub revision: i64,
+    #[sqlx(default)]
+    pub baseline_count: i64,
     pub library_folder: String,
     pub movies: bool,
     pub ovas: bool,
@@ -31,7 +33,7 @@ pub struct MatchedRelease {
 }
 
 pub async fn list<'e>(db: impl sqlx::SqliteExecutor<'e>) -> Result<Vec<Follow>, sqlx::Error> {
-    sqlx::query_as("SELECT * FROM release_follows ORDER BY title COLLATE NOCASE, id")
+    sqlx::query_as("SELECT f.*, (SELECT count(*) FROM release_follow_baseline b WHERE b.follow_id=f.id) AS baseline_count FROM release_follows f ORDER BY title COLLATE NOCASE, id")
         .fetch_all(db)
         .await
 }
@@ -105,7 +107,10 @@ pub async fn start(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO release_follows (anilist_id, title, movies, ovas, alternatives, check_status)
-        SELECT ?1, ?2, ?3, ?4, ?5, 'pending' WHERE NOT EXISTS (SELECT 1 FROM franchise_choices WHERE anilist_id=?1) ON CONFLICT(anilist_id) DO NOTHING",
+        SELECT ?1, ?2, ?3, ?4, ?5, 'pending'
+        WHERE NOT EXISTS (SELECT 1 FROM franchise_choices WHERE anilist_id=?1)
+          AND NOT EXISTS (SELECT 1 FROM release_follow_baseline WHERE anilist_id=?1)
+        ON CONFLICT(anilist_id) DO NOTHING",
     )
     .bind(root)
     .bind(title)
@@ -115,6 +120,58 @@ pub async fn start(
     .execute(db)
     .await?;
     Ok(())
+}
+
+pub(crate) async fn for_known_releases<'e>(
+    db: impl sqlx::SqliteExecutor<'e>,
+    known: &std::collections::HashSet<i64>,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH known(id) AS (SELECT value FROM json_each(?))
+         SELECT id FROM release_follows WHERE anilist_id IN known
+         UNION SELECT follow_id FROM franchise_choices WHERE anilist_id IN known
+         UNION SELECT follow_id FROM release_follow_baseline WHERE anilist_id IN known
+         LIMIT 1",
+    )
+    .bind(serde_json::to_string(known).expect("integer set serializes"))
+    .fetch_optional(db)
+    .await
+}
+
+/// Only the follow and its initial exclusions are written here. Existing
+/// follows, library membership, monitoring and download state stay untouched.
+pub(crate) async fn start_future_only(
+    db: &SqlitePool,
+    follow: &Follow,
+    known: &std::collections::HashSet<i64>,
+) -> Result<Option<i64>, sqlx::Error> {
+    let ids = serde_json::to_string(known).expect("integer set serializes");
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    if for_known_releases(&mut *tx, known).await?.is_some() {
+        return Ok(None);
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO release_follows(anilist_id,title,tv,movies,ovas,alternatives,revision,check_status)
+         VALUES (?,?,?,?,?,?,1,'pending') RETURNING id",
+    )
+    .bind(follow.anilist_id)
+    .bind(&follow.title)
+    .bind(follow.tv)
+    .bind(follow.movies)
+    .bind(follow.ovas)
+    .bind(follow.alternatives)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO release_follow_baseline(follow_id,anilist_id)
+             SELECT ?,value FROM json_each(?)",
+    )
+    .bind(id)
+    .bind(ids)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(id))
 }
 
 pub async fn update(
@@ -160,6 +217,7 @@ pub(crate) async fn accept(
     let receipt = sqlx::query(
         "INSERT INTO followed_releases (follow_id, anilist_id, title)
         SELECT id, ?, ? FROM release_follows WHERE id = ? AND movies = ? AND ovas = ? AND alternatives = ? AND revision=?
+          AND NOT EXISTS (SELECT 1 FROM release_follow_baseline b WHERE b.follow_id=release_follows.id AND b.anilist_id=?)
           AND NOT EXISTS (SELECT 1 FROM franchise_choices WHERE anilist_id=? AND (selected=0 OR follow_id != release_follows.id))
           AND NOT EXISTS (SELECT 1 FROM external_sync_exclusions WHERE anilist_id = ?
                           OR (anilist_id IS NULL AND mal_id = ?))
@@ -172,6 +230,7 @@ pub(crate) async fn accept(
     .bind(follow.ovas)
     .bind(follow.alternatives)
     .bind(follow.revision)
+    .bind(entry.id)
     .bind(entry.id)
     .bind(entry.id)
     .bind(entry.id_mal)

@@ -730,6 +730,16 @@ pub(super) async fn insert_new(
             // The follow already verified the relation to this release.
             // Use it for placement before the metadata cache refreshes.
             layout.connect(anchor, core.anilist_id);
+            if let Some(title) = sqlx::query_scalar(
+                "SELECT f.title FROM release_follows f WHERE f.anilist_id=? AND EXISTS
+                 (SELECT 1 FROM release_follow_baseline b WHERE b.follow_id=f.id)",
+            )
+            .bind(anchor)
+            .fetch_optional(&mut *db)
+            .await?
+            {
+                layout.prefer_follow_owner(anchor, title);
+            }
         }
         layout.seed(
             core.anilist_id,

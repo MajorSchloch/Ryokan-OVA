@@ -27,12 +27,16 @@
     }
 
     function model(root) {
-        const nodes = new Map([...root.querySelectorAll('[data-graph-node]')].map(({ dataset: d }) => [d.graphNode, {
-            id: d.graphNode, title: d.graphTitle, href: d.graphUrl, open: d.graphOpen, date: d.graphDate,
-            cover: d.graphCover, role: d.graphRole, note: d.graphStepNote,
-            next: d.graphNextId,
-            step: d.graphStep ? Number(d.graphStep) : NaN,
-        }]));
+        const nodes = new Map([...root.querySelectorAll('[data-graph-node]')].map(element => {
+            const d = element.dataset;
+            return [d.graphNode, {
+                id: d.graphNode, title: d.graphTitle, href: d.graphUrl, open: d.graphOpen, date: d.graphDate,
+                cover: d.graphCover, role: d.graphRole, note: d.graphStepNote,
+                rating: element.querySelector('.provider-rating'),
+                next: d.graphNextId,
+                step: d.graphStep ? Number(d.graphStep) : NaN,
+            }];
+        }));
         const edges = [...root.querySelectorAll('[data-graph-edge]')].map(({ dataset: d }) => ({
             from: d.graphFrom, to: d.graphTo, kind: d.graphKind, label: d.graphLabel,
         })).filter(edge => edge.from !== edge.to && nodes.has(edge.from) && nodes.has(edge.to) && kinds.has(edge.kind));
@@ -134,7 +138,11 @@
         const copy = html('span', 'franchise-graph-node-copy');
         if (node.role) copy.append(html('span', 'franchise-graph-role', node.role));
         copy.append(html('strong', '', node.title));
-        if (node.date) copy.append(html('small', 'franchise-graph-date', node.date));
+        if (node.date || node.rating) {
+            const facts = html('small', 'franchise-graph-date', node.date);
+            if (node.rating) facts.append(node.date ? ' · ' : '', node.rating.cloneNode(true));
+            copy.append(facts);
+        }
         if (tags.length) {
             const labels = html('span', 'franchise-graph-relation-tags');
             const shown = new Set();

@@ -229,6 +229,7 @@ pub(crate) async fn queue_shim_search(
 /// flattening, and link selection all happen in Rust.
 struct SearchResultRow {
     entry: anilist::AnimeEntry,
+    rating: Option<i32>,
     title: String,
     subtitle: String,
     format_display: String,
@@ -332,6 +333,7 @@ fn build_search_results_partial(
             let detail_href = super::detail::path(entry.id);
             let setup_href = format!("/library/add?provider_id={}", entry.id);
             SearchResultRow {
+                rating: anilist::valid_rating(entry.average_score),
                 entry,
                 title,
                 subtitle,

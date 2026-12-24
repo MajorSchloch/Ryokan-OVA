@@ -113,6 +113,7 @@ pub(super) async fn load(state: &AppState, view: &AddPage) -> Vec<ResultRow> {
                 subtitle,
                 cover: entry.cover_url,
                 facts,
+                grouped: false,
                 rating: info
                     .and_then(|item| item.rating)
                     .or(valid_rating(entry.average_score)),
