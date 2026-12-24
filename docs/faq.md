@@ -19,7 +19,9 @@ No. Ryokan only manages anime in the current 1.x line. Manga, light novels, and 
 
 ## Can I follow a franchise without adding its existing releases?
 
-Yes. Open the franchise in **Add Anime**, choose **Follow future releases only**, select the formats you want, and save. This skips existing releases, including sequels already announced. Ryokan checks for new matching sequels every six hours. It adds and monitors them when it finds them. You can edit the formats or stop following under **Library → Release follows**, even with an empty library.
+Yes. Open the franchise in **Add Anime**, choose **Follow future releases only**, select the formats you want, and save. This skips existing releases, including sequels already announced. Ryokan checks for new matching sequels every six hours and adds and monitors them when it finds them.
+
+In the Library poster view, turn off **Show individual releases**. The franchise appears with a **Following** badge and zero downloads. Skipped episodes do not count as missing. Open the poster to explore releases, or select **Edit follow** to change the formats. You can also edit or stop a follow under **Library → Release follows**.
 
 If Ryokan cannot verify the current sequel list, it leaves the follow unsaved so you can retry safely. You can still add any skipped release yourself.
 

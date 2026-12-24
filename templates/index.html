@@ -200,10 +200,12 @@
         <a class="franchise-card-open" href="{{ franchise.path }}" aria-label="Open {{ franchise.title }}">
             <div class="series-cover">
                 {% if !franchise.cover_url.is_empty() %}<img src="{{ franchise.cover_url }}" alt="" loading="lazy">{% else %}<div class="series-cover-placeholder">No Image</div>{% endif %}
-                {% if franchise.progress.following %}<span class="franchise-follow-badge">Follows future releases</span>{% endif %}
+                {% if franchise.progress.following %}<span class="franchise-follow-badge">{% if franchise.tracked == 0 %}Following{% else %}Follows future releases{% endif %}</span>{% endif %}
             </div>
+            {% if franchise.tracked > 0 %}
             {% let availability = &franchise.progress %}
             {% include "partials/library/availability_bar.html" %}
+            {% endif %}
             <p class="series-title" title="{{ franchise.title }}">{{ franchise.title }}</p>
         </a>
         <div class="series-info">
@@ -218,7 +220,11 @@
                 {% endfor %}
             </ul>
             {% endif %}
+            {% if franchise.future_only %}
+            <p class="franchise-card-summary">Future releases only</p>
+            {% else %}
             <p class="franchise-card-summary">{{ franchise.tracked }} release{% if franchise.tracked != 1 %}s{% endif %} in library{% if franchise.available > 0 %} &middot; {{ franchise.available }} more{% endif %}</p>
+            {% endif %}
             {% if let Some(score) = franchise.provider_rating %}<p class="franchise-card-formats">Main release {% call provider_rating::badge(score) %}{% endcall %}</p>{% endif %}
             {% if !franchise.formats.is_empty() %}<p class="franchise-card-formats">{{ franchise.formats }}</p>{% endif %}
             {% if franchise.progress.files.complete_scan || franchise.progress.files.episodes > 0 %}
@@ -227,7 +233,10 @@
             {% let files = &franchise.progress.files %}{% include "partials/library/overview_file_details.html" %}
             {% if franchise.upcoming_releases > 0 %}<p class="card-date">{{ franchise.upcoming_releases }} upcoming release{% if franchise.upcoming_releases != 1 %}s{% endif %}</p>{% endif %}
             {% if !franchise.next_airing.is_empty() %}<p class="card-date"><span>Next airing</span> {{ franchise.next_airing }}</p>{% endif %}
-            {% if !franchise.added_date.is_empty() %}<p class="card-date"><span>Added</span> {{ franchise.added_date }}</p>{% endif %}
+            {% if !franchise.added_date.is_empty() %}<p class="card-date"><span>{% if franchise.tracked == 0 %}Followed{% else %}Added{% endif %}</span> {{ franchise.added_date }}</p>{% endif %}
+            {% if let Some(edit) = franchise.edit_follow %}
+            <a class="btn btn-secondary btn-sm franchise-edit-follow" href="{{ edit }}"{% if edit.starts_with("/library/groups/") %} data-library-return{% else %} hx-boost="false"{% endif %} aria-label="Edit follow for {{ franchise.title }}">Edit follow</a>
+            {% endif %}
         </div>
     </article>
     {% endfor %}

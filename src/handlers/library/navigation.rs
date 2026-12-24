@@ -5,7 +5,7 @@ use super::groups::storylines::StorylineKind;
 use super::{CardProgress, availability, groups, reconcile::populate_series_cover_urls};
 use crate::{
     AppState,
-    models::{config, release_follows, series},
+    models::{config, series},
 };
 use askama::Template;
 use axum::{
@@ -16,8 +16,13 @@ use axum::{
 use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet};
 
+mod follows;
+
+#[derive(Default)]
 pub(super) struct FranchiseCard {
     pub path: String,
+    pub edit_follow: Option<String>,
+    pub future_only: bool,
     pub has_detail_page: bool,
     pub statuses: Vec<PosterStatus>,
     pub title: String,
@@ -209,7 +214,7 @@ fn upcoming_releases(group: &groups::Group, library: &HashMap<i64, &series::Seri
 
 pub(super) struct PosterMetadata {
     groups: Vec<groups::Group>,
-    follows: Vec<release_follows::Follow>,
+    follows: follows::Follows,
     aliases: HashMap<i64, String>,
     owner_aliases: HashMap<i64, String>,
     provider_ratings: HashMap<i64, i32>,
@@ -223,14 +228,23 @@ pub(super) async fn poster_metadata(
 ) -> Result<PosterMetadata, sqlx::Error> {
     let groups = groups::load_groups(db, false, None).await?.groups;
     let library: HashMap<_, _> = rows.iter().map(|s| (s.id, s)).collect();
-    let follows = release_follows::list(db).await?;
+    let follows = follows::load(db, &groups).await?;
     let aliases = super::summary::titles(db, rows).await?;
-    let owner_aliases = super::summary::franchise_owner_titles(db, &groups, &library).await?;
+    let mut owner_aliases = super::summary::franchise_owner_titles(db, &groups, &library).await?;
     let owner_ids = groups
         .iter()
         .filter_map(super::summary::franchise_title_provider)
         .collect::<Vec<_>>();
-    let provider_ratings = super::summary::provider_ratings(db, &owner_ids).await;
+    let mut provider_ratings = super::summary::provider_ratings(db, &owner_ids).await;
+    // The first tracked release may be a sequel with no cached main release.
+    for (&id, poster) in &follows.by_root {
+        let names = owner_aliases.entry(id).or_default();
+        names.push('\n');
+        names.push_str(&poster.titles);
+        if let Some(rating) = poster.rating {
+            provider_ratings.entry(id).or_insert(rating);
+        }
+    }
     Ok(PosterMetadata {
         groups,
         follows,
@@ -271,17 +285,24 @@ pub(super) fn build_cards(
 ) -> (usize, Vec<FranchiseCard>) {
     let PosterMetadata {
         groups,
-        follows,
+        mut follows,
         aliases,
         owner_aliases,
         provider_ratings,
     } = metadata;
     let library: HashMap<_, _> = releases.iter().map(|(s, _)| (s.id, s)).collect();
     let progress: HashMap<_, _> = releases.iter().map(|(s, p)| (s.id, p)).collect();
-    let total = groups.len();
+    let total = groups.len() + follows.standalone.len();
     let needle = search.trim().to_lowercase();
     let mut cards = Vec::new();
-    for group in groups {
+    if matching_ids.is_none() {
+        for mut card in follows.standalone {
+            card.matches_search =
+                needle.is_empty() || card.search_titles.to_lowercase().contains(&needle);
+            cards.push(card);
+        }
+    }
+    for (index, group) in groups.into_iter().enumerate() {
         if matching_ids.is_some_and(|ids| {
             !group
                 .entries
@@ -320,10 +341,10 @@ pub(super) fn build_cards(
                 .iter()
                 .filter_map(|e| e.series_id.and_then(|id| progress.get(&id).copied())),
         );
-        p.following = follows.iter().any(|f| {
-            (f.tv || f.movies || f.ovas)
-                && group.entries.iter().any(|e| e.provider_id == f.anilist_id)
-        });
+        let editor = follows.editors.remove(&index);
+        p.following = editor.is_some();
+        let owner = super::summary::franchise_title_provider(&group);
+        let root_poster = owner.and_then(|id| follows.by_root.get(&id));
         let upcoming_releases = upcoming_releases(&group, &library);
         p.upcoming |= upcoming_releases > 0;
         let upcoming = next_airing(
@@ -342,14 +363,19 @@ pub(super) fn build_cards(
             .to_owned();
         cards.push(FranchiseCard {
             path: path(&group),
+            // A linked season can have its own Settings page which doesn't
+            // include the original follow. Keep that editor reachable.
+            edit_follow: editor.filter(|_| root_poster.is_none()),
+            future_only: false,
             has_detail_page: group.page_id.is_some(),
             statuses: poster_statuses(&p),
             title: group.display_title().to_owned(),
             alternate_titles: super::summary::franchise_display_aliases(&group, &owner_aliases),
-            provider_rating: super::summary::franchise_title_provider(&group)
-                .and_then(|id| provider_ratings.get(&id).copied()),
+            provider_rating: owner.and_then(|id| provider_ratings.get(&id).copied()),
             cover_url: representative
+                .filter(|s| !s.cover_url.is_empty())
                 .map(|s| s.cover_url.clone())
+                .or_else(|| root_poster.map(|p| p.cover_url.clone()))
                 .unwrap_or_default(),
             search_titles: searchable,
             matches_search,

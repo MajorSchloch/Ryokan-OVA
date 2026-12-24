@@ -3246,6 +3246,15 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(db)
     .await?;
+    // Display data only. A follow is not evidence for series identity or acquisition.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS release_follow_posters (
+         follow_id INTEGER PRIMARY KEY REFERENCES release_follows(id) ON DELETE CASCADE,
+         anilist_id INTEGER NOT NULL,
+         cover_url TEXT NOT NULL, titles TEXT NOT NULL, rating INTEGER)",
+    )
+    .execute(db)
+    .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS series_library_aliases (
          series_id INTEGER PRIMARY KEY REFERENCES series(id) ON DELETE CASCADE,

@@ -7,6 +7,47 @@ use crate::services::anilist::{self, RelatedEntry};
 
 pub static SETTINGS_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
+/// Both the initial snapshot and the regular follow check warm the detail
+/// cache. Keep only the presentation fields, outside the identity caches.
+pub(crate) async fn remember_poster(db: &SqlitePool, follow_id: i64, root: i64) {
+    let Some(detail) = anilist::cached_anime_detail(root)
+        .await
+        .filter(|d| d.id == root)
+    else {
+        return;
+    };
+    let titles = [
+        &detail.title_english,
+        &detail.title_romaji,
+        &detail.title_native,
+    ]
+    .into_iter()
+    .chain(&detail.synonyms)
+    .map(|s| s.trim())
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let saved = sqlx::query(
+        "INSERT INTO release_follow_posters (follow_id, anilist_id, cover_url, titles, rating)
+         SELECT id, anilist_id, ?, ?, ? FROM release_follows WHERE id=? AND anilist_id=?
+         ON CONFLICT(follow_id) DO UPDATE SET
+           anilist_id=excluded.anilist_id, cover_url=excluded.cover_url,
+           titles=excluded.titles, rating=excluded.rating
+         WHERE (anilist_id, cover_url, titles, rating) IS NOT
+               (excluded.anilist_id, excluded.cover_url, excluded.titles, excluded.rating)",
+    )
+    .bind(&detail.cover_url)
+    .bind(titles)
+    .bind(anilist::detail_rating(&detail))
+    .bind(follow_id)
+    .bind(root)
+    .execute(db)
+    .await;
+    if let Err(error) = saved {
+        tracing::warn!(%error, follow_id, "Could not cache follow poster");
+    }
+}
+
 impl Follow {
     fn follows_edge(entry: &RelatedEntry, alternatives: bool) -> bool {
         entry.id > 0
@@ -150,6 +191,9 @@ pub async fn refresh(db: &SqlitePool) -> Result<usize, String> {
             return Err("Follow checks interrupted by shutdown".into());
         }
         let result = check_follow(db, &follow, &mut graph).await;
+        if graph.contains_key(&follow.anilist_id) {
+            remember_poster(db, follow.id, follow.anilist_id).await;
+        }
         if let Err(e) = release_follows::record_check(db, &follow, result.is_ok()).await {
             errors.push(format!(
                 "Could not save check for AniList {}: {e}",

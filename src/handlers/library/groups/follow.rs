@@ -174,6 +174,11 @@ pub async fn save(
     SETTINGS_CHANGED.notify_one();
     if future_only {
         if plan.future_only {
+            if let Some(library) = plan.return_to.as_deref()
+                && (library == "/" || library.starts_with("/?"))
+            {
+                return Ok(htmx_aware_redirect(htmx, library));
+            }
             return Ok(htmx_aware_redirect(
                 htmx,
                 &format!("/library/groups/{seed}/preview?future=1"),

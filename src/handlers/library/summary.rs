@@ -627,11 +627,16 @@ pub(super) fn franchise_display_aliases(
     group: &super::groups::Group,
     owner_titles: &HashMap<i64, String>,
 ) -> Vec<String> {
-    let mut seen = HashSet::from([group.display_title().trim().to_lowercase()]);
-    franchise_title_provider(group)
+    let names = franchise_title_provider(group)
         .and_then(|id| owner_titles.get(&id))
-        .into_iter()
-        .flat_map(|names| names.lines())
+        .map_or("", String::as_str);
+    display_aliases(group.display_title(), names)
+}
+
+pub(super) fn display_aliases(title: &str, names: &str) -> Vec<String> {
+    let mut seen = HashSet::from([title.trim().to_lowercase()]);
+    names
+        .lines()
         .map(str::trim)
         .filter(|name| !name.is_empty() && seen.insert(name.to_lowercase()))
         .take(2)

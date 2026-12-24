@@ -62,6 +62,11 @@ async fn catalogue(server: &MockServer, complete: bool, later: bool) {
                         _ => vec![],
                     };
                     let mut node = entry(id);
+                    if id == ROOT {
+                        node["coverImage"] = json!({"large":"https://example.org/root.jpg"});
+                        node["synonyms"] = json!(["Hajimaru Sekai Saikyou"]);
+                        node["averageScore"] = json!(72);
+                    }
                     let mut edges: Vec<_> = next
                         .into_iter()
                         .map(|n| json!({"relationType":"SEQUEL","node":entry(n)}))
@@ -90,6 +95,27 @@ async fn submit(db: &SqlitePool, extra: &str) -> Response {
         .oneshot(req)
         .await
         .unwrap()
+}
+
+async fn posters(db: &SqlitePool, filters: &str) -> String {
+    let response = axum::Router::new()
+        .route("/", axum::routing::get(handlers::library::pages::index))
+        .with_state(test_support::build_test_app_state(db.clone(), None))
+        .oneshot(
+            Request::get(format!("/?individual=0{filters}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
 }
 
 async fn no_backfill(db: &SqlitePool) {
@@ -209,7 +235,36 @@ async fn arifureta_future_only_skips_existing_and_announced_then_adds_only_new_m
     .await
     .unwrap();
     models::migrate(&db).await.unwrap();
+    let requests = server.received_requests().await.unwrap().len();
+    let html = posters(&db, "&search=sekai&status=following").await;
+    assert!(html.contains("1 franchise &middot; 0 releases"));
+    assert!(html.contains("1 of 1 franchises"));
+    assert!(html.contains("0 downloaded"));
+    assert!(html.contains("data-states=\"following\""));
+    assert!(html.contains(">Following</span>"));
+    assert!(html.contains("Future releases only"));
+    assert!(html.contains("https://example.org/root.jpg"));
+    assert!(html.contains("72%"));
+    assert!(html.contains("franchise_id=100668"));
+    assert!(html.contains("q=Arifureta"));
+    assert!(html.contains("/library/groups/100668/preview?future=1"));
+    assert!(
+        posters(&db, "&status=missing")
+            .await
+            .contains("0 of 1 franchises")
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), requests);
+    no_backfill(&db).await;
+    // Follows created before the display cache must work immediately.
+    sqlx::query("DELETE FROM release_follow_posters")
+        .execute(&db)
+        .await
+        .unwrap();
+    let cold = posters(&db, "&search=arifureta").await;
+    assert!(cold.contains("1 of 1 franchises"));
+    assert!(!cold.contains("root.jpg"));
     assert_eq!(services::release_follows::refresh(&db).await.unwrap(), 0);
+    assert!(posters(&db, "").await.contains("root.jpg"));
     no_backfill(&db).await;
     catalogue(&server, true, true).await;
     assert_eq!(services::release_follows::refresh(&db).await.unwrap(), 2);
@@ -226,6 +281,11 @@ async fn arifureta_future_only_skips_existing_and_announced_then_adds_only_new_m
         .await
         .unwrap();
     assert_eq!(folders, vec![ROOT]);
+    let updated = posters(&db, "&search=sekai&status=following").await;
+    assert!(updated.contains("1 franchise &middot; 2 releases"));
+    assert!(updated.contains("1 of 1 franchises"));
+    assert!(updated.contains("72%"));
+    assert!(!updated.contains("Future releases only"));
     let added = series::get_by_anilist_id(&db, NEW_TV)
         .await
         .unwrap()
