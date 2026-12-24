@@ -97,6 +97,7 @@ pub(in crate::handlers::library) async fn save(
     };
     match release_follows::start_future_only(&state.db, &follow, &known).await {
         Ok(Some(id)) => {
+            worker::remember_poster(&state.db, id, follow.anilist_id).await;
             worker::SETTINGS_CHANGED.notify_one();
             htmx_aware_redirect(htmx, &format!("/library/follows#follow-{id}"))
         }

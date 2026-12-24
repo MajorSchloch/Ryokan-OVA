@@ -629,6 +629,78 @@ async fn filtered_index_html(
 }
 
 #[tokio::test]
+async fn standalone_follow_uses_identity_and_respects_release_only_views() {
+    let db = in_memory_pool().await;
+    crate::models::release_follows::start(&db, 100, "Shared title", false, false, false)
+        .await
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_str().unwrap();
+    let other = release(&db, 200, "Shared title", path).await;
+    let rows = [(other, CardProgress::default())];
+    let (total, posters) = cards(&db, &rows, None, "", "recent", path).await.unwrap();
+    assert_eq!(total, 2);
+    let standalone = posters.iter().find(|p| p.tracked == 0).unwrap();
+    assert_eq!(standalone.progress.overview_states(), "following");
+    assert!(standalone.statuses.is_empty());
+    assert_eq!(
+        standalone.edit_follow.as_deref(),
+        Some("/library/follows#follow-1")
+    );
+    let scope = HashSet::from([rows[0].0.id]);
+    let (total, scoped) = cards(&db, &rows, Some(&scope), "", "recent", path)
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(scoped.len(), 1);
+    assert!(!scoped[0].progress.following);
+    assert!(
+        !index_html(&db, Some("1"), None)
+            .await
+            .contains("Edit follow for")
+    );
+
+    // A selected season may be the only release tracked for a follow.
+    sqlx::query("INSERT INTO franchise_choices(anilist_id,follow_id,title,selected) VALUES (200, 1, 'Season two', 1)")
+        .execute(&db)
+        .await
+        .unwrap();
+    let (total, joined) = cards(&db, &rows, None, "", "recent", path).await.unwrap();
+    assert_eq!(total, 1);
+    assert!(joined[0].progress.following);
+    // A manually added, previously skipped entry doesn't become selected.
+    sqlx::raw_sql(
+        "DELETE FROM franchise_choices;
+         UPDATE release_follows SET revision=1;
+         INSERT INTO release_follow_baseline(follow_id,anilist_id) VALUES(1,200);",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let (total, linked) = cards(&db, &rows, None, "", "recent", path).await.unwrap();
+    assert_eq!(total, 1);
+    assert!(
+        linked[0]
+            .edit_follow
+            .as_deref()
+            .unwrap()
+            .starts_with("/library/groups/100/preview?future=1")
+    );
+    assert!(
+        !index_html(&db, Some("1"), None)
+            .await
+            .contains("Selected in follow</span>")
+    );
+    sqlx::query("UPDATE release_follows SET tv=0")
+        .execute(&db)
+        .await
+        .unwrap();
+    let (total, stopped) = cards(&db, &rows, None, "", "recent", path).await.unwrap();
+    assert_eq!(total, 1);
+    assert!(!stopped[0].progress.following);
+}
+
+#[tokio::test]
 async fn library_totals_stay_global_when_a_list_limits_visible_releases() {
     let db = in_memory_pool().await;
     let root = tempfile::tempdir().unwrap();

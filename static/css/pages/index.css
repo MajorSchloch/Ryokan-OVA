@@ -1357,6 +1357,7 @@ a.franchise-status:hover { border-color: currentColor; text-decoration: underlin
 .franchise-status-downloading, .franchise-status-upcoming { color: var(--accent); }
 .franchise-card-summary, .franchise-card-formats, .franchise-card-progress { margin: 6px 0 0; font-size: 12px; color: var(--text-dim); line-height: 1.5; }
 .franchise-card-progress { color: var(--text); }
+.franchise-edit-follow { margin-top: 8px; min-height: 36px; }
 .franchise-follow-badge { position: absolute; left: 8px; bottom: 8px; padding: 4px 8px; border-radius: var(--radius-pill); background-color: var(--bg-card); color: var(--text); font-size: 11px; }
 .library-presentation-form { margin: 0; }
 .library-presentation-form .checkbox-row { margin: 0; white-space: nowrap; }

@@ -915,14 +915,15 @@ async fn future_only_controls_preserve_existing_releases_choices_and_monitoring(
         .unwrap();
     cache(&db, FIRST, &[("SEQUEL", SECOND)]).await;
     cache(&db, SECOND, &[("PREQUEL", FIRST)]).await;
+    let shelf = "/?search=title&status=following";
     for enabled in [true, false] {
-        let Html(html) = preview::page(
-            State(db.clone()),
-            Path(FIRST),
-            Query(vec![("future".into(), "1".into())]),
-        )
-        .await
-        .unwrap();
+        let mut query = vec![("future".into(), "1".into())];
+        if !enabled {
+            query.push(("return_to".into(), shelf.into()));
+        }
+        let Html(html) = preview::page(State(db.clone()), Path(FIRST), Query(query))
+            .await
+            .unwrap();
         assert!(html.contains("Franchise follow settings"));
         assert!(!html.contains("Current releases"));
         assert!(!html.contains("Advanced organization"));
@@ -955,7 +956,11 @@ async fn future_only_controls_preserve_existing_releases_choices_and_monitoring(
         .unwrap();
         assert_eq!(
             saved.headers()[axum::http::header::LOCATION],
-            format!("/library/groups/{FIRST}/preview?future=1")
+            if enabled {
+                format!("/library/groups/{FIRST}/preview?future=1")
+            } else {
+                shelf.to_owned()
+            }
         );
         let follows = crate::models::release_follows::list(&db).await.unwrap();
         assert_eq!(follows.len(), 1);
