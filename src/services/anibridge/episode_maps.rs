@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::services::anilist::MAX_PLAUSIBLE_EPISODES;
 use crate::services::episode_mapping::{self, MappingRule};
 
+pub(crate) const UNSUPPORTED_RANGES: &str = "Episode mapping: unsupported provider episode ranges";
+
 #[derive(Clone, Debug)]
 pub struct MalSource {
     pub mal_id: i64,
@@ -27,7 +29,7 @@ impl MalEpisodePlan {
     /// when both providers happen to give it the same title.
     pub fn source_slots(&self) -> Result<BTreeMap<i32, (i64, i32)>, String> {
         if self.unsupported {
-            return Err("Episode mapping: unsupported provider episode ranges".to_string());
+            return Err(UNSUPPORTED_RANGES.to_string());
         }
         let mut slots = BTreeMap::new();
         for source in &self.sources {

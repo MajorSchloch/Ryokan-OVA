@@ -272,6 +272,11 @@ async fn build_episode_cache(
     let episodic_format = !matches!(detail.format.as_str(), "MOVIE" | "SPECIAL" | "OVA" | "ONA");
     let should_fetch_jikan = episodic_format || ep_count > 1;
 
+    // Missing primary IDs bypass the title resolver. Keep the saved snapshot
+    // for a known split, including when hydrating a related entry.
+    if detail.id_mal.is_none() && crate::services::anibridge::split_needs_primary(entry_id).await? {
+        return Err("Episode mapping: waiting for the primary MAL identity".into());
+    }
     let jikan_titles = if should_fetch_jikan && detail.id_mal.is_some() {
         jikan::fetch_episode_titles_with_airings(db, entry_id, detail, recent).await
     } else {
@@ -1409,6 +1414,37 @@ mod tests {
             streaming_episodes: Vec::new(),
             relations: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn split_refresh_preserves_the_related_provider_cache_when_the_primary_id_is_missing() {
+        use crate::services::anibridge;
+        let _guard = anibridge::ENV_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        anibridge::seed_mapping_data_for_tests(&serde_json::json!({
+            "mal:48549":{"anilist:162670":{"1-11":"1-11"}},
+            "mal:55644":{"anilist:162670":{"1-11":"1-11"}}
+        }))
+        .await;
+        // The first season has no direct mapping under its own entry id.
+        let mut detail = detail_fixture(131518);
+        detail.id_mal = Some(48549);
+        detail.format = "TV".into();
+        detail.episodes = Some(11);
+        metadata_cache::upsert_provider(&db, detail.id, detail.id_mal, &detail)
+            .await
+            .unwrap();
+        detail.id_mal = None;
+        let reason = cache_provider_detail(&db, detail.id, &detail, false)
+            .await
+            .unwrap_err();
+        assert!(reason.contains("primary MAL identity"));
+        let cached = metadata_cache::get_by_provider_id(&db, detail.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached.detail.id_mal, Some(48549));
+        anibridge::clear_cache_for_tests().await;
     }
 
     // ── is_authoritative_detail ──────────────────────────────────────

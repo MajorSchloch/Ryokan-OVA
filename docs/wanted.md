@@ -32,4 +32,8 @@ Press **Grab** on the release you want. A queued episode moves to **Awaiting imp
 
 Tick several rows and press **Search selected**, or press **Search all** for every row on the current tab. Both run the automatic search. The searches run one series at a time in the background, and the toast in the corner follows along and reports how many releases were grabbed at the end. Only one such run goes at a time; a second request while one is running is refused rather than queued.
 
-Automatic recovery keeps checking aired, monitored gaps when enabled under **Settings → General**. A first hold uses the usual interval. Repeated checks with the same hold wait 30 minutes, then double the delay up to eight hours. During an episode's first 24 hours after airing, the delay is at most one hour. Recent episodes get priority, with one turn in four reserved for older gaps across passes. RSS and searches you start from Wanted can still find a release during the delay.
+Automatic recovery keeps checking aired, monitored gaps when enabled under **Settings → General**. A first hold uses the usual interval. Repeated holds delay the next check by 30 minutes, then double the delay up to eight hours. During the first 24 hours after airing, the delay is capped at one hour and a different hold reason starts a new streak.
+
+For older gaps, consecutive searches that find no eligible release count together. For example, an empty search followed by a search that found only unverified titles counts as two holds. Wanted shows the latest reason and the earliest retry time. If Ryokan cannot verify a pack's numbering, it keeps looking for another source. A title alias alone cannot establish which file belongs to each episode.
+
+Recent episodes get priority, with one turn in four reserved for older gaps across passes. RSS and searches you start from Wanted can still find a release during the delay.

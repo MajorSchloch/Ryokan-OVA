@@ -1587,3 +1587,59 @@ async fn reconcile_leaves_a_split_mal_entry_as_a_mal_series() {
     .unwrap();
     assert_eq!(warned, 1);
 }
+
+#[tokio::test]
+async fn split_refresh_keeps_the_episode_snapshot_if_the_primary_id_disappears() {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::anibridge::seed_mapping_data_for_tests(&json!({
+        "mal:48549":{"anilist:162670":{"1-11":"1-11"}},
+        "mal:55644":{"anilist:162670":{"1-11":"1-11"}}
+    }))
+    .await;
+    let db = in_memory_pool().await;
+    let sid = seed_minimal_series_tv(&db, 162670).await;
+    sqlx::query("UPDATE series SET mal_id=55644,episodes=11 WHERE id=?")
+        .bind(sid)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO series_episode_metadata (series_id,episode_number,title) VALUES(?,1,'Known title')")
+        .bind(sid).execute(&db).await.unwrap();
+    let mut detail = tv_media_detail_response_with_format(162670, 55644, "TV", 11);
+    let node = &mut detail["data"]["Media"];
+    node["idMal"] = json!(null);
+    node["coverImage"] = json!({});
+    node["bannerImage"] = json!(null);
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+    let report = metadata_sync::refresh_all_series_metadata(&db)
+        .await
+        .unwrap();
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    assert_eq!(
+        (report.refreshed, report.episode_mapping_held, report.failed),
+        (0, 1, 0)
+    );
+    let episodes = local_metadata::get_episode_map_for_series(&db, sid)
+        .await
+        .unwrap();
+    assert_eq!(episodes[&1].title, "Known title");
+    assert!(
+        metadata_cache::get_mapping_hold(&db, sid, 162670)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

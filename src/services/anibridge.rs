@@ -7,6 +7,8 @@ use tokio::sync::{Mutex, RwLock};
 use crate::services::episode_mapping::{self, MappingError, MappingRule};
 
 mod episode_maps;
+mod split_seasons;
+pub(crate) use episode_maps::UNSUPPORTED_RANGES;
 pub use episode_maps::{MalEpisodePlan, MalSource};
 
 const MAPPINGS_URL_DEFAULT: &str =
@@ -165,6 +167,7 @@ pub struct AnimeIds {
 #[derive(Debug)]
 struct MappingCache {
     mal_episode_plans: HashMap<i64, MalEpisodePlan>,
+    split_seasons: HashMap<i64, split_seasons::Pair>,
     /// (TMDB show ID, season) → Vec of anime IDs. Every show key in the
     /// mappings names a season, and season 0 is the show's Specials.
     tmdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>>,
@@ -738,6 +741,7 @@ pub async fn seed_mal_to_anilist_for_tests(pairs: &[(i64, i64)]) {
     }
     let data = MappingCache {
         mal_episode_plans: HashMap::new(),
+        split_seasons: HashMap::new(),
         tmdb_to_anime: HashMap::new(),
         tvdb_to_anime: HashMap::new(),
         anilist_to_tmdb: HashMap::new(),
@@ -752,6 +756,50 @@ pub async fn seed_mal_to_anilist_for_tests(pairs: &[(i64, i64)]) {
     *w = Some(CacheState { data });
 }
 
+pub(crate) enum TitlePlan {
+    Direct(Option<MalEpisodePlan>),
+    Split(split_seasons::TitleSource),
+}
+
+/// Check the same collision for both tracked seasons and related entries.
+/// Unrelated titles without MAL IDs need no new provider lookup.
+pub(crate) async fn split_needs_primary(entry_id: i64) -> Result<bool, String> {
+    if !split_seasons::has_rule(entry_id) {
+        return Ok(false);
+    }
+    Ok(episode_mappings()
+        .await?
+        .split_seasons
+        .contains_key(&entry_id))
+}
+
+/// Read the direct mapping and collision evidence from one cache generation.
+/// Only for episode titles. A curated split never proves the numbering of a file.
+pub(crate) async fn title_plan(
+    entry_id: i64,
+    detail: &crate::services::anilist::AnimeDetail,
+) -> Result<TitlePlan, String> {
+    if entry_id <= 0 {
+        return Ok(TitlePlan::Direct(None));
+    }
+    let cache = episode_mappings().await?;
+    if let Some(pair) = cache.split_seasons.get(&entry_id) {
+        return pair.title_source(entry_id, detail).map(TitlePlan::Split)
+            .ok_or_else(|| "Episode mapping: waiting for matching season identities, episode counts and premiere dates".into());
+    }
+    direct_episode_plan(&cache, entry_id, detail.id_mal).map(TitlePlan::Direct)
+}
+
+async fn episode_mappings() -> Result<tokio::sync::RwLockReadGuard<'static, MappingCache>, String> {
+    if !ensure_loaded().await {
+        return Err("Episode mapping: provider mappings are unavailable".to_string());
+    }
+    tokio::sync::RwLockReadGuard::try_map(CACHE.read().await, |cache| {
+        cache.as_ref().map(|state| &state.data)
+    })
+    .map_err(|_| "Episode mapping: provider mappings are unavailable".to_string())
+}
+
 /// Direct MAL episode mappings into an AniList entry. The complete plan is
 /// cloned under one read lock so a daily refresh cannot change half a lookup.
 /// Missing mappings preserve the existing provider-numbering path; unavailable
@@ -763,11 +811,15 @@ pub async fn mal_episode_plan(
     if anilist_id <= 0 {
         return Ok(None);
     }
-    if !ensure_loaded().await {
-        return Err("Episode mapping: provider mappings are unavailable".to_string());
-    }
-    let cache = CACHE.read().await;
-    let data = &cache.as_ref().expect("loaded mapping cache").data;
+    let cache = episode_mappings().await?;
+    direct_episode_plan(&cache, anilist_id, primary_mal)
+}
+
+fn direct_episode_plan(
+    data: &MappingCache,
+    anilist_id: i64,
+    primary_mal: Option<i64>,
+) -> Result<Option<MalEpisodePlan>, String> {
     if let Some(plan) = data.mal_episode_plans.get(&anilist_id) {
         return Ok(Some(plan.clone()));
     }
@@ -868,6 +920,7 @@ pub async fn seed_external_mappings_for_tests(
     }
     let data = MappingCache {
         mal_episode_plans: HashMap::new(),
+        split_seasons: HashMap::new(),
         tmdb_to_anime,
         tvdb_to_anime,
         anilist_to_tmdb,
@@ -922,6 +975,7 @@ pub async fn seed_tmdb_episode_spans_for_tests(spans: &[(i64, i32, i32, i32, i64
     }
     let data = MappingCache {
         mal_episode_plans: HashMap::new(),
+        split_seasons: HashMap::new(),
         tmdb_to_anime,
         tvdb_to_anime: HashMap::new(),
         anilist_to_tmdb,
@@ -1177,6 +1231,7 @@ fn build_cache(data: &serde_json::Value) -> MappingCache {
         None => {
             return MappingCache {
                 mal_episode_plans: HashMap::new(),
+                split_seasons: HashMap::new(),
                 tmdb_to_anime,
                 tvdb_to_anime,
                 anilist_to_tmdb,
@@ -1314,8 +1369,10 @@ fn build_cache(data: &serde_json::Value) -> MappingCache {
         v.dedup();
     }
 
+    let mal_episode_plans = episode_maps::build_mal_plans(data);
     MappingCache {
-        mal_episode_plans: episode_maps::build_mal_plans(data),
+        split_seasons: split_seasons::candidates(data, &mal_episode_plans),
+        mal_episode_plans,
         tmdb_to_anime,
         tvdb_to_anime,
         anilist_to_tmdb,

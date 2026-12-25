@@ -519,9 +519,20 @@ struct EpisodeChoices {
     batch_lookups: auto_search::BatchLookups,
     occupied: Vec<String>,
     fallback_hold: Option<String>,
+    pack_numbering_held: bool,
 }
 
 impl EpisodeChoices {
+    // Keep diagnostics across both pack searches. Raw listings and detailed
+    // provider errors stay in the log, even when dozens of candidates fail.
+    fn note_pack_holds(&mut self, diagnostics: &[String]) {
+        // The resolver can wrap the provider error with the affected root.
+        self.pack_numbering_held |= diagnostics.iter().any(|d| {
+            d.starts_with("Episode mapping: ")
+                && d.ends_with(crate::services::anibridge::UNSUPPORTED_RANGES)
+        });
+    }
+
     /// Prefer the remaining verified packs. Keep one retry of the first pack
     /// behind them in case every alternative is already in the client.
     fn after_pack_timeout(
@@ -1066,6 +1077,7 @@ async fn run_auto_search_targets_with_upgrades(
                 )
                 .await;
                 if packs.is_empty() {
+                    choices.note_pack_holds(&diagnostics);
                     logger::info(
                         &state.db,
                         LogCategory::AutoSearch,
@@ -2308,6 +2320,7 @@ async fn run_auto_search_targets_with_upgrades(
                 )
                 .await;
                 if !batch_diagnostics.is_empty() {
+                    choices.note_pack_holds(&batch_diagnostics);
                     logger::info(
                         &state.db,
                         LogCategory::AutoSearch,
@@ -2322,6 +2335,8 @@ async fn run_auto_search_targets_with_upgrades(
                     skipped.push(format!(
                         "{label}: {SOURCE_ALREADY_PRESENT}; no eligible alternative found"
                     ));
+                } else if choices.pack_numbering_held {
+                    skipped.push(format!("{label}: {}", auto_search::PACK_NUMBERING_HOLD));
                 } else if choices.fuzzy_titles.is_empty() {
                     skipped.push(format!("{}: no matching release found", label));
                 } else {

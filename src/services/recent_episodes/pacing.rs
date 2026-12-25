@@ -210,6 +210,10 @@ fn hold_key<'a>(outcome: &str, reason: &'a str) -> Option<&'a str> {
     if outcome != "held"
         || reason.is_empty()
         || reason.contains("Settings or release identity changed")
+        || reason == RETRY_DISABLED
+        || reason == "Library files could not be checked completely"
+        || reason == "Release identity or folder changed"
+        || reason == "Settings changed before the pack search"
         || reason == "Automatic new episode recovery is disabled"
         || reason == "Episode identity, airing, or monitoring changed"
         || reason == "Episode is already available on disk"
@@ -226,6 +230,18 @@ fn hold_key<'a>(outcome: &str, reason: &'a str) -> Option<&'a str> {
     Some(reason)
 }
 
+// These are completed searches. A new review, client or configuration
+// problem must never inherit an older search's long delay.
+fn no_eligible_release(key: &str) -> bool {
+    matches!(
+        key,
+        "No exact title match"
+            | "no matching release found"
+            | crate::services::auto_search::verified_source::HOLD
+            | crate::services::auto_search::PACK_NUMBERING_HOLD
+    )
+}
+
 pub(super) fn check_detail(
     target: &Target,
     outcome: &str,
@@ -233,15 +249,20 @@ pub(super) fn check_detail(
     previous: Option<&CheckHistory>,
     now: i64,
 ) -> CheckDetail {
+    let fresh = target.airing_at > 0 && now.saturating_sub(target.airing_at) < FRESH_FOR;
     let hold_streak = match hold_key(outcome, reason) {
         Some(key) => previous
             .and_then(|history| {
                 let detail = history.finished()?;
                 let old_key = hold_key(&detail.outcome, history.finished_reason.as_deref()?)?;
+                // Older gaps often alternate between no results, exclusions and
+                // identity holds. Pace the gap, keeping the latest reason for Wanted.
+                // Fresh airings still get a fast retry when the evidence changes.
                 (detail.airing_at == Some(target.airing_at)
                     && detail.outcome == outcome
-                    && old_key == key)
-                    .then_some(detail.hold_streak)
+                    && (old_key == key
+                        || (!fresh && no_eligible_release(key) && no_eligible_release(old_key))))
+                .then_some(detail.hold_streak)
             })
             .unwrap_or_default()
             .saturating_add(1)
@@ -249,11 +270,7 @@ pub(super) fn check_detail(
         None => 0,
     };
     let retry_at = (hold_streak >= 2).then(|| {
-        let cap = if target.airing_at > 0 && now.saturating_sub(target.airing_at) < FRESH_FOR {
-            FRESH_DELAY_CAP
-        } else {
-            DELAY_CAP
-        };
+        let cap = if fresh { FRESH_DELAY_CAP } else { DELAY_CAP };
         now.saturating_add((SHORT_DELAY << (hold_streak - 2)).min(cap))
     });
     CheckDetail {

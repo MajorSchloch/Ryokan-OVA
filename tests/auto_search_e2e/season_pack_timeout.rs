@@ -351,3 +351,39 @@ async fn iruma_season_one_inspects_full_packs_before_partials(
     assert_eq!(mapping.bound_source().unwrap().info_hash, pack.hash);
     unset_nyaa_base();
 }
+
+#[tokio::test]
+async fn unsupported_pack_numbering_reaches_the_episode_hold_without_a_grab() {
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let (pack, _) = iruma_season(&server, false).await;
+    let (_temp, state, sid, client) = fixture(&pack, pack.root, &[6, 7], &[6, 7]).await;
+    enable_season_checks(&state).await;
+    ryokan::services::anibridge::seed_mapping_data_for_tests(&json!({
+        "mal:44444":{"anilist:139092":{"1-42":"1-21|2"}}
+    }))
+    .await;
+    sqlx::query("UPDATE series SET mal_id=44444 WHERE id=?")
+        .bind(sid)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE series_metadata_cache SET detail_json=json_set(detail_json,'$.id_mal',44444) WHERE series_id=?")
+        .bind(sid).execute(&state.db).await.unwrap();
+    let summary = ryokan::services::recent_episodes::run_once(&state, &mut Default::default())
+        .await
+        .unwrap();
+    let reasons:Vec<String>=sqlx::query_scalar("SELECT reason FROM library_activity WHERE series_id=? AND action='Automatic episode check finished'")
+        .bind(sid).fetch_all(&state.db).await.unwrap();
+    unset_nyaa_base();
+    assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+    assert_eq!(client.resumes.load(Ordering::SeqCst), 0);
+    assert_eq!(reasons.len(), 2, "{summary} {reasons:?}");
+    assert!(
+        reasons
+            .iter()
+            .all(|r| r.contains("pack numbering") && !r.contains("no matching release")),
+        "{summary} {reasons:?} {}",
+        dump_logs(&state.db).await
+    );
+}

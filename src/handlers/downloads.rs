@@ -810,6 +810,104 @@ pub async fn api_blocklist_remove(
     }
 }
 
+#[derive(Deserialize)]
+pub struct SeedingSettingsForm {
+    #[serde(default)]
+    enabled: Option<String>,
+    #[serde(default)]
+    retire_unaccepted: Option<String>,
+}
+
+/// Separate form: saving other settings cannot clear this switch.
+pub async fn seeding_settings(
+    State(state): State<AppState>,
+    HxRequest(hx): HxRequest,
+    Form(form): Form<SeedingSettingsForm>,
+) -> Response {
+    let _guard = crate::handlers::settings::CONFIG_WRITE_LOCK.lock().await;
+    let mut cfg = match crate::models::config::get_config(&state.db).await {
+        Ok(Some(c)) => c,
+        _ => return (StatusCode::INTERNAL_SERVER_ERROR, "Settings unavailable").into_response(),
+    };
+    cfg.accepted_only_seeding = form.enabled.is_some();
+    cfg.retire_unaccepted_sources = form.retire_unaccepted.is_some();
+    if crate::models::config::save_config(&state.db, &cfg)
+        .await
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save seeding policy",
+        )
+            .into_response();
+    }
+    crate::handlers::responses::htmx_aware_redirect(hx, "/downloads?tab=seeding").into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ReconsiderSourceForm {
+    client_id: i64,
+    hash: String,
+}
+/// Reconsideration clears only this policy exclusion. Older failure blocks and
+/// all verification requirements remain. It starts no download or seed job.
+pub async fn reconsider_seed_source(
+    State(state): State<AppState>,
+    HxRequest(hx): HxRequest,
+    Form(form): Form<ReconsiderSourceForm>,
+) -> Response {
+    let Some(hash) = crate::services::download_client::normalize_info_hash(&form.hash) else {
+        return (StatusCode::BAD_REQUEST, "Invalid source identity").into_response();
+    };
+    let _config = crate::handlers::settings::CONFIG_WRITE_LOCK.lock().await;
+    let _source = crate::services::download_client::source_guard::SOURCE_ACTION_LOCK
+        .write()
+        .await;
+    if crate::models::seed_policy::unblock(&state.db, form.client_id, &hash)
+        .await
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not reconsider source",
+        )
+            .into_response();
+    }
+    crate::handlers::responses::htmx_aware_redirect(hx, "/downloads?tab=seeding").into_response()
+}
+
+/// Owned operation: navigation or a page disconnect cannot interrupt review.
+pub async fn check_seed_sources(
+    State(state): State<AppState>,
+    HxRequest(hx): HxRequest,
+) -> Response {
+    let Ok(guard) = crate::services::seed_policy::CHECK_LOCK
+        .clone()
+        .try_lock_owned()
+    else {
+        return (StatusCode::CONFLICT, "A source check is already running").into_response();
+    };
+    crate::services::shutdown::spawn(async move {
+        let _guard = guard;
+        // Hold unknown completed jobs before any potentially slow source probes.
+        let result = async {
+            crate::services::seed_policy::check_all(&state, false).await?;
+            crate::services::seed_policy::check_all(&state, true).await
+        }
+        .await;
+        if let Err(e) = result {
+            crate::services::logger::warn(
+                &state.db,
+                crate::models::log::LogCategory::DownloadClient,
+                "Torrent source check failed",
+                &e,
+            )
+            .await;
+        }
+    });
+    crate::handlers::responses::htmx_aware_redirect(hx, "/downloads?tab=seeding").into_response()
+}
+
 #[cfg(test)]
 mod queue_tests;
 
@@ -1158,102 +1256,4 @@ mod tests {
             assert_eq!(view.is_paused, expected_paused, "is_paused for {v:?}");
         }
     }
-}
-
-#[derive(Deserialize)]
-pub struct SeedingSettingsForm {
-    #[serde(default)]
-    enabled: Option<String>,
-    #[serde(default)]
-    retire_unaccepted: Option<String>,
-}
-
-/// Separate form: saving other settings cannot clear this switch.
-pub async fn seeding_settings(
-    State(state): State<AppState>,
-    HxRequest(hx): HxRequest,
-    Form(form): Form<SeedingSettingsForm>,
-) -> Response {
-    let _guard = crate::handlers::settings::CONFIG_WRITE_LOCK.lock().await;
-    let mut cfg = match crate::models::config::get_config(&state.db).await {
-        Ok(Some(c)) => c,
-        _ => return (StatusCode::INTERNAL_SERVER_ERROR, "Settings unavailable").into_response(),
-    };
-    cfg.accepted_only_seeding = form.enabled.is_some();
-    cfg.retire_unaccepted_sources = form.retire_unaccepted.is_some();
-    if crate::models::config::save_config(&state.db, &cfg)
-        .await
-        .is_err()
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not save seeding policy",
-        )
-            .into_response();
-    }
-    crate::handlers::responses::htmx_aware_redirect(hx, "/downloads?tab=seeding").into_response()
-}
-
-#[derive(Deserialize)]
-pub struct ReconsiderSourceForm {
-    client_id: i64,
-    hash: String,
-}
-/// Reconsideration clears only this policy exclusion. Older failure blocks and
-/// all verification requirements remain. It starts no download or seed job.
-pub async fn reconsider_seed_source(
-    State(state): State<AppState>,
-    HxRequest(hx): HxRequest,
-    Form(form): Form<ReconsiderSourceForm>,
-) -> Response {
-    let Some(hash) = crate::services::download_client::normalize_info_hash(&form.hash) else {
-        return (StatusCode::BAD_REQUEST, "Invalid source identity").into_response();
-    };
-    let _config = crate::handlers::settings::CONFIG_WRITE_LOCK.lock().await;
-    let _source = crate::services::download_client::source_guard::SOURCE_ACTION_LOCK
-        .write()
-        .await;
-    if crate::models::seed_policy::unblock(&state.db, form.client_id, &hash)
-        .await
-        .is_err()
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not reconsider source",
-        )
-            .into_response();
-    }
-    crate::handlers::responses::htmx_aware_redirect(hx, "/downloads?tab=seeding").into_response()
-}
-
-/// Owned operation: navigation or a page disconnect cannot interrupt review.
-pub async fn check_seed_sources(
-    State(state): State<AppState>,
-    HxRequest(hx): HxRequest,
-) -> Response {
-    let Ok(guard) = crate::services::seed_policy::CHECK_LOCK
-        .clone()
-        .try_lock_owned()
-    else {
-        return (StatusCode::CONFLICT, "A source check is already running").into_response();
-    };
-    crate::services::shutdown::spawn(async move {
-        let _guard = guard;
-        // Hold unknown completed jobs before any potentially slow source probes.
-        let result = async {
-            crate::services::seed_policy::check_all(&state, false).await?;
-            crate::services::seed_policy::check_all(&state, true).await
-        }
-        .await;
-        if let Err(e) = result {
-            crate::services::logger::warn(
-                &state.db,
-                crate::models::log::LogCategory::DownloadClient,
-                "Torrent source check failed",
-                &e,
-            )
-            .await;
-        }
-    });
-    crate::handlers::responses::htmx_aware_redirect(hx, "/downloads?tab=seeding").into_response()
 }
