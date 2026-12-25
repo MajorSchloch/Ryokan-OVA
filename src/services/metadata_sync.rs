@@ -262,6 +262,7 @@ async fn build_episode_cache(
     detail: &anilist::AnimeDetail,
     force_kitsu_fallback: bool,
     recent: &[i32],
+    previous_mal: Option<i64>,
 ) -> Result<Vec<local_metadata::CachedEpisodeMetadata>, String> {
     // Use the effective count so airing series (episodes=null on AniList)
     // still get an episode cache built from `nextAiringEpisode - 1`. Without
@@ -272,6 +273,11 @@ async fn build_episode_cache(
     let episodic_format = !matches!(detail.format.as_str(), "MOVIE" | "SPECIAL" | "OVA" | "ONA");
     let should_fetch_jikan = episodic_format || ep_count > 1;
 
+    // A missing primary id skips the title resolver. Do not lose a known
+    // split or shifted mapping (including a previous hold) on that path.
+    if should_fetch_jikan && detail.id_mal.is_none() {
+        crate::services::anibridge::check_missing_primary(entry_id, previous_mal).await?;
+    }
     let jikan_titles = if should_fetch_jikan && detail.id_mal.is_some() {
         jikan::fetch_episode_titles_with_airings(db, entry_id, detail, recent).await
     } else {
@@ -398,8 +404,15 @@ async fn cache_provider_detail(
         return Ok(());
     }
 
-    let episodes =
-        build_episode_cache(db, cache_provider_id, detail, force_kitsu_fallback, &[]).await?;
+    let episodes = build_episode_cache(
+        db,
+        cache_provider_id,
+        detail,
+        force_kitsu_fallback,
+        &[],
+        None,
+    )
+    .await?;
     write_provider_detail(db, cache_provider_id, detail, &episodes).await
 }
 
@@ -755,6 +768,7 @@ async fn refresh_series_metadata_inner(
         &detail,
         force_kitsu_fallback,
         recent,
+        tracked.mal_id,
     )
     .await
     {
@@ -1409,6 +1423,37 @@ mod tests {
             streaming_episodes: Vec::new(),
             relations: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn split_refresh_preserves_the_related_provider_cache_when_the_primary_id_is_missing() {
+        use crate::services::anibridge;
+        let _guard = anibridge::ENV_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        anibridge::seed_mapping_data_for_tests(&serde_json::json!({
+            "mal:48549":{"anilist:162670":{"1-11":"1-11"}},
+            "mal:55644":{"anilist:162670":{"1-11":"1-11"}}
+        }))
+        .await;
+        // The first season has no direct mapping under its own entry id.
+        let mut detail = detail_fixture(131518);
+        detail.id_mal = Some(48549);
+        detail.format = "TV".into();
+        detail.episodes = Some(11);
+        metadata_cache::upsert_provider(&db, detail.id, detail.id_mal, &detail)
+            .await
+            .unwrap();
+        detail.id_mal = None;
+        let reason = cache_provider_detail(&db, detail.id, &detail, false)
+            .await
+            .unwrap_err();
+        assert!(reason.contains("primary MAL identity"));
+        let cached = metadata_cache::get_by_provider_id(&db, detail.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached.detail.id_mal, Some(48549));
+        anibridge::clear_cache_for_tests().await;
     }
 
     // ── is_authoritative_detail ──────────────────────────────────────

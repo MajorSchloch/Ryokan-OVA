@@ -14,7 +14,7 @@ use crate::services::{
     media,
     nyaa::{self, SearchOptions, SearchResult},
     quality,
-    release_numbering::SourceIdentityChecks,
+    release_numbering::{CandidateHolds, SourceIdentityChecks},
 };
 
 // ── Pre-compiled regexes for parse_release_numbers ─────────────────────────
@@ -32,6 +32,8 @@ mod scoring;
 mod seadex_lookup;
 mod search_target;
 pub(crate) mod verified_source;
+
+pub(crate) const PACK_NUMBERING_HOLD: &str = "Ryokan could not verify the pack numbering against the provider's episode ranges. No verified alternative was found.";
 
 /// Bound the number of client collisions we follow for one target.
 pub(crate) const MAX_OCCUPIED_SOURCES: usize = 5;
@@ -934,6 +936,7 @@ async fn collect_scored_batches_for_target_filtered(
     // view URLs. See `find_all_for_target` for the rationale — the
     // text-query sweep can't find batches whose titles don't carry
     // the target's alias tokens.
+    let mut holds = CandidateHolds::default();
     for mut result in seadex_payload.candidates {
         if require_verbatim && !availability.allows_result(&result) {
             continue;
@@ -941,13 +944,7 @@ async fn collect_scored_batches_for_target_filtered(
         if let Some(checks) = source_checks
             && let Err(reason) = checks.check_result(&result)
         {
-            logger::warn(
-                db,
-                LogCategory::Grab,
-                &format!("Automatic grab held: {}", result.title),
-                &reason,
-            )
-            .await;
+            holds.record("Automatic grab held", reason, &result.title);
             continue;
         }
         if require_verbatim
@@ -980,7 +977,9 @@ async fn collect_scored_batches_for_target_filtered(
         crate::services::indexers::search_categories(&detail.format, detail.is_adult);
     let automatic_sources = crate::services::source_numbering::loader::Resolver::default();
     let direct_pack_aliases = collect_aliases(detail);
+    let holds = std::sync::Mutex::new(holds);
     let ctx = AutoQueryCtx {
+        holds: &holds,
         responses: lookups.map(|l| l.responses.as_ref()),
         receive_only_backfill: lookups.is_some_and(|l| l.receive_only_backfill),
         direct_pack_aliases: verify_packs.then_some(direct_pack_aliases.as_slice()),
@@ -1134,6 +1133,8 @@ async fn collect_scored_batches_for_target_filtered(
         require_verbatim,
     )
     .await;
+
+    holds.into_inner().unwrap().log(db, detail.id, target).await;
 
     // Drop non-batches before the classify/rescore pass so we don't pay
     // the classification cost on candidates we're going to throw away.
@@ -1430,18 +1431,13 @@ async fn collect_scored_for_target_filtered(
     // bypassing the setting. SeaDex curation does not override the
     // user's batch-allowed policy; it only overrides the heuristic
     // title-matching gate inside `run_queries`.
+    let mut holds = CandidateHolds::default();
     for mut result in seadex_payload.candidates {
         if !availability.allows_result(&result) {
             continue;
         }
         if let Err(reason) = source_checks.check_result(&result) {
-            logger::warn(
-                db,
-                LogCategory::Grab,
-                &format!("Automatic grab held: {}", result.title),
-                &reason,
-            )
-            .await;
+            holds.record("Automatic grab held", reason, &result.title);
             continue;
         }
         if config.media_requirements_enabled
@@ -1489,13 +1485,11 @@ async fn collect_scored_for_target_filtered(
         )
         .await
         {
-            logger::warn(
-                db,
-                LogCategory::Grab,
+            holds.record(
                 "Automatic candidate held: existing source assignment",
-                &reason,
-            )
-            .await;
+                reason,
+                &result.title,
+            );
             continue;
         }
         if !allow_batch && result.is_batch {
@@ -1543,7 +1537,9 @@ async fn collect_scored_for_target_filtered(
         crate::services::indexers::search_categories(&detail.format, detail.is_adult);
     let provider_numbering =
         crate::services::release_numbering::ProviderNumbering::load(db, detail, target).await;
+    let holds = std::sync::Mutex::new(holds);
     let ctx = AutoQueryCtx {
+        holds: &holds,
         direct_pack_aliases: None,
         responses: discovery.responses,
         receive_only_backfill: false,
@@ -1788,6 +1784,7 @@ async fn collect_scored_for_target_filtered(
         }
     }
 
+    holds.into_inner().unwrap().log(db, detail.id, target).await;
     // Classify + filter + rescore in one pass. Each candidate is classified
     // exactly once, and both the BdOnly filter and the classification-aware
     // scoring reuse that single result.
@@ -2044,6 +2041,7 @@ impl AutoQueryCtx<'_> {
 
 #[derive(Clone, Copy)]
 struct AutoQueryCtx<'a> {
+    holds: &'a std::sync::Mutex<CandidateHolds>,
     responses: Option<&'a ProviderResponses>,
     receive_only_backfill: bool,
     direct_pack_aliases: Option<&'a [String]>,
@@ -2349,13 +2347,10 @@ async fn run_queries_with_indexer_probes(
             let reviewed = match ctx.apply_source(&mut result).await {
                 Ok(value) => value,
                 Err(reason) => {
-                    logger::warn(
-                        ctx.db,
-                        LogCategory::Grab,
-                        &format!("Automatic grab held: {}", result.title),
-                        &reason,
-                    )
-                    .await;
+                    ctx.holds
+                        .lock()
+                        .unwrap()
+                        .record("Automatic grab held", reason, &result.title);
                     continue;
                 }
             };
@@ -2451,13 +2446,10 @@ async fn run_queries_with_indexer_probes(
         let reviewed = match ctx.apply_source(&mut result).await {
             Ok(value) => value,
             Err(reason) => {
-                logger::warn(
-                    ctx.db,
-                    LogCategory::Grab,
-                    &format!("Automatic grab held: {}", result.title),
-                    &reason,
-                )
-                .await;
+                ctx.holds
+                    .lock()
+                    .unwrap()
+                    .record("Automatic grab held", reason, &result.title);
                 continue;
             }
         };

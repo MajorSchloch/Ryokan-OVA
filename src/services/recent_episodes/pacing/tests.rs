@@ -47,6 +47,76 @@ fn repeats_delay_after_the_first_hold_with_separate_recent_and_older_caps() {
 }
 
 #[test]
+fn older_gaps_keep_their_delay_when_the_latest_search_gives_a_different_reason() {
+    let reasons = [
+        "Episode 6: no matching release found",
+        "Episode 6: Could not verify the release identity from 2 candidate titles.",
+        "Episode 6: Could not verify any ranked torrent source (5 checked). Source excluded by seeding policy. No eligible alternative found.",
+    ];
+    for age in [FRESH_FOR, NOW] {
+        let target = target(age);
+        let mut last = None;
+        for (i, delay) in [0, 1800, 3600, 7200, 14400, 28800, 28800]
+            .into_iter()
+            .enumerate()
+        {
+            let reason = reasons[i % reasons.len()];
+            let detail = check_detail(&target, "held", reason, last.as_ref(), NOW);
+            assert_eq!(detail.retry_at, (delay != 0).then_some(NOW + delay));
+            let history = finished(&detail, reason);
+            assert_eq!(
+                history.visible_reason(target.airing_at),
+                if i % 3 == 2 {
+                    "The seeding policy blocked all 5 listings checked in the latest search."
+                } else {
+                    reason
+                }
+            );
+            last = Some(history);
+        }
+        for (outcome, reason) in [
+            ("error", "Provider unavailable"),
+            ("held", RETRY_DISABLED),
+            (
+                "held",
+                "Episode 6: Library files could not be checked completely",
+            ),
+            ("held", "Episode 6: Release identity or folder changed"),
+            (
+                "held",
+                "Episode 6: Compare the files in Review before retrying this episode",
+            ),
+            (
+                "held",
+                "Episode 6: Episode identity, airing, or monitoring changed",
+            ),
+            (
+                "held",
+                "Episode 6: A download, import, or file selection is already pending",
+            ),
+            ("queued", "Awaiting import"),
+        ] {
+            let reset = check_detail(&target, outcome, reason, last.as_ref(), NOW);
+            assert_eq!(reset.retry_at, None);
+            let again = check_detail(
+                &target,
+                "held",
+                reasons[0],
+                Some(&finished(&reset, reason)),
+                NOW,
+            );
+            assert_eq!(again.hold_streak, 1);
+        }
+        let mut changed = target;
+        changed.airing_at += 1;
+        assert_eq!(
+            check_detail(&changed, "held", reasons[0], last.as_ref(), NOW).retry_at,
+            None
+        );
+    }
+}
+
+#[test]
 fn updated_title_hold_feedback_preserves_samples_and_retry_timing() {
     let mut target = target(120);
     let earlier = concat!(

@@ -1473,6 +1473,52 @@ pub async fn filter_automatic_candidates(
     .await
 }
 
+/// Keep one example per stage and cause within this search. Only the log is
+/// grouped. Every candidate still goes through the normal verification path.
+#[derive(Default)]
+pub(super) struct CandidateHolds(BTreeMap<(&'static str, String), (usize, String)>);
+
+impl CandidateHolds {
+    pub(super) fn record(&mut self, stage: &'static str, reason: String, title: &str) {
+        let (count, _) = self
+            .0
+            .entry((stage, reason))
+            .or_insert_with(|| (0, title.to_owned()));
+        *count += 1;
+    }
+
+    pub(super) async fn log(
+        self,
+        db: &sqlx::SqlitePool,
+        entry_id: i64,
+        target: &auto_search::SearchTarget,
+    ) {
+        for ((stage, reason), (count, sample)) in self.0 {
+            let message = if stage == "Automatic grab held" {
+                format!("{stage}: {sample}")
+            } else {
+                stage.to_owned()
+            };
+            let reason = if count > 1 {
+                let scope = match target {
+                    auto_search::SearchTarget::Single => format!("entry {entry_id}"),
+                    auto_search::SearchTarget::Episode(n) => format!("entry {entry_id} E{n:02}"),
+                };
+                format!("{reason} · {count} rejections for {scope} · e.g. {sample}")
+            } else {
+                reason
+            };
+            crate::services::logger::warn(
+                db,
+                crate::models::log::LogCategory::Grab,
+                &message,
+                &reason,
+            )
+            .await;
+        }
+    }
+}
+
 /// Published-pack decisions are private search evidence, never a field
 /// supplied by a client or an indexer. Reviewed source decisions win.
 pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
@@ -1514,6 +1560,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
     let mut accepted = Vec::new();
     let automatic_sources = crate::services::source_numbering::loader::Resolver::default();
     let provider = ProviderNumbering::load(db, detail, target).await;
+    let mut holds = CandidateHolds::default();
     let checks = SourceIdentityChecks::from_detail(detail);
     for mut candidate in candidates {
         let deferred = upgrade_proofs.is_some()
@@ -1527,13 +1574,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 .as_ref()
                 .is_some_and(|p| p.phase == auto_search::MatchPhase::Franchise);
         if let Err(reason) = checks.check_result(&candidate) {
-            crate::services::logger::warn(
-                db,
-                crate::models::log::LogCategory::Grab,
-                &format!("Automatic grab held: {}", candidate.title),
-                &reason,
-            )
-            .await;
+            holds.record("Automatic grab held", reason, &candidate.title);
             continue;
         }
         if deferred {
@@ -1588,13 +1629,11 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 continue;
             }
             Err(reason) => {
-                crate::services::logger::warn(
-                    db,
-                    crate::models::log::LogCategory::Grab,
+                holds.record(
                     "Automatic grab held: reviewed source",
-                    &reason,
-                )
-                .await;
+                    reason,
+                    &candidate.title,
+                );
                 continue;
             }
             Ok(false) => {}
@@ -1626,13 +1665,11 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 continue;
             }
             Err(reason) => {
-                crate::services::logger::warn(
-                    db,
-                    crate::models::log::LogCategory::Grab,
+                holds.record(
                     "Automatic grab held: provider numbering",
-                    &reason,
-                )
-                .await;
+                    reason,
+                    &candidate.title,
+                );
                 continue;
             }
             Ok(None) => {}
@@ -1680,13 +1717,11 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 continue;
             }
             Err(reason) => {
-                crate::services::logger::warn(
-                    db,
-                    crate::models::log::LogCategory::Grab,
+                holds.record(
                     "Automatic grab held: source evidence",
-                    &reason,
-                )
-                .await;
+                    reason,
+                    &candidate.title,
+                );
                 continue;
             }
             Ok(false) => {}
@@ -1762,13 +1797,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 if let Some((_, diagnostics)) = upgrade_proofs.as_mut() {
                     diagnostics.push(reason.clone());
                 }
-                crate::services::logger::warn(
-                    db,
-                    crate::models::log::LogCategory::Grab,
-                    &format!("Automatic grab held: {}", candidate.title),
-                    &reason,
-                )
-                .await;
+                holds.record("Automatic grab held", reason, &candidate.title);
             }
         }
     }
@@ -1797,16 +1826,15 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 compatible.push(candidate)
             }
             Err(reason) => {
-                crate::services::logger::warn(
-                    db,
-                    crate::models::log::LogCategory::Grab,
+                holds.record(
                     "Automatic candidate held: existing source assignment",
-                    &reason,
-                )
-                .await;
+                    reason,
+                    &candidate.title,
+                );
             }
         }
     }
+    holds.log(db, detail.id, target).await;
     compatible
 }
 
@@ -1814,6 +1842,40 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
 mod tests {
     use super::*;
     use crate::services::anibridge::MalSource;
+
+    #[tokio::test]
+    async fn repeated_numbering_holds_keep_a_sample_per_reason_and_search() {
+        let db = crate::test_support::in_memory_pool().await;
+        for episode in [3, 4] {
+            let mut holds = CandidateHolds::default();
+            for title in ["first", "second", "third"] {
+                holds.record("Automatic grab held", "wrong slot".into(), title);
+            }
+            holds.record("Automatic grab held", "wrong season".into(), "another");
+            holds
+                .log(&db, 42, &auto_search::SearchTarget::Episode(episode))
+                .await;
+        }
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT message,detail FROM logs WHERE category='grab' ORDER BY id")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 4);
+        for n in [3, 4] {
+            assert!(rows.iter().any(
+                |(m, d)| d.contains(&format!("3 rejections for entry 42 E0{n}"))
+                    && m.contains("first")
+                    && d.starts_with("wrong slot")
+            ));
+        }
+        assert_eq!(
+            rows.iter()
+                .filter(|(m, d)| m == "Automatic grab held: another" && d == "wrong season")
+                .count(),
+            2
+        );
+    }
 
     fn context(offset: i32) -> NumberingContext {
         NumberingContext {

@@ -884,8 +884,26 @@ pub(crate) async fn fetch_episode_titles_with_airings(
     detail: &AnimeDetail,
     recent: &[i32],
 ) -> EpisodeTitleSet {
-    let plan = match crate::services::anibridge::mal_episode_plan(entry_id, detail.id_mal).await {
-        Ok(plan) => plan,
+    use crate::services::anibridge::{self, TitlePlan};
+    let plan = match anibridge::title_plan(entry_id, detail).await {
+        Ok(TitlePlan::Direct(plan)) => plan,
+        Ok(TitlePlan::Split(source)) => {
+            let episodes =
+                fetch_episode_titles_with_minimum(db, source.mal_id, source.count, recent).await;
+            if !source.confirms(&episodes) {
+                let reason = "Episode mapping: waiting for a complete episode list with dates matching this season";
+                return EpisodeTitleSet {
+                    episodes: HashMap::new(),
+                    allow_kitsu_fallback: false,
+                    mapping_error: Some(reason.into()),
+                };
+            }
+            return EpisodeTitleSet {
+                episodes,
+                allow_kitsu_fallback: false,
+                mapping_error: None,
+            };
+        }
         Err(reason) => {
             logger::warn(
                 db,
@@ -1015,8 +1033,9 @@ pub async fn invalidate_episode_sources(
 ) -> Result<(), String> {
     let mut sources = std::collections::BTreeSet::new();
     sources.extend(detail.id_mal.filter(|id| *id > 0));
-    if let Some(plan) =
-        crate::services::anibridge::mal_episode_plan(detail.id, detail.id_mal).await?
+    // A verified split always uses just the primary MAL entry.
+    if let crate::services::anibridge::TitlePlan::Direct(Some(plan)) =
+        crate::services::anibridge::title_plan(detail.id, detail).await?
     {
         plan.source_slots()?;
         sources.extend(plan.sources.iter().map(|source| source.mal_id));

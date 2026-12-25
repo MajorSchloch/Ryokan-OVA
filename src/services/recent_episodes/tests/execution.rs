@@ -669,6 +669,45 @@ async fn wanted(state: &AppState) -> String {
 }
 
 #[tokio::test]
+async fn older_gap_keeps_backoff_in_wanted_and_recovery_when_the_blocker_changes() {
+    let (state, client, _root) = state(0).await;
+    sqlx::query("UPDATE episode_airings SET airing_at=unixepoch()-400*86400")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let sid = series::get_by_anilist_id(&state.db, 101)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let empty = Arc::new(Source {
+        db: state.db.clone(),
+        sid,
+        mode: 0,
+        releases: Some(Vec::new()),
+        changed: AtomicBool::new(false),
+        queries: Default::default(),
+    });
+    *state.indexers.write().await = Arc::new(vec![empty.clone()]);
+    assert!(run_once(&state).await.unwrap().contains("1 held"));
+    // The previous check saw unverified titles. The current one gets no hits.
+    sqlx::query("UPDATE library_activity SET reason='Episode 7: Could not verify the release identity from 2 candidate titles.' WHERE action=?")
+        .bind(FINISHED).execute(&state.db).await.unwrap();
+    assert!(run_once(&state).await.unwrap().contains("1 held"));
+    let html = wanted(&state).await;
+    assert!(html.contains("no matching release found") && html.contains("Retry after"));
+    assert!(!html.contains("2 candidate titles"));
+    assert!(!std::mem::take(&mut *empty.queries.lock().unwrap()).is_empty());
+    let deferred = run_once(&state).await.unwrap();
+    assert!(
+        deferred.contains("1 episode in retry backoff"),
+        "{deferred}"
+    );
+    assert!(empty.queries.lock().unwrap().is_empty());
+    assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn backoff_counts_only_current_gaps_and_an_import_ends_the_old_streak() {
     let (state, client, root) = state(0).await;
     let db = &state.db;
