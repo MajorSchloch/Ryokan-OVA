@@ -761,23 +761,16 @@ pub(crate) enum TitlePlan {
     Split(split_seasons::TitleSource),
 }
 
-/// Relation hydration can run without a tracked series or a previous MAL
-/// id. Avoid loading mappings for unrelated titles with no MAL association.
-pub(crate) async fn check_missing_primary(
-    entry_id: i64,
-    previous_mal: Option<i64>,
-) -> Result<(), String> {
-    if entry_id <= 0 || (previous_mal.is_none() && !split_seasons::has_rule(entry_id)) {
-        return Ok(());
+/// Check the same collision for both tracked seasons and related entries.
+/// Unrelated titles without MAL IDs need no new provider lookup.
+pub(crate) async fn split_needs_primary(entry_id: i64) -> Result<bool, String> {
+    if !split_seasons::has_rule(entry_id) {
+        return Ok(false);
     }
-    let cache = episode_mappings().await?;
-    if cache.split_seasons.contains_key(&entry_id)
-        || direct_episode_plan(&cache, entry_id, previous_mal)?
-            .is_some_and(|plan| !plan.permits_unmapped_fallback(previous_mal))
-    {
-        return Err("Episode mapping: waiting for the primary MAL identity".into());
-    }
-    Ok(())
+    Ok(episode_mappings()
+        .await?
+        .split_seasons
+        .contains_key(&entry_id))
 }
 
 /// Read the direct mapping and collision evidence from one cache generation.

@@ -262,7 +262,6 @@ async fn build_episode_cache(
     detail: &anilist::AnimeDetail,
     force_kitsu_fallback: bool,
     recent: &[i32],
-    previous_mal: Option<i64>,
 ) -> Result<Vec<local_metadata::CachedEpisodeMetadata>, String> {
     // Use the effective count so airing series (episodes=null on AniList)
     // still get an episode cache built from `nextAiringEpisode - 1`. Without
@@ -273,10 +272,10 @@ async fn build_episode_cache(
     let episodic_format = !matches!(detail.format.as_str(), "MOVIE" | "SPECIAL" | "OVA" | "ONA");
     let should_fetch_jikan = episodic_format || ep_count > 1;
 
-    // A missing primary id skips the title resolver. Do not lose a known
-    // split or shifted mapping (including a previous hold) on that path.
-    if should_fetch_jikan && detail.id_mal.is_none() {
-        crate::services::anibridge::check_missing_primary(entry_id, previous_mal).await?;
+    // Missing primary IDs bypass the title resolver. Keep the saved snapshot
+    // for a known split, including when hydrating a related entry.
+    if detail.id_mal.is_none() && crate::services::anibridge::split_needs_primary(entry_id).await? {
+        return Err("Episode mapping: waiting for the primary MAL identity".into());
     }
     let jikan_titles = if should_fetch_jikan && detail.id_mal.is_some() {
         jikan::fetch_episode_titles_with_airings(db, entry_id, detail, recent).await
@@ -404,15 +403,8 @@ async fn cache_provider_detail(
         return Ok(());
     }
 
-    let episodes = build_episode_cache(
-        db,
-        cache_provider_id,
-        detail,
-        force_kitsu_fallback,
-        &[],
-        None,
-    )
-    .await?;
+    let episodes =
+        build_episode_cache(db, cache_provider_id, detail, force_kitsu_fallback, &[]).await?;
     write_provider_detail(db, cache_provider_id, detail, &episodes).await
 }
 
@@ -768,7 +760,6 @@ async fn refresh_series_metadata_inner(
         &detail,
         force_kitsu_fallback,
         recent,
-        tracked.mal_id,
     )
     .await
     {
