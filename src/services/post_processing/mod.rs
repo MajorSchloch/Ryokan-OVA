@@ -19,6 +19,7 @@ use crate::services::{logger, media, naming, nfo};
 mod artwork_copy;
 pub mod client_cleanup;
 pub(crate) mod content_guard;
+mod excluded_archives;
 pub mod extras;
 pub mod failed_source_cleanup;
 pub(crate) mod failed_source_review;
@@ -1374,6 +1375,7 @@ async fn load_series_import_ctx(
 enum ImportOutcome {
     WaitingForFileList,
     NotReady,
+    ExcludedArchives(Vec<crate::services::download_client::DownloadFile>),
     WaitingForManualImport,
     Imported(Option<nzbget_cleanup::Receipt>),
     PartiallyImported {
@@ -1745,6 +1747,12 @@ async fn import_torrent(
 
     let wanted_video_indices = match ready_wanted_video_indices(&files_for_readiness) {
         Ok(indices) => indices,
+        Err(_)
+            if client.sonarr_impl_name() == "QBittorrent"
+                && excluded_archives::only_skipped_archives(&files) =>
+        {
+            return Ok(ImportOutcome::ExcludedArchives(files));
+        }
         Err(reason) => {
             // #27 — log this at debug rather than silently looping. qBit
             // reported the torrent complete but its wanted file list may
@@ -5425,7 +5433,35 @@ pub async fn run_once(state: &AppState) {
                 )
                 .await;
             }
-            Ok(ImportOutcome::NotReady) => {
+            Ok(outcome @ (ImportOutcome::NotReady | ImportOutcome::ExcludedArchives(_))) => {
+                if let ImportOutcome::ExcludedArchives(files) = outcome
+                    && let Some(completed_at) = completed_attempt.as_deref()
+                {
+                    match excluded_archives::release(
+                        state,
+                        grab,
+                        grab_client_id,
+                        &client,
+                        torrent,
+                        &files,
+                        completed_at,
+                    )
+                    .await
+                    {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(grab_id=grab.id, %error, "Could not confirm excluded archive ownership");
+                            grabbed_torrents::record_import_wait(
+                                &state.db,
+                                grab,
+                                "Waiting to confirm the excluded archive list",
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
+                }
                 grabbed_torrents::record_import_wait(
                     &state.db,
                     grab,
@@ -5435,7 +5471,7 @@ pub async fn run_once(state: &AppState) {
                 // Torrent complete but no video files yet — leave as pending.
                 // The caller (qBit) might still be finalizing the files,
                 // or the torrent could be all samples/.nfo (pathological).
-                // The next tick retries; only the #205 stall timer ends
+                // The next tick retries; the stall timer ends
                 // the wait, once the grab has been client-complete for
                 // longer than `cfg.import_stall_hours`.
                 escalate_if_stalled(state, &cfg, grab).await;
@@ -5588,20 +5624,33 @@ async fn escalate_if_stalled(
         return;
     }
     let stuck_hours = age_secs / 3600;
-    if let Err(e) =
-        grabbed_torrents::mark_failed_with_reason(&state.db, grab.id, IMPORT_STALLED_REASON).await
+    // The client or operator may have changed the attempt during readback.
+    // Never let the fallback timer fail a replacement or cancelled owner.
+    match grabbed_torrents::fail_completed_media_attempt(
+        &state.db,
+        grab,
+        &seen,
+        IMPORT_STALLED_REASON,
+        "The client reported completion but no video was ready before the import timeout.",
+        &Default::default(),
+    )
+    .await
     {
-        logger::error(
-            &state.db,
-            LogCategory::PostProcess,
-            &format!(
-                "Failed to mark stalled import '{}' failed",
-                grab.torrent_name
-            ),
-            &e.to_string(),
-        )
-        .await;
-        return;
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            logger::error(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "Failed to mark stalled import '{}' failed",
+                    grab.torrent_name
+                ),
+                &e.to_string(),
+            )
+            .await;
+            return;
+        }
     }
     // After the write, so the line is true when it lands and fires once:
     // a failed UPDATE leaves the grab pending and this tick's error line

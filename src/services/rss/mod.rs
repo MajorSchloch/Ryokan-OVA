@@ -10,7 +10,8 @@ use regex_lite::Regex;
 use crate::{
     AppState,
     models::log::LogCategory,
-    models::{config, episode_tags, monitoring, rss, series},
+    models::{config, episode_tags, library_activity, monitoring, rss, series},
+    services::download_client::AddOutcome,
     services::indexers::cooldown,
     services::source::{self, ClassificationResult, Resolution, Source},
     services::{auto_search, logger, media, monitoring as monitoring_service, quality},
@@ -2283,17 +2284,19 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .await
             .map(|prepared| {
                 let id = prepared.info_hash.clone();
+                let outcome = if prepared.newly_added {
+                    AddOutcome::Added
+                } else {
+                    AddOutcome::AlreadyPresent
+                };
                 prepared_bound = Some(prepared);
-                id
+                (outcome, id)
             })
         } else {
-            client
-                .add_torrent_returning_id(client_url, info_hash)
-                .await
-                .map(|(_, id)| id)
+            client.add_torrent_returning_id(client_url, info_hash).await
         };
         match dispatch {
-            Ok(canonical_id) => {
+            Ok((outcome, canonical_id)) => {
                 let action = if cand.is_upgrade { "upgrade" } else { "new" };
                 let reason = if cand.item.is_batch {
                     format!(
@@ -2448,7 +2451,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     // batches (see the evaluate_candidate batch branch)
                     // and the flag feeds the Needs Review UI and the
                     // post-processing sibling-routing safety net.
-                    let _ = episode_tags::record_grab(
+                    let history = episode_tags::record_grab(
                         &state.db,
                         cand.found.series.id,
                         *ep_num,
@@ -2459,6 +2462,40 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                         cand.item.is_batch,
                     )
                     .await;
+                    // The next poll replaces rss_seen, including its decision.
+                    // Keep the exact automatic owner and distinguish pre-existing
+                    // client jobs from fresh adds, even in a multi-grab pass.
+                    if trigger == "auto"
+                        && !cand.item.is_batch
+                        && ep_list.len() == 1
+                        && prepared_bound.is_none()
+                        && client.sonarr_impl_name() == "QBittorrent"
+                        && let (Some(id), Ok(history_id)) = (grab_id, history)
+                        && let Some(hash) =
+                            crate::services::download_client::normalize_info_hash(&canonical_id)
+                    {
+                        let (action, reason) = if outcome == AddOutcome::AlreadyPresent {
+                            (
+                                "Already queued",
+                                "RSS found this torrent in the download client.",
+                            )
+                        } else if cand.is_upgrade {
+                            ("Upgrade queued", "RSS queued an upgrade.")
+                        } else {
+                            ("Queued", "RSS queued a missing episode.")
+                        };
+                        let mut event = library_activity::Event::new(
+                            format!("rss-episode:{history_id}:{dispatch_client_id}:{hash}"),
+                            action,
+                            Some(cand.found.series.id),
+                            &cand.found.series.title,
+                            reason,
+                        );
+                        event.grab_id = Some(id);
+                        event.provider_id = Some(cand.found.series.anilist_id);
+                        event.detail = cand.item.title.clone();
+                        library_activity::append(&state.db, event).await;
+                    }
                 }
 
                 // Grab-time sibling detection for batch grabs — without
