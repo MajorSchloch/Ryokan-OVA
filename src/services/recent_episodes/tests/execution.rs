@@ -1543,3 +1543,5 @@ async fn partial_pack_failure_uses_the_routed_owner_and_only_the_rejected_slot()
     library_activity::append(db, event).await;
     assert!(!wanted(&state).await.contains("dialogue audio in Japanese"));
 }
+
+mod excluded_archives;

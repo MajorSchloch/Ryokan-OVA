@@ -106,6 +106,24 @@ pub fn enabled(cfg: &config::Config) -> bool {
     cfg.rss_master_enabled && cfg.recent_episode_search_enabled && cfg.post_processing_enabled
 }
 
+// An unusable RSS payload can predate the episode. Close that attempt
+// without waiting for its stall timeout. Only 'aired' can enter recovery.
+pub(crate) async fn monitored_airing(
+    db: &mut sqlx::SqliteConnection,
+    series_id: i64,
+    provider_id: i64,
+    episode: i32,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(aired_targets(
+        "SELECT airing_at FROM due WHERE series_id=? AND provider_id=? AND episode=? AND airing_at IS NOT NULL",
+    ))
+    .bind(series_id)
+    .bind(provider_id)
+    .bind(episode)
+    .fetch_optional(db)
+    .await
+}
+
 pub(crate) async fn monitored_aired_episodes(
     db: &SqlitePool,
     series_id: i64,
@@ -172,7 +190,7 @@ pub(crate) async fn retry_policy(
     ep: i32,
 ) -> Result<RetryPolicy, String> {
     let last: Option<(i64, String, String, bool)> = sqlx::query_as(
-        "SELECT g.id,g.state, CASE WHEN g.failure_reason=?4 AND (g.replacement_episode IS NOT NULL OR g.reviewed_at IS NOT NULL
+        "SELECT g.id,g.state, CASE WHEN g.failure_reason IN (?4,?5) AND (g.replacement_episode IS NOT NULL OR g.reviewed_at IS NOT NULL
            OR g.completed_seen_at IS NULL OR COALESCE(g.verification,'')='misgrab') THEN '' ELSE COALESCE(g.failure_reason,'') END,
          CASE WHEN g.failure_reason=?3 AND g.client_removed_at IS NOT NULL
            AND g.replacement_episode IS NULL AND COALESCE(g.verification,'')!='misgrab'
@@ -187,6 +205,7 @@ pub(crate) async fn retry_policy(
          EXISTS(SELECT 1 FROM grabbed_torrent_series r WHERE r.grab_id=g.id AND r.series_id=?1
           AND EXISTS(SELECT 1 FROM json_each(r.episode_numbers) WHERE value=?2))) ORDER BY g.grabbed_at DESC,g.id DESC LIMIT 1",
     ).bind(sid).bind(ep).bind(crate::services::post_processing::IMPORT_STALLED_REASON).bind(crate::services::post_processing::SOURCE_VIDEO_UNVERIFIED)
+        .bind(crate::models::grabbed_torrents::excluded_archive::REASON)
         .fetch_optional(db).await.map_err(|e| e.to_string())?;
     let mut retry_partial_import = false;
     if let Some((id, state, reason, retired_stall)) =
@@ -204,6 +223,7 @@ pub(crate) async fn retry_policy(
                     | crate::models::grabbed_torrents::RECEIVE_REJECTED
                     | crate::services::post_processing::REQUIREMENTS_REJECTED_REASON
                     | crate::models::grabbed_torrents::stalled::REASON
+                    | crate::models::grabbed_torrents::excluded_archive::REASON
             );
         // NZBGet discarded this source before import. A user-cancelled
         // download remains a hold for the episode.
@@ -222,6 +242,7 @@ pub(crate) async fn retry_policy(
             || retry_partial_import
             || reason == crate::services::post_processing::SOURCE_VIDEO_UNVERIFIED
             || reason == crate::models::grabbed_torrents::RECEIVE_REJECTED
+            || reason == crate::models::grabbed_torrents::excluded_archive::REASON
         {
             if has_pending(db, sid, ep).await?
                 || pending_grabs::has_selection_for_series(db, sid)
