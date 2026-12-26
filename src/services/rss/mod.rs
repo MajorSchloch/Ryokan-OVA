@@ -38,6 +38,25 @@ async fn rss_monitored_episodes(
     monitoring::get_monitored_episode_numbers(db, row.id).await
 }
 
+// For series with a known total, monitoring may include future episodes.
+// Check the resolved local slots before ranking and again before dispatch.
+// Preserve normal RSS discovery when no episode date is recorded.
+async fn check_airing(db: &sqlx::SqlitePool, found: &MatchResult) -> Result<(), String> {
+    let id = found.series.id;
+    let dates = crate::models::episode_airings::aired_by_episode(db, Some(id))
+        .await
+        .map_err(|_| "Could not check the episode schedule".to_owned())?;
+    if let Some(episode) = found
+        .resolved_eps
+        .iter()
+        .filter(|&&episode| dates.get(&(id, episode)) == Some(&false))
+        .min()
+    {
+        return Err(format!("Episode {episode} has not aired yet"));
+    }
+    Ok(())
+}
+
 /// multi-rss commit F — flatten an `RssSource` to the
 /// `(source_str, source_id_opt)` pair `rss_seen.source` +
 /// `rss_seen.source_id` actually store. Used at every record_decision
@@ -1825,6 +1844,12 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             continue;
         }
 
+        if let Err(reason) = check_airing(&state.db, &found).await {
+            skipped += 1;
+            record_availability_hold(state, &item, &item_key, &found, &reason).await;
+            continue;
+        }
+
         // Resolve missing peer data only for an otherwise actionable release.
         // This still precedes scoring/bucket selection, so a stalled preferred
         // result cannot hide a healthy torrent or a Usenet alternative.
@@ -2182,6 +2207,11 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     .unwrap_or_else(|| "Download client changed during RSS discovery".into()),
             )
             .await;
+            continue;
+        }
+        if let Err(reason) = check_airing(&state.db, &cand.found).await {
+            skipped += 1;
+            record_availability_hold(state, &cand.item, &cand.item_key, &cand.found, &reason).await;
             continue;
         }
         let mut trial_episode = None;

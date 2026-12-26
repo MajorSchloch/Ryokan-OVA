@@ -226,7 +226,7 @@ async fn excluded_archives_require_one_automatic_monitored_owner_and_atomic_hist
         "UPDATE rss_seen SET title='Other'",
         "UPDATE rss_seen SET decision='skipped'",
         "UPDATE episode_monitor_state SET monitored=0",
-        "UPDATE episode_airings SET airing_at=unixepoch('now')+3600",
+        "UPDATE episode_airings SET airing_at=0",
         "UPDATE episode_quality_tags SET manual_override=1",
         "UPDATE episode_quality_tags SET state='completed'",
         "UPDATE episode_quality_tags SET needs_review=1",
@@ -277,11 +277,9 @@ async fn excluded_archives_require_one_automatic_monitored_owner_and_atomic_hist
     assert!(!finish(at).await.unwrap());
 }
 
-#[tokio::test]
-async fn excluded_archives_use_the_original_rss_add_after_the_feed_changes() {
+async fn subscribe(state: &AppState, hash: &str) -> MockServer {
     use crate::models::direct_rss_feeds::{self, DirectRssFeedForm};
     let feed = MockServer::start().await;
-    let hash = "a".repeat(40);
     let feed_body = format!(
         r#"<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa"><channel>
         <item><title>{TITLE}</title><guid>{hash}</guid>
@@ -294,22 +292,29 @@ async fn excluded_archives_use_the_original_rss_add_after_the_feed_changes() {
         .respond_with(ResponseTemplate::new(200).set_body_string(feed_body))
         .mount(&feed)
         .await;
+    let db = &state.db;
+    *state.indexers.write().await = Arc::new(vec![]);
+    direct_rss_feeds::insert(
+        db,
+        DirectRssFeedForm {
+            name: "Episodes",
+            url: &format!("{}/feed", feed.uri()),
+            enabled: true,
+            download_client_id: None,
+            request_timeout_secs: None,
+        },
+    )
+    .await
+    .unwrap();
+    feed
+}
+
+#[tokio::test]
+async fn excluded_archives_use_the_original_rss_add_after_the_feed_changes() {
     for (mode, eligible) in [(0, true), (6, false)] {
         let (state, _, _root) = state(mode).await;
         let db = &state.db;
-        *state.indexers.write().await = Arc::new(vec![]);
-        direct_rss_feeds::insert(
-            db,
-            DirectRssFeedForm {
-                name: "Episodes",
-                url: &format!("{}/feed", feed.uri()),
-                enabled: true,
-                download_client_id: None,
-                request_timeout_secs: None,
-            },
-        )
-        .await
-        .unwrap();
+        let _feed = subscribe(&state, &"a".repeat(40)).await;
         let summary = crate::services::rss::sync_once(&state, "auto")
             .await
             .unwrap();
@@ -391,4 +396,59 @@ async fn excluded_archives_respect_disabled_recovery_and_retry_failed_readback()
     .await
     .unwrap();
     assert_eq!(reason, grabbed_torrents::excluded_archive::REASON);
+}
+
+#[tokio::test]
+async fn excluded_archives_before_airtime_release_the_owner_but_wait_to_retry() {
+    let (state, client, _root) = state(0).await;
+    let db = &state.db;
+    // With a known episode count the 'all' monitor includes future slots.
+    sqlx::query("UPDATE series SET episodes=12, status='RELEASING'")
+        .execute(db)
+        .await
+        .unwrap();
+    let (grab, added) = pending(&state).await;
+    sqlx::query("UPDATE episode_airings SET airing_at=unixepoch('now')+3600")
+        .execute(db)
+        .await
+        .unwrap();
+    let completed = grabbed_torrents::completed_seen_at(db, grab.id)
+        .await
+        .unwrap();
+    assert!(
+        grabbed_torrents::excluded_archive::finish(db, &grab, &completed, added)
+            .await
+            .unwrap()
+    );
+    let other = "b".repeat(40);
+    let _feed = subscribe(&state, &other).await;
+    let early = crate::services::rss::sync_once(&state, "auto")
+        .await
+        .unwrap();
+    assert_eq!(early.grabbed, 0);
+    let decisions = crate::models::rss::recent_decisions(db, 10).await.unwrap();
+    assert!(
+        decisions.iter().any(|d| d.reason.contains("has not aired")),
+        "{decisions:?}"
+    );
+    run_once(&state).await.unwrap();
+    assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+    sqlx::query("UPDATE episode_airings SET airing_at=unixepoch('now')-1")
+        .execute(db)
+        .await
+        .unwrap();
+    let aired = crate::services::rss::sync_once(&state, "auto")
+        .await
+        .unwrap();
+    assert_eq!(
+        aired.grabbed,
+        1,
+        "{aired:?} {:?}",
+        crate::models::rss::recent_decisions(db, 10).await
+    );
+    let jobs = grabbed_torrents::get_all_pending(db).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].hash, other);
+    assert_eq!(jobs[0].episode_numbers, [7]);
+    assert_eq!(client.adds.load(Ordering::SeqCst), 1);
 }

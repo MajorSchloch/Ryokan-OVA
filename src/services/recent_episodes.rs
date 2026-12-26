@@ -106,6 +106,8 @@ pub fn enabled(cfg: &config::Config) -> bool {
     cfg.rss_master_enabled && cfg.recent_episode_search_enabled && cfg.post_processing_enabled
 }
 
+// An unusable RSS payload can predate the episode. Close that attempt
+// without waiting for its stall timeout. Only 'aired' can enter recovery.
 pub(crate) async fn monitored_airing(
     db: &mut sqlx::SqliteConnection,
     series_id: i64,
@@ -113,7 +115,7 @@ pub(crate) async fn monitored_airing(
     episode: i32,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(aired_targets(
-        "SELECT airing_at FROM aired WHERE series_id=? AND provider_id=? AND episode=?",
+        "SELECT airing_at FROM due WHERE series_id=? AND provider_id=? AND episode=? AND airing_at IS NOT NULL",
     ))
     .bind(series_id)
     .bind(provider_id)
