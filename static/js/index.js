@@ -17,7 +17,7 @@ function liveLibrarySearch(input) {
     if (_liveSearchTimer) clearTimeout(_liveSearchTimer);
     _liveSearchTimer = setTimeout(() => {
         _liveSearchTimer = null;
-        _liveLibrarySearchImmediate(input);
+        if (input.isConnected) _liveLibrarySearchImmediate(input);
     }, 250);
 }
 
@@ -64,7 +64,7 @@ function librarySortParams(what, el) {
     var search = document.getElementById('library-search');
     var q = search ? search.value.trim() : '';
     if (q) params.search = q;
-    var status = document.getElementById('library-status')?.value;
+    var status = document.querySelector('#library-status :checked')?.value;
     if (status) params.status = status;
     return params;
 }
@@ -76,7 +76,7 @@ function filterLibraryStatus() {
 
 function _liveLibrarySearchImmediate(input) {
     const q = (input.value || '').trim().toLowerCase();
-    const status = document.getElementById('library-status')?.value || '';
+    const status = document.querySelector('#library-status :checked')?.value || '';
     const grid = document.getElementById('library-grid');
     if (!grid) return;
 
@@ -103,7 +103,7 @@ function _liveLibrarySearchImmediate(input) {
     // URL update without navigation. Other params (list, sort) are
     // preserved so a manual reload picks up everything.
     const url = new URL(window.location.href);
-    if (q) url.searchParams.set('search', q);
+    if (q) url.searchParams.set('search', input.value.trim());
     else url.searchParams.delete('search');
     if (status) url.searchParams.set('status', status);
     else url.searchParams.delete('status');

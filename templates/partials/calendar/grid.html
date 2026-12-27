@@ -37,7 +37,7 @@
                    already says "4th Season"). #}
                 <div class="calendar-month-entry">
                 <a class="calendar-month-pill{% if ep.monitored %} calendar-month-pill-monitored{% else %} calendar-month-pill-unmon{% endif %}{% if ep.episode == 1 %} calendar-month-pill-premiere{% endif %}"
-                   href="/series/{{ ep.series_id }}"
+                   href="{{ crate::handlers::library::detail::path(ep.provider_id) }}?episode={{ ep.episode }}"
                    data-airing-at="{{ ep.airing_at }}"
                    data-episode="{{ ep.episode }}"
                    data-monitored="{% if ep.monitored %}1{% else %}0{% endif %}"

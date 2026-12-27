@@ -489,6 +489,38 @@ async fn release_rows_support_watch_order_and_hiding_unfollowed() {
         ["Sequence", "Extras"]
     );
 
+    let filtered = render(FranchiseFilters {
+        f_order: "storylines".into(),
+        f_monitor: "outside".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .0;
+    let filtered = scraper::Html::parse_document(&filtered);
+    assert_eq!(
+        filtered
+            .select(&selector(
+                "details[data-franchise-section][open]:not([hidden]) #franchise-release-300:not([hidden])"
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        filtered
+            .select(&selector("[data-franchise-reset]:not([hidden])"))
+            .next()
+            .unwrap()
+            .attr("href"),
+        Some("?tab=releases&f_order=storylines#franchise-releases-title")
+    );
+    assert!(
+        outline
+            .select(&selector("[data-franchise-reset][hidden]"))
+            .next()
+            .is_some()
+    );
+
     let storylines = render(FranchiseFilters {
         f_order: "storylines".into(),
         f_q: "original".into(),
@@ -529,7 +561,9 @@ async fn release_rows_support_watch_order_and_hiding_unfollowed() {
     );
     assert!(
         document
-            .select(&selector("option[value='storylines'][selected]"))
+            .select(&selector(
+                "input[name=f_order][value='storylines'][checked]"
+            ))
             .next()
             .is_some()
     );
@@ -986,9 +1020,7 @@ async fn poster_review_link_opens_only_held_releases_on_first_load() {
     );
     assert!(
         document
-            .select(&selector(
-                "select[name=f_status] option[selected][value=review]"
-            ))
+            .select(&selector("input[name=f_status][checked][value=review]"))
             .next()
             .is_some()
     );
@@ -1176,6 +1208,8 @@ async fn navigation_browser_preview() {
     .await
     .unwrap();
     for (id, title, root, kind, episodes, have) in [
+        (1500, "Black Clover", "Black Clover", "TV", 12, 12),
+        (1501, "Black Clover Season 2", "Black Clover", "TV", 12, 11),
         (100, "Bakemonogatari", "Monogatari", "TV", 15, 15),
         (200, "Nisemonogatari", "Monogatari", "TV", 11, 8),
         (
@@ -1280,6 +1314,13 @@ async fn navigation_browser_preview() {
                 .await
                 .unwrap();
         }
+        if id == 1501 {
+            sqlx::query("INSERT INTO episode_airings(series_id,episode,airing_at,duration_minutes) VALUES(?,12,1767268800,24)")
+                .bind(row.id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
         if id == 1000 {
             seed_grabbed_torrent(&db, row.id, "active", "Episode", &[3]).await;
         }
@@ -1321,6 +1362,11 @@ async fn navigation_browser_preview() {
     let router = axum::Router::new()
         .route("/", axum::routing::get(super::super::pages::index))
         .route("/franchises/{id}", axum::routing::get(page))
+        .route("/wanted", axum::routing::get(crate::handlers::wanted::page))
+        .route(
+            "/calendar",
+            axum::routing::get(crate::handlers::calendar::page),
+        )
         .route("/library/groups", axum::routing::get(groups::page))
         .route(
             "/library/table",
@@ -1346,6 +1392,19 @@ async fn navigation_browser_preview() {
     let port = std::env::var("RYOKAN_NAVIGATION_PREVIEW_PORT").unwrap_or_else(|_| "18979".into());
     let address = format!("127.0.0.1:{port}");
     let listener = tokio::net::TcpListener::bind(&address).await.unwrap();
+    if std::env::var_os("RYOKAN_PLAYWRIGHT_MODULE").is_some() {
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = tokio::process::Command::new("node")
+            .arg("tests/library_navigation_browser.mjs")
+            .arg(format!("http://{address}"))
+            .status()
+            .await
+            .unwrap();
+        server.abort();
+        assert!(result.success());
+        return;
+    }
     println!("Franchise fixture ready at http://{address}");
     axum::serve(listener, router).await.unwrap();
 }

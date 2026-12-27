@@ -1390,6 +1390,10 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert!(html.contains("Release 702"));
+            assert_eq!(
+                badges(".wanted-row-slots a[href='/anime/anilist/701?episode=1'] .wanted-slot"),
+                ["E01"]
+            );
             assert_eq!(badges(".wanted-row-heading .provider-rating"), ["84%"]);
             assert_eq!(badges(".wanted-transfers .provider-rating"), ["91%"]);
         }

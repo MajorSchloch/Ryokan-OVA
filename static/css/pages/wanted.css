@@ -166,6 +166,12 @@
     gap: 4px;
 }
 
+.wanted-row-slots a { display: inline-flex; align-items: center; min-height: 30px; text-decoration: none; }
+.wanted-row-slots a:is(:hover, :focus-visible) .tag, .wanted-row-title:hover {
+    color: var(--accent);
+    text-decoration: underline;
+}
+
 .wanted-slot {
     font-family: var(--font-mono);
 }

@@ -189,6 +189,8 @@ struct CalendarPageTemplate {
 #[derive(Debug, Clone, Serialize)]
 pub struct EpisodeView {
     status: status::EpisodeStatus,
+    #[serde(skip)]
+    provider_id: i64,
     pub series_id: i64,
     pub series_title: String,
     pub cover_url: String,
@@ -340,6 +342,7 @@ pub async fn page(
                 .get(&(e.series_id, e.episode))
                 .cloned()
                 .unwrap_or_default(),
+            provider_id: i64::from(e.anilist_id),
             series_id: e.series_id,
             series_title: e.series_title,
             cover_url: e.cover_url,
@@ -1025,6 +1028,7 @@ mod tests {
     fn ev(series_id: i64, episode: i32, airing_at: i64, monitored: bool) -> EpisodeView {
         EpisodeView {
             status: status::EpisodeStatus::default(),
+            provider_id: 123,
             series_id,
             series_title: "Test".to_string(),
             cover_url: String::new(),

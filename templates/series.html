@@ -6,6 +6,7 @@
 
 {% block content %}
 <div data-title-page data-default-tab="episodes">
+<a class="btn btn-secondary btn-sm franchise-back" data-context-back hidden></a>
 <nav class="management-breadcrumb" aria-label="Library navigation"><a href="/?individual=0" data-library-back>Library</a>{% if let Some((parent_id,parent_title)) = parent_franchise %}<span aria-hidden="true">/</span><a href="/franchises/{{ parent_id }}" data-franchise-back>{{ parent_title }}</a>{% endif %}<span aria-hidden="true">/</span><span>Release</span></nav>
 <nav class="management-tabs" aria-label="Release sections"><a href="?tab=episodes" data-title-tab="episodes">Episodes</a><a href="?tab=downloads" data-title-tab="downloads">Downloads</a><a href="?tab=activity" data-title-tab="activity">Activity</a><a href="?tab=settings" data-title-tab="settings">Settings</a></nav>
 
@@ -94,7 +95,7 @@
             <a class="btn btn-primary" id="btn-track" href="/library/add?provider_id={{ detail.id }}">Add anime</a>
             {% endif %}
             {% if let Some((parent_id, parent_title)) = parent_franchise %}
-            <a href="/franchises/{{ parent_id }}" class="btn btn-secondary">Part of {{ parent_title }}</a>
+            <a href="/franchises/{{ parent_id }}" class="btn btn-secondary" data-franchise-back>Part of {{ parent_title }}</a>
             {% else if follow_anilist_id > 0 %}<a href="/library/groups/{{ follow_anilist_id }}/preview" class="btn btn-secondary">Explore franchise</a>{% endif %}
             {% if !anilist_url.is_empty() %}<a href="{{ anilist_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">AniList</a>{% endif %}
             {% if !mal_url.is_empty() %}<a href="{{ mal_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">MyAnimeList</a>{% endif %}
@@ -384,7 +385,7 @@
                    optimistic patches (cancel-pending's "deleted" flip in
                    series.js) can restore the correct no-file state
                    without waiting for the next /episodes poll. #}
-                <tr class="{% if ep.downloaded %}ep-row-have{% else if ep.quality_state == "grabbed" %}ep-row-queued{% else if ep.quality_state == "failed" %}ep-row-missing{% else if !ep.monitored %}ep-row-unmonitored{% else if ep.unaired %}ep-row-unaired{% else %}ep-row-missing{% endif %}" data-unaired="{{ ep.unaired }}" data-monitored="{{ ep.monitored }}" data-grab-pending="{{ ep.pending_grab }}">
+                <tr class="{% if ep.downloaded %}ep-row-have{% else if ep.quality_state == "grabbed" %}ep-row-queued{% else if ep.quality_state == "failed" %}ep-row-missing{% else if !ep.monitored %}ep-row-unmonitored{% else if ep.unaired %}ep-row-unaired{% else %}ep-row-missing{% endif %}" id="episode-{{ ep.number }}" tabindex="-1" data-unaired="{{ ep.unaired }}" data-monitored="{{ ep.monitored }}" data-grab-pending="{{ ep.pending_grab }}">
                     <td class="ep-col-status">
                         {% if ep.on_disk %}
                         <span class="ep-status-icon ep-have" title="On disk">
