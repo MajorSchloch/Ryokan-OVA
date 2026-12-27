@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use sqlx::SqlitePool;
 
 use super::subtitle_guard::{self, unlabelled};
-use super::{ImportOutcome, import_torrent, ready_wanted_video_indices, resolves_to_file_inside};
+use super::{
+    ImportOutcome, ImportUpdates, import_torrent, ready_wanted_video_indices,
+    resolves_to_file_inside,
+};
 use crate::AppState;
 use crate::models::{
     config, download_clients, grabbed_torrents as grabs, library_activity, pending_grabs,
@@ -193,6 +196,7 @@ async fn attempt(
     state: &AppState,
     cfg: &config::Config,
     hold: Hold,
+    updates: &mut ImportUpdates,
 ) -> Result<ImportOutcome, String> {
     let db = &state.db;
     let (_, paths) = hold.receipts()?;
@@ -315,20 +319,21 @@ async fn attempt(
         None,
         None,
         Some(&verified),
+        updates,
     )
     .await
 }
 
-pub(super) async fn run_due(state: &AppState, cfg: &config::Config) -> bool {
+pub(super) async fn run_due(state: &AppState, cfg: &config::Config, updates: &mut ImportUpdates) {
     if !matches!(cfg.post_processing_mode.as_str(), "hardlink" | "copy") {
-        return false;
+        return;
     }
     let hold = match due(&state.db, None).await {
         Ok(Some(hold)) => hold,
-        Ok(None) => return false,
+        Ok(None) => return,
         Err(e) => {
             tracing::warn!(%e,"Could not check retained subtitle retries");
-            return false;
+            return;
         }
     };
     let (id, grab, series, episode, n) = (
@@ -338,9 +343,8 @@ pub(super) async fn run_due(state: &AppState, cfg: &config::Config) -> bool {
         hold.episode,
         hold.attempt,
     );
-    let error = match attempt(state, cfg, hold).await {
-        Ok(ImportOutcome::Imported(_)) => return true,
-        Ok(ImportOutcome::WaitingForManualImport) => return false,
+    let error = match attempt(state, cfg, hold, updates).await {
+        Ok(ImportOutcome::Imported(_) | ImportOutcome::WaitingForManualImport) => return,
         Ok(ImportOutcome::WaitingForFileList | ImportOutcome::NotReady) => {
             CLIENT_UNAVAILABLE.into()
         }
@@ -375,5 +379,4 @@ pub(super) async fn run_due(state: &AppState, cfg: &config::Config) -> bool {
     event.grab_id = Some(grab);
     event.detail = serde_json::json!({"episodes":[episode],"attempt":n,"hold":id}).to_string();
     library_activity::append(&state.db, event).await;
-    false
 }

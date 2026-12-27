@@ -18,6 +18,8 @@ const RELEASE_SCAN_DEPTH: usize = 8;
 const RELEASE_SCAN_ENTRIES: usize = 10_000;
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type Links = BTreeMap<String, String>;
+mod imports;
+pub(crate) use imports::ImportUpdates;
 pub(crate) mod retirements;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -289,7 +291,7 @@ fn sync_files(
     source: &Path,
     aliases: Links,
     mut parents: HashSet<String>,
-) -> Result<bool, String> {
+) -> Result<(bool, Links), String> {
     let root = root.canonicalize().map_err(error)?;
     if !view.is_absolute()
         || !source.is_absolute()
@@ -451,7 +453,7 @@ fn sync_files(
     }
     let changed = current != desired;
     if old.pending.is_none() && !changed && old.links == desired && old.reserved == reserved {
-        return Ok(false);
+        return Ok((false, desired));
     }
     let state = State {
         version: 1,
@@ -473,15 +475,13 @@ fn sync_files(
     for name in current.keys().filter(|name| !desired.contains_key(*name)) {
         fs::remove_file(view.join(name)).map_err(error)?;
     }
-    save(
-        view,
-        &State {
-            links: desired,
-            pending: None,
-            ..state
-        },
-    )?;
-    Ok(changed)
+    let committed = State {
+        links: desired,
+        pending: None,
+        ..state
+    };
+    save(view, &committed)?;
+    Ok((changed, committed.links))
 }
 
 async fn publish_catalog(db: &SqlitePool, view: PathBuf, root: &Path) -> Result<(), String> {
@@ -513,24 +513,33 @@ async fn publish_catalog(db: &SqlitePool, view: PathBuf, root: &Path) -> Result<
     .map_err(error)?
 }
 
-pub async fn sync_with_paths(
+async fn sync_layout_with_paths(
     db: &SqlitePool,
     root: PathBuf,
     view: PathBuf,
     source: PathBuf,
-) -> Result<bool, String> {
+) -> Result<(bool, Links), String> {
     let _lock = LOCK.lock().await;
     let (aliases, parents) = aliases(db, &root, &view).await?;
     let target = view.clone();
     let media_root = root.clone();
-    let changed =
+    let layout =
         tokio::task::spawn_blocking(move || sync_files(&root, &view, &source, aliases, parents))
             .await
             .map_err(error)??;
     if let Err(error) = publish_catalog(db, target, &media_root).await {
         tracing::warn!(%error, "Could not export the Jellyfin franchise catalog");
     }
-    Ok(changed)
+    Ok(layout)
+}
+
+pub async fn sync_with_paths(
+    db: &SqlitePool,
+    root: PathBuf,
+    view: PathBuf,
+    source: PathBuf,
+) -> Result<bool, String> {
+    Ok(sync_layout_with_paths(db, root, view, source).await?.0)
 }
 
 /// Refresh storylines after a metadata sweep without scanning the media folders.
@@ -557,12 +566,20 @@ pub async fn refresh_companion_catalog(db: &SqlitePool) -> Result<(), String> {
 /// inside Jellyfin; it can differ from the media root inside Ryokan. Report
 /// a change only when the visible links have changed.
 pub async fn sync(db: &SqlitePool, media_root: &str) -> Result<bool, String> {
+    Ok(sync_layout(db, media_root).await?.0)
+}
+
+// Keep the exact aliases committed by this sync, even when no link changed.
+// The symlink targets refer to a mount visible only inside Jellyfin.
+async fn sync_layout(db: &SqlitePool, media_root: &str) -> Result<(bool, Option<Links>), String> {
     let view = super::paths::env_nonblank("RYOKAN_JELLYFIN_VIEW_ROOT");
     let source = super::paths::env_nonblank("RYOKAN_JELLYFIN_VIEW_SOURCE");
     match (view, source) {
-        (None, None) => Ok(false),
+        (None, None) => Ok((false, None)),
         (Some(view), Some(source)) if !media_root.is_empty() => {
-            sync_with_paths(db, media_root.into(), view.into(), source.into()).await
+            let (changed, links) =
+                sync_layout_with_paths(db, media_root.into(), view.into(), source.into()).await?;
+            Ok((changed, Some(links)))
         }
         _ => Err("Set both Jellyfin view paths and the Ryokan media root".into()),
     }

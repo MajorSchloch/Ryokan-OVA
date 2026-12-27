@@ -29,7 +29,7 @@ use crate::AppState;
 use crate::models::{
     config, episode_tags, local_metadata, log::LogCategory, metadata_cache, series,
 };
-use crate::services::jellyfin_view::retirements;
+use crate::services::jellyfin_view::{ImportUpdates, retirements};
 use crate::services::monitoring as monitoring_service;
 use crate::services::naming;
 use crate::services::post_processing::subtitle_guard;
@@ -330,6 +330,7 @@ pub async fn run_import(
     let mut report = ImportReport::default();
     let mut done_files = 0usize;
     let mut touched: Vec<Touched> = Vec::new();
+    let mut updates = ImportUpdates::default();
     // One listing of the media root, maintained as this run creates
     // folders, rather than a readdir per group on a runtime worker
     // (a network mount makes that the >5ms blocking case).
@@ -541,6 +542,7 @@ pub async fn run_import(
                     };
                     match outcome {
                         Ok(()) => {
+                            updates.installed(&row.folder_name, &dest, &[]);
                             gr.written += 1;
                             report.files_written += 1;
                             report.bytes_written += file.size_bytes;
@@ -764,6 +766,7 @@ pub async fn run_import(
             };
             match outcome {
                 Ok(()) => {
+                    updates.installed(&row.folder_name, &dest, &old);
                     retirements::installed(&state.db, &dest).await;
                     if let Some(receipt) = retirement {
                         receipt.commit(&state.db).await;
@@ -985,15 +988,7 @@ pub async fn run_import(
         }
     }
 
-    if let Err(e) = crate::services::jellyfin_view::sync(&state.db, &media_root).await {
-        logger::warn(
-            &state.db,
-            LogCategory::Library,
-            "Manual import: Jellyfin view synchronization failed",
-            &e,
-        )
-        .await;
-    }
+    updates.publish(state, &media_root).await;
     let summary = format!(
         "root={}, mode={}, created={}, merged={}, written={}, replaced={}, skipped={}, failed={}, bytes={}, cancelled={}",
         sess.root.display(),
@@ -1482,6 +1477,7 @@ mod tests {
     #[tokio::test]
     async fn imports_new_series_by_hardlink_and_tags_episodes() {
         let f = fixture("hardlink", false).await;
+        let server = crate::services::jellyfin::tests::capture_updates(&f.state, 204).await;
         let files = vec![
             candidate(&f.src, "Show/[G] Show - 01 [WEB 1080p].mkv", Some(1)),
             candidate(&f.src, "Show/[G] Show - 02 [WEB 1080p].mkv", Some(2)),
@@ -1515,6 +1511,18 @@ mod tests {
 
         let season = f.media.join("Show - Title").join("Season 01");
         let dest1 = season.join("[G] Show - 01 [WEB 1080p].mkv");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), "/jf/Library/Media/Updated");
+        assert_eq!(
+            requests[0].body_json::<serde_json::Value>().unwrap(),
+            serde_json::json!({
+                "Updates": [
+                    {"Path": dest1, "UpdateType":"Created"},
+                    {"Path": season.join("[G] Show - 02 [WEB 1080p].mkv"), "UpdateType":"Created"}
+                ]
+            })
+        );
         assert!(dest1.exists());
         assert!(season.join("[G] Show - 02 [WEB 1080p].mkv").exists());
         assert!(!season.join("[G] Show - NCOP.mkv").exists());

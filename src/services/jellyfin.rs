@@ -4,6 +4,20 @@ use std::sync::Arc;
 
 pub(crate) mod decisions;
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub(crate) enum UpdateType {
+    Created,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct MediaUpdate {
+    pub path: String,
+    pub update_type: UpdateType,
+}
+
 #[derive(Clone)]
 pub struct JellyfinClient {
     base_url: String,
@@ -46,6 +60,8 @@ impl JellyfinClient {
     pub fn new(url: &str, api_key: &str) -> Self {
         let http = Client::builder()
             .timeout(std::time::Duration::from_secs(10))
+            // A 307/308 can forward private library paths to another host.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("Failed to build HTTP client");
 
@@ -116,23 +132,31 @@ impl JellyfinClient {
             .map_err(|e| format!("Jellyfin response parse failed: {}", e))
     }
 
-    async fn post_empty(&self, endpoint: &str) -> Result<(), String> {
+    async fn post(&self, endpoint: &str, body: Option<&serde_json::Value>) -> Result<(), String> {
         if !self.is_configured() {
             return Err("Jellyfin is not configured".to_string());
         }
 
         let url = format!("{}{}", self.base_url, endpoint);
-        let resp = self
+        let mut req = self
             .http
             .post(url)
-            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .header(reqwest::header::AUTHORIZATION, self.auth_header());
+        if let Some(body) = body {
+            req = req.json(body);
+        }
+        let resp = req
             .send()
             .await
-            .map_err(|e| format!("Jellyfin request failed: {}", e))?;
+            .map_err(|e| format!("Jellyfin request failed: {}", e.without_url()))?;
 
         let status = resp.status();
         if let Some(rejected) = rejected_key(status) {
             return Err(rejected);
+        }
+        if !status.is_success() && body.is_some() {
+            // A proxy error can echo the entire list of private paths.
+            return Err(format!("Jellyfin media update failed ({status})"));
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -154,7 +178,20 @@ impl JellyfinClient {
     }
 
     pub async fn refresh_library(&self) -> Result<(), String> {
-        self.post_empty("/Library/Refresh").await
+        self.post("/Library/Refresh", None).await
+    }
+
+    /// Ask Jellyfin's filesystem monitor to check only the changed paths.
+    /// Queueing a full scan here would cancel one already in progress.
+    pub(crate) async fn report_updates(&self, updates: &[MediaUpdate]) -> Result<(), String> {
+        for batch in updates.chunks(128) {
+            self.post(
+                "/Library/Media/Updated",
+                Some(&serde_json::json!({"Updates": batch})),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn find_items(&self, search_term: &str) -> Result<Vec<JellyfinItem>, String> {
@@ -270,13 +307,71 @@ pub(crate) fn is_local_address(lower: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // ── Auth: the header Jellyfin 10.11+ accepts ────────────────────
 
     use wiremock::matchers::{header, header_exists, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(crate) async fn capture_updates(state: &crate::AppState, status: u16) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/jf/Library/Media/Updated"))
+            .and(header("Authorization", "MediaBrowser Token=\"test-key\""))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        *state.jellyfin.write().await = Some(JellyfinClient::new(
+            &format!("{}/jf/", server.uri()),
+            "test-key",
+        ));
+        server
+    }
+
+    #[tokio::test]
+    async fn jellyfin_batches_paths_and_never_redirects_or_falls_back_to_full_scan() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/Library/Media/Updated"))
+            .and(header("Authorization", "MediaBrowser Token=\"test-key\""))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = JellyfinClient::new(&server.uri(), "test-key");
+        let paths = (0..129)
+            .map(|i| MediaUpdate {
+                path: format!("/library/Example/Season 01/E{i:02}.mkv"),
+                update_type: UpdateType::Created,
+            })
+            .collect::<Vec<_>>();
+        client.report_updates(&[]).await.unwrap();
+        client.report_updates(&paths).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].body_json::<serde_json::Value>().unwrap()["Updates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            128
+        );
+        assert_eq!(
+            requests[1].body_json::<serde_json::Value>().unwrap(),
+            serde_json::json!({"Updates":[{"Path":"/library/Example/Season 01/E128.mkv","UpdateType":"Created"}]})
+        );
+        server.verify().await;
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/Library/Media/Updated"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", "/Library/Refresh"))
+            .mount(&server)
+            .await;
+        assert!(client.report_updates(&paths[..1]).await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
 
     /// A server that answers only the `Authorization: MediaBrowser`
     /// scheme with the right key, the way Jellyfin 12 does with legacy

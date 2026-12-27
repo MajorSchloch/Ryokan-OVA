@@ -1468,8 +1468,25 @@ async fn explicit_episode_request_replaces_only_the_requested_episode() {
             vec![complete_file(incoming)],
         ));
         let state = build_test_app_state(db.clone(), Some(client));
+        // A server refusing targeted updates must not fail the import or
+        // trigger a full scan. Kept episodes must not be reported.
+        let server = crate::services::jellyfin::tests::capture_updates(&state, 503).await;
         post_processing::run_once(&state).await;
         let replaces = explicit && incoming == "Show - 01.mkv";
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), usize::from(replaces));
+        if replaces {
+            assert_eq!(requests[0].url.path(), "/jf/Library/Media/Updated");
+            assert_eq!(
+                requests[0].body_json::<serde_json::Value>().unwrap(),
+                serde_json::json!({
+                    "Updates": [
+                        {"Path": season.join("Show - S01E01.mkv"), "UpdateType":"Deleted"},
+                        {"Path": media.join("Show/Season 01/Show - S01E01.mkv"), "UpdateType":"Created"}
+                    ]
+                })
+            );
+        }
         assert_eq!(season.join("Show - S01E01.mkv").exists(), !replaces);
         assert_eq!(
             std::fs::read_to_string(season.join("Show - S01E02.mkv")).unwrap(),

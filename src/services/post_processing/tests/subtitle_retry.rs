@@ -238,6 +238,7 @@ async fn retained_retry_imports_only_the_gap_and_preserves_receipts() {
     let before = receipts(&state.db).await;
     let old: Vec<String> = serde_json::from_str(&before.1).unwrap();
     let restarted = build_test_app_state(state.db.clone(), Some(client.clone()));
+    let server = crate::services::jellyfin::tests::capture_updates(&restarted, 204).await;
     post_processing::run_once(&restarted).await;
     let after = receipts(&state.db).await;
     assert_eq!(
@@ -268,6 +269,17 @@ async fn retained_retry_imports_only_the_gap_and_preserves_receipts() {
     let history:Vec<i32>=sqlx::query_scalar("SELECT episode_number FROM episode_grab_history WHERE state='completed' ORDER BY episode_number").fetch_all(&state.db).await.unwrap();
     assert_eq!(history, [1, 2, 3]);
     assert_eq!(client.writes.load(Ordering::SeqCst), 0);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "the next idle pass must send nothing");
+    assert_eq!(requests[0].url.path(), "/jf/Library/Media/Updated");
+    let body = requests[0].body_json::<serde_json::Value>().unwrap();
+    let path = Path::new(body["Updates"][0]["Path"].as_str().unwrap());
+    assert!(path.starts_with(library.join(TITLE)) && path.is_file());
+    assert!(path.with_extension("en.srt").is_file());
+    assert_eq!(
+        body,
+        serde_json::json!({"Updates":[{"Path":path,"UpdateType":"Created"}]})
+    );
 }
 
 async fn attempts(db: &sqlx::SqlitePool) -> Vec<String> {
