@@ -2,6 +2,7 @@
 //! identify folders and links, and never double as provider IDs.
 pub(crate) mod companion;
 pub mod follow;
+mod main_release;
 pub(super) mod playback_storylines;
 pub mod preview;
 mod sequence;
@@ -87,6 +88,8 @@ pub(super) struct GroupsPage {
 pub(super) struct Group {
     pub(super) page_id: Option<String>,
     pub(super) owner: Option<i64>,
+    /// Ordered display sources only. Storage and follows retain their original identities.
+    pub(super) metadata_release_ids: Vec<i64>,
     pub(super) title: String,
     pub(super) tracked: usize,
     pub(super) outside: usize,
@@ -168,6 +171,7 @@ pub(super) struct Entry {
     pub(super) date: String,
     pub(super) season: String,
     pub(super) series_id: Option<i64>,
+    upcoming: bool,
     pub(super) files: String,
     pub(super) watch_predecessors: Vec<i64>,
     links: Vec<RelationLabel>,
@@ -190,9 +194,13 @@ pub(super) fn watch_sequence(entries: &[Entry]) -> Option<Vec<i64>> {
 
 fn catalog_sequence(entries: &[Entry]) -> Option<Vec<i64>> {
     let members: HashSet<_> = entries.iter().map(|entry| entry.provider_id).collect();
+    sequence_within(entries, &members)
+}
+
+fn sequence_within(entries: &[Entry], members: &HashSet<i64>) -> Option<Vec<i64>> {
     let mut successors = HashMap::new();
     let mut preceded = HashSet::new();
-    for entry in entries {
+    for entry in entries.iter().filter(|e| members.contains(&e.provider_id)) {
         for id in entry
             .watch_predecessors
             .iter()
@@ -583,6 +591,7 @@ impl Catalog {
             groups.push(Group {
                 page_id,
                 owner,
+                metadata_release_ids: main_release::candidates(&rows, owner),
                 title,
                 tracked,
                 outside: rows.len() - tracked,
@@ -777,6 +786,11 @@ async fn load_catalog(
         let e = catalog.entries.entry(id).or_default();
         e.mal_id = s.mal_id.or(e.mal_id);
         e.series_id = Some(s.id);
+        e.upcoming = super::availability::upcoming_status(&s.status)
+            || (s.status.is_empty()
+                && e.related
+                    .as_ref()
+                    .is_some_and(|r| super::availability::upcoming_status(&r.status)));
         e.library_provider_id = Some(s.anilist_id);
         e.sequence = e.sequence.take().filter(|proof| proof.matches(&s));
         e.folder_name = s.folder_name;

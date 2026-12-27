@@ -53,6 +53,8 @@ Automatic updates start after the first successful library activation. Set `Enab
 
 Starting with 0.16.0, Companion uses the **main release selected by Ryokan** for the grouped series, even when a prequel comes first in watch order. The franchise keeps its name and Jellyfin identity. Companion reads the main release's local provider ID, original title, synopsis, year, rating and genres. It looks for a local poster and backdrop and can reuse the original season cover without its format label.
 
+With 0.16.1, Ryokan can publish an ordered list of eligible releases in `metadataReleaseIds`. Companion uses the first one with an indexed season and matching local provider identity. For example, a group created from a recap can use Season 2 until Season 1 arrives. An empty list leaves the group alone. Older catalogs still use the owner. Switching sources requires matching evidence for the previously generated details and the new release. Ownership, watch order and season slots stay unchanged.
+
 Automatic updates also check existing groups. Companion corrects a mismatched provider ID in place when the catalog, registered folder, main release NFO and indexed season agree. Missing details can arrive later. Locked and renamed groups, conflicting identities and franchises in playback are left alone. No episode or playback records need to move.
 
 Jellyfin stores uploaded and downloaded artwork together. Companion fills empty image slots and keeps existing images, including custom uploads. To change an existing poster, use **Edit images** on that series in Jellyfin.

@@ -21,6 +21,8 @@ def run(args, root, container, base):
         parts = [release(owner - 1, title + " Prelude", "tv", "prequel", owner),
                  release(owner, title + " Main")]
         guide = group(owner, title, [{"title": "Main", "releases": parts}], parts)
+        if i == 1:  # Existing unbound series can repair drift under the new catalog too.
+            guide["metadataReleaseIds"] = [owner]
         guide["franchiseId"] = "ryokan:" + uuid.uuid4().hex
         guides.append(guide)
     write_media(root, container, [part for g in guides for part in g["route"]])
@@ -35,6 +37,11 @@ def run(args, root, container, base):
 
     owner_cover, custom_cover, backdrop = png("orange"), png("green"), png("red")
     for g in guides:
+        prelude = media / g["route"][0]["alias"] / "tvshow.nfo"
+        xml = ET.parse(prelude)
+        ET.SubElement(xml.getroot(), "plot").text = "An earlier chapter"
+        ET.SubElement(xml.getroot(), "year").text = "2019"
+        xml.write(prelude, encoding="utf-8")
         folder = media / g["route"][1]["alias"]
         poster = folder / "poster.png"
         poster.unlink()  # write_media hardlinks every release cover to the same blue image.
@@ -65,7 +72,7 @@ def run(args, root, container, base):
         assert xml.findtext("title") == guide["title"]
         assert {e.get("type"): e.text for e in xml.findall("uniqueid")} == {
             "RyokanFranchise": guide["franchiseId"], "AniList": str(guide["ownerId"])}
-        assert xml.findtext("originaltitle") == guide["title"] + " Original"
+        assert xml.findtext("originaltitle") == guide["title"] + " Original", path.read_text()
         assert xml.findtext("year") == "2021" and xml.findtext("rating") == "8.5"
         assert xml.findtext("plot") == "The owner plot" and xml.findtext("genre") == "Adventure"
 
@@ -118,6 +125,7 @@ def run(args, root, container, base):
         paths[key].write_text(f'<tvshow><title>{g["title"]}</title><plot>The owner plot</plot>'
                               f'<genre>Adventure</genre><uniqueid type="RyokanFranchise">{g["franchiseId"]}'
                               '</uniqueid></tvshow>')
+    before_index_update = item(custom)
     protected = {key: paths[key].read_bytes() for key in (locked, conflict)}
     source = media / guides[3]["route"][1]["alias"] / "tvshow.nfo"
     xml = ET.parse(source)
@@ -150,7 +158,7 @@ def run(args, root, container, base):
 
     previous = app.call("/RyokanCompanion/Health").get("lastFullCheck")
     app.call(config, "POST", dict(app.call(config), EnableAutomaticUpdates=True), 204)
-    for scan in range(3):
+    for scan in range(4):
         app.run_task("RefreshLibrary")
         previous = wait_for(lambda: completed(previous), 120)
         assert episodes() == before and progress() == saved
@@ -174,14 +182,53 @@ def run(args, root, container, base):
             assert item(key)["ProviderIds"]["AniList"] == str(g["ownerId"] - 1)
         if not scan:
             sparse.write_bytes(sources[sparse])
+            # Simulate interruption between the generated NFO and the series
+            # update. The unrelated previous ID is not a catalog member.
+            assert ET.parse(paths[custom]).find("uniqueid[@type='AniList']").get("ryokanPrevious")
+            committed = paths[custom].read_bytes()
+            app.call(f"/Items/{custom}", "POST", before_index_update, 204)
+            paths[custom].write_bytes(committed)
+            assert item(custom)["ProviderIds"]["AniList"] == before_index_update["ProviderIds"]["AniList"]
             continue
         assert all(path.read_bytes() == data for path, data in sources.items())
         stamps = [path.stat().st_mtime_ns for path in (*paths.values(), paths[missing].parent / "folder.png")]
-        if scan == 2:
+        if scan == 3:
             assert stamps == initial
-        else:
+        elif scan == 2:
+            assert ET.parse(paths[custom]).find("uniqueid[@type='AniList']").get("ryokanPrevious") is None
             initial = stamps
-    print("Verified franchise owner metadata, missing and custom art, locks, stable IDs and viewer progress.")
+    # Older release files can lack the synopsis and genre present in the
+    # grouped metadata. The season still has its verified local synopsis.
+    legacy = media / guides[0]["route"][1]["alias"] / "tvshow.nfo"
+    xml = ET.parse(legacy)
+    for field in ("plot", "genre"):
+        xml.getroot().remove(xml.find(field))
+    xml.write(legacy, encoding="utf-8")
+    sources[legacy] = legacy.read_bytes()
+    # Older generated sidecars only identified the catalog owner. Verify that
+    # exact source before moving to an earlier main release. Leave edits alone.
+    xml = ET.parse(paths[custom])
+    xml.find("uniqueid[@type='AniList']").attrib.pop("ryokanSource", None)
+    xml.write(paths[custom], encoding="utf-8")
+    app.call(f"/Items/{missing}", "POST", dict(item(missing), Overview="Viewer edit"), 204)
+    protected[missing] = paths[missing].read_bytes()
+    for guide in guides[:2]:
+        guide["metadataReleaseIds"] = [part["aniListId"] for part in guide["route"]]
+    (media / ".ryokan-franchises.json").write_text(json.dumps({
+        "schemaVersion": 1, "franchises": guides, "retirementRevision": 0, "retirements": [],
+    }))
+    app.run_task("RefreshLibrary")
+    wait_for(lambda: completed(previous), 120)
+    current = item(custom)
+    expected = str(guides[0]["route"][0]["aniListId"])
+    assert current["ProviderIds"]["AniList"] == expected and current["ProductionYear"] == 2019
+    assert current["Overview"] == "An earlier chapter" and not current.get("CommunityRating")
+    assert ET.parse(paths[custom]).findtext("uniqueid[@type='AniList']") == expected
+    assert item(missing)["Overview"] == "Viewer edit" and paths[missing].read_bytes() == protected[missing]
+    assert cover(custom) == custom_cover and cover(missing) == owner_cover
+    assert episodes() == before and progress() == saved
+    assert all(path.read_bytes() == data for path, data in sources.items())
+    print("Verified metadata promotion, missing and custom art, edits, locks, stable IDs and viewer progress.")
 
 
 if __name__ == "__main__":

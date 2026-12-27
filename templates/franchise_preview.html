@@ -20,7 +20,7 @@
     <input type="hidden" name="owner" value="{{ id }}">
     {% else %}
     <div class="form-group">
-        <label for="franchise-owner">Main title</label>
+        <label for="franchise-owner">Release to follow from</label>
         <select id="franchise-owner" name="owner" required>
             <option value="">Choose a release</option>
             {% for row in rows %}{% if row.entry.provider_id > 0 %}<option value="{{ row.entry.provider_id }}">{{ row.entry.title }}</option>{% endif %}{% endfor %}
@@ -72,13 +72,13 @@
     <details class="follow-editor-advanced"{% if advanced_open || files_requested || owner.is_none() %} open{% endif %}>
         <summary>Advanced organization</summary>
         <div class="follow-editor-advanced-body">
-            <p class="form-hint">Review the main title, release identifiers, and proposed folder names.</p>
+            <p class="form-hint">This release anchors the follow and supplies the default folder name. Ryokan chooses the franchise artwork and rating separately.</p>
             <div class="follow-editor-organization-fields">
-                <div class="form-group"><label for="franchise-owner">Main title</label><select id="franchise-owner" name="owner" required>
+                <div class="form-group"><label for="franchise-owner">Release to follow from</label><select id="franchise-owner" name="owner" required>
                     <option value="">Choose a release</option>
                     {% for row in rows %}<option value="{{ row.entry.provider_id }}"{% if owner.as_ref() == Some(&row.entry.provider_id) %} selected{% endif %}>{{ row.entry.title }}</option>{% endfor %}
                 </select></div>
-                <div class="form-group"><label for="franchise-name">Franchise name <span class="form-hint">(optional)</span></label><input id="franchise-name" name="name" type="text" value="{{ name_override }}" placeholder="Use the main title"></div>
+                <div class="form-group"><label for="franchise-name">Franchise name <span class="form-hint">(optional)</span></label><input id="franchise-name" name="name" type="text" value="{{ name_override }}" placeholder="Use the release title"></div>
             </div>
             <div class="follow-editor-preview-actions">
                 <button class="btn btn-secondary" type="submit" name="advanced" value="1">Update organization preview</button>
@@ -88,7 +88,7 @@
                 <h3 id="franchise-folder">Proposed folders</h3>
                 <p class="form-hint">Saving the follow keeps existing folders and files in place. Folder moves require a separate migration.</p>
                 {% for issue in file_issues %}<p>{{ issue }}</p>{% endfor %}
-                {% if owner.is_none() %}<p>Choose the main title to preview its organization.</p>
+                {% if owner.is_none() %}<p>Choose a release to preview its folder layout.</p>
                 {% else if folder.is_empty() %}<p>Set a media root in Settings to see proposed paths.</p>
                 {% else %}
                 <p><code>{{ folder }}/</code></p>

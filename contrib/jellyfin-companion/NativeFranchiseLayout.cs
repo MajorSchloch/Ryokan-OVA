@@ -343,16 +343,19 @@ internal static class NativeViewBuilder
         }
         if (previous is null)
         {
-            var owner = sources.GetValueOrDefault(guide.Owner);
+            var sourceId = legacy ? guide.Owner : guide.MetadataSeason(regular)?.AniListId;
+            var owner = sourceId.HasValue ? sources.GetValueOrDefault(sourceId.Value) : null;
+            var metadata = !legacy && owner is not null && sourceId is int id
+                ? FranchiseMetadata.Read(guide, id, owner.Path) : null;
+            if (guide.MetadataReleaseIds is not null && metadata is null && !legacy) owner = null;
             var series = new XElement("tvshow",
                 new XElement("title", title), new XElement("plot", owner?.Overview),
                 owner?.Genres.Select(genre => new XElement("genre", genre)),
                 new XElement("uniqueid", new XAttribute("type", "RyokanFranchise"), guide.FranchiseId));
             if (legacy) CopyPoster(owner, stage);
-            else if (owner is not null && regular.Any(s => s.AniListId == guide.Owner)
-                && FranchiseMetadata.Read(guide, owner.Path) is { } metadata)
+            else if (owner is not null && metadata is not null)
             {
-                metadata.Apply(series);
+                metadata.WithLocalDetails(owner.Overview, owner.Genres).Apply(series);
                 FranchiseArtwork.Supply(stage, owner.Path, owner);
             }
             WriteNfo(Path.Combine(stage, "tvshow.nfo"), series);
@@ -460,7 +463,7 @@ internal static class NativeViewBuilder
             new XElement("plot", cover?.Overview), ContentTags(parent),
             new XElement("uniqueid", new XAttribute("type", "RyokanFranchise"), guide.FranchiseId));
         if (cover is not null && seasons.Single(s => s.AniListId == guide.Owner && !s.IsSpecials) is { } anchor
-            && FranchiseMetadata.Read(guide, anchor.SourceFolder) is { } metadata)
+            && FranchiseMetadata.Read(guide, anchor.AniListId, anchor.SourceFolder) is { } metadata)
         {
             metadata.Apply(series);
             FranchiseArtwork.Supply(stage, anchor.SourceFolder, cover);
