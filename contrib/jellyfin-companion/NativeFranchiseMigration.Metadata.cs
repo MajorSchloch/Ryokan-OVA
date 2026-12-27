@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using System.Xml;
 using System.Xml.Linq;
 using MediaBrowser.Controller.Entities;
@@ -14,7 +15,10 @@ public sealed partial class NativeFranchiseMigration
     private async Task RefreshFranchiseMetadata(FranchiseCatalog catalog, string root, HashSet<string> scope,
         SyncPass pass, CancellationToken token)
     {
-        foreach (var group in state.Presentation().Values)
+        var groups = state.Presentation().Values;
+        pass.MetadataScope = groups.Where(g => g.Guide is { } guide && InScope(guide, scope))
+            .Select(g => g.Guide!.FranchiseId).ToHashSet(StringComparer.Ordinal);
+        foreach (var group in groups)
         {
             token.ThrowIfCancellationRequested();
             if (ScanRunning()) return;
@@ -25,124 +29,205 @@ public sealed partial class NativeFranchiseMigration
                 || !catalog.Franchises.Any(g => g.FranchiseId == guide.FranchiseId && SameGuide(g, guide))
                 || !NativeViewBuilder.IsBelow(layout.SeriesPath, NativeLayoutState.LibraryPath)
                 || guide.MetadataSeason(layout.Seasons) is not { } owner
-                || guide.Releases.Single(r => r.AniListId == owner.AniListId) is not { Alias: { } alias }
-                || owner.SourceFolder != Path.Combine(root, alias)
                 || group.Features?.Any(f => f.ReleaseId == owner.AniListId) == true) continue;
 
             try
             {
-                var seasonPath = Path.GetDirectoryName(owner.Videos[0].TargetPath);
-                if (seasonPath is null || new DirectoryInfo(layout.SeriesPath).LinkTarget is not null || PlayingSeries(layout)
+                if (new DirectoryInfo(layout.SeriesPath).LinkTarget is not null || PlayingSeries(layout)
                     || library.FindByPath(layout.SeriesPath, true) is not Series series || series.Path != layout.SeriesPath
-                    || series.IsLocked || series.LockedFields.Length != 0
-                    || series.Name != (group.CorrectedTitle ?? layout.Title)
                     || series.GetProviderId("RyokanFranchise") != layout.FranchiseId
-                    || library.FindByPath(seasonPath, true) is not Season season || season.Path != seasonPath
-                    || !PresentationRegistry.IndexMatches(group, series.Id, library)
-                    || season.ParentId != series.Id || season.IndexNumber != owner.Number
-                    || !NativeViewBuilder.HasProvider(season, owner.AniListId)
-                    || FranchiseMetadata.Read(guide, owner.AniListId, owner.SourceFolder) is not { } metadata) continue;
+                    || !PresentationRegistry.IndexMatches(group, series.Id, library)) continue;
 
+                void Status(string[] kept, params string[] conflicts) =>
+                    pass.Metadata[guide.FranchiseId] = new(guide.Title, kept, conflicts);
+                if (series.IsLocked)
+                {
+                    Status(["Locked series"]);
+                    continue;
+                }
                 var path = Path.Combine(layout.SeriesPath, "tvshow.nfo");
                 if (ReadTitleFile(path) is not { } text || FranchiseMetadata.Parse(text) is not { } nfo
                     || !FranchiseMetadata.Owned(nfo, layout.FranchiseId)
-                    || nfo.Elements("title").SingleOrDefault()?.Value != series.Name) continue;
+                    || nfo.Elements("title").SingleOrDefault() is not { HasElements: false } title) continue;
+                if (VerifiedSource(guide, owner, root, series, () => Status([], "Main release provider ID")) is not { } source)
+                    continue;
+                var (season, metadata) = source;
+                var binding = nfo.Elements("uniqueid").SingleOrDefault(e => (string?)e.Attribute("type") != "RyokanFranchise");
+                var current = series.GetProviderId(metadata.Provider);
+                var indexed = FranchiseMetadata.Indexed(series, metadata.Provider, current ?? "");
+                var kept = new List<string>();
+                // Display titles belong to the separate, guarded title pass.
+                if (title.Value != series.Name || series.Name != (group.CorrectedTitle ?? layout.Title)
+                    || series.LockedFields.Contains(MetadataField.Name)) kept.Add("Name");
 
-                // A verified season can supply its own synopsis. Retain existing
-                // genres on sparse releases only where both local records agree.
-                var genres = nfo.Elements("genre").Select(e => e.Value).SequenceEqual(series.Genres)
-                    ? series.Genres : [];
-                metadata = metadata.WithLocalDetails(season.Overview, genres);
-                if (!PrepareMetadataSource(nfo, guide, layout, series, owner.AniListId, metadata, root, out var previous)) continue;
+                if (binding is not null && ((string?)binding.Attribute("type") != metadata.Provider
+                    || (current != binding.Value && !(current is null && binding.Value == metadata.Value)
+                        && (string?)binding.Attribute("ryokanPrevious") != indexed.Stamp())))
+                {
+                    Status(kept.ToArray(), "Provider ID");
+                    continue;
+                }
+                if (FranchiseMetadata.Stored(nfo, metadata.Provider, binding?.Value ?? "") is not { } file) continue;
+                var locks = series.LockedFields.ToArray();
+                var plan = PlanMetadata(guide, layout, root, series, binding, file, indexed, metadata, locks);
+                if (plan is null)
+                {
+                    Status([.. kept, "Unverified previous source"]);
+                    continue;
+                }
 
-                // Commit the sidecar first. If Jellyfin stops before the item update,
-                // the next check can still finish it without another library scan.
-                if (metadata.Apply(nfo, previous) && !ReplaceGeneratedFile(path, text, nfo.ToString())) continue;
-                if (ScanRunning() || PlayingSeries(layout)) continue;
-                await ApplyOwner(series, season, owner, metadata, token).ConfigureAwait(false);
+                Status(kept.Concat(plan.Fields.Local).Concat(plan.Fields.Held.Except(plan.Conflicts))
+                    .Distinct().ToArray(), plan.Conflicts);
+                var next = plan.ForIndex(indexed);
+                var indexChanged = next.Stamp() != indexed.Stamp();
+                // Recheck the index before either write. Keep an exact before
+                // and after receipt until Jellyfin confirms the intended merge.
+                Series? Unchanged()
+                {
+                    if (ScanRunning() || PlayingSeries(layout)
+                        || library.FindByPath(layout.SeriesPath, true) is not Series fresh
+                        || fresh.Id != series.Id || fresh.IsLocked || !locks.SequenceEqual(fresh.LockedFields)
+                        || fresh.GetProviderId("RyokanFranchise") != layout.FranchiseId
+                        || FranchiseMetadata.Indexed(fresh, metadata.Provider, fresh.GetProviderId(metadata.Provider) ?? "")
+                            .Stamp() != indexed.Stamp()) return null;
+                    return fresh;
+                }
+                var receipt = JsonSerializer.Serialize(plan.Fields);
+                if (binding is null || file.Stamp() != plan.Sidecar.Stamp() || indexChanged
+                    || binding.Attribute("ryokanPrevious") is not null || (string?)binding.Attribute("ryokanFields") != receipt)
+                {
+                    var before = nfo.ToString();
+                    if (binding is null)
+                    {
+                        binding = new XElement("uniqueid", new XAttribute("type", metadata.Provider));
+                        nfo.Add(binding);
+                    }
+                    binding.Value = metadata.Value;
+                    plan.Sidecar.UpdateFields(nfo, file);
+                    binding.SetAttributeValue("ryokanSource", plan.Sidecar.Stamp());
+                    binding.SetAttributeValue("ryokanFields", receipt);
+                    binding.SetAttributeValue("ryokanPrevious", indexChanged ? indexed.Stamp() : null);
+                    binding.SetAttributeValue("ryokanNext", indexChanged ? next.Stamp() : null);
+                    binding.SetAttributeValue("ryokanBefore", indexChanged
+                        ? JsonSerializer.Serialize(FranchiseFields.From(indexed)) : null);
+                    var changed = nfo.ToString();
+                    if (changed != before && (Unchanged() is null || !ReplaceGeneratedFile(path, text, changed))) continue;
+                    if (changed != before) text = changed;
+                }
+                if (!indexChanged && series.HasImage(ImageType.Primary) && series.HasImage(ImageType.Backdrop)) continue;
+                if (Unchanged() is not { } target || ReadTitleFile(path) != text) continue;
+                await ApplyOwner(target, season, owner, next, indexChanged, token).ConfigureAwait(false);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or XmlException
-                or InvalidDataException or InvalidOperationException or ArgumentException)
+                or JsonException or InvalidDataException or InvalidOperationException or ArgumentException)
             {
                 log.LogWarning(error, "Could not apply main release metadata for {Id}. Will retry.", guide.FranchiseId);
             }
         }
     }
 
-    private bool PrepareMetadataSource(XElement nfo, FranchiseGuide guide, NativeLayout layout, Series series,
-        int sourceId, FranchiseMetadata metadata, string root, out string? previousStamp)
+    private (Season Season, FranchiseMetadata Data)? VerifiedSource(FranchiseGuide guide, NativeSeason slot,
+        string root, Series series, Action? identityConflict = null)
     {
-        previousStamp = null;
-        var binding = nfo.Elements("uniqueid").SingleOrDefault(e => (string?)e.Attribute("type") != "RyokanFranchise");
-        var current = series.GetProviderId(metadata.Provider);
+        if (slot.Videos.Length == 0 || guide.Releases.SingleOrDefault(r => r.AniListId == slot.AniListId) is not { Alias: { } alias }
+            || slot.SourceFolder != Path.Combine(root, alias)
+            || Path.GetDirectoryName(slot.Videos[0].TargetPath) is not { } path
+            || library.FindByPath(path, true) is not Season season || season.Path != path
+            || season.ParentId != series.Id || season.IndexNumber != slot.Number
+            || !NativeViewBuilder.HasProvider(season, slot.AniListId)
+            || FranchiseMetadata.Read(guide, slot.AniListId, slot.SourceFolder, identityConflict) is not { } data) return null;
+        return (season, data.WithSynopsis(season.Overview));
+    }
+
+    private FranchiseReconciliation? PlanMetadata(FranchiseGuide guide, NativeLayout layout, string root, Series series,
+        XElement? binding, FranchiseMetadata file, FranchiseMetadata live, FranchiseMetadata source, MetadataField[] locks)
+    {
+        FranchiseMetadata? PriorSource(string value)
+        {
+            if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var number) || number == 0)
+                return null;
+            var id = source.Provider == "MyAnimeList" ? -number : number;
+            return layout.Seasons.Where(s => s.AniListId == id && !s.IsSpecials).ToArray() is [var prior]
+                ? VerifiedSource(guide, prior, root, series)?.Data : null;
+        }
+
         if (binding is null)
         {
-            if (current is null || current == metadata.Value) return true;
-            if (sourceId != guide.Owner) return false;
-            // Legacy unbound groups can have an unrelated automatic provider
-            // match. Save the exact indexed state before committing the NFO.
-            previousStamp = FranchiseMetadata.Indexed(series, metadata.Provider, current).Stamp();
-            return true;
+            // The original, unbound view sometimes acquired a provider's
+            // automatic match. Only the verified catalog owner can repair it.
+            var wrongMatch = live.Value.Length > 0 && live.Value != source.Value;
+            if (wrongMatch && (source.Value != Math.Abs((long)guide.Owner).ToString(CultureInfo.InvariantCulture)
+                || locks.Length != 0 || series.Name != (state.Find(layout.SeriesPath)?.CorrectedTitle ?? layout.Title))) return null;
+            return FranchiseReconciliation.Initial(file, live, source, wrongMatch ? PriorSource(live.Value) : null, locks);
         }
-        if ((string?)binding.Attribute("type") != metadata.Provider) return false;
-        if (binding.Value == metadata.Value && (current is null || current == metadata.Value)) return true;
 
-        // A newly available earlier season may replace only Companion's own
-        // verified previous binding. A different live provider is an edit,
-        // unless we stopped between committing this sidecar and the DB write.
-        if (current is null) return false;
-        var indexed = FranchiseMetadata.Indexed(series, metadata.Provider, current);
-        previousStamp = indexed.Stamp();
-        if (binding.Value == metadata.Value)
-            return (string?)binding.Attribute("ryokanPrevious") == previousStamp
-                && (string?)binding.Attribute("ryokanSource") == metadata.Stamp() && metadata.Matches(nfo);
-        if (guide.MetadataReleaseIds is null || current != binding.Value
-            || !int.TryParse(current, NumberStyles.None, CultureInfo.InvariantCulture, out var number) || number == 0)
-            return false;
-        var previousId = metadata.Provider == "MyAnimeList" ? -number : number;
-        if (guide.Releases.SingleOrDefault(r => r.AniListId == previousId) is not { Alias: { } alias }
-            || layout.Seasons.Where(s => s.AniListId == previousId && !s.IsSpecials).ToArray() is not [var previous]
-            || previous.Videos.Length == 0 || previous.SourceFolder != Path.Combine(root, alias)
-            || library.FindByPath(Path.GetDirectoryName(previous.Videos[0].TargetPath)!, true) is not Season season
-            || season.ParentId != series.Id || season.IndexNumber != previous.Number
-            || !NativeViewBuilder.HasProvider(season, previousId)
-            || FranchiseMetadata.Read(guide, previousId, previous.SourceFolder) is not { } old) return false;
-        // Before 0.16.1 only the catalog owner could generate this metadata.
-        if ((binding.Attribute("ryokanSource") is { } stamp ? stamp.Value != previousStamp
-                : previousId != guide.Owner || old.WithLocalDetails(season.Overview, series.Genres).Stamp() != previousStamp)
-            || !indexed.Matches(nfo)) return false;
-        binding.Remove();
-        nfo.Elements().Where(e => e.Name.LocalName is "originaltitle" or "plot" or "year" or "rating" or "genre").Remove();
-        return true;
+        var stamp = (string?)binding.Attribute("ryokanSource");
+        var fields = binding.Attribute("ryokanFields") is { } data ? FranchiseFields.Read(data) : null;
+        if (binding.Attribute("ryokanPrevious") is { } priorIndex && file.Value == source.Value
+            && (string?)binding.Attribute("ryokanNext") != live.Stamp())
+        {
+            if (binding.Attribute("ryokanNext") is null)
+            {
+                // Older versions only checkpointed an unedited full source.
+                if (priorIndex.Value == live.Stamp() && file.Stamp() == stamp && source.Stamp() == stamp && locks.Length == 0)
+                    return new(file, FranchiseFields.From(file), []);
+            }
+            else
+            {
+                if (fields is null || stamp != file.Stamp() || binding.Attribute("ryokanBefore") is not { } before) return null;
+                live = FranchiseReconciliation.Resume(FranchiseFields.Read(before), fields, file, live);
+            }
+        }
+        if (live.Value.Length != 0 && file.Value != live.Value) return null;
+        var previous = source;
+        if (file.Value != source.Value)
+        {
+            if (guide.MetadataReleaseIds is null || live.Value != file.Value
+                || PriorSource(file.Value) is not { } verified
+                || (stamp is null && file.Value != Math.Abs((long)guide.Owner).ToString(CultureInfo.InvariantCulture))) return null;
+            previous = verified;
+        }
+
+        if (fields is null)
+        {
+            if (stamp is null && file.Value == source.Value)
+                return FranchiseReconciliation.Initial(file, live, source, null, locks);
+            // Reconstruct the old automatic values only from verified evidence.
+            // Legacy groups had no stamp and were created from the owner.
+            var generated = stamp switch
+            {
+                null => previous,
+                _ when file.Stamp() == stamp => file,
+                _ when live.Stamp() == stamp => live,
+                _ when previous.Stamp() == stamp => previous,
+                _ => null
+            };
+            if (generated is null) return null;
+            fields = FranchiseFields.From(generated) with
+            {
+                Extra = generated.Genres.Except(previous.Genres, StringComparer.OrdinalIgnoreCase).ToArray()
+            };
+        }
+        return FranchiseReconciliation.Plan(fields, file, live, source, locks);
     }
 
     private static async Task ApplyOwner(Series series, Season season, NativeSeason owner, FranchiseMetadata metadata,
-        CancellationToken token)
+        bool indexChanged, CancellationToken token)
     {
-        var oldId = series.GetProviderId(metadata.Provider);
-        var mismatch = oldId is not null && oldId != metadata.Value;
-        var first = oldId != metadata.Value;
         var images = FranchiseArtwork.Supply(series.Path, owner.SourceFolder, season, series);
-        var title = first || string.IsNullOrWhiteSpace(series.OriginalTitle)
-            ? metadata.OriginalTitle ?? (mismatch ? null : series.OriginalTitle) : series.OriginalTitle;
-        var plot = first || string.IsNullOrWhiteSpace(series.Overview)
-            ? metadata.Plot ?? season.Overview ?? (mismatch ? null : series.Overview) : series.Overview;
-        var year = first ? metadata.Year ?? (mismatch ? null : series.ProductionYear) : series.ProductionYear ?? metadata.Year;
-        var rating = first ? metadata.Rating ?? (mismatch ? null : series.CommunityRating) : series.CommunityRating ?? metadata.Rating;
-        var genres = mismatch || metadata.UseGenres(series.Genres, first) ? metadata.Genres : series.Genres;
-        if (!first && images.Count == 0 && series.OriginalTitle == title && series.Overview == plot
-            && series.ProductionYear == year && series.CommunityRating == rating && series.Genres == genres) return;
+        if (!indexChanged && images.Count == 0) return;
         var previous = (series.OriginalTitle, series.Overview, series.Genres, series.ProductionYear, series.CommunityRating,
-            series.PremiereDate, series.EndDate, series.ImageInfos, series.ProviderIds);
+            series.ImageInfos, series.ProviderIds);
         var update = ItemUpdateType.MetadataImport;
         try
         {
-            if (first)
+            if (indexChanged)
+            {
                 series.ProviderIds = new Dictionary<string, string>(series.ProviderIds, StringComparer.OrdinalIgnoreCase)
                     { [metadata.Provider] = metadata.Value };
-            (series.OriginalTitle, series.Overview, series.Genres, series.ProductionYear, series.CommunityRating) =
-                (title, plot, genres, year, rating);
-            if (mismatch) (series.PremiereDate, series.EndDate) = (null, null);
+                (series.OriginalTitle, series.Overview, series.Genres, series.ProductionYear, series.CommunityRating) =
+                    (metadata.OriginalTitle, metadata.Plot, metadata.Genres, metadata.Year, metadata.Rating);
+            }
             if (images.Count > 0)
             {
                 series.ImageInfos = [.. series.ImageInfos, .. images];
@@ -153,7 +238,7 @@ public sealed partial class NativeFranchiseMigration
         catch
         {
             (series.OriginalTitle, series.Overview, series.Genres, series.ProductionYear, series.CommunityRating,
-                series.PremiereDate, series.EndDate, series.ImageInfos, series.ProviderIds) = previous;
+                series.ImageInfos, series.ProviderIds) = previous;
             throw;
         }
     }

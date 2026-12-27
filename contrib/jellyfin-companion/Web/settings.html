@@ -32,6 +32,7 @@
         </div>
         <div id="ryokanReview"></div>
         <div id="ryokanRetry"></div>
+        <div id="ryokanKept"></div>
         <div id="ryokanFacts" class="ry-muted"></div>
     </div></div>
     <script>
@@ -50,6 +51,7 @@
             Mapping: ['The release or episode identity conflicts with the saved group.', 'Compare provider IDs, episode numbers and release folders in Ryokan and Jellyfin.'],
             Special: ['An attached special changed.', 'Verify the special’s parent release and episode number in Ryokan.'],
             Progress: ['Two copies of this episode have different playback histories.', 'Choose which progress to keep in Ryokan → Review.'],
+            Metadata: ['Jellyfin and the grouped metadata disagree.', 'Compare the listed fields in Edit Metadata and the grouped tvshow.nfo. Keep the same value in both. Companion will recheck automatically.'],
             Storyline: ['Companion could not separate a storyline.', 'Check for overlapping releases or attached specials in the two storylines.'],
             WatchOrder: ['The native watch order could not be verified.', 'Check the main route for missing episodes and confirm which bonuses are optional.'],
             Activation: ['The group could not be updated safely.', 'Check the Jellyfin log for the affected release and verify its original episode list.'],
@@ -72,12 +74,13 @@
             field('Summary').parentNode.dataset.tone = tone;
         }
         function clear() {
-            for (const id of ['Review','Retry','Facts']) field(id).replaceChildren();
+            for (const id of ['Review','Retry','Kept','Facts']) field(id).replaceChildren();
         }
         function render(data) {
             const review = data.issues.filter(row => row.review);
             const waiting = data.issues.filter(row => !row.review);
             const expanded = field('Retry').querySelector('details')?.open;
+            const showKept = field('Kept').querySelector('details')?.open;
             clear();
             const timing = 'Checks run after library scans and every ' + data.intervalMinutes + ' minutes.';
             const states = {
@@ -111,6 +114,16 @@
                 add(details, 'summary', 'Waiting to retry (' + waiting.length + ')');
                 list(details, waiting);
             }
+            if (data.protectedMetadata?.length) {
+                const details = add(field('Kept'), 'details', '');
+                details.open = Boolean(showKept);
+                add(details, 'summary', 'Local metadata kept (' + data.protectedMetadata.length + ')');
+                add(details, 'p', 'No action needed for these fields. Companion keeps local changes and respects locks.', 'ry-muted');
+                const ul = add(details, 'ul', '');
+                for (const row of data.protectedMetadata) {
+                    add(ul, 'li', row.title + ' · ' + row.fields.join(', '));
+                }
+            }
             function list(parent, rows) {
                 const ul = add(parent, 'ul', '');
                 for (const row of rows) {
@@ -118,7 +131,10 @@
                     const [reason, action] = problems[row.kind] || problems.Check;
                     add(li, 'strong', row.title);
                     add(li, 'p', reason);
-                    if (row.review) add(li, 'p', action);
+                    if (row.fields?.length) add(li, 'p', row.fields.join(', '));
+                    if (row.review) add(li, 'p', row.fields?.includes('Main release provider ID')
+                        ? 'Check the main release’s provider ID in Ryokan and its source tvshow.nfo. The group stays unchanged until they agree.'
+                        : action);
                     add(li, 'p', 'First seen ' + time(row.since), 'ry-muted');
                 }
             }

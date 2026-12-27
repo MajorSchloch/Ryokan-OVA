@@ -55,7 +55,11 @@ Starting with 0.16.0, Companion uses the **main release selected by Ryokan** for
 
 With 0.16.1, Ryokan can publish an ordered list of eligible releases in `metadataReleaseIds`. Companion uses the first one with an indexed season and matching local provider identity. For example, a group created from a recap can use Season 2 until Season 1 arrives. An empty list leaves the group alone. Older catalogs still use the owner. Switching sources requires matching evidence for the previously generated details and the new release. Ownership, watch order and season slots stay unchanged.
 
-Automatic updates also check existing groups. Companion corrects a mismatched provider ID in place when the catalog, registered folder, main release NFO and indexed season agree. Missing details can arrive later. Locked and renamed groups, conflicting identities and franchises in playback are left alone. No episode or playback records need to move.
+Automatic updates also check existing groups. Companion can repair a legacy automatic match when the catalog, registered folder, main release NFO and indexed season agree. It waits during playback. No episode or playback records need to move.
+
+Starting with 0.16.3, Companion checks the original title, synopsis, year, rating and genres separately. It compares Jellyfin and the grouped `tvshow.nfo` with the last values it wrote. A custom name or an extra genre can stay in place while other details update. Companion respects series and field locks, carries local genres forward and remembers genre removals. When a different release becomes the main source, a missing score clears the previous release’s generated score. The source files stay untouched.
+
+In Companion settings, **Local metadata kept** lists preserved changes and locks. No action is needed for those fields. **Needs attention** identifies a conflicting provider ID or a field edited differently in Jellyfin and the grouped NFO. A conflict over one field leaves both versions intact while unrelated fields can update. Once the values agree, the next automatic check clears the warning. If Companion cannot verify a previous source, it leaves the metadata alone and checks again later.
 
 Jellyfin stores uploaded and downloaded artwork together. Companion fills empty image slots and keeps existing images, including custom uploads. To change an existing poster, use **Edit images** on that series in Jellyfin.
 

@@ -1,18 +1,20 @@
 """Verify owner metadata and cover repair on disposable, already grouped series."""
 import base64
 import json
+import subprocess
 import uuid
 import xml.etree.ElementTree as ET
 from urllib.request import Request, urlopen
 
 from library import ACTIVATE, PREPARE, group, release
-from verify import ASSEMBLY, GUID, Jellyfin, docker, main, wait_for, write_media
+from verify import ASSEMBLY, GUID, ROOT, Jellyfin, docker, main, wait_for, write_media
 
 
 def run(args, root, container, base):
     app = Jellyfin(base)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
-    admin = app.setup("FixtureAdmin", uuid.uuid4().hex)
+    password = uuid.uuid4().hex
+    admin = app.setup("FixtureAdmin", password)
     viewer = app.call("/Users/New", "POST", {"Name": "Viewer", "Password": uuid.uuid4().hex})["Id"]
     media = root / "media"
     guides = []
@@ -39,6 +41,7 @@ def run(args, root, container, base):
     for g in guides:
         prelude = media / g["route"][0]["alias"] / "tvshow.nfo"
         xml = ET.parse(prelude)
+        ET.SubElement(xml.getroot(), "originaltitle").text = "Prelude original"
         ET.SubElement(xml.getroot(), "plot").text = "An earlier chapter"
         ET.SubElement(xml.getroot(), "year").text = "2019"
         xml.write(prelude, encoding="utf-8")
@@ -120,8 +123,9 @@ def run(args, root, container, base):
         old = item(key)
         wrong = str(g["ownerId"] - 1)
         app.call(f"/Items/{key}", "POST", dict(old, ProviderIds={**old["ProviderIds"], "AniList": wrong},
-                 OriginalTitle="Wrong release", ProductionYear=1991, LockData=key == locked), 204)
+                 OriginalTitle="Prelude original", ProductionYear=2019, CommunityRating=None, LockData=key == locked), 204)
         assert item(key)["ProviderIds"]["AniList"] == wrong
+        assert item(key).get("CommunityRating") is None
         paths[key].write_text(f'<tvshow><title>{g["title"]}</title><plot>The owner plot</plot>'
                               f'<genre>Adventure</genre><uniqueid type="RyokanFranchise">{g["franchiseId"]}'
                               '</uniqueid></tvshow>')
@@ -183,7 +187,7 @@ def run(args, root, container, base):
         if not scan:
             sparse.write_bytes(sources[sparse])
             # Simulate interruption between the generated NFO and the series
-            # update. The unrelated previous ID is not a catalog member.
+            # update. Jellyfin still has the previous provider ID.
             assert ET.parse(paths[custom]).find("uniqueid[@type='AniList']").get("ryokanPrevious")
             committed = paths[custom].read_bytes()
             app.call(f"/Items/{custom}", "POST", before_index_update, 204)
@@ -208,27 +212,143 @@ def run(args, root, container, base):
     # Older generated sidecars only identified the catalog owner. Verify that
     # exact source before moving to an earlier main release. Leave edits alone.
     xml = ET.parse(paths[custom])
-    xml.find("uniqueid[@type='AniList']").attrib.pop("ryokanSource", None)
+    binding = xml.find("uniqueid[@type='AniList']")
+    for key in ("ryokanSource", "ryokanFields"):
+        binding.attrib.pop(key, None)
+    app.call(f"/Items/{custom}", "POST", dict(item(custom), Genres=["Adventure", "Comedy"]), 204)
     xml.write(paths[custom], encoding="utf-8")
+    xml = ET.parse(paths[missing])
+    # The preceding version only stamped the complete set of fields.
+    xml.find("uniqueid[@type='AniList']").attrib.pop("ryokanFields")
     app.call(f"/Items/{missing}", "POST", dict(item(missing), Overview="Viewer edit"), 204)
-    protected[missing] = paths[missing].read_bytes()
+    # Keep Companion's original sidecar to simulate an index-only edit.
+    xml.write(paths[missing], encoding="utf-8")
     for guide in guides[:2]:
         guide["metadataReleaseIds"] = [part["aniListId"] for part in guide["route"]]
     (media / ".ryokan-franchises.json").write_text(json.dumps({
         "schemaVersion": 1, "franchises": guides, "retirementRevision": 0, "retirements": [],
     }))
     app.run_task("RefreshLibrary")
-    wait_for(lambda: completed(previous), 120)
+    previous = wait_for(lambda: completed(previous), 120)
     current = item(custom)
     expected = str(guides[0]["route"][0]["aniListId"])
     assert current["ProviderIds"]["AniList"] == expected and current["ProductionYear"] == 2019
     assert current["Overview"] == "An earlier chapter" and not current.get("CommunityRating")
     assert ET.parse(paths[custom]).findtext("uniqueid[@type='AniList']") == expected
-    assert item(missing)["Overview"] == "Viewer edit" and paths[missing].read_bytes() == protected[missing]
+    assert current["Genres"] == ["Adventure", "Comedy"], current["Genres"]
+    assert [g.text for g in ET.parse(paths[custom]).findall("genre")] == current["Genres"]
+    assert item(missing)["Overview"] == "Viewer edit"
+    assert item(missing)["ProductionYear"] == 2019
+    assert ET.parse(paths[missing]).findtext("plot") == "Viewer edit"
+    report = app.call("/RyokanCompanion/Health")
+    left = {r["title"]: r["fields"] for r in report["protectedMetadata"]}
+    assert "Additional genres" in left[guides[0]["title"]]
+    assert "Synopsis" in left[guides[1]["title"]]
+    assert not any(i["title"] in left for i in report["issues"])
+    mismatch, = [i for i in report["issues"] if i["title"] == guides[3]["title"]]
+    assert mismatch["review"] and mismatch["fields"] == ["Main release provider ID"]
     assert cover(custom) == custom_cover and cover(missing) == owner_cover
     assert episodes() == before and progress() == saved
     assert all(path.read_bytes() == data for path, data in sources.items())
-    print("Verified metadata promotion, missing and custom art, edits, locks, stable IDs and viewer progress.")
+
+    def scan_again():
+        nonlocal previous
+        app.run_task("RefreshLibrary")
+        previous = wait_for(lambda: completed(previous), 120)
+        assert cover(custom) == custom_cover and cover(missing) == owner_cover
+        assert progress() == saved and episodes() == before
+        return app.call("/RyokanCompanion/Health")
+
+    # A second source change must not turn a preserved user value into a
+    # generated field. Lock only the overview, not the entire series.
+    xml = ET.parse(paths[custom])
+    app.call(f"/Items/{custom}", "POST", dict(item(custom), LockedFields=["Overview"]), 204)
+    xml.write(paths[custom], encoding="utf-8")
+    for guide in guides[:2]:
+        guide["metadataReleaseIds"] = [guide["ownerId"]]
+    (media / ".ryokan-franchises.json").write_text(json.dumps({
+        "schemaVersion": 1, "franchises": guides, "retirementRevision": 0, "retirements": [],
+    }))
+    prior = item(custom)
+    scan_again()
+    assert item(custom)["Overview"] == "An earlier chapter"
+    assert item(custom)["CommunityRating"] == 8.5 and "Comedy" in item(custom)["Genres"]
+    assert item(missing)["Overview"] == "Viewer edit" and item(missing)["ProductionYear"] == 2021
+    # Retry after committing the sidecar with an unrelated field locked.
+    committed = paths[custom].read_bytes()
+    app.call(f"/Items/{custom}", "POST", prior, 204)
+    paths[custom].write_bytes(committed)
+    scan_again()
+    assert item(custom)["CommunityRating"] == 8.5 and item(custom)["Overview"] == "An earlier chapter"
+    assert "Overview" in item(custom)["LockedFields"]
+
+    # A genuine conflict holds only the affected field. Other fields can
+    # still advance, and a local genre removal does not freeze future genres.
+    xml = ET.parse(paths[missing])
+    xml.find("plot").text = "Sidecar edit"
+    app.call(f"/Items/{missing}", "POST", dict(item(missing), Overview="Index edit", Genres=[]), 204)
+    xml.write(paths[missing], encoding="utf-8")
+    xml = ET.parse(sparse)
+    xml.find("rating").text = "9.1"
+    ET.SubElement(xml.getroot(), "genre").text = "Fantasy"
+    xml.write(sparse, encoding="utf-8")
+    new_source = sparse.read_bytes()
+    xml = ET.parse(legacy)
+    xml.find("rating").text = "9.2"
+    ET.SubElement(xml.getroot(), "genre").text = "Adventure"
+    xml.write(legacy, encoding="utf-8")
+    old = item(custom)
+    report = scan_again()
+    assert item(custom)["CommunityRating"] == 9.2
+    issue, = [i for i in report["issues"] if i["title"] == guides[1]["title"]]
+    assert issue["review"] and issue["kind"] == "Metadata" and issue["fields"] == ["Synopsis"]
+    assert item(missing)["Overview"] == "Index edit" and ET.parse(paths[missing]).findtext("plot") == "Sidecar edit"
+    assert item(missing)["CommunityRating"] == 9.1 and item(missing)["Genres"] == ["Fantasy"]
+    if args.playwright:
+        subprocess.run(["node", str(ROOT / "tests/health_browser.cjs")], check=True, text=True, input=json.dumps({
+            "base": base, "username": "FixtureAdmin", "password": password, "review": True,
+            "metadata": guides[1]["title"], "playwright": str(args.playwright.resolve()),
+        }))
+    xml = ET.parse(paths[missing])
+    xml.find("plot").text = "Index edit"
+    xml.write(paths[missing], encoding="utf-8")
+    # The same provider may have an interrupted rating update with a
+    # concurrent genre edit. Never adopt the old rating as a manual edit.
+    committed = paths[custom].read_bytes()
+    app.call(f"/Items/{custom}", "POST", dict(old, Genres=["Adventure", "Mystery"]), 204)
+    paths[custom].write_bytes(committed)
+    report = scan_again()
+    assert not any(i["title"] == guides[1]["title"] for i in report["issues"])
+    assert item(missing)["Overview"] == "Index edit" and item(missing)["Genres"] == ["Fantasy"]
+    assert item(custom)["CommunityRating"] == 9.2 and item(custom)["Genres"] == ["Adventure", "Mystery"]
+    assert new_source == sparse.read_bytes()
+
+    # A legacy group with no provider receipt keeps edits on both sides.
+    xml = ET.parse(paths[missing])
+    xml.getroot().remove(xml.find("uniqueid[@type='AniList']"))
+    xml.find("title").text = "Local name"
+    ET.SubElement(xml.getroot(), "genre").text = "Music"
+    app.call(f"/Items/{missing}", "POST", dict(item(missing), Name="Local name", Genres=["Fantasy", "Music"]), 204)
+    # A provider mismatch with no supporting season evidence must not
+    # erase a custom index-only value just because the group NFO is sparse.
+    xml2 = ET.parse(paths[custom])
+    xml2.getroot().remove(xml2.find("uniqueid[@type='AniList']"))
+    xml2.getroot().remove(xml2.find("originaltitle"))
+    current = item(custom)
+    app.call(f"/Items/{custom}", "POST", dict(current, OriginalTitle="Local original", LockedFields=[],
+             ProviderIds={**current["ProviderIds"], "AniList": "990099"}), 204)
+    xml2.write(paths[custom], encoding="utf-8")
+    xml.write(paths[missing], encoding="utf-8")
+    app.run_task("RefreshLibrary")
+    wait_for(lambda: completed(previous), 120)
+    current = item(missing)
+    assert current["Name"] == "Local name" and current["Overview"] == "Index edit" and "Music" in current["Genres"]
+    assert ET.parse(paths[missing]).findtext("title") == "Local name"
+    assert item(custom)["OriginalTitle"] == "Local original" and cover(custom) == custom_cover
+    assert item(custom)["ProviderIds"]["AniList"] == str(guides[0]["ownerId"])
+    assert cover(missing) == owner_cover and progress() == saved
+    assert sorted(row[1:] for row in episodes()) == sorted(row[1:] for row in before)
+    print("Verified source changes, local edits, conflict resolution, locks, artwork, IDs and viewer progress.")
 
 
 if __name__ == "__main__":

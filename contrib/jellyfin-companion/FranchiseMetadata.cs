@@ -34,7 +34,7 @@ internal sealed record FranchiseMetadata(string Provider, string Value, string? 
                 && long.TryParse(e.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var number) && number > 0));
     }
 
-    internal static FranchiseMetadata? Read(FranchiseGuide guide, int releaseId, string folder)
+    internal static FranchiseMetadata? Read(FranchiseGuide guide, int releaseId, string folder, Action? identityConflict = null)
     {
         var owner = guide.Releases.Single(r => r.AniListId == releaseId);
         if (owner.SourceProviderId != releaseId || owner.Alias != Path.GetFileName(folder)) return null;
@@ -45,9 +45,16 @@ internal sealed record FranchiseMetadata(string Provider, string Value, string? 
         catch (XmlException) { return null; }
         var provider = releaseId > 0 ? "AniList" : "MyAnimeList";
         var value = Math.Abs((long)releaseId).ToString(CultureInfo.InvariantCulture);
-        if (source is null || source.Elements("uniqueid").Where(e =>
-            provider.Equals((string?)e.Attribute("type"), StringComparison.OrdinalIgnoreCase)).ToArray()
-            is not [var id] || id.HasElements || id.Value != value) return null;
+        if (source is null) return null;
+        var ids = source.Elements("uniqueid").Where(e =>
+            provider.Equals((string?)e.Attribute("type"), StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (ids is not [{ HasElements: false } id] || id.Value != value)
+        {
+            if (ids.Any(e => !e.HasElements && e.Value != value
+                && long.TryParse(e.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n > 0))
+                identityConflict?.Invoke();
+            return null;
+        }
 
         string? Field(string key) => source.Elements(key).ToArray() is [{ HasElements: false } field]
             && !string.IsNullOrWhiteSpace(field.Value) ? field.Value.Trim() : null;
@@ -61,12 +68,9 @@ internal sealed record FranchiseMetadata(string Provider, string Value, string? 
                 .Where(g => g.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
     }
 
-    // Older release NFOs can contain only the original title and year.
-    // Include native fallbacks in the receipt for the fields we actually wrote.
-    internal FranchiseMetadata WithLocalDetails(string? overview, string[] genres) => this with
+    internal FranchiseMetadata WithSynopsis(string? overview) => this with
     {
-        Plot = Plot ?? (string.IsNullOrWhiteSpace(overview) ? null : overview),
-        Genres = Genres.Length == 0 ? genres : Genres
+        Plot = Plot ?? (string.IsNullOrWhiteSpace(overview) ? null : overview)
     };
 
     // Keep a receipt for the exact generated fields. Source ratings and plots
@@ -78,63 +82,57 @@ internal sealed record FranchiseMetadata(string Provider, string Value, string? 
             string.IsNullOrEmpty(series.Overview) ? null : series.Overview,
             series.ProductionYear, series.CommunityRating, series.Genres);
 
-    internal bool Matches(XElement series)
+    internal static FranchiseMetadata? Stored(XElement series, string provider, string value)
     {
-        var expected = new XElement("tvshow");
-        WriteFields(expected, true);
-        return new[] { "originaltitle", "plot", "year", "rating", "genre" }.All(key =>
-            series.Elements(key).All(e => !e.HasElements && !e.HasAttributes)
-            && series.Elements(key).Select(e => e.Value).Where(v => v.Length != 0)
-                .SequenceEqual(expected.Elements(key).Select(e => e.Value)));
+        foreach (var name in new[] { "originaltitle", "plot", "year", "rating", "genre" })
+            if (series.Elements(name).Any(e => e.HasElements || e.HasAttributes)
+                || (name != "genre" && series.Elements(name).Skip(1).Any())) return null;
+        string? Field(string key) => series.Element(key)?.Value is { Length: > 0 } text ? text : null;
+        int? year = null;
+        float? rating = null;
+        if (Field("year") is { } y)
+        {
+            if (!int.TryParse(y, NumberStyles.None, CultureInfo.InvariantCulture, out var n)) return null;
+            year = n;
+        }
+        if (Field("rating") is { } score)
+        {
+            if (!float.TryParse(score, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var n)
+                || !float.IsFinite(n)) return null;
+            rating = n;
+        }
+        return new(provider, value, Field("originaltitle"), Field("plot"), year, rating,
+            series.Elements("genre").Select(g => g.Value).Where(g => !string.IsNullOrWhiteSpace(g)).ToArray());
     }
 
-    internal bool Apply(XElement series, string? previous = null)
+    internal void UpdateFields(XElement series, FranchiseMetadata file)
     {
-        var binding = series.Elements("uniqueid").SingleOrDefault(e => (string?)e.Attribute("type") == Provider);
-        if (binding is null)
-        {
-            binding = new XElement("uniqueid", new XAttribute("type", Provider),
-                new XAttribute("ryokanSource", Stamp()),
-                previous is not null ? new XAttribute("ryokanPrevious", previous) : null, Value);
-            series.Add(binding);
-            return WriteFields(series, true);
-        }
-        var changed = WriteFields(series, false);
-        if (previous is null && binding.Attribute("ryokanPrevious") is { } receipt)
-        {
-            // The index has caught up. A subsequent user edit is not a retry.
-            receipt.Remove();
-            changed = true;
-        }
-        if (changed && binding.Attribute("ryokanSource") is { } stamp && Matches(series))
-            stamp.Value = Stamp();
-        return changed;
-    }
-
-    private bool WriteFields(XElement series, bool first)
-    {
-        var changed = first;
-        // A later metadata sync can enrich a minimal NFO. Fill missing values
-        // without continually overwriting edits to an already bound series.
-        void Set(string key, object? value)
-        {
-            if (value is null || (!first && !string.IsNullOrWhiteSpace(series.Element(key)?.Value))) return;
-            series.SetElementValue(key, value);
-            changed = true;
-        }
-        Set("originaltitle", OriginalTitle);
-        Set("year", Year);
-        Set("rating", Rating);
-        Set("plot", Plot);
-        if (UseGenres(series.Elements("genre").Select(g => g.Value).ToArray(), first))
+        if (OriginalTitle != file.OriginalTitle) series.SetElementValue("originaltitle", OriginalTitle);
+        if (Plot != file.Plot) series.SetElementValue("plot", Plot);
+        if (Year != file.Year) series.SetElementValue("year", Year);
+        if (Rating != file.Rating) series.SetElementValue("rating", Rating);
+        if (!Genres.SequenceEqual(file.Genres))
         {
             series.Elements("genre").Remove();
             series.Add(Genres.Select(g => new XElement("genre", g)));
-            changed = true;
         }
-        return changed;
     }
 
-    internal bool UseGenres(string[] current, bool first) => Genres.Length > 0 && !Genres.SequenceEqual(current)
-        && (current.Length == 0 || (Genres is not ["Animation"] && (first || current is ["Animation"])));
+    // A freshly staged view may already contain the original local overview and genres.
+    internal void Apply(XElement series)
+    {
+        var file = Stored(series, Provider, Value) ?? throw new InvalidDataException("Invalid staged series metadata.");
+        var initial = WithSynopsis(file.Plot) with
+        {
+            Genres = file.Genres.Union(Genres, StringComparer.OrdinalIgnoreCase).ToArray()
+        };
+        var fields = FranchiseFields.From(initial) with
+        {
+            Extra = file.Genres.Except(Genres, StringComparer.OrdinalIgnoreCase).ToArray()
+        };
+        initial.UpdateFields(series, file);
+        series.Add(new XElement("uniqueid", new XAttribute("type", Provider),
+            new XAttribute("ryokanSource", initial.Stamp()),
+            new XAttribute("ryokanFields", JsonSerializer.Serialize(fields)), Value));
+    }
 }
