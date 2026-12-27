@@ -355,7 +355,7 @@ internal static class NativeViewBuilder
             if (legacy) CopyPoster(owner, stage);
             else if (owner is not null && metadata is not null)
             {
-                metadata.Apply(series);
+                metadata.WithLocalDetails(owner.Overview, owner.Genres).Apply(series);
                 FranchiseArtwork.Supply(stage, owner.Path, owner);
             }
             WriteNfo(Path.Combine(stage, "tvshow.nfo"), series);

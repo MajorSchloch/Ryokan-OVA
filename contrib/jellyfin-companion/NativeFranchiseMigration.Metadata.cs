@@ -46,8 +46,14 @@ public sealed partial class NativeFranchiseMigration
                 var path = Path.Combine(layout.SeriesPath, "tvshow.nfo");
                 if (ReadTitleFile(path) is not { } text || FranchiseMetadata.Parse(text) is not { } nfo
                     || !FranchiseMetadata.Owned(nfo, layout.FranchiseId)
-                    || nfo.Elements("title").SingleOrDefault()?.Value != series.Name
-                    || !PrepareMetadataSource(nfo, guide, layout, series, owner.AniListId, metadata, root, out var previous)) continue;
+                    || nfo.Elements("title").SingleOrDefault()?.Value != series.Name) continue;
+
+                // A verified season can supply its own synopsis. Retain existing
+                // genres on sparse releases only where both local records agree.
+                var genres = nfo.Elements("genre").Select(e => e.Value).SequenceEqual(series.Genres)
+                    ? series.Genres : [];
+                metadata = metadata.WithLocalDetails(season.Overview, genres);
+                if (!PrepareMetadataSource(nfo, guide, layout, series, owner.AniListId, metadata, root, out var previous)) continue;
 
                 // Commit the sidecar first. If Jellyfin stops before the item update,
                 // the next check can still finish it without another library scan.
@@ -103,7 +109,7 @@ public sealed partial class NativeFranchiseMigration
             || FranchiseMetadata.Read(guide, previousId, previous.SourceFolder) is not { } old) return false;
         // Before 0.16.1 only the catalog owner could generate this metadata.
         if ((binding.Attribute("ryokanSource") is { } stamp ? stamp.Value != previousStamp
-                : previousId != guide.Owner || old.Stamp() != previousStamp)
+                : previousId != guide.Owner || old.WithLocalDetails(season.Overview, series.Genres).Stamp() != previousStamp)
             || !indexed.Matches(nfo)) return false;
         binding.Remove();
         nfo.Elements().Where(e => e.Name.LocalName is "originaltitle" or "plot" or "year" or "rating" or "genre").Remove();

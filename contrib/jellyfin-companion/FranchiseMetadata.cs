@@ -61,6 +61,14 @@ internal sealed record FranchiseMetadata(string Provider, string Value, string? 
                 .Where(g => g.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
     }
 
+    // Older release NFOs can contain only the original title and year.
+    // Include native fallbacks in the receipt for the fields we actually wrote.
+    internal FranchiseMetadata WithLocalDetails(string? overview, string[] genres) => this with
+    {
+        Plot = Plot ?? (string.IsNullOrWhiteSpace(overview) ? null : overview),
+        Genres = Genres.Length == 0 ? genres : Genres
+    };
+
     // Keep a receipt for the exact generated fields. Source ratings and plots
     // can change independently of the already indexed group.
     internal string Stamp() => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this)));

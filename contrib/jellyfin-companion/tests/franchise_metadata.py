@@ -197,6 +197,14 @@ def run(args, root, container, base):
         elif scan == 2:
             assert ET.parse(paths[custom]).find("uniqueid[@type='AniList']").get("ryokanPrevious") is None
             initial = stamps
+    # Older release files can lack the synopsis and genre present in the
+    # grouped metadata. The season still has its verified local synopsis.
+    legacy = media / guides[0]["route"][1]["alias"] / "tvshow.nfo"
+    xml = ET.parse(legacy)
+    for field in ("plot", "genre"):
+        xml.getroot().remove(xml.find(field))
+    xml.write(legacy, encoding="utf-8")
+    sources[legacy] = legacy.read_bytes()
     # Older generated sidecars only identified the catalog owner. Verify that
     # exact source before moving to an earlier main release. Leave edits alone.
     xml = ET.parse(paths[custom])
