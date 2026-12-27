@@ -10,7 +10,7 @@ use crate::models::{
     config, episode_tags, grabbed_torrents, local_metadata, metadata_cache, series,
 };
 use crate::services::download_client::{DownloadClient, DownloadItem, DownloadItemState};
-use crate::services::jellyfin_view::retirements;
+use crate::services::jellyfin_view::{ImportUpdates, retirements};
 use crate::services::recycle::{self, RecycleKind};
 use crate::services::source::{self, SeriesContext};
 use crate::services::upgrade::outcomes::{self, ImportRejection};
@@ -891,7 +891,7 @@ pub const SPECIALS_FOLDER: &str = "Specials";
 
 /// What [`import_special_file`] did.
 enum SpecialOutcome {
-    Imported,
+    Imported(PathBuf),
     /// The destination already holds this file (the same inode, or a
     /// byte-identical copy from an earlier pass). Counts as done for
     /// the grab.
@@ -1100,7 +1100,7 @@ async fn import_special_file(
         &dest.display().to_string(),
     )
     .await;
-    Ok(SpecialOutcome::Imported)
+    Ok(SpecialOutcome::Imported(dest))
 }
 
 fn episode_name_context(
@@ -1420,6 +1420,7 @@ async fn import_torrent(
     completed_attempt: Option<&str>,
     edition_review: Option<&crate::models::edition_review::Review>,
     subtitle_retry: Option<&subtitle_retry::Verified>,
+    updates: &mut ImportUpdates,
 ) -> Result<ImportOutcome, String> {
     let migration_replay = grabbed_torrents::get_migration_replay(&state.db, grab.id).await?;
     let reviewed_pack = crate::models::reviewed_pack::get(&state.db, grab.id).await?;
@@ -2515,7 +2516,8 @@ async fn import_torrent(
             match import_special_file(state, cfg, ctx, &src, span, &mut specials_written, reviewed)
                 .await
             {
-                Ok(SpecialOutcome::Imported) => {
+                Ok(SpecialOutcome::Imported(dest)) => {
+                    updates.installed(&ctx.folder_name, &dest, &[]);
                     specials_imported += 1;
                     special_claims.push(grab.episode_numbers.clone());
                     imported_source_paths.push(src.display().to_string());
@@ -3635,6 +3637,7 @@ async fn import_torrent(
                     )
                     .await;
                 }
+                updates.installed(&ctx.folder_name, &dest_video, &existing_for_ep);
                 imported_count += 1;
                 // Subtitles that travel with the video (Sonarr's "Import
                 // Extra Files"): named after the episode file so the
@@ -4569,6 +4572,7 @@ async fn resolve_edition_locked(
     {
         return Err("The download location changed. Reload the review.".into());
     }
+    let mut updates = ImportUpdates::default();
     let outcome = import_torrent(
         state,
         &cfg,
@@ -4579,19 +4583,14 @@ async fn resolve_edition_locked(
         None,
         Some(&compared),
         None,
+        &mut updates,
     )
     .await?;
     if !matches!(outcome, ImportOutcome::Imported(_)) {
         return Err("The candidate could not be imported. The review remains open.".into());
     }
     crate::models::edition_review::finish(&state.db, &review, dismiss_others).await?;
-    if let Err(error) = super::jellyfin_view::sync(&state.db, &cfg.media_root).await {
-        tracing::warn!(%error, "Could not update media views after edition replacement");
-    } else if let Some(jellyfin) = state.jellyfin.read().await.as_ref()
-        && let Err(error) = jellyfin.refresh_library().await
-    {
-        tracing::warn!(%error, "Jellyfin refresh failed after edition replacement");
-    }
+    updates.publish(state, &cfg.media_root).await;
     Ok(())
 }
 
@@ -4694,7 +4693,20 @@ pub async fn run_once(state: &AppState) {
         _ => return,
     };
 
-    let view_changed = match super::jellyfin_view::sync(&state.db, &cfg.media_root).await {
+    // The wizard publishes its own paths once its sidecars are ready. Seeing a
+    // newly visible folder halfway through that job would start a full scan.
+    // Never await its lock under POST_PROC_LOCK (classification takes both).
+    let manual_guard = if super::paths::env_nonblank("RYOKAN_JELLYFIN_VIEW_ROOT").is_some() {
+        let Ok(guard) = super::manual_import::import::IMPORT_LOCK.try_lock() else {
+            return;
+        };
+        Some(guard)
+    } else {
+        None
+    };
+    let view_changed = super::jellyfin_view::sync(&state.db, &cfg.media_root).await;
+    drop(manual_guard);
+    let view_changed = match view_changed {
         Ok(changed) => changed,
         Err(e) => {
             logger::error(
@@ -4741,10 +4753,9 @@ pub async fn run_once(state: &AppState) {
         }
     };
 
+    let mut updates = ImportUpdates::default();
     if pending.is_empty() {
-        if subtitle_retry::run_due(state, &cfg).await {
-            refresh_after_import(state, &cfg).await;
-        }
+        finish_import_pass(state, &cfg, updates).await;
         return;
     }
 
@@ -4907,8 +4918,6 @@ pub async fn run_once(state: &AppState) {
             }
         }
     }
-
-    let mut any_imported = false;
 
     // Series already sent to the re-search in this sweep: several
     // grabs of one series failing in the same tick (a dropped mount)
@@ -5260,6 +5269,7 @@ pub async fn run_once(state: &AppState) {
             completed_attempt.as_deref(),
             None,
             None,
+            &mut updates,
         )
         .await
         {
@@ -5284,7 +5294,6 @@ pub async fn run_once(state: &AppState) {
                     && grabbed_torrents::mark_imported(&state.db, grab.id)
                         .await
                         .is_ok();
-                any_imported |= imported_files > 0;
                 let cleanup = if needs_review || !recorded {
                     "download retained for review"
                 } else {
@@ -5305,7 +5314,6 @@ pub async fn run_once(state: &AppState) {
                 }
             }
             Ok(ImportOutcome::Imported(cleanup_receipt)) => {
-                any_imported = true;
                 let verified_nzbget = match cleanup_receipt {
                     Some(receipt) => match nzbget_cleanup::finish_import(
                         &state.db,
@@ -5381,7 +5389,6 @@ pub async fn run_once(state: &AppState) {
                 // pack that lost one file to a transient disk-full
                 // would silently report as fully imported and the user
                 // would only notice in Jellyfin.
-                any_imported = true;
                 let _ = grabbed_torrents::mark_imported(&state.db, grab.id).await;
                 // Issue #228: a partial import must never be swept out
                 // of the client; the episodes that failed are still only
@@ -5593,40 +5600,13 @@ pub async fn run_once(state: &AppState) {
         }
     }
 
-    if subtitle_retry::run_due(state, &cfg).await || any_imported {
-        refresh_after_import(state, &cfg).await;
-    }
+    finish_import_pass(state, &cfg, updates).await;
 }
 
-async fn refresh_after_import(state: &AppState, cfg: &config::Config) {
-    if let Err(e) = super::jellyfin_view::sync(&state.db, &cfg.media_root).await {
-        logger::error(
-            &state.db,
-            LogCategory::PostProcess,
-            "Jellyfin view synchronization failed after import",
-            &e,
-        )
-        .await;
-        return;
-    }
-    if let Some(jellyfin) = state.jellyfin.read().await.as_ref() {
-        if let Err(e) = jellyfin.refresh_library().await {
-            logger::warn(
-                &state.db,
-                LogCategory::PostProcess,
-                "Jellyfin refresh failed after import",
-                &e,
-            )
-            .await;
-        } else {
-            logger::info(
-                &state.db,
-                LogCategory::PostProcess,
-                "Triggered Jellyfin library refresh",
-                "",
-            )
-            .await;
-        }
+async fn finish_import_pass(state: &AppState, cfg: &config::Config, mut updates: ImportUpdates) {
+    subtitle_retry::run_due(state, cfg, &mut updates).await;
+    if !updates.is_empty() {
+        updates.publish(state, &cfg.media_root).await;
     }
 }
 

@@ -84,7 +84,7 @@ For a media root at `/srv/media/anime` on the host, the required mounts are:
 | Jellyfin | `/srv/media/anime-jellyfin` | `/data/anime` |
 | Jellyfin | `/srv/media/anime` | `/data/ryokan-anime` |
 
-Keep Jellyfin's configured library path at `/data/anime`. Keep Tdarr on the real media root. Preserve each consumer's existing access permissions.
+Keep Jellyfin's configured library path at `/data/anime`. Ryokan reports new videos under the saved release alias at that path. Set `RYOKAN_JELLYFIN_LIBRARY_ROOT` only if Jellyfin sees its library at a different path from Ryokan's media root. Keep Tdarr on the real media root. Preserve each consumer's existing access permissions.
 
 Ryokan builds the view at startup, before and after automatic imports, after manual imports, and during file removal. Periodic post-processing also reconciles the view. A release appears after it has a video or stream file. Folders with only artwork or NFO files stay out of Jellyfin. Ryokan retains files, metadata and the saved alias so the same link can return when media appears.
 

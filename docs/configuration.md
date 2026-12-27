@@ -12,8 +12,14 @@ Saved passwords and keys for other services (download clients, indexers, Jellyfi
 
 - **AniList / MyAnimeList accounts**: OAuth-linked for watch-list sync. When linked, anime you mark "watching" (or "planning", "completed", etc.) on AniList or MAL get auto-added to your Ryokan library on the next sync tick. Setup walkthrough: [External accounts](external-accounts.md).
 - **Sync interval (minutes)**: how often the watch-list sync runs. Default 30 minutes; minimum 15, maximum 10080 (7 days). The form won't let you type anything below 15. If a value somehow ends up outside that range, it falls back to 30.
-- **Jellyfin**: server URL and API key. Lets Ryokan trigger a Jellyfin library refresh after each import and validate that imported files actually landed on disk. URL is `http://jellyfin:8096` when Ryokan and Jellyfin share a Docker compose; if they're on different hosts or in separate composes, use your host's LAN IP and the host-mapped port.
+- **Jellyfin** needs the direct server URL (for example, `http://jellyfin:8096` on a shared Docker network) and an API key. After importing videos and writing sidecars, Ryokan sends the changed video paths to Jellyfin in batches. Jellyfin queues these updates and may check the containing season or series. A new series may require a wider check.
 - **Sonarr / Radarr API shim (anibridge)**: exposes a Sonarr-compatible and Radarr-compatible API so request frontends like Seerr can ask Ryokan for anime the same way they'd ask Sonarr for TV. The Sonarr side lives at `/api/v3/...`, the Radarr side at `/radarr/api/v3/...`. Each has its own API key.
+
+### Jellyfin import updates
+
+Ryokan assumes Jellyfin sees the same library root as Ryokan. If the mount paths differ, set `RYOKAN_JELLYFIN_LIBRARY_ROOT` on Ryokan to the absolute library path **inside Jellyfin**, for example `/shows/anime`. With the [flat compatibility view](franchise-folders.md), use the library mount containing the release aliases.
+
+An accepted update can take a minute or more to appear. If episodes stay missing, check the mount paths and **System → Logs**. Failed updates leave imports intact. Ryokan never retries a failed update by starting a full scan. **Settings → Connections → Refresh Library** still requests a full scan and can interrupt one already running.
 
 ## Download Clients
 

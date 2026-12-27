@@ -127,7 +127,7 @@ async fn retirement_rejects_bad_paths_and_linked_inventory_and_invalidates_reass
     assert_eq!(retirement_catalog(&db, &root, &view, &source).await, reused);
 }
 
-async fn setup() -> (
+pub(super) async fn setup() -> (
     tempfile::TempDir,
     SqlitePool,
     PathBuf,
