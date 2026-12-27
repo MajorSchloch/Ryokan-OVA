@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.16.2.0",
+        "changelog": "Use verified Ryokan display names on existing series, seasons and episode cards. Keep edited names, separate storylines, paths, viewing history and watch order.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.16.2/Jellyfin.Plugin.RyokanCompanion-v0.16.2.zip",
+        "checksum": "42edf1ae3a9a201559d81a175ae78a7e",
+        "timestamp": "2026-12-27T15:17:28Z"
+      },
+      {
         "version": "0.16.1.0",
         "changelog": "Use the first verified main release available in the library, even when a recap or later season owns the folder. Follow earlier seasons when they arrive. Preserve edited details, existing artwork, watch order and playback progress.",
         "targetAbi": "12.4.0.0",
