@@ -165,6 +165,12 @@ public sealed partial class NativeFranchiseMigration
         var position = text.IndexOf(prior, StringComparison.Ordinal);
         if (position < 0 || position != text.LastIndexOf(prior, StringComparison.Ordinal)) return false;
         var changed = text[..position] + replacement + text[(position + prior.Length)..];
+        return ReplaceGeneratedFile(path, text, changed);
+    }
+
+    private static bool ReplaceGeneratedFile(string path, string text, string changed)
+    {
+        if (changed.Length > 65536 || Encoding.UTF8.GetByteCount(changed) > 65533) return false;
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {

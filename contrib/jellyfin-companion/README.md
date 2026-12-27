@@ -49,6 +49,14 @@ Companion waits while someone plays the affected franchise and checks again when
 
 Automatic updates start after the first successful library activation. Set `EnableAutomaticUpdates` to `false` to pause them. For a limited rollout, set `AutomaticFranchiseIds` to the catalog IDs to update. An empty list covers the enrolled library. An outstanding manual preview or a nonempty `PreviewFranchiseIds` reserves the library for the operator.
 
+### Franchise metadata and artwork
+
+Starting with 0.16.0, Companion uses the **main release selected by Ryokan** for the grouped series, even when a prequel comes first in watch order. The franchise keeps its name and Jellyfin identity. Companion reads the main release's local provider ID, original title, synopsis, year, rating and genres. It looks for a local poster and backdrop and can reuse the original season cover without its format label.
+
+Automatic updates also check existing groups. Companion corrects a mismatched provider ID in place when the catalog, registered folder, main release NFO and indexed season agree. Missing details can arrive later. Locked and renamed groups, conflicting identities and franchises in playback are left alone. No episode or playback records need to move.
+
+Jellyfin stores uploaded and downloaded artwork together. Companion fills empty image slots and keeps existing images, including custom uploads. To change an existing poster, use **Edit images** on that series in Jellyfin.
+
 ### Late episode titles
 
 With Companion 0.14.0 and the matching Ryokan update, leave automatic updates enabled. Ryokan checks cached titles at startup and after its regular 12-hour metadata refresh. Episodes aired in the past 14 days with missing titles can get another provider check after 12 hours. Older episodes catch up as provider data becomes available.
@@ -183,6 +191,7 @@ python3 tests/storylines.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.
 python3 tests/single_release.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/season_shelf.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/season_posters.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/franchise_metadata.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 ```
 
 The single-guide test accepts the 0.1.0 DLL with `--legacy` to rehearse removal of the old pilot collection. The library test uses 0.2.0 to verify the native pilot upgrade. It also replaces a scan during activation and cancels activation after Jellyfin removes the original items. Pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory for the desktop, mobile and TV-layout checks in Jellyfin Web. The TV check opens and closes **Watch order**, then presses Down to reach a visible Jellyfin card. The browser tests also open the named season and start playback from the saved resume position.
