@@ -71,7 +71,7 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
             {
                 if (!NativeViewBuilder.IsBelow(series.Path, NativeLayoutState.LibraryPath)
                     || groups.SingleOrDefault(g => g.Layout.SeriesPath == series.Path) is not { Guide: { } guide } group
-                    || guide.ReplacesMovieTitle is not null
+                    || !UseLegacyCardTitle(group, guide)
                     || series.Name != group.Layout.Title) continue;
                 foreach (var item in candidates[series.Id])
                     if (item.Type == BaseItemKind.Series && item.Name == series.Name && guide.Title.Length < series.Name.Length)
@@ -95,14 +95,14 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
                     {
                         if (latest && (item.SeriesId != season.ParentId || item.IndexNumber != saved.Number)) continue;
                         item.Name = label;
-                        if (latest) LabelSeries(item, group.Layout.Title, guide);
+                        if (latest) LabelSeries(item, group, guide);
                     }
                     else if (item.Type == BaseItemKind.Episode && item.SeasonName == saved.Title)
                     {
                         item.SeasonName = label;
                         if (cards && episodes.TryGetValue(item.Id, out var episode) && Matches(item, episode, saved))
                         {
-                            LabelSeries(item, group.Layout.Title, guide);
+                            LabelSeries(item, group, guide);
                             LabelCard(item, saved, release, names, client?.Client == "Jellyfin Web");
                         }
                     }
@@ -122,9 +122,14 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
         && saved.Videos.Any(v => v.TargetPath == episode.Path && v.Number == episode.IndexNumber
             && (v.End ?? v.Number) == (episode.IndexNumberEnd ?? episode.IndexNumber));
 
-    private static void LabelSeries(BaseItemDto item, string storedTitle, FranchiseGuide guide)
+    // Modern catalogs reconcile native names. A shorter guide title alone
+    // must not bypass a lock or hide a local name on the home screen.
+    private static bool UseLegacyCardTitle(NativeRegistration group, FranchiseGuide guide) =>
+        guide.MetadataReleaseIds is null && guide.ReplacesMovieTitle is null && group.CorrectedTitle is null;
+
+    private static void LabelSeries(BaseItemDto item, NativeRegistration group, FranchiseGuide guide)
     {
-        if (guide.ReplacesMovieTitle is null && item.SeriesName == storedTitle && guide.Title.Length < storedTitle.Length)
+        if (UseLegacyCardTitle(group, guide) && item.SeriesName == group.Layout.Title && guide.Title.Length < group.Layout.Title.Length)
             item.SeriesName = guide.Title;
     }
 

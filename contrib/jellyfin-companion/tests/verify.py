@@ -110,7 +110,7 @@ def write_media(root, container, releases):
         "-f", "lavfi", "-i", "color=c=steelblue:s=200x300", "-frames:v", "1", "/media/poster.png",
     )
     for release in releases:
-        title = release["title"].replace(":", " -")
+        title = release.get("alias") or release["title"].replace(":", " -")
         folder = media / title
         season = folder / "Season 01"
         season.mkdir(parents=True)

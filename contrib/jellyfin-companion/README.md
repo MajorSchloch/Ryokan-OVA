@@ -75,7 +75,9 @@ In Companion 0.12.0, open **Dashboard → Plugins → Ryokan Companion → Setti
 
 The report excludes viewer records, media paths and raw errors. The Jellyfin server log has technical details if you need them.
 
-### TV series named after a movie
+### Franchise display names
+
+With Companion 0.16.2, automatic updates can apply Ryokan’s curated display name to an existing native series and its cached season and episode labels. Companion checks the main release, its local provider identity and the old generated title. It recognizes a release name or a matching series prefix in the release and folder names. Custom names, locked items and separate storylines stay in place. The update keeps the same media paths, episode titles, item IDs and viewing history.
 
 Starting with Companion 0.14.2, automatic updates can correct a franchise that inherited a prequel movie’s name. Ryokan checks that the saved name matches a direct movie prequel and that the name without the movie label matches a title of the main TV or online series. It keeps distinct local names and ambiguous matches unchanged.
 

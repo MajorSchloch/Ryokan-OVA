@@ -9,6 +9,36 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 
 public sealed partial class NativeFranchiseMigration
 {
+    // The catalog supplies the display name. Only use release spellings to
+    // recognize an old generated name, never to construct the replacement.
+    private static NativeSeason? TitleSource(FranchiseGuide guide, NativeLayout layout, string root)
+    {
+        if (guide.ReplacesMovieTitle is { } movie)
+        {
+            if (movie != layout.Title || guide.Owner <= 0
+                || guide.Releases.SingleOrDefault(r => r.AniListId == guide.Owner) is not
+                    { Format: ReleaseFormat.Tv or ReleaseFormat.Ona, Alias: { } alias, SourceProviderId: int provider }
+                || provider != guide.Owner) return null;
+            return layout.Seasons.SingleOrDefault(s => !s.IsSpecials && s.AniListId == provider
+                && s.SourceFolder == Path.Combine(root, alias));
+        }
+
+        if (!guide.CuratedReleaseOrder || guide.MetadataReleaseIds is not { Length: > 0 }
+            || guide.MetadataSeason(layout.Seasons) is not { } source
+            || guide.Releases.Single(r => r.AniListId == source.AniListId) is not
+                { Format: ReleaseFormat.Tv or ReleaseFormat.Ona, Alias: { } folder } release
+            || source.SourceFolder != Path.Combine(root, folder)) return null;
+
+        // An escaped name or series prefix needs agreement from both the
+        // release and its published folder. A bare substring is ambiguous.
+        if (layout.Title == release.Title) return source;
+        var spelling = release.Title.Replace('/', '+').Replace(": ", " - ", StringComparison.Ordinal);
+        if (spelling == layout.Title && folder == spelling) return source;
+        var separator = spelling.IndexOf(" - ", StringComparison.Ordinal);
+        return separator > 0 && spelling[..separator] == layout.Title
+            && folder.StartsWith(layout.Title + " - ", StringComparison.Ordinal) ? source : null;
+    }
+
     // Layout.Title is part of the durable source inventory. Record the second
     // acceptable name separately before touching the NFO, so a scan or restart
     // between writes cannot invalidate the active replacement cursor.
@@ -19,30 +49,31 @@ public sealed partial class NativeFranchiseMigration
         {
             token.ThrowIfCancellationRequested();
             var layout = group.Layout;
-            if (group.Guide is not { ReplacesMovieTitle: { } old } guide || old != layout.Title
+            var old = layout.Title;
+            if (group.Guide is not { } guide
                 || guide.Title == old || guide.Title.Length > 512 || guide.Title.Any(char.IsControl)
                 || (group.CorrectedTitle is not null && group.CorrectedTitle != guide.Title)
                 || guide.FranchiseId != layout.FranchiseId || !guide.FranchiseId.StartsWith("ryokan:", StringComparison.Ordinal)
                 || guide.ParentFranchiseId is not null || !InScope(guide, scope)
                 || pass.DeferredMaintenance.Contains(guide.FranchiseId) || pass.Findings.Keys.Any(key => key.Id == guide.FranchiseId)
                 || !catalog.Franchises.Any(g => g.FranchiseId == guide.FranchiseId && SameGuide(g, guide))
-                || guide.Releases.SingleOrDefault(r => r.AniListId == guide.Owner) is not
-                    { Format: ReleaseFormat.Tv or ReleaseFormat.Ona, Alias: { } alias, SourceProviderId: int provider }
-                || provider <= 0 || provider != guide.Owner
-                || !layout.Seasons.Any(s => !s.IsSpecials && s.AniListId == guide.Owner && s.SourceFolder == Path.Combine(root, alias))
                 || !NativeViewBuilder.IsBelow(layout.SeriesPath, NativeLayoutState.LibraryPath)) continue;
             try
             {
-                if (new DirectoryInfo(layout.SeriesPath).LinkTarget is not null
+                if (TitleSource(guide, layout, root) is not { } source
+                    || new DirectoryInfo(layout.SeriesPath).LinkTarget is not null
                     || PlayingSeries(layout) || ScanRunning() || FindGroup(layout) is not { } series
                     || series.IsLocked || series.LockedFields.Contains(MetadataField.Name)
                     || (series.Name != old && series.Name != group.CorrectedTitle)) continue;
+                if (guide.ReplacesMovieTitle is null && (series.GetProviderId("RyokanFranchise") != guide.FranchiseId
+                    || !NativeViewBuilder.HasProvider(series, source.AniListId)
+                    || FranchiseMetadata.Read(guide, source.AniListId, source.SourceFolder) is null)) continue;
                 var path = Path.Combine(layout.SeriesPath, "tvshow.nfo");
                 if (ReadTitleFile(path) is not { } text || GeneratedSeriesTitle(text, layout) is not { } currentTitle
                     || (currentTitle != old && currentTitle != guide.Title)) continue;
                 var indexed = VerifyNative(layout);
-                if (!indexed.Values.OfType<Season>().Any(s => NativeViewBuilder.HasProvider(s, provider)
-                    && layout.Seasons.Any(slot => slot.AniListId == guide.Owner && slot.Number == s.IndexNumber))) continue;
+                if (!indexed.Values.OfType<Season>().Any(s => s.ParentId == series.Id && s.IndexNumber == source.Number
+                    && NativeViewBuilder.HasProvider(s, source.AniListId))) continue;
                 if (group.CorrectedTitle is null)
                 {
                     var current = state.Registry();
