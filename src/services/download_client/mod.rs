@@ -271,6 +271,16 @@ pub trait DownloadClient: Send + Sync {
         Ok(None)
     }
 
+    /// Native add time only if this exact, complete manifest is still entirely
+    /// skipped, with no transfer. An empty or partial list is never evidence.
+    async fn confirm_skipped_manifest(
+        &self,
+        _hash: &str,
+        _files: &[DownloadFile],
+    ) -> Result<Option<i64>, String> {
+        Ok(None)
+    }
+
     /// Files inside a torrent. Returns an empty `Vec` while metadata
     /// is still being fetched (each impl signals "not ready"
     /// differently — qBit returns 404; Transmission reports empty

@@ -348,6 +348,13 @@ impl DownloadClient for SourceGuard {
     ) -> Result<Option<DownloadStall>, String> {
         self.inner.download_stall(hash, idle_seconds).await
     }
+    async fn confirm_skipped_manifest(
+        &self,
+        hash: &str,
+        files: &[DownloadFile],
+    ) -> Result<Option<i64>, String> {
+        self.inner.confirm_skipped_manifest(hash, files).await
+    }
     async fn get_files(&self, hash: &str) -> Result<Vec<DownloadFile>, String> {
         self.inner.get_files(hash).await
     }

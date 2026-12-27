@@ -365,7 +365,11 @@ impl TrialSources {
         for attempt in failures.into_iter().chain(partial) {
             sources.keys.extend(normalize_info_hash(&attempt.hash));
             sources.keys.extend(attempt.source_identity);
-            if attempt.failure_reason != crate::models::grabbed_torrents::stalled::REASON {
+            if !matches!(
+                attempt.failure_reason.as_str(),
+                crate::models::grabbed_torrents::stalled::REASON
+                    | crate::models::grabbed_torrents::excluded_archive::REASON
+            ) {
                 sources.titles.insert(title_key(&attempt.torrent_name));
             }
             sources.urls.extend(url_key(&attempt.source_url));

@@ -830,6 +830,78 @@ impl DownloadClient for QbitClient {
         }))
     }
 
+    async fn confirm_skipped_manifest(
+        &self,
+        hash: &str,
+        files: &[DownloadFile],
+    ) -> Result<Option<i64>, String> {
+        // All fields required here, including counters absent from the UI's
+        // list response model. A missing counter cannot stand in for zero.
+        #[derive(Deserialize)]
+        struct Job {
+            hash: String,
+            category: String,
+            state: String,
+            added_on: i64,
+            total_size: i64,
+            size: i64,
+            amount_left: i64,
+            downloaded: i64,
+            uploaded: i64,
+            progress: f64,
+            dlspeed: i64,
+            upspeed: i64,
+        }
+        super::check_info_hash(hash)?;
+        if self.category.is_empty() || files.is_empty() {
+            return Ok(None);
+        }
+        let current = self.get_files(hash).await?;
+        if current.len() != files.len()
+            || current.iter().zip(files).any(|(a, b)| {
+                a.name != b.name
+                    || a.size != b.size
+                    || a.size <= 0
+                    || a.wanted
+                    || b.wanted
+                    || a.progress != 0.0
+                    || b.progress != 0.0
+            })
+        {
+            return Ok(None);
+        }
+        // Validate against the full torrent size. qBit's 'size' counts
+        // selected files only, so zero there says nothing about completeness.
+        let total = current
+            .iter()
+            .try_fold(0i64, |sum, f| sum.checked_add(f.size));
+        let response = self
+            .do_get(&format!("/api/v2/torrents/info?hashes={hash}"))
+            .await?;
+        let jobs: Vec<Job> = response
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        let [job] = jobs.as_slice() else {
+            return Ok(None);
+        };
+        Ok((job.hash.eq_ignore_ascii_case(hash)
+            && job.category == self.category
+            && job.state == "stalledUP"
+            && job.added_on > 0
+            && Some(job.total_size) == total
+            && job.size == 0
+            && job.amount_left == 0
+            && job.downloaded == 0
+            && job.uploaded == 0
+            && job.progress == 0.0
+            && job.dlspeed == 0
+            && job.upspeed == 0)
+            .then_some(job.added_on))
+    }
+
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {
         super::check_info_hash(info_hash)?;
         let mut raw = self.get_torrent_files_raw(info_hash).await?;

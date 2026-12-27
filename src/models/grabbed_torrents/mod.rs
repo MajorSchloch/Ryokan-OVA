@@ -1,6 +1,7 @@
 use crate::services::release_availability::Protocol;
 use sqlx::{Row, SqlitePool};
 
+pub(crate) mod excluded_archive;
 mod import_policy;
 pub mod migration_replay;
 mod numbering;
@@ -2241,6 +2242,7 @@ impl GrabbedTorrentWithSeries {
             "misgrab" => "Misgrab",
             crate::services::post_processing::IMPORT_STALLED_REASON => "Import stalled",
             stalled::REASON => "Download stalled",
+            excluded_archive::REASON => "Only excluded archives",
             crate::services::redownload::CLIENT_ERROR_REASON => "Download failed",
             crate::services::post_processing::REQUIREMENTS_REJECTED_REASON => {
                 "Media requirements not met"
@@ -2554,9 +2556,9 @@ async fn failed_titles(
          FROM grabbed_torrents g LEFT JOIN download_clients c ON c.id=g.download_client_id LEFT JOIN indexers i ON i.id=g.indexer_id
          WHERE g.series_id=COALESCE(?1,(SELECT id FROM series WHERE anilist_id=?2)) AND g.state='failed'
          AND g.torrent_name!='' AND (?3 IS NULL OR g.torrent_name = ?3 COLLATE NOCASE)
-         AND COALESCE(g.failure_reason,'') NOT IN (?5,?6)",
+         AND COALESCE(g.failure_reason,'') NOT IN (?5,?6,?7)",
     ).bind(series_id).bind(anilist_id).bind(title).bind(crate::services::redownload::CLIENT_ERROR_REASON)
-    .bind(stalled::REASON).bind(RECEIVE_REJECTED).fetch_all(db).await
+    .bind(stalled::REASON).bind(RECEIVE_REJECTED).bind(excluded_archive::REASON).fetch_all(db).await
 }
 
 fn independent_torrent(protocol: Protocol, hash: &str) -> bool {
