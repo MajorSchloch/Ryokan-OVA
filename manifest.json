@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.16.0.0",
+        "changelog": "Use the verified Ryokan main release for grouped series metadata, posters and backdrops. Correct mismatched provider IDs and fill missing details on routine checks while preserving existing artwork, watch order and playback progress.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.16.0/Jellyfin.Plugin.RyokanCompanion-v0.16.0.zip",
+        "checksum": "c6aea17bb86f22208eff4e120dcc3fec",
+        "timestamp": "2026-12-27T12:02:18Z"
+      },
+      {
         "version": "0.15.1.0",
         "changelog": "Older groups regain watch guidance and format labels when their release identities match. Standalone bonuses show their format and explicit optional status. Shared specials keep a neutral label. Original artwork and media paths stay intact.",
         "targetAbi": "12.4.0.0",
