@@ -351,6 +351,44 @@ pub(super) struct V1File {
     pub(super) length: u64,
 }
 
+/// Choose the file layout from the publisher, never the number of rows
+/// that the download client has exposed so far.
+pub(super) fn recovery_files(bytes: &[u8], hash: &str) -> Option<Vec<V1File>> {
+    if let Some(pack) = v1_pack(bytes, hash) {
+        return Some(pack.files);
+    }
+    if bytes.len() > TORRENT_BODY_CAP
+        || bencode_end(bytes, 0, 0)? != bytes.len()
+        || torrent_info_hash(bytes)? != hash
+    {
+        return None;
+    }
+    let top = fields(bytes, 0)?;
+    let info = fields(bytes, unique_field(&top, b"info")?.0)?;
+    if info
+        .iter()
+        .any(|(k, _, _)| matches!(*k, b"files" | b"name.utf-8" | b"symlink path"))
+    {
+        return None;
+    }
+    let length = integer_field(bytes, &info, b"length")?;
+    let piece_length = integer_field(bytes, &info, b"piece length")?;
+    let (pieces, _) = bencode_string(bytes, unique_field(&info, b"pieces")?.0)?;
+    if length == 0
+        || !(1..=64 * 1024 * 1024).contains(&piece_length)
+        || length.div_ceil(piece_length).checked_mul(20)? != pieces.len() as u64
+    {
+        return None;
+    }
+    let (name, _) = bencode_string(bytes, unique_field(&info, b"name")?.0)?;
+    let path = path_component(name)?.to_owned();
+    Some(vec![V1File {
+        path,
+        offset: 0,
+        length,
+    }])
+}
+
 pub(super) fn v1_pack<'a>(bytes: &'a [u8], expected_hash: &str) -> Option<V1Pack<'a>> {
     if bytes.len() > TORRENT_BODY_CAP
         || bencode_end(bytes, 0, 0)? != bytes.len()

@@ -53,6 +53,8 @@ pub struct MetadataRecovery {
     pub(crate) isolated_path: Option<String>,
     pub(crate) marker: String,
     pub(crate) added_on: i64,
+    pub(crate) manifest: Vec<(String, i64)>,
+    pub(crate) selected: Option<Vec<usize>>,
     pub(crate) _permit: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -213,8 +215,8 @@ pub trait DownloadClient: Send + Sync {
         Err("This download client cannot safely prepare reviewed torrent metadata without downloading files.".into())
     }
 
-    /// Continue an empty native attempt only when the client can prove it
-    /// carries Ryokan's own attempt marker. The receipt authorizes exact file
+    /// Continue a native attempt only when the client can prove its ownership
+    /// and untouched original selection. The receipt authorizes exact file
     /// selection. It cannot authorize resume before durable recording.
     async fn recover_torrent_metadata_only(
         &self,
@@ -222,6 +224,19 @@ pub trait DownloadClient: Send + Sync {
         _publication_url: &str,
     ) -> Result<Option<MetadataRecovery>, String> {
         Ok(None)
+    }
+
+    /// Discard any retry witness after observing a conflicting selection.
+    async fn forget_interrupted_add(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn check_recovered_files(
+        &self,
+        _hash: &str,
+        _recovery: &MetadataRecovery,
+        _selected: Option<&[usize]>,
+    ) -> Result<(), String> {
+        Err("This client cannot confirm the recovered selection.".into())
     }
 
     async fn finish_torrent_metadata_recovery(
@@ -838,12 +853,10 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
                 &row.password,
                 &row.label,
             ))),
-            "qbittorrent" if !row.url.is_empty() => Some(Arc::new(qbittorrent::QbitClient::new(
-                &row.url,
-                &row.username,
-                &row.password,
-                &row.label,
-            ))),
+            "qbittorrent" if !row.url.is_empty() => Some(Arc::new(
+                qbittorrent::QbitClient::new(&row.url, &row.username, &row.password, &row.label)
+                    .with_recovery_store(db, row.id),
+            )),
             "nzbget" if !row.url.is_empty() => Some(Arc::new(nzbget::NzbgetClient::new(
                 row.id,
                 &row.url,

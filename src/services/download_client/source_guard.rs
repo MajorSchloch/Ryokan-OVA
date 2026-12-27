@@ -278,10 +278,41 @@ impl DownloadClient for SourceGuard {
         .await
         .map_err(|_| "Could not check ownership of the existing metadata attempt.")?;
         if claimed {
+            self.inner.forget_interrupted_add(hash).await?;
             return Ok(None);
         }
         self.inner
             .recover_torrent_metadata_only(hash, publication_url)
+            .await
+    }
+    async fn forget_interrupted_add(&self, hash: &str) -> Result<(), String> {
+        self.inner.forget_interrupted_add(hash).await
+    }
+    async fn check_recovered_files(
+        &self,
+        hash: &str,
+        recovery: &MetadataRecovery,
+        selected: Option<&[usize]>,
+    ) -> Result<(), String> {
+        let _guard = self.permit(hash).await?;
+        let claimed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pending_grabs WHERE info_hash=? COLLATE NOCASE
+               UNION ALL SELECT 1 FROM grabbed_torrents WHERE hash=? COLLATE NOCASE
+               AND (state='pending' OR (state='imported' AND NOT ?) OR library_migration_bridge IS NOT NULL))",
+        )
+        .bind(hash)
+        .bind(hash)
+        .bind(recovery.isolated_path.is_some())
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| e.to_string())?;
+        if claimed || self.needs_isolated_pack(hash).await? != recovery.isolated_path.is_some() {
+            return Err(
+                "Pack ownership changed during recovery. The selection was preserved.".into(),
+            );
+        }
+        self.inner
+            .check_recovered_files(hash, recovery, selected)
             .await
     }
     async fn finish_torrent_metadata_recovery(

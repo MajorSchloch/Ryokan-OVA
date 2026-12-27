@@ -1873,27 +1873,6 @@ async fn run_auto_search_targets_with_upgrades(
                             .await
                             .map(Some)
                         };
-                        // Only retry a verified missing-season selection before any
-                        // payload or grab. Re-enter dispatch so ownership, demand and
-                        // settings are checked again without holding locks between tries.
-                        if is_backfill
-                            && demand.is_some()
-                            && let Err(reason) = &prepared
-                            && crate::services::source_numbering_grab::is_metadata_retryable(reason)
-                        {
-                            choices.backfill_episodes = backfill_episodes;
-                            choices.fallback_hold = Some(format!("{label}: {reason}"));
-                            let action = choices.after_pack_timeout(result, pack_timeouts);
-                            logger::info(
-                                &state.db,
-                                LogCategory::AutoSearch,
-                                &format!("{label}: metadata unavailable, {action}"),
-                                reason,
-                            )
-                            .await;
-                            retry_target = Some((idx, target));
-                            continue;
-                        }
                         prepared.map(|prepared| {
                             if let Some(prepared) = prepared {
                                 let outcome = (prepared.kept.clone(), prepared.info_hash.clone());
@@ -1941,6 +1920,33 @@ async fn run_auto_search_targets_with_upgrades(
                                 (None, hash)
                             })
                     };
+                // Only retry a verified missing-season selection before any
+                // payload or grab, including unpublished receive-only requests.
+                // Recheck ownership, demand and settings on every attempt.
+                if is_backfill
+                    && mirror.is_none()
+                    && bound_prepared.is_none()
+                    && result
+                        .release_mapping
+                        .as_ref()
+                        .is_some_and(|mapping| mapping.bound_source().is_some())
+                    && demand.is_some()
+                    && let Err(reason) = &selective_outcome
+                    && crate::services::source_numbering_grab::is_metadata_retryable(reason)
+                {
+                    choices.backfill_episodes = backfill_episodes;
+                    choices.fallback_hold = Some(format!("{label}: {reason}"));
+                    let action = choices.after_pack_timeout(result, pack_timeouts);
+                    logger::info(
+                        &state.db,
+                        LogCategory::AutoSearch,
+                        &format!("{label}: metadata unavailable, {action}"),
+                        reason,
+                    )
+                    .await;
+                    retry_target = Some((idx, target));
+                    continue;
+                }
                 if occupied_source {
                     if demand.is_some()
                         || upgrades.added_release.is_some()

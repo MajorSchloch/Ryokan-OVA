@@ -5259,7 +5259,8 @@ pub async fn run_once(state: &AppState) {
                 retained
             });
         let import_config = retained_config.as_ref().unwrap_or(&cfg);
-        match import_torrent(
+        let started = std::time::Instant::now();
+        let outcome = import_torrent(
             state,
             import_config,
             grab,
@@ -5271,8 +5272,15 @@ pub async fn run_once(state: &AppState) {
             None,
             &mut updates,
         )
-        .await
-        {
+        .await;
+        if grab.hash.starts_with("receive-") {
+            tracing::info!(
+                grab_id = grab.id,
+                import_including_verification_ms = started.elapsed().as_millis(),
+                "Receive-only import attempt finished"
+            );
+        }
+        match outcome {
             Ok(ImportOutcome::Protected {
                 imported_files,
                 skipped_files,

@@ -15,6 +15,7 @@ serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
+rustix = { version = "1", features = ["fs"] }
 
 [features]
 loopback-fixture = []

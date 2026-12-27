@@ -2,12 +2,16 @@
 use super::*;
 use crate::services::download_client::RETRYABLE_METADATA_PREFIX;
 use std::sync::LazyLock;
+mod interrupted;
+use interrupted::matches_publisher;
 
 const CAPABILITY_TIMEOUT: Duration = Duration::from_secs(5);
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const ATTEMPT_MARKER: &str = "ryokan-metadata-";
 const RECOVERY_MARKER: &str = "ryokan-recovery-";
+const OWNER_UNAVAILABLE: &str =
+    "Could not verify whether this torrent already exists. No ownership was assumed.";
 static RECOVERY_PERMIT: LazyLock<Arc<Mutex<()>>> = LazyLock::new(|| Arc::new(Mutex::new(())));
 
 #[derive(Debug, Deserialize)]
@@ -151,15 +155,9 @@ impl QbitClient {
         let response = self
             .do_get(&format!("/api/v2/torrents/info?hashes={hash}"))
             .await
-            .map_err(|_| {
-                "Could not verify whether this torrent already exists. No ownership was assumed."
-                    .to_string()
-            })?;
+            .map_err(|_| OWNER_UNAVAILABLE.to_string())?;
         if !response.status().is_success() {
-            return Err(
-                "Could not verify whether this torrent already exists. No ownership was assumed."
-                    .into(),
-            );
+            return Err(OWNER_UNAVAILABLE.into());
         }
         let mut jobs: Vec<NativeJob> = response
             .json()
@@ -253,8 +251,7 @@ impl QbitClient {
             }
             _ => {}
         }
-        // Only an empty, marked attempt in its own isolated directory can
-        // recover publisher metadata. A newly created external job is held.
+        // The isolated path and attempt marker must both match.
         if let Some(url) = publication
             && let Some(recovery) = self.recover_reviewed_metadata(&hash, url, true).await?
         {
@@ -285,11 +282,8 @@ impl QbitClient {
                 "{RETRYABLE_METADATA_PREFIX}another qBittorrent metadata recovery is in progress."
             )
         })?;
-        let Some(original) = self.bounded_reviewed_job(&hash).await? else {
-            return Err(format!(
-                "{RETRYABLE_METADATA_PREFIX}the metadata-only entry disappeared."
-            ));
-        };
+        let original = self.recovery_job(&hash).await?;
+        let interrupted = self.take_interruption(&hash).await?;
         let Some((marker, started)) = original.recoverable_attempt(&self.category) else {
             return Ok(None);
         };
@@ -299,21 +293,71 @@ impl QbitClient {
             None
         };
         let path = isolated_path.as_deref();
-        if !original.is_stopped() || path.is_some_and(|p| !original.isolated_at(p)) {
+        if path.is_some_and(|p| !original.isolated_at(p)) {
             return Ok(None);
         }
-        let mut files = self.bounded_reviewed_files(&hash).await?;
-        if !files.is_empty() && (!started || !files.iter().all(is_unedited_file)) {
+        // A populated attempt could also be an earlier priority conflict.
+        // Even two old tags and apparently default priorities are insufficient.
+        let witnessed = interrupted.is_some();
+        if let Some(ticket) = interrupted
+            && (!ticket.usable
+                || started
+                || ticket.marker != marker
+                || ticket.isolated != isolated
+                || ticket
+                    .added_on
+                    .is_some_and(|t| original.added_on != Some(t)))
+        {
+            return Ok(None);
+        }
+        let added_on = original
+            .added_on
+            .ok_or("The metadata attempt has no native creation time.")?;
+        if !original.is_stopped() {
+            if !witnessed || !matches!(original.state.as_str(), "metaDL" | "checkingResumeData") {
+                return Ok(None);
+            }
+            // Never stop a running job ourselves. Only wait through metadata
+            // acquisition while the *same* native object has no file selection.
+            let wait = async {
+                loop {
+                    if !self.bounded_reviewed_files(&hash).await?.is_empty() {
+                        return Ok(false);
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let job = self
+                        .read_recovery_owner(&hash, marker, added_on, started, path)
+                        .await?;
+                    if job.is_stopped() {
+                        return Ok(true);
+                    }
+                    if !matches!(job.state.as_str(), "metaDL" | "checkingResumeData") {
+                        return Ok::<_, String>(false);
+                    }
+                }
+            };
+            if !tokio::time::timeout(RECOVERY_TIMEOUT, wait)
+                .await
+                .map_err(|_| {
+                    format!("{RETRYABLE_METADATA_PREFIX}the metadata-only job has not stopped.")
+                })??
+            {
+                return Ok(None);
+            }
+        }
+        let files = self.bounded_reviewed_files(&hash).await?;
+        if !files.is_empty() && (!witnessed || !files.iter().all(is_unedited_file)) {
             return Ok(None);
         }
         self.reviewed_native_capability(true).await?;
         let metainfo =
             crate::services::nyaa::fetch_recovery_metainfo(publication_url, &hash).await?;
-        let added_on = original
-            .added_on
-            .ok_or("The metadata attempt has no native creation time.")?;
-        files = self.bounded_reviewed_files(&hash).await?;
-        if !files.is_empty() && (!started || !files.iter().all(is_unedited_file)) {
+        let current = self.bounded_reviewed_files(&hash).await?;
+        if !files.is_empty() && files != current {
+            return Ok(None);
+        }
+        let files = current;
+        if !files.is_empty() && (!witnessed || !matches_publisher(&files, &metainfo, &hash)) {
             return Ok(None);
         }
         self.check_recovery_owner(&hash, marker, added_on, started, path)
@@ -338,23 +382,29 @@ impl QbitClient {
             self.check_recovery_owner(&hash, marker, added_on, true, path)
                 .await?;
         }
-        if files.is_empty() {
+        let files = if files.is_empty() {
             // qBittorrent 5.3 adds a duplicate file's info dictionary to an
             // existing torrent without metadata. It leaves a stopped job
             // stopped. The upload carries only the exact info dictionary.
             let submitted = self
                 .upload_recovery_metadata(&hash, marker, added_on, &metainfo, path)
                 .await;
+            if let Err(reason) = &submitted
+                && !reason.starts_with(RETRYABLE_METADATA_PREFIX)
+            {
+                return Err(reason.clone());
+            }
             let ready = tokio::time::timeout(RECOVERY_TIMEOUT, async {
                 loop {
                     let job = self.read_recovery_owner(&hash, marker, added_on, true, path).await?;
                     if job.is_stopped() {
                         let files = self.bounded_reviewed_files(&hash).await?;
                         if !files.is_empty() {
-                            if !files.iter().all(is_unedited_file) {
+                            if !matches_publisher(&files,&metainfo,&hash) {
                                 return Err("The client file selection changed during metadata recovery. The source remains stopped.".into());
                             }
-                            return self.check_recovery_owner(&hash, marker, added_on, true, path).await;
+                            self.check_recovery_owner(&hash, marker, added_on, true, path).await?;
+                            return Ok::<_, String>(files);
                         }
                     } else if job.state != "checkingResumeData" {
                         return Err("The metadata attempt is no longer stopped. The client entry was preserved.".into());
@@ -371,11 +421,15 @@ impl QbitClient {
                     ));
                 }
             }
-        }
+        } else {
+            files
+        };
         Ok(Some(MetadataRecovery {
             isolated_path,
             marker: marker.to_string(),
             added_on,
+            selected: None,
+            manifest: files.into_iter().map(|f| (f.name, f.size)).collect(),
             _permit: permit,
         }))
     }
@@ -386,14 +440,8 @@ impl QbitClient {
         recovery: &MetadataRecovery,
     ) -> Result<(), String> {
         let hash = verified_v1_hash(info_hash)?;
-        self.check_recovery_owner(
-            &hash,
-            &recovery.marker,
-            recovery.added_on,
-            true,
-            recovery.isolated_path.as_deref(),
-        )
-        .await?;
+        self.check_recovered_selection(&hash, recovery, recovery.selected.as_deref())
+            .await?;
         // Use the same public trackers as Nyaa's ordinary magnets. The
         // publication's outer .torrent fields are outside the verified hash.
         let urls = crate::services::nyaa::NYAA_TRACKER_SET.join("\n");
@@ -412,14 +460,8 @@ impl QbitClient {
                     .into(),
             );
         }
-        self.check_recovery_owner(
-            &hash,
-            &recovery.marker,
-            recovery.added_on,
-            true,
-            recovery.isolated_path.as_deref(),
-        )
-        .await?;
+        self.check_recovered_selection(&hash, recovery, recovery.selected.as_deref())
+            .await?;
         let tags = format!("{},{}", recovery.marker, recovery_marker(&recovery.marker)?);
         self.remove_reviewed_marker(&hash, &tags).await?;
         self.invalidate_torrents_cache().await;
@@ -427,9 +469,11 @@ impl QbitClient {
     }
 
     async fn bounded_reviewed_files(&self, hash: &str) -> Result<Vec<QbitRawFile>, String> {
-        tokio::time::timeout(CAPABILITY_TIMEOUT, self.get_torrent_files_raw(hash))
+        let mut files = tokio::time::timeout(CAPABILITY_TIMEOUT, self.get_torrent_files_raw(hash))
             .await
-            .map_err(|_| "Could not verify the existing client file list.")?
+            .map_err(|_| "Could not verify the existing client file list.")??;
+        files.sort_by_key(|file| file.index);
+        Ok(files)
     }
 
     async fn check_recovery_owner(
@@ -479,6 +523,9 @@ impl QbitClient {
         bytes: &[u8],
         path: Option<&str>,
     ) -> Result<(), String> {
+        if !self.bounded_reviewed_files(hash).await?.is_empty() {
+            return Err("The native selection changed before metadata submission.".into());
+        }
         let submit = || {
             let file = reqwest::multipart::Part::bytes(bytes.to_vec())
                 .file_name(format!("{hash}.torrent"));
@@ -524,6 +571,9 @@ impl QbitClient {
             self.login().await.map_err(|_| unavailable())?;
             self.check_recovery_owner(hash, marker, added_on, true, path)
                 .await?;
+            if !self.bounded_reviewed_files(hash).await?.is_empty() {
+                return Err("The native selection changed during metadata submission.".into());
+            }
             submit().await.map_err(|_| unavailable())
         })
         .await
@@ -614,17 +664,27 @@ impl QbitClient {
         }
         self.invalidate_torrents_cache().await;
         let mut owned = false;
+        let mut added_on = None;
+        let mut interrupted = false;
         let result = tokio::time::timeout(timeout, async {
             loop {
-                let job = self.reviewed_job(&hash).await.inspect_err(|_| {
+                interrupted = true;
+                let job = self.reviewed_job(&hash).await.inspect_err(|e| {
+                    interrupted = e == OWNER_UNAVAILABLE;
                     owned = false;
                 })?;
+                interrupted = false;
                 if let Some(job) = job {
                     if !job.owns_marker(&marker) {
                         owned = false;
                         return Err("This torrent belongs to another add attempt. Its state and selection were preserved; no ownership was assumed.".to_string());
                     }
                     owned = true;
+                    if added_on.is_some() && added_on != job.added_on {
+                        owned = false;
+                        return Err("The metadata attempt changed during preparation.".into());
+                    }
+                    added_on = job.added_on;
                     if path.as_ref().is_some_and(|p| !job.isolated_at(p)) {
                         return Err("qBittorrent did not confirm the isolated download directory. The pack remains held.".into());
                     }
@@ -632,17 +692,24 @@ impl QbitClient {
                         return Err("The reviewed source has payload data before preparation completed. It remains held for review.".to_string());
                     }
                     let files = self.get_torrent_files_raw(&hash).await?;
+                    if !files.iter().all(is_unedited_file) {
+                        owned = false;
+                        return Err("The file selection changed during metadata preparation. The job was preserved.".into());
+                    }
                     if !files.is_empty() && job.is_stopped() {
                         // File-list reads are asynchronous too. Recheck the
                         // winning marker and stopped state at the handoff.
-                        let current = self.reviewed_job(&hash).await.inspect_err(|_| {
+                        interrupted = true;
+                        let current = self.reviewed_job(&hash).await.inspect_err(|e| {
+                            interrupted = e == OWNER_UNAVAILABLE;
                             owned = false;
                         })?;
+                        interrupted = false;
                         let Some(current) = current else {
                             owned = false;
                             return Err("The reviewed source disappeared during preparation.".to_string());
                         };
-                        if !current.owns_marker(&marker) {
+                        if !current.owns_marker(&marker) || current.added_on != added_on {
                             owned = false;
                             return Err("Reviewed source ownership changed during preparation; the other job was preserved.".into());
                         }
@@ -660,6 +727,15 @@ impl QbitClient {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }).await.unwrap_or_else(|_| Err("Metadata-only preparation timed out. The reviewed source is held for review; no payload fallback was started.".into()));
+        if interrupted
+            && self
+                .remember_interruption(&hash, &marker, added_on, isolated)
+                .await?
+        {
+            return Err(format!(
+                "{RETRYABLE_METADATA_PREFIX}the acknowledged metadata add lost its ownership read. Rechecking the stopped job."
+            ));
+        }
         if result.is_err() {
             // An acknowledgement alone cannot authorize cleanup. A failed
             // read or a different/missing marker leaves the other job alone.
@@ -692,7 +768,7 @@ fn recovery_marker(marker: &str) -> Result<String, String> {
 }
 
 fn is_unedited_file(file: &QbitRawFile) -> bool {
-    file.priority == 1 && file.progress == 0.0
+    file.priority == Some(1) && file.progress == 0.0
 }
 
 #[cfg(test)]

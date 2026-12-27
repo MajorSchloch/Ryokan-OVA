@@ -242,11 +242,12 @@ async fn prepare_bound(
             Err(_) if preserve_existing => return Ok(None),
             Err(reason) => return Err(reason),
         };
-        // A client must prove ownership of an empty metadata-only attempt
+        // A client must prove ownership of an untouched metadata-only attempt
         // before the fallback can select any files in an existing job.
-        let recovery = if files.iter().all(|file| file.wanted && file.progress == 0.0)
-            && let Some(publication_url) = proof.publication_url()
-        {
+        let recovery = if !files.iter().all(|file| file.wanted && file.progress == 0.0) {
+            client.forget_interrupted_add(info_hash).await?;
+            None
+        } else if let Some(publication_url) = proof.publication_url() {
             client
                 .recover_torrent_metadata_only(info_hash, publication_url)
                 .await?
@@ -480,7 +481,7 @@ async fn select_stopped(
     client: &dyn DownloadClient,
     info_hash: &str,
     mapping: &ReleaseMapping,
-    recovery: Option<MetadataRecovery>,
+    mut recovery: Option<MetadataRecovery>,
 ) -> Result<PreparedBoundGrab, String> {
     let proof = mapping
         .bound_source()
@@ -488,7 +489,14 @@ async fn select_stopped(
     // The strict native method returns only after metadata is ready and the
     // new job is stopped. Verify stop control before changing priorities;
     // a legacy paused-add or whole-download fallback is never permitted.
-    let stopped = client.pause(info_hash).await;
+    // Recovery already proved a stopped job. Never send a control request
+    // until we recheck the native owner, complete manifest and priorities.
+    let stopped = if recovery.is_some() {
+        Ok(())
+    } else {
+        client.pause(info_hash).await
+    };
+    let recovering = recovery.is_some();
     let validated = async {
         stopped?;
         let files = wait_for_files(client, info_hash, std::time::Duration::from_secs(10)).await?;
@@ -497,10 +505,39 @@ async fn select_stopped(
         let unwanted: Vec<_> = (0..names.len())
             .filter(|index| !selected.contains(index))
             .collect();
+        if let Some(ticket) = &recovery {
+            if files.len() != ticket.manifest.len()
+                || files
+                    .iter()
+                    .zip(&ticket.manifest)
+                    .any(|(file, (name, size))| {
+                        !file.wanted
+                            || file.progress != 0.0
+                            || file.name != *name
+                            || file.size != *size
+                    })
+            {
+                return Err(
+                    "The pack changed during recovery. Its selection was preserved.".into(),
+                );
+            }
+            client
+                .check_recovered_files(info_hash, ticket, None)
+                .await?;
+        }
         if !unwanted.is_empty() {
             client.set_file_wanted(info_hash, &unwanted, false).await?;
         }
-        client.set_file_wanted(info_hash, &selected, true).await?;
+        if let Some(ticket) = &mut recovery {
+            // The verified original selection was all normal. Never enable
+            // a file again if the user deselected it while we were working.
+            client
+                .check_recovered_files(info_hash, ticket, Some(&selected))
+                .await?;
+            ticket.selected = Some(selected.clone());
+        } else {
+            client.set_file_wanted(info_hash, &selected, true).await?;
+        }
         verify_client_selection(client, info_hash, mapping).await?;
         Ok(PreparedBoundGrab {
             kept: Some(selected),
@@ -511,7 +548,7 @@ async fn select_stopped(
         })
     }
     .await;
-    if validated.is_err() {
+    if validated.is_err() && !recovering {
         // Keep all partial data. A reviewed source never falls back to a
         // whole download when metadata or a priority operation fails.
         let _ = client.pause(info_hash).await;

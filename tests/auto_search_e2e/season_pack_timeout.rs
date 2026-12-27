@@ -80,17 +80,29 @@ async fn enable_season_checks(state: &AppState) {
 
 // A transient client timeout must not turn a finished season into 21 single grabs.
 #[rstest::rstest]
-#[case::retry_only_pack(false)]
-#[case::prefer_next_verified_pack(true)]
+#[case::retry_only_pack(false, false)]
+#[case::prefer_next_verified_pack(true, false)]
+#[case::edited_pack_stays_untouched(true, true)]
 #[tokio::test]
-async fn iruma_season_three_retries_the_pack_before_singles(#[case] alternate: bool) {
+async fn iruma_season_three_retries_the_pack_before_singles(
+    #[case] alternate: bool,
+    #[case] edited: bool,
+) {
     let _gate = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
     let (pack, first) = iruma_season(&server, alternate).await;
     let wanted = (1..=21).collect::<Vec<_>>();
     let (_temp, state, sid, client) =
         fixture(&pack, pack.root, &wanted, &(1..=21).collect::<Vec<_>>()).await;
-    *client.timeout_once.lock().unwrap() = Some(first);
+    if edited {
+        let mut item = client.item.lock().unwrap().clone();
+        item.hash = first;
+        let mut files = client.files.lock().unwrap().clone();
+        files[0].wanted = false;
+        *client.occupied.lock().unwrap() = Some((item, files));
+    } else {
+        *client.timeout_once.lock().unwrap() = Some(first);
+    }
     enable_season_checks(&state).await;
 
     let summary = ryokan::services::recent_episodes::run_once(&state, &mut Default::default())
@@ -101,7 +113,13 @@ async fn iruma_season_three_retries_the_pack_before_singles(#[case] alternate: b
         "{summary}\n{}",
         dump_logs(&state.db).await
     );
-    assert_eq!(client.adds.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        client.adds.load(Ordering::SeqCst),
+        if edited { 1 } else { 2 }
+    );
+    if edited {
+        assert!(!client.occupied.lock().unwrap().as_ref().unwrap().1[0].wanted);
+    }
     assert_eq!(client.resumes.load(Ordering::SeqCst), 1);
     let mapping = pending_mapping(&state, &wanted).await;
     assert_eq!(mapping.bound_source().unwrap().info_hash, pack.hash);

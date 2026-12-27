@@ -155,13 +155,15 @@ async fn complete_receive_only(
 }
 
 #[rstest::rstest]
-#[case::three_failed_nzbs_allow_the_torrent(true, false)]
-#[case::paused_import_keeps_its_own_selection(true, true)]
-#[case::three_failed_torrents_keep_the_torrent_on_hold(false, false)]
+#[case::three_failed_nzbs_allow_the_torrent(true, false, false)]
+#[case::paused_import_keeps_its_own_selection(true, true, false)]
+#[case::receive_only_metadata_recovers_before_publishing(true, true, true)]
+#[case::three_failed_torrents_keep_the_torrent_on_hold(false, false, false)]
 #[tokio::test]
 async fn scheduled_season_pack_respects_the_failed_transport(
     #[case] failed_usenet: bool,
     #[case] paused_parent: bool,
+    #[case] interrupted: bool,
 ) {
     let _gate = ENV_LOCK.lock().await;
     let id = 99_839;
@@ -212,9 +214,20 @@ async fn scheduled_season_pack_respects_the_failed_transport(
     let _worker_setting = paused_parent.then(|| SpoolSetting::set(&spool));
     let prior = if paused_parent {
         std::fs::create_dir(&spool).unwrap();
+        if interrupted {
+            Mock::given(method("GET"))
+                .and(path(format!("/download/{}.torrent", source.view)))
+                .respond_with(ResponseTemplate::new(503))
+                .with_priority(1)
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
         Mock::given(method("GET"))
             .and(path(format!("/download/{}.torrent", source.view)))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(metainfo))
+            .expect(1)
             .mount(&server)
             .await;
         Some(paused_episode_six(&state, &client, sid, &source, &server.uri()).await)

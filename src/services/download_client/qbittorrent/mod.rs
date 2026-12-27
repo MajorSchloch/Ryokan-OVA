@@ -60,6 +60,7 @@ type TorrentsCacheSlot = Option<(Instant, Vec<DownloadItem>)>;
 
 /// qBittorrent Web API client with automatic re-authentication.
 pub struct QbitClient {
+    recovery_store: Option<(sqlx::SqlitePool, i64)>,
     base_url: String,
     user: String,
     pass: String,
@@ -151,7 +152,7 @@ fn no_limit_i64() -> i64 {
 
 /// Raw per-file shape qBit returns from `/torrents/files`. Converted
 /// to [`DownloadFile`] on read (qBit `priority == 0` → `wanted=false`).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 struct QbitRawFile {
     #[serde(default)]
     index: Option<usize>,
@@ -159,19 +160,17 @@ struct QbitRawFile {
     size: i64,
     progress: f64,
     /// qBit file priority: 0 = skip, 1 = normal, 6 = high, 7 = max.
-    /// Defaulted to `1` (normal) on the off chance qBit omits the
-    /// field — safer than defaulting to 0 "skip", which our
-    /// additive-merge logic interprets as "this torrent has been
-    /// narrowed before".
-    #[serde(default = "default_file_priority")]
-    priority: i32,
-}
-
-fn default_file_priority() -> i32 {
-    1
+    /// Ordinary lists treat an omitted priority as wanted. Strict recovery
+    /// requires the explicit native value, even for normal files.
+    priority: Option<i32>,
 }
 
 impl QbitClient {
+    pub(super) fn with_recovery_store(mut self, db: &sqlx::SqlitePool, client_id: i64) -> Self {
+        self.recovery_store = Some((db.clone(), client_id));
+        self
+    }
+
     pub fn new(base_url: &str, user: &str, pass: &str, category: &str) -> Self {
         let http = Client::builder()
             .cookie_store(true)
@@ -180,6 +179,7 @@ impl QbitClient {
             .expect("Failed to build HTTP client");
 
         Self {
+            recovery_store: None,
             base_url: normalize_base_url(base_url),
             user: user.to_string(),
             pass: pass.to_string(),
@@ -565,6 +565,21 @@ impl DownloadClient for QbitClient {
             .await
     }
 
+    async fn forget_interrupted_add(&self, hash: &str) -> Result<(), String> {
+        self.take_interruption(&hash.to_ascii_lowercase())
+            .await
+            .map(|_| ())
+    }
+    async fn check_recovered_files(
+        &self,
+        hash: &str,
+        recovery: &MetadataRecovery,
+        selected: Option<&[usize]>,
+    ) -> Result<(), String> {
+        self.check_recovered_selection(hash, recovery, selected)
+            .await
+    }
+
     async fn finish_torrent_metadata_recovery(
         &self,
         info_hash: &str,
@@ -633,13 +648,13 @@ impl DownloadClient for QbitClient {
             _ => return Ok(SelectiveOutcome::FullDownload),
         };
 
-        let already_narrowed = files.iter().any(|f| f.priority == 0);
+        let already_narrowed = files.iter().any(|f| f.priority == Some(0));
 
         if already_narrowed {
             let to_bump: Vec<usize> = new_keep_ids
                 .iter()
                 .copied()
-                .filter(|&i| files.get(i).map(|f| f.priority == 0).unwrap_or(false))
+                .filter(|&i| files.get(i).is_some_and(|f| f.priority == Some(0)))
                 .collect();
             if !to_bump.is_empty() {
                 self.set_file_priority(&hash_lc, &to_bump, 1).await?;
@@ -923,7 +938,7 @@ impl DownloadClient for QbitClient {
                 name: f.name,
                 size: f.size,
                 progress: f.progress,
-                wanted: f.priority != 0,
+                wanted: f.priority != Some(0),
             })
             .collect())
     }

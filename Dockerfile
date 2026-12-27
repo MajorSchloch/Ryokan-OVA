@@ -20,6 +20,7 @@ RUN cargo build --release --locked
 # include_str!("../../static/default_custom_formats.json") to embed the
 # bundled CF defaults into the binary.
 COPY src/ src/
+COPY contrib/receive-only/src/payload.rs contrib/receive-only/src/payload.rs
 COPY templates/ templates/
 COPY static/ static/
 RUN touch src/main.rs && cargo build --release --locked

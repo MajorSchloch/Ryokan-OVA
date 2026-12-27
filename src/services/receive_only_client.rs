@@ -9,7 +9,8 @@ use std::{
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+#[path = "../../contrib/receive-only/src/payload.rs"]
+mod payload;
 
 use super::{
     download_client::{
@@ -370,7 +371,7 @@ fn output_names(root: &Path) -> Result<HashSet<PathBuf>, String> {
     Ok(found)
 }
 
-fn verify_payload(path: &Path, file: &ReceivedFile) -> Result<FileIdentity, String> {
+fn verify_payload(path: &Path, file: &ReceivedFile, cancel: &Path) -> Result<FileIdentity, String> {
     checked_path(path)?;
     let identity = || {
         let stat = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -380,23 +381,20 @@ fn verify_payload(path: &Path, file: &ReceivedFile) -> Result<FileIdentity, Stri
         FileIdentity::from_metadata(&stat).map_err(|e| e.to_string())
     };
     let before = identity()?;
-    let mut input = fs::File::open(path).map_err(|e| e.to_string())?;
+    let input = fs::File::open(path).map_err(|e| e.to_string())?;
     if FileIdentity::from_metadata(&input.metadata().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?
         != before
     {
         return Err("Receive-only file changed before verification".into());
     }
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0; 128 * 1024];
-    loop {
-        let count = input.read(&mut buffer).map_err(|e| e.to_string())?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-    }
-    if hex::encode(digest.finalize()) != file.sha256 || identity()? != before {
+    let digest = payload::checksum(&input, file.size, || match fs::symlink_metadata(cancel) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    })
+    .map_err(|e| e.to_string())?;
+    if digest != file.sha256 || identity()? != before {
         return Err("Receive-only file no longer matches the piece-verified result".into());
     }
     Ok(before)
@@ -415,28 +413,38 @@ pub(super) async fn preflight(
     }
     let key = grab.hash.clone();
     let proof = proof.clone();
-    let verified = tokio::task::spawn_blocking(move || {
+    let started = std::time::Instant::now();
+    let result = tokio::task::spawn_blocking(move || {
         let (_, receipt) = receipt_for(&key, &proof, &dir)?;
         let output = dir.join("output");
         let expected: HashSet<_> = receipt.files.iter().map(|f| output.join(&f.name)).collect();
         if expected != output_names(&output)? {
             return Err("Receive-only output has missing or unexpected files".into());
         }
+        let cancel = dir.join("cancelled");
+        // The worker writes the receipt in request order. Start with its most
+        // recent reads while they may still be cached. Never skip a digest.
         receipt
             .files
             .iter()
+            .rev()
             .map(|file| {
                 if !post_processing::is_video_file(&file.name) {
                     return Err("Receive-only selection contains a non-video file".into());
                 }
                 let path = output.join(&file.name);
-                let identity = verify_payload(&path, file)?;
+                let identity = verify_payload(&path, file, &cancel)?;
                 Ok((file.index, path, identity))
             })
             .collect::<Result<Vec<_>, String>>()
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?;
+    let checksum_ms = started.elapsed().as_millis();
+    check_cancelled(state, grab).await?;
+    let mut verified = result?;
+    verified.reverse();
+    let inspect_started = std::time::Instant::now();
     let effective = language_preferences::effective_config(&state.db, cfg, grab.series_id).await?;
     let policy = media_requirements::Policy::from_config(&effective);
     if !policy.enabled {
@@ -454,6 +462,13 @@ pub(super) async fn preflight(
         policy.validate_minimum(&info)?;
         identities.insert(index, identity);
     }
+    tracing::info!(
+        grab_id = grab.id,
+        files = count,
+        checksum_ms,
+        media_inspection_ms = inspect_started.elapsed().as_millis(),
+        "Receive-only pack verified"
+    );
     Ok(identities)
 }
 
@@ -507,6 +522,7 @@ mod tests {
     use super::*;
     use crate::services::receive_only::SelectedFile;
     use serde_json::json;
+    use sha2::{Digest, Sha256};
 
     fn temp() -> (tempfile::TempDir, PathBuf) {
         let d = tempfile::tempdir().unwrap();
@@ -566,9 +582,13 @@ mod tests {
             size: 5,
             sha256: hex::encode(Sha256::digest(b"video")),
         };
-        assert!(verify_payload(&path, &result).is_ok());
+        let cancel = root.join("cancelled");
+        assert!(verify_payload(&path, &result, &cancel).is_ok());
         fs::write(&path, b"videX").unwrap();
-        assert!(verify_payload(&path, &result).is_err());
+        assert!(verify_payload(&path, &result, &cancel).is_err());
+        fs::write(&path, b"video").unwrap();
+        fs::write(&cancel, b"").unwrap();
+        assert!(verify_payload(&path, &result, &cancel).is_err());
     }
 
     #[cfg(unix)]

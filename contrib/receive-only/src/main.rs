@@ -3,7 +3,7 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, ByteBuf, Session, SessionOptions, torrent_from_bytes_ext,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+mod payload;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
@@ -186,7 +186,7 @@ fn inspect_tree(output: &Path, relative: &Path, manifest: &Manifest) -> Result<(
     Ok(())
 }
 
-fn verify_files(output: &Path, request: &Request) -> Result<Vec<VerifiedFile>> {
+fn verify_files(job: &Path, output: &Path, request: &Request) -> Result<Vec<VerifiedFile>> {
     request
         .files
         .iter()
@@ -197,14 +197,28 @@ fn verify_files(output: &Path, request: &Request) -> Result<Vec<VerifiedFile>> {
                 meta.is_file() && meta.nlink() == 1 && meta.len() == f.size,
                 "unexpected completed file"
             );
-            let mut hash = Sha256::new();
-            let mut completed = File::open(path)?;
-            let count = io::copy(&mut completed, &mut hash)?;
+            let completed = File::open(&path)?;
+            let unchanged = |other: fs::Metadata| {
+                other.is_file()
+                    && other.nlink() == 1
+                    && other.len() == meta.len()
+                    && other.dev() == meta.dev()
+                    && other.ino() == meta.ino()
+                    && (other.ctime(), other.ctime_nsec()) == (meta.ctime(), meta.ctime_nsec())
+            };
+            ensure!(
+                unchanged(completed.metadata()?),
+                "completed file changed before verification"
+            );
+            let sha256 = payload::checksum(&completed, f.size, || cancelled(job))?;
             completed.sync_all()?;
-            ensure!(count == f.size, "file changed during verification");
+            ensure!(
+                unchanged(fs::symlink_metadata(&path)?),
+                "file changed during verification"
+            );
             Ok(VerifiedFile {
                 file: f.clone(),
-                sha256: hex::encode(hash.finalize()),
+                sha256,
             })
         })
         .collect()
@@ -329,6 +343,7 @@ async fn run(job: &Path, local_peers: Vec<SocketAddr>) -> Result<()> {
     } else {
         fs::create_dir(&staging)?;
     }
+    let transfer_started = Instant::now();
     let session = Session::new_with_opts(
         staging.clone(),
         SessionOptions {
@@ -396,7 +411,15 @@ async fn run(job: &Path, local_peers: Vec<SocketAddr>) -> Result<()> {
                 .all(|f| stats.file_progress.get(f.index) == Some(&f.size)),
         "native completion, selection or upload check failed"
     );
-    let files = verify_files(&staging, &request)?;
+    let transfer_ms = transfer_started.elapsed().as_millis();
+    let verify_started = Instant::now();
+    let files = verify_files(job, &staging, &request)?;
+    eprintln!(
+        "Receive-only job {id} files={} bytes={} transfer_and_pieces_ms={transfer_ms} checksum_and_sync_ms={}",
+        files.len(),
+        files.iter().map(|f| f.file.size).sum::<u64>(),
+        verify_started.elapsed().as_millis()
+    );
     if cancelled(job)? {
         return Ok(());
     }
