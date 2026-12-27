@@ -42,6 +42,25 @@
     margin-inline-end: .5rem;
 }
 
+.ryokan-guide-gap {
+    display: block;
+    color: var(--jf-palette-warning-light, #ffc76d);
+    font-size: .92em;
+    margin: .25em 0 0;
+    line-height: 1.45;
+}
+
+.ryokan-guide-gap::before {
+    content: "";
+    display: inline-block;
+    width: .44em;
+    height: .44em;
+    margin-inline-end: .55em;
+    vertical-align: .13em;
+    border-radius: 50%;
+    background: currentColor;
+}
+
 .ryokan-guide-count {
     display: inline-block;
     padding: .04em .6em;

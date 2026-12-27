@@ -1798,13 +1798,19 @@ async fn run(lease: &mut Option<services::library_guard::LibraryLease>) {
     // Review and library pages read only this local snapshot. Release the
     // configuration lock before contacting an optional Companion installation.
     {
+        let db = db.clone();
         let jellyfin = state.jellyfin.clone();
         let registry = state.tasks.clone();
         tokio::spawn(async move {
             supervise(&registry, "companion_decisions", move || {
                 let jellyfin = jellyfin.clone();
+                let db = db.clone();
                 async move {
                     loop {
+                        // The shared view works without a Jellyfin API key.
+                        if let Err(error) = services::jellyfin_view::refresh_companion_availability(&db).await {
+                            tracing::warn!(%error, "Could not refresh Jellyfin episode availability");
+                        }
                         let client = jellyfin.read().await.clone();
                         if let Some(client) = client {
                             client.poll_companion_decisions().await;

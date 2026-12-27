@@ -151,7 +151,17 @@ The same order applies when a client asks Jellyfin for a series queue starting a
 
 On reviewed routes that Companion manages, **Next Up** follows your progress if you start a later release yourself. **Play All** from the beginning still stops at the gap.
 
-Jellyfin keeps its usual behavior for unreviewed routes, ambiguous matches, series already in order, individual season listings and shuffle. On those routes, **Play All** can go directly from one available season to the next even when the Web guide shows an unavailable movie between them. Companion only skips releases explicitly marked optional in the guide. Apps that build their own queues from season numbers can still choose a different order. Use **Watch order** in Jellyfin Web to check the route.
+### Missing episodes
+
+With Companion 0.17 and a matching Ryokan update, **Watch order** shows which required episode is missing, pending download, awaiting verification, held for review or yet to air. Expand **Order** to see gaps by release. The guide checks again about once a minute while a gap is visible.
+
+For grouped series, **Watch next**, **Next Up** and server-generated play queues stop at a missing monitored episode, including within a season that already follows Jellyfin’s order. A download finishing is only one step. Ryokan must import the file and Jellyfin must index a matching, accessible episode. An upgrade in progress leaves the current playable copy available. Start a later episode explicitly or resume it from your saved position if you want to continue past a gap. A stopped player stays stopped. The next queue request picks up newly available episodes.
+
+An absent episode explicitly set to **Unmonitored** in Ryokan can be skipped. This works for recaps and other intentional omissions. A title containing “recap” never grants permission to skip. The check leaves ordinary browsing, shuffle, unrelated libraries and saved playback data alone. Apps that build their own queues or have already queued a later item may still skip a gap. For unreviewed release orders Jellyfin can still move between available seasons without inserting a missing movie. Use **Watch order** in Jellyfin Web to check the route.
+
+Ryokan writes `.ryokan-availability.json` in its Jellyfin view during synchronization and about once a minute. Only the matching provider ID and release folder can supply monitoring choices. After five minutes without an update, Companion hides old transfer details and retains the last known monitoring choices. Without matching data, the Web guide keeps its existing gap checks and native series use their previous behavior.
+
+Before downgrading Ryokan to a version that predates this file, stop Ryokan and move its availability file outside the managed view. Check for temporary files named `.ryokan-availability-` followed by 12 letters or digits from an interrupted write and set those aside too. Keep the catalog, state and media links in place.
 
 ### Move a single bonus to Special Features
 

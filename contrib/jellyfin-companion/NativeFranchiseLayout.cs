@@ -27,6 +27,8 @@ internal sealed record NativeRegistry(Guid Revision, NativeRegistration[] Groups
 
 public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
 {
+    internal readonly EpisodeAvailabilityCache Availability = new();
+
     private readonly object sync = new();
     private NativeRegistry? catalog;
     private IReadOnlyDictionary<string, NativeRegistration>? presentation;

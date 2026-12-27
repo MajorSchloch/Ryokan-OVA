@@ -1,8 +1,9 @@
-"""Exercise an incomplete route and an intact native queue with disposable viewing histories."""
+"""Exercise incomplete routes, episode recovery and native queues with disposable histories."""
 import json
 import os
 from pathlib import Path
 import subprocess
+import time
 import uuid
 
 from library import ACTIVATE, PREPARE, group, release
@@ -40,18 +41,26 @@ def run(args, root, container, base):
     aligned = [release(630001 + i, f"River Journey {i + 1}") for i in range(len(lengths))]
     for part, count in zip(aligned, lengths):
         part["episodes"] = count
+    story = release(640001, "Arrival")
+    sequel = release(640002, "Departure", "tv", "sequel", 640001)
+    story["episodes"], sequel["episodes"] = 7, 1
     guides = [guide("Lights", first, route), guide("Coast", incomplete, [incomplete, finale]),
-              guide("River", aligned[0], aligned)]
+              guide("River", aligned[0], aligned), guide("Islands", story, [story, sequel])]
     media = root / "media"
-    available = [first, second, incomplete, finale, *aligned]
+    available = [first, second, incomplete, finale, *aligned, story, sequel]
     write_media(root, container, available)
     for part in available:
         video, = (media / part["alias"]).glob("Season 01/*.mp4")
         for number in range(2, part["episodes"] + 1):
-            if part is incomplete and number == 2:
+            if (part is incomplete and number == 2) or (part is story and number in (2, 4, 6)):
                 continue
             os.link(video, video.with_name(video.name.replace("E01", f"E{number:02}")))
-    (media / ".ryokan-franchises.json").write_text(json.dumps({"schemaVersion": 1, "franchises": guides}))
+    third, = (media / story["alias"]).glob("Season 01/*E03.mp4")
+    third.with_suffix(".nfo").write_text(
+        "<episodedetails><title>Secluded scene</title><season>1</season><episode>3</episode>"
+        "<tag>restricted</tag></episodedetails>")
+    (media / ".ryokan-franchises.json").write_text(json.dumps({
+        "schemaVersion": 1, "franchises": guides, "retirementRevision": 0, "retirements": []}))
     config = f"/Plugins/{GUID}/Configuration"
     app.call(config, "POST", dict(app.call(config), EnableAutomaticUpdates=False), 204)
     app.call("/Library/VirtualFolders?name=Anime&collectionType=tvshows&paths=/media&refreshLibrary=false", "POST",
@@ -61,7 +70,7 @@ def run(args, root, container, base):
     app.run_task(PREPARE)
     app.run_task(ACTIVATE)
     shows = {s["Name"]: s["Id"] for s in app.items("Series")}
-    assert set(shows) == {"Lights", "Coast", "River"}, list(shows)
+    assert set(shows) == {"Lights", "Coast", "River", "Islands"}, list(shows)
 
     def episodes(sid):
         return {(e["ParentIndexNumber"], e["IndexNumber"]): e["Id"] for e in app.items("Episode", ParentId=sid)}
@@ -77,7 +86,7 @@ def run(args, root, container, base):
             rows = viewer.call(f"/Shows/NextUp?userId={user}&limit=100" + query)["Items"]
             assert [r["Id"] for r in rows if r.get("SeriesId") == sid] == ([expected] if expected else [])
         step = watch(sid)["playback"]["next"]
-        assert (step["itemId"].replace("-", "") if step else None) == expected
+        assert (step["itemId"].replace("-", "") if step and step["itemId"] else None) == expected, step
 
     def queue(sid, query="sortBy=SortName&isMissing=false"):
         result = viewer.call(f"/Shows/{sid}/Episodes?userId={user}&limit=150&" + query)
@@ -143,6 +152,132 @@ def run(args, root, container, base):
             assert queue(sid, f"startItemId={item}&isMissing=false") == ordered[i:]
     assert queue(sid) == ordered and files == episodes(sid)
     print("Verified viewer-specific release gaps, episode holds and native boundaries.", lengths, flush=True)
+
+    # An ordinary series in physical order. E2 is wanted, E4 and E6 are
+    # deliberately unmonitored recaps. The pending E1 upgrade has a playable copy.
+    sid = shows["Islands"]
+    files = episodes(sid)
+    assert set(files) == {(1, 1), (1, 3), (1, 5), (1, 7), (2, 1)}
+    original = [files[k] for k in sorted(files)]
+    one, three = original[:2]
+    status = media / ".ryokan-availability.json"
+
+    def publish(state, *, age=0, **changes):
+        slots = {"1": "pending", "2": state, "3": "required", "4": "unmonitored",
+                 "5": "required", "6": "unmonitored", "7": "required"}
+        entry = dict(sourceProviderId=story["sourceProviderId"], alias=story["alias"], episodes=slots)
+        entry.update(changes)
+        temp = status.with_suffix(".tmp")
+        temp.write_text(json.dumps({"kind": "ryokan-availability", "schemaVersion": 1, "generatedAt": int(time.time()) - age,
+                                    "releases": [entry]}))
+        temp.replace(status)
+
+    assert queue(sid) == original
+    # A restricted viewer cannot see the status of an upgrade for a hidden file.
+    secret = uuid.uuid4().hex
+    denied = app.call("/Users/New", "POST", {"Name": "Restricted", "Password": secret})
+    policy = dict(denied["Policy"], BlockedTags=["restricted"])
+    app.call(f"/Users/{denied['Id']}/Policy", "POST", policy, 204)
+    restricted = Jellyfin(base)
+    restricted.token = restricted.call("/Users/AuthenticateByName", "POST",
+                                       {"Username": "Restricted", "Pw": secret})["AccessToken"]
+    publish("unmonitored", episodes={"1": "required", "2": "unmonitored", "3": "validating",
+                                    "4": "unmonitored", "5": "required", "6": "unmonitored", "7": "required"})
+    gaps = watch(sid, restricted)["route"][0]["gaps"]
+    assert len(gaps) == 1 and gaps[0]["episode"] == 3 and "unavailable" in gaps[0]["hold"], gaps
+    assert not watch(sid)["route"][0]["gaps"]
+    assert [r["Id"] for r in restricted.call(f"/Shows/{sid}/Episodes?startItemId={one}")["Items"]] == [one]
+    publish("pending")
+    wait_for(lambda: queue(sid) == [one], 10)
+    assert watch(sid)["playback"]["next"]["itemId"].replace("-", "") == one
+    assert queue(sid, f"startItemId={one}&isMissing=false") == [one]
+    assert queue(sid, f"adjacentTo={one}") == [one]
+    assert queue(sid, "season=1") == original[:-1]
+    assert queue(sid, "season=1&sortBy=SortName&isMissing=false") == [one]
+    assert queue(sid, "season=2&sortBy=SortName&isMissing=false") == original[-1:]
+    assert queue(sid, f"startItemId={three}&isMissing=false") == original[1:]
+    played(one)
+    watched = f"/UserItems/{one}/UserData?userId={user}"
+    progress = f"/UserItems/{three}/UserData?userId={admin}"
+    app.call(progress, "POST", {"PlaybackPositionTicks": 370000000, "IsFavorite": True})
+    before = viewer.call(watched), app.call(progress)
+    assert before[0]["Played"] and before[1]["IsFavorite"]
+    assert watch(sid, app)["playback"]["next"]["positionTicks"] == 370000000
+
+    # A saved position can resume across an earlier gap, never into
+    # a dangling link. No Jellyfin scan, playback edits or fake episodes.
+    moved = third.with_suffix(".offline")
+    third.rename(moved)
+    try:
+        publish("held")
+        wait_for(lambda: "review" in watch(sid)["playback"]["next"]["hold"].lower(), 10)
+        assert not queue(sid, f"startItemId={three}&isMissing=false")
+        assert watch(sid, app)["playback"]["next"]["itemId"].replace("-", "") == one
+        assert all(r["Id"] != three for r in app.call(f"/Shows/NextUp?userId={admin}&seriesId={sid}")["Items"])
+        slots = watch(sid)["route"][0]["gaps"]
+        assert [s["episode"] for s in slots] == [2, 3], slots
+        publish("required")
+        wait_for(lambda: watch(sid)["route"][0]["gaps"][0].get("throughEpisode") == 3, 10)
+    finally:
+        moved.rename(third)
+    publish("pending")
+    wait_for(lambda: watch(sid, app)["playback"]["next"]["positionTicks"] == 370000000, 10)
+
+    def held(*terms):
+        step = watch(sid)["playback"]["next"]
+        return (step and not step["itemId"] and step["episode"] == 2 and step["title"] == story["title"]
+                and any(term in step["hold"].lower() for term in terms))
+
+    wait_for(lambda: held("pending", "download"), 10)
+    check_next(sid, None)
+    viewer.call(f"/RyokanCompanion/Guide/{sid}/Play", "POST", expected=409)
+    if args.playwright:
+        subprocess.run(["node", str(Path(__file__).with_name("optional_browser.cjs"))], check=True, text=True,
+                       input=json.dumps(dict(base=base, series=sid, password=password, episodeGap=True,
+                                             playwright=str(args.playwright.resolve()))))
+
+    # Expired progress labels disappear without allowing a skip.
+    publish("pending", age=3600)
+    wait_for(lambda: not held("pending", "download"), 10)
+    assert queue(sid) == [one]
+    check_next(sid, None)
+    # Changing either identity field must invalidate the previous decision.
+    for bad in ({"alias": "Different"}, {"sourceProviderId": 640002}):
+        publish("pending", **bad)
+        wait_for(lambda: queue(sid) == original, 10)
+        assert not held("pending", "download")
+        publish("pending")
+        wait_for(lambda: queue(sid) == [one], 10)
+    publish("validating")
+    wait_for(lambda: held("validat", "verif"), 10)
+    check_next(sid, None)
+    assert queue(sid) == [one]
+    publish("required")
+    wait_for(lambda: not held("validat", "verif"), 10)
+    check_next(sid, None)
+    assert queue(sid) == [one]
+
+    # Establish the automatic worker's source watcher before the import.
+    app.call(config, "POST", dict(app.call(config), EnableAutomaticUpdates=True), 204)
+    app.run_task("RefreshLibrary")
+    wait_for(lambda: app.call("/RyokanCompanion/Health")["status"] == "Checked")
+    # E2 now arrives without another manual scan or change to the guide.
+    source, = (media / story["alias"]).glob("Season 01/*E01.mp4")
+    video = source.with_name(source.name.replace("E01", "E02"))
+    os.link(source, video)
+    app.call("/Library/Media/Updated", "POST", {"Updates": [
+        {"Path": "/" + video.relative_to(root).as_posix(), "UpdateType": "Created"}]}, 204)
+    two = wait_for(lambda: episodes(sid).get((1, 2)), 120)
+    wait_for(lambda: queue(sid) == [one, two, *original[1:]], 30)
+    assert files.items() <= episodes(sid).items()
+    check_next(sid, two)
+    assert queue(sid, f"adjacentTo={two}") == [one, two, three]
+    assert before == (viewer.call(watched), app.call(progress))
+    for current, following in zip([two, *original[1:-1]], original[1:]):
+        played(current)
+        check_next(sid, following)
+    assert app.call(progress) == before[1]
+    print("Verified pending and validating gaps, automatic catch-up and unmonitored recaps.", flush=True)
 
 
 if __name__ == "__main__":
