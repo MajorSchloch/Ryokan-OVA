@@ -41,7 +41,7 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
             // ILibraryManager itself depends on INextUpService. Resolve only at
             // query time. A series-specific lookup can bypass Home's folder list.
             var library = services.GetRequiredService<ILibraryManager>();
-            var candidates = new List<(string Key, Guid SeriesId, NativeRegistration Group)>();
+            var candidates = new List<(string Key, Guid SeriesId, NativeRegistration Group, EpisodeAvailability Availability, bool Routed)>();
             foreach (var (key, row) in stock)
             {
                 if ((row.LastWatched ?? row.NextUp) is not Episode episode
@@ -53,34 +53,73 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
                     output.Remove(key);
                     continue;
                 }
-                if (NativePlaybackRoute.Eligible(group) && PresentationRegistry.IndexMatches(group, episode.SeriesId, library))
-                    candidates.Add((key, episode.SeriesId, group));
+                var availability = state.Availability.Read(group);
+                var routed = NativePlaybackRoute.Eligible(group);
+                if ((routed || (availability.HasData && (row.NextUp is Episode || row.NextPlayedForRewatching is Episode)))
+                    && PresentationRegistry.IndexMatches(group, episode.SeriesId, library))
+                    candidates.Add((key, episode.SeriesId, group, availability, routed));
             }
             if (candidates.Count == 0) return output;
 
-            // Batch the episode and progress reads across all affected series.
-            var items = library.GetItemList(new InternalItemsQuery(user)
+            // The common case is a stock suggestion immediately after the
+            // previous episode. It can only be blocked by its own file.
+            static bool NeedsIndex(Episode? previous, Episode? next) =>
+                next is not null && !(previous is not null && previous.ParentIndexNumber == next.ParentIndexNumber
+                    && next.IndexNumber == (previous.IndexNumberEnd ?? previous.IndexNumber) + 1);
+            var scan = candidates.Where(c => c.Routed ||
+                NeedsIndex(stock[c.Key].LastWatched as Episode, stock[c.Key].NextUp as Episode) ||
+                NeedsIndex(stock[c.Key].LastWatchedForRewatching as Episode, stock[c.Key].NextPlayedForRewatching as Episode))
+                .Select(c => c.SeriesId).ToHashSet();
+            IReadOnlyList<BaseItem> items = scan.Count == 0 ? [] : library.GetItemList(new InternalItemsQuery(user)
             {
-                AncestorIds = candidates.Select(c => c.SeriesId).Distinct().ToArray(),
+                AncestorIds = scan.ToArray(),
                 IncludeItemTypes = [BaseItemKind.Episode], IsVirtualItem = false,
                 DtoOptions = filter.DtoOptions
             });
-            var data = services.GetRequiredService<IUserDataManager>().GetUserDataBatch(items, user);
+            var routedIds = candidates.Where(c => c.Routed).Select(c => c.SeriesId).ToHashSet();
+            var progress = items.OfType<Episode>().Where(item => routedIds.Contains(item.SeriesId)).Cast<BaseItem>()
+                .Concat(candidates.Where(c => !c.Routed && scan.Contains(c.SeriesId))
+                    .SelectMany(c => new[] { stock[c.Key].NextUp, stock[c.Key].NextPlayedForRewatching })
+                    .OfType<Episode>()).DistinctBy(item => item.Id).ToArray();
+            var data = services.GetRequiredService<IUserDataManager>().GetUserDataBatch(progress, user);
             var episodes = items.OfType<Episode>().ToLookup(item => item.SeriesId);
-            foreach (var (key, seriesId, group) in candidates)
+            foreach (var (key, seriesId, group, availability, routed) in candidates)
             {
                 var visible = episodes[seriesId].ToArray();
                 var row = stock[key];
-                if (visible.Length == 0 || visible.Any(item => item.SeriesPresentationUniqueKey != key)
+                if ((routed && visible.Length == 0) || visible.Any(item => item.SeriesPresentationUniqueKey != key)
                     || (row.NextUp is Episode next && next.SeriesId != seriesId)) continue;
                 NativePlaybackRoute? route;
                 try
                 {
-                    route = NativePlaybackRoute.Resolve(group, visible, item =>
+                    if (!routed)
+                    {
+                        var gaps = scan.Contains(seriesId)
+                            ? new NativeEpisodeGaps(group, availability, visible, _ => false) : null;
+                        bool Blocked(Episode? previous, Episode? candidate)
+                        {
+                            if (candidate is null || candidate.SeriesId != seriesId) return false;
+                            if (!EpisodeAvailability.Playable(group, candidate)) return true;
+                            return gaps is not null && !gaps.Allows(previous, candidate)
+                                && data.GetValueOrDefault(candidate.Id)?.PlaybackPositionTicks is not > 0;
+                        }
+                        var blockNext = Blocked(row.LastWatched as Episode, row.NextUp as Episode);
+                        var blockReplay = Blocked(row.LastWatchedForRewatching as Episode, row.NextPlayedForRewatching as Episode);
+                        if (blockNext || blockReplay)
+                            output[key] = new NextUpEpisodeBatchResult
+                            {
+                                LastWatched = row.LastWatched,
+                                NextUp = blockNext ? null : row.NextUp,
+                                LastWatchedForRewatching = row.LastWatchedForRewatching,
+                                NextPlayedForRewatching = blockReplay ? null : row.NextPlayedForRewatching
+                            };
+                        continue;
+                    }
+                    route = NativePlaybackRoute.Resolve(group, availability, visible, item =>
                     {
                         var info = data.GetValueOrDefault(item.Id);
                         return (info?.Played == true, info?.PlaybackPositionTicks ?? 0, info?.LastPlayedDate);
-                    });
+                    }, checkFiles: false);
                 }
                 catch (Exception error) when (error is InvalidDataException or ArgumentException or KeyNotFoundException)
                 {
@@ -92,12 +131,14 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
                 var rewatch = row.LastWatchedForRewatching?.Id;
                 var replay = rewatch.HasValue ? route.Segment(rewatch).SkipWhile(id => id != rewatch)
                     .Skip(1).FirstOrDefault(id => data.GetValueOrDefault(id)?.Played == true) : Guid.Empty;
+                Episode? Playable(Guid? id) => visible.FirstOrDefault(item =>
+                    item.Id == id && EpisodeAvailability.Playable(group, item));
                 output[key] = new NextUpEpisodeBatchResult
                 {
                     LastWatched = row.LastWatched,
-                    NextUp = visible.FirstOrDefault(item => item.Id == target),
+                    NextUp = Playable(target),
                     LastWatchedForRewatching = row.LastWatchedForRewatching,
-                    NextPlayedForRewatching = visible.FirstOrDefault(item => item.Id == replay)
+                    NextPlayedForRewatching = Playable(replay)
                 };
             }
             return output;

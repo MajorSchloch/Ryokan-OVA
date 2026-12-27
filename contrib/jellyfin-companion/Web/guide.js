@@ -32,9 +32,13 @@
             meta.append(make('span', release.format, 'ryokan-guide-format'));
             if (release.optional) meta.append(make('span', 'Optional'));
             if (release.relation) meta.append(make('span', release.relation));
-            if (release.watched) meta.append(make('span', 'Watched'));
+            if (release.watched && !release.gaps?.length) meta.append(make('span', 'Watched'));
             if (!release.itemId) meta.append(make('span', 'Not in this library'));
             row.append(meta);
+            for (const gap of release.gaps || []) {
+                const range = gap.throughEpisode ? 'Episodes ' + gap.episode + '–' + gap.throughEpisode : 'Episode ' + gap.episode;
+                row.append(make('p', range + ' · ' + gap.hold, 'ryokan-guide-gap'));
+            }
             if (release.note) row.append(make('p', release.note, 'ryokan-guide-note'));
             list.append(row);
         }
@@ -75,6 +79,8 @@
         panel.append(row);
         if (!next.itemId) {
             row.append(make('strong', label), make('span', next.hold));
+            if (next.episode) panel.append(make('p', 'Watch next stops here until this episode is playable.',
+                'ryokan-guide-note'));
             const later = guide.availableStart;
             if (later) {
                 const choice = make('div', null, 'ryokan-guide-extras');
@@ -210,6 +216,10 @@
         const count = guide.route.length;
         summary.append(make('span', 'Watch order', 'ryokan-guide-heading'),
             make('span', count + (count === 1 ? ' release in order' : ' releases in order'), 'ryokan-guide-count'));
+        const blocked = guide.playback.next;
+        if (blocked?.episode && !blocked.itemId) {
+            summary.append(make('span', 'Episode ' + blocked.episode + ' · ' + blocked.hold, 'ryokan-guide-gap'));
+        }
         details.append(summary);
         const prefix = 'ryokan-guide-' + ++panelNumber;
         const identity = current;
@@ -293,6 +303,38 @@
 
     window.addEventListener('hashchange', schedule);
     window.addEventListener('pageshow', schedule);
+    // A transfer can finish while this page stays open. Refresh only pages
+    // with an episode gap. Preserve the active tab and keyboard navigation.
+    setInterval(async () => {
+        const panel = document.querySelector('.' + panelClass);
+        if (document.hidden || !panel || !guide ||
+            !(guide.playback.next?.hold || guide.route.some(release => release.gaps?.length))) return;
+        const identity = current;
+        try {
+            const url = new URL(identity[0].getUrl('RyokanCompanion/Guide/' + identity[3]), location.href);
+            if (url.origin !== location.origin) return;
+            const result = await identity[0].ajax({ url: url.href, type: 'GET', dataType: 'json', cache: false });
+            if (!result || current !== identity || !panel.isConnected || JSON.stringify(result) === JSON.stringify(guide)) return;
+            const details = panel.querySelector('details');
+            const active = panel.querySelector('[aria-selected="true"]')?.textContent;
+            const focused = panel.contains(document.activeElement);
+            const view = panel.closest('#itemDetailPage');
+            const items = view?.querySelector('.detailPagePrimaryContent .collectionItems');
+            if (!items) return;
+            guide = result;
+            panel.remove();
+            render(view, items);
+            const replacement = view.querySelector('.' + panelClass + ' details');
+            if (details.open) {
+                replacement.open = true;
+                replacement.addEventListener('toggle', () => {
+                    const tab = Array.from(replacement.querySelectorAll('[role="tab"]')).find(el => el.textContent === active);
+                    tab?.click();
+                    if (focused) (tab || replacement.querySelector('summary')).focus({ preventScroll: true });
+                }, { once: true });
+            } else if (focused) replacement.querySelector('summary').focus({ preventScroll: true });
+        } catch { /* Retry on the next interval. */ }
+    }, 60000);
     document.addEventListener('viewshow', event => {
         if (event.target?.id === 'itemDetailPage' && guide) {
             current = [];

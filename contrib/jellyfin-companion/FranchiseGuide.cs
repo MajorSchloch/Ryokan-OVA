@@ -128,7 +128,7 @@ public sealed record FranchiseGuide(
         return guide;
     }
 
-    internal static T ReadJson<T>(string path, long maxBytes)
+    internal static T ReadJson<T>(string path, long maxBytes, JsonSerializerOptions? options = null)
     {
         using var file = File.OpenRead(path);
         if (file.Length > maxBytes)
@@ -136,7 +136,7 @@ public sealed record FranchiseGuide(
             throw new InvalidDataException("The franchise catalog exceeds the supported size.");
         }
 
-        return JsonSerializer.Deserialize<T>(file, JsonOptions)
+        return JsonSerializer.Deserialize<T>(file, options ?? JsonOptions)
             ?? throw new InvalidDataException("The franchise catalog is empty.");
     }
 

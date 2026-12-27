@@ -18,6 +18,8 @@ const RELEASE_SCAN_DEPTH: usize = 8;
 const RELEASE_SCAN_ENTRIES: usize = 10_000;
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type Links = BTreeMap<String, String>;
+mod availability;
+pub use availability::refresh_companion_availability;
 mod imports;
 pub(crate) use imports::ImportUpdates;
 pub(crate) mod retirements;
@@ -351,7 +353,9 @@ fn sync_files(
         if name == STATE {
             continue;
         }
-        if name == COMPANION_CATALOG && entry.file_type().map_err(error)?.is_file() {
+        if entry.file_type().map_err(error)?.is_file()
+            && (name == COMPANION_CATALOG || availability::managed(&entry.path())?)
+        {
             continue;
         }
         let target = fs::read_link(entry.path())
@@ -527,6 +531,9 @@ async fn sync_layout_with_paths(
         tokio::task::spawn_blocking(move || sync_files(&root, &view, &source, aliases, parents))
             .await
             .map_err(error)??;
+    if let Err(error) = availability::publish(db, target.clone()).await {
+        tracing::warn!(%error, "Could not export Jellyfin episode availability");
+    }
     if let Err(error) = publish_catalog(db, target, &media_root).await {
         tracing::warn!(%error, "Could not export the Jellyfin franchise catalog");
     }

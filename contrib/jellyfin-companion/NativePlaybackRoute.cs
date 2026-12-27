@@ -19,8 +19,8 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
         return !physical.Select(season => season.AniListId).SequenceEqual(guide.Route.Select(release => release.AniListId));
     }
 
-    internal static NativePlaybackRoute? Resolve(NativeRegistration group, IReadOnlyList<Episode> episodes,
-        Func<Episode, (bool Played, long Position, DateTime? LastPlayed)> playback)
+    internal static NativePlaybackRoute? Resolve(NativeRegistration group, EpisodeAvailability availability, IReadOnlyList<Episode> episodes,
+        Func<Episode, (bool Played, long Position, DateTime? LastPlayed)> playback, bool checkFiles = true)
     {
         var guide = group.Guide!;
         guide.Validate();
@@ -39,6 +39,7 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
                     || (item.IndexNumberEnd ?? video.Number) != end || end < video.Number
                     || item.PrimaryVersionId.HasValue || !matched.Add(item.Id)) return null;
 
+                if (checkFiles && !EpisodeAvailability.Playable(video)) continue;
                 var data = playback(item);
                 var file = new WatchFile(video.Number, end, item.Id, item.Name,
                     data.Played, data.Position, data.LastPlayed, video.SpecialAniListId);
@@ -61,12 +62,12 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
                 list.Add(file);
             }
         }
-        if (matched.Count != episodes.Count || !files.Keys.Any(required.Contains)) return null;
+        if (matched.Count != episodes.Count) return null;
 
         var main = guide.Route.SelectMany(release =>
-            WatchRoute.Slots(release, files.GetValueOrDefault(release.AniListId) ?? [])).ToArray();
+            WatchRoute.Slots(release, files.GetValueOrDefault(release.AniListId) ?? [], availability)).ToArray();
         var extras = files.Where(pair => !required.Contains(pair.Key))
-            .Select(pair => WatchRoute.Slots(releases[pair.Key], pair.Value).ToArray()).ToArray();
+            .Select(pair => WatchRoute.Slots(releases[pair.Key], pair.Value, availability).ToArray()).ToArray();
         return new NativePlaybackRoute(main, extras);
     }
 

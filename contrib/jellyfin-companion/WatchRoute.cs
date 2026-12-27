@@ -1,6 +1,8 @@
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-public sealed record WatchStep(string Title, int? Episode, Guid? ItemId, long PositionTicks, string? Hold);
+public sealed record WatchStep(string Title, int? Episode, Guid? ItemId, long PositionTicks, string? Hold,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    int? ThroughEpisode = null);
 public sealed record WatchPlan(WatchStep? Next, [property: System.Text.Json.Serialization.JsonIgnore] Guid[] Queue,
     [property: System.Text.Json.Serialization.JsonIgnore] Guid? LaterStartId = null);
 
@@ -12,9 +14,10 @@ internal static class WatchRoute
     internal sealed record Slot(WatchStep Step, bool Played = false, DateTime? LastPlayed = null,
         bool MissingRelease = false);
 
-    internal static WatchPlan For(IReadOnlyList<GuideRelease> route, Func<GuideRelease, IReadOnlyList<WatchFile>> files)
+    internal static WatchPlan For(IReadOnlyList<GuideRelease> route, Func<GuideRelease, IReadOnlyList<WatchFile>> files,
+        EpisodeAvailability availability)
     {
-        return For(route.SelectMany(release => Slots(release, files(release))).ToArray());
+        return For(route.SelectMany(release => Slots(release, files(release), availability)).ToArray());
     }
 
     internal static WatchPlan For(Slot[] slots)
@@ -59,10 +62,36 @@ internal static class WatchRoute
         return new WatchPlan(slots[start].Step, queue);
     }
 
-    internal static IEnumerable<Slot> Slots(GuideRelease release, IReadOnlyList<WatchFile> files)
+    internal static IEnumerable<Slot> Slots(GuideRelease release, IReadOnlyList<WatchFile> files,
+        EpisodeAvailability availability)
     {
+        IEnumerable<Slot> Gaps(int start, int end)
+        {
+            // A long season needs one line per run of equal status, even
+            // when different transfers occupy consecutive missing slots.
+            while (start <= end)
+            {
+                var status = availability.Status(release.AniListId, start);
+                var last = start;
+                while (last < end && last < EpisodeAvailability.MaxEpisode
+                    && availability.Status(release.AniListId, last + 1) == status) last++;
+                if (last >= EpisodeAvailability.MaxEpisode && last < end && status is null) last = end;
+                if (status != "unmonitored")
+                    yield return new Slot(new WatchStep(release.Title, start, null, 0,
+                        EpisodeAvailability.Reason(status), last > start ? last : null));
+                if (last == end) yield break;
+                start = last + 1;
+            }
+        }
+
+        var expected = release.Episodes ?? (release.Format == ReleaseFormat.Movie ? 1 : (int?)null);
         if (files.Count == 0)
         {
+            if (expected is int count && availability.Status(release.AniListId, 1) is not null)
+            {
+                if (Gaps(1, count).FirstOrDefault() is { } first) yield return first with { MissingRelease = true };
+                yield break;
+            }
             var kind = (release.Relation, release.Format) switch
             {
                 (ReleaseRelation.Recap, _) => "recap",
@@ -78,23 +107,20 @@ internal static class WatchRoute
             yield break;
         }
         var next = 1;
-        var expected = release.Episodes ?? (release.Format == ReleaseFormat.Movie ? 1 : (int?)null);
         foreach (var file in files)
         {
-            if (file.Number > next)
-            {
-                yield return new Slot(new WatchStep(release.Title, next, null, 0, "This episode is unavailable."));
-            }
+            foreach (var gap in Gaps(next, file.Number - 1)) yield return gap;
             yield return new Slot(new WatchStep(release.Title, file.Number, file.Id, file.Position, null),
                 file.Played, file.LastPlayed);
             next = file.End + 1;
         }
-        if (next <= expected)
+        if (expected is int total)
         {
-            yield return new Slot(new WatchStep(release.Title, next, null, 0, "This episode is unavailable."));
+            foreach (var tail in Gaps(next, total)) yield return tail;
         }
-        else if (expected is null)
+        else
         {
+            foreach (var tail in Gaps(next, availability.Monitored(release.AniListId).LastOrDefault())) yield return tail;
             yield return new Slot(new WatchStep(release.Title, null, null, 0, "The episode total is unknown."));
         }
     }

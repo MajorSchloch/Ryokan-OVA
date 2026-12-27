@@ -8,7 +8,7 @@ using MediaBrowser.Controller.Library;
 namespace Jellyfin.Plugin.RyokanCompanion;
 
 public sealed record ReleaseView(string Title, string Format, string? Relation, string? Note, Guid? ItemId, bool Watched,
-    int? ReleaseId, bool Optional = false, string? DisplayTitle = null);
+    int? ReleaseId, bool Optional = false, string? DisplayTitle = null, WatchStep[]? Gaps = null);
 public sealed record BranchView(string Title, IReadOnlyList<ReleaseView> Releases);
 public sealed record PlaybackChoice(string Title, string Format, Guid ItemId, long? RuntimeTicks);
 public sealed record GuideView(string? RouteLabel, string? RouteNote, IReadOnlyList<ReleaseView> Route,
@@ -32,6 +32,7 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
         var entry = state.Presentation().GetValueOrDefault(series.Path);
         if (entry is null) return null;
         var layout = entry.Layout;
+        var availability = state.Availability.Read(entry);
         var guide = entry.Guide ?? ReadGuide();
         if (guide is null || (entry.Guide is null && layout.FranchiseId != guide.FranchiseId))
         {
@@ -84,12 +85,15 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
         var specials = new List<(int Parent, WatchFile File)>();
         foreach (var season in layout.Seasons)
         {
-            if (!byNumber.TryGetValue(season.Number, out var parent)) continue;
+            byNumber.TryGetValue(season.Number, out var parent);
+            availability.Restrict(season, parent is not null, episodes);
+            if (parent is null) continue;
             var found = new List<WatchFile>();
             foreach (var video in season.Videos.OrderBy(video => video.Number))
             {
                 if (!episodes.TryGetValue(video.TargetPath, out var item) || item.ParentId != parent.Id
-                    || item.IndexNumber != video.Number || (item.IndexNumberEnd ?? video.Number) != (video.End ?? video.Number))
+                    || item.IndexNumber != video.Number || (item.IndexNumberEnd ?? video.Number) != (video.End ?? video.Number)
+                    || !EpisodeAvailability.Playable(video))
                     continue;
                 var data = userData.GetValueOrDefault(item.Id);
                 found.Add(new WatchFile(video.Number, video.End ?? video.Number, item.Id, item.Name,
@@ -126,10 +130,13 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
                     release.Note, feature.Id, feature.Played, release.AniListId, release.Optional, names.Title(release));
             var item = assignments.TryGetValue(release.AniListId, out var number) ? byNumber.GetValueOrDefault(number) : null;
             var special = attached.GetValueOrDefault(release.AniListId);
+            var gaps = item is null || release.Optional ? [] : WatchRoute.Slots(release, Files(release), availability)
+                .Where(slot => slot.Step.ItemId is null && slot.Step.Episode.HasValue)
+                .Select(slot => slot.Step).ToArray();
             return new ReleaseView(release.Title, FormatLabel(release.Format), RelationLabel(release, titles),
                 release.Note, item?.Id ?? special?.Id,
                 item is null ? special?.Played == true : userData.GetValueOrDefault(item.Id)?.Played == true,
-                release.AniListId, release.Optional, names.Title(release));
+                release.AniListId, release.Optional, names.Title(release), gaps);
         }
 
         BranchView Section(GuideBranch branch) => new(branch.Title, branch.Releases.Select(View).ToArray());
@@ -171,7 +178,7 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
             var previous = route[nextIndex - 1];
             var next = route[nextIndex];
             if (Files(next).Any(file => file.Played || file.Position > 0)
-                || WatchRoute.Slots(previous, Files(previous)).Any(slot => !slot.Played)) yield break;
+                || WatchRoute.Slots(previous, Files(previous), availability).Any(slot => !slot.Played)) yield break;
             foreach (var release in Between(guide, previous, next))
             {
                 if (featureItems.TryGetValue(release.AniListId, out var feature))
@@ -179,12 +186,12 @@ public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, N
                     if (!feature.Played) yield return Choice(release, feature.Id);
                     continue;
                 }
-                var bonus = WatchRoute.For([release], Files);
+                var bonus = WatchRoute.For([release], Files, availability);
                 if (bonus.Next?.ItemId is Guid bonusId) yield return Choice(release, bonusId);
             }
         }
 
-        var playback = WatchRoute.For(route, Files);
+        var playback = WatchRoute.For(route, Files, availability);
         var index = playback.Next?.ItemId is Guid id
             ? Array.FindIndex(route.ToArray(), release => Files(release).Any(file => file.Id == id))
             : -1;

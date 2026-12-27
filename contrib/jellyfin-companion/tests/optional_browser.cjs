@@ -21,6 +21,18 @@ async function check(browser, mode, width, height) {
     const summary = guide.locator('summary');
     await summary.focus();
     await page.keyboard.press('Enter');
+    if (fixture.episodeGap) {
+        assert.match(await summary.innerText(), /Episode 2 .*pending/i);
+        assert.match(await guide.innerText(), /Episode 2 .*pending/i);
+        assert.doesNotMatch(await guide.innerText(), /Episode [46] /);
+        await guide.getByRole('tab', { name: 'Up next' }).click();
+        assert.match(await guide.innerText(), /Watch next stops here/);
+        assert.equal(await guide.getByRole('button', { name: /Watch next/ }).count(), 0);
+        assert.ok(await guide.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
+        assert.equal(plays, 0);
+        await page.close();
+        return;
+    }
     await guide.getByRole('tab', { name: 'Up next' }).click();
     if (fixture.gap) {
         const later = guide.getByRole('link', { name: /Southern Lights/ });

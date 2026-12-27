@@ -21,7 +21,8 @@ public sealed class NativeEpisodeQueue(NativeLayoutState state, ILibraryManager 
         var adjacent = Arg("adjacentTo") as Guid?;
         var sort = query["sortBy"].ToString();
         var playAll = sort.Equals("SortName", StringComparison.OrdinalIgnoreCase) && Arg("isMissing") is false;
-        if (Arg("seasonId") is not null || Arg("season") is not null || Arg("isMissing") is true
+        var seasonOnly = Arg("seasonId") is not null || Arg("season") is not null;
+        if (Arg("isMissing") is true
             || query.ContainsKey("sortOrder") || (sort.Length > 0 && !sort.Equals("SortName", StringComparison.OrdinalIgnoreCase))
             || (start is null && adjacent is null && !playAll) || (start.HasValue && adjacent.HasValue)
             || adjacent == Guid.Empty || start == Guid.Empty
@@ -33,11 +34,18 @@ public sealed class NativeEpisodeQueue(NativeLayoutState state, ILibraryManager 
         }
 
         NativeRegistration? group;
+        var availability = EpisodeAvailability.Empty;
+        var routed = false;
         try
         {
             group = state.Presentation().GetValueOrDefault(series.Path);
-            if (group is not null && (!NativePlaybackRoute.Eligible(group)
-                || !PresentationRegistry.IndexMatches(group, seriesId, library))) group = null;
+            if (group is not null)
+            {
+                availability = state.Availability.Read(group);
+                routed = !seasonOnly && NativePlaybackRoute.Eligible(group);
+                if ((!routed && !availability.HasData) || !PresentationRegistry.IndexMatches(group, seriesId, library))
+                    group = null;
+            }
         }
         catch (Exception error)
         {
@@ -68,11 +76,21 @@ public sealed class NativeEpisodeQueue(NativeLayoutState state, ILibraryManager 
             {
                 ItemIds = items.Select(item => item.Id).ToArray()
             }).OfType<Episode>().ToArray();
-            if (episodes.Length == items.Length && episodes.All(item => item.SeriesId == seriesId)
-                && NativePlaybackRoute.Resolve(group, episodes, _ => default) is { } route)
+            if (episodes.Length == items.Length && episodes.All(item => item.SeriesId == seriesId))
             {
-                var byId = items.ToDictionary(item => item.Id);
-                items = route.Segment(anchor).Select(id => byId[id]).ToArray();
+                if (routed && NativePlaybackRoute.Resolve(group, availability, episodes, _ => default) is { } route)
+                {
+                    var byId = items.ToDictionary(item => item.Id);
+                    items = route.Segment(anchor).Select(id => byId[id]).ToArray();
+                }
+                else if (availability.HasData)
+                {
+                    var byId = episodes.ToDictionary(item => item.Id);
+                    var from = anchor.HasValue ? byId.GetValueOrDefault(anchor.Value) : null;
+                    var gaps = new NativeEpisodeGaps(group, availability, episodes, _ => true,
+                        seasonOnly ? episodes[0].ParentIndexNumber : null);
+                    items = items.Where(item => gaps.Allows(from, byId[item.Id])).ToArray();
+                }
             }
         }
         catch (Exception error)
