@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %} - Wanted · Acquisition history{% endblock %}
+{% block content %}
+<div class="acq-page">
+    <nav class="acq-crumbs" aria-label="Acquisition history">
+        <a class="link-accent" href="/wanted?tab={{ view.tab }}">← Wanted</a>
+        {% if view.release.is_some() %}
+        <a class="link-accent" href="/wanted/history?tab={{ view.tab }}&amp;days={{ view.days }}">Recurring blockers</a>
+        {% endif %}
+    </nav>
+    <div class="acq-head">
+        {% if let Some(release) = view.release.as_ref() %}
+        <div><h2>Acquisition history</h2><a class="link-accent" href="{{ crate::handlers::library::detail::path(release.provider) }}">{{ release.title }}</a></div>
+        {% else %}
+        <div><h2>Recurring blockers</h2><p>Across current library releases, including episodes that have since imported.</p></div>
+        {% endif %}
+        <nav class="acq-period" aria-label="History period">
+            {% for days in [1u32, 7u32, 30u32] %}
+            <a {% if view.days == *days %}aria-current="page"{% endif %}
+               href="/wanted/history?tab={{ view.tab }}&amp;days={{ days }}{% if let Some(release) = view.release.as_ref() %}&amp;series_id={{ release.id }}&amp;provider_id={{ release.provider }}{% endif %}">{% if *days == 1 %}24 hours{% else %}{{ days }} days{% endif %}</a>
+            {% endfor %}
+        </nav>
+    </div>
+    {% if view.release.is_some() %}
+        <p class="acq-muted">Newest activity first. Retry times show the plan at each check. Wanted shows the current schedule.</p>
+        {% if let Some(release) = view.release.as_ref() %}
+        {% if view.paged %}<a class="link-accent" href="/wanted/history?series_id={{ release.id }}&amp;provider_id={{ release.provider }}&amp;days={{ view.days }}&amp;tab={{ view.tab }}">Back to latest</a>{% endif %}
+        {% endif %}
+        {% let inline = false %}
+        {% include "partials/wanted/timeline.html" %}
+    {% else if view.unavailable %}
+        <p role="alert">History could not be loaded. Try again shortly.</p>
+    {% else if let Some(report) = view.report.as_ref() %}
+        {% if view.more.is_some() %}<p role="alert">Partial history. Counts cover only the latest 5,000 events in this period.</p>{% endif %}
+        {% if report.releases.is_empty() %}
+        <p class="wanted-empty">No acquisition activity recorded in this period.</p>
+        {% else %}
+        <p class="acq-summary"><strong>{{ report.repeated }} recurring {% if report.repeated == 1 %}blocker{% else %}blockers{% endif %}</strong> · Two or more occurrences, ranked by releases affected</p>
+        {% for cause in report.rows %}
+        {% if loop.index0 == report.repeated %}<h3 class="acq-subhead">Seen once</h3>{% endif %}
+        <details class="acq-group">
+            <summary>
+                <span class="acq-label"><strong>{{ cause.label }}</strong><small>{{ cause.stage }}</small></span>
+                <span class="acq-count">{{ cause.releases.len() }} {% if cause.releases.len() == 1 %}release{% else %}releases{% endif %}</span>
+                <span class="acq-count">{{ cause.occurrences }} {% if cause.occurrences == 1 %}occurrence{% else %}occurrences{% endif %}</span>
+            </summary>
+            <p class="acq-guidance">{{ cause.guidance() }}</p>
+            <ul>
+            {% for (release, hit) in cause.releases %}
+                <li><a href="/wanted/history?series_id={{ release.id }}&amp;provider_id={{ release.provider }}&amp;tab={{ view.tab }}&amp;days={{ view.days }}">
+                    <span><strong>{{ release.title }}</strong> <span class="acq-slots">{{ hit.label() }}</span>
+                        {% if !hit.later_imports.is_empty() %}<small class="acq-recovered">Later import recorded for {{ hit.recovered() }}</small>{% endif %}
+                    </span>
+                    <span>{{ hit.events }}× {% if let Some(at) = hit.latest %}· Last <time datetime="{{ at.to_rfc3339() }}">{{ at.format("%b %-d, %H:%M UTC") }}</time>{% endif %} →</span>
+                </a></li>
+            {% endfor %}
+            </ul>
+        </details>
+        {% endfor %}
+        <p class="acq-muted">Each check or failure counts once per reason, even when it covers a pack. Episode checks, upgrades and file verification are counted separately. {% if report.unclassified > 0 %}{{ report.unclassified }} other results could not be grouped by reason.{% endif %}</p>
+        <details class="acq-all">
+            <summary>All releases with activity ({{ report.releases.len() }})</summary>
+            <ul>{% for release in report.releases %}<li><a class="link-accent" href="/wanted/history?series_id={{ release.id }}&amp;provider_id={{ release.provider }}&amp;tab={{ view.tab }}&amp;days={{ view.days }}">{{ release.title }}</a></li>{% endfor %}</ul>
+        </details>
+        {% endif %}
+    {% endif %}
+</div>
+{% endblock %}

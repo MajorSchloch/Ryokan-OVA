@@ -1,6 +1,11 @@
 {% import "partials/provider_rating.html" as provider_rating %}
 {# Wanted list partial. Returned on its own for the tab swap
    (HX-Request without hx-boost) and embedded by wanted.html. #}
+<a class="wanted-blockers-link" href="/wanted/history?tab={{ tab }}">
+    <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 3v14h14M7 12V8m4 4V4m4 8v-2"/></svg>
+    <strong>Recurring blockers</strong><span>Across the library · Last 7 days</span>
+    <span aria-hidden="true">→</span>
+</a>
 {% if inventory_incomplete %}<p role="alert" class="form-hint">Ryokan could not check the whole library. Unchecked releases are omitted until the next successful scan.</p>{% endif %}
 {% if recovery_unavailable %}<p class="form-hint">Automatic check details are unavailable.</p>{% endif %}
 {% if transfers.unavailable %}<p class="form-hint">Active download details are unavailable.</p>{% endif %}
@@ -16,6 +21,7 @@
                 {% if let Some(score) = provider_ratings.get(&job.anilist_id).copied() %}{% call provider_rating::badge(score) %}{% endcall %}{% endif %}
                 {% if !job.episodes.is_empty() %}<strong>{{ job.episodes }}</strong>{% endif %}
                 <p>{{ job.reason }}</p>
+                <a class="link-accent" href="/wanted/history?series_id={{ job.series_id }}&amp;provider_id={{ job.anilist_id }}&amp;tab={{ tab }}">Acquisition history</a>
             </div>
             {% if job.review %}<a href="/review">Review</a>{% else %}<a href="/downloads">Downloads</a>{% endif %}
         </li>
@@ -92,6 +98,15 @@
                 {% endif %}
             </div>
             {% endif %}
+            <details class="wanted-history" hx-trigger="toggle once"
+                     hx-get="/wanted/history?series_id={{ row.series_id }}&amp;provider_id={{ row.anilist_id }}&amp;tab={{ tab }}"
+                     hx-target="#wanted-events-{{ row.series_id }}" hx-swap="innerHTML">
+                <summary>Acquisition history</summary>
+                <div id="wanted-events-{{ row.series_id }}" aria-live="polite">
+                    <span class="htmx-indicator">Loading history…</span>
+                    <a class="link-accent" href="/wanted/history?series_id={{ row.series_id }}&amp;provider_id={{ row.anilist_id }}&amp;tab={{ tab }}">Open release history</a>
+                </div>
+            </details>
         </div>
         <div class="wanted-row-actions">
             <span class="form-hint">{{ row.count() }} {% if tab == "cutoff" %}below cutoff{% else %}missing{% endif %}</span>

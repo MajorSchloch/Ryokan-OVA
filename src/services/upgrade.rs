@@ -435,6 +435,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     })
                     .collect();
                 record_outcomes(&state.db, row, &results).await;
+                outcomes::record_history(&state.db, row, &results).await;
                 logger::debug(
                     &state.db,
                     LogCategory::AutoSearch,
@@ -1252,7 +1253,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         }
 
-        record_outcomes(&state.db, row, &results.into_iter().collect::<Vec<_>>()).await;
+        let finished: Vec<_> = results.into_iter().collect();
+        record_outcomes(&state.db, row, &finished).await;
+        outcomes::record_history(&state.db, row, &finished).await;
         if crate::services::shutdown::stopping() {
             return Err("Upgrade search interrupted by shutdown".into());
         }

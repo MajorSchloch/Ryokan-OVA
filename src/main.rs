@@ -1460,6 +1460,7 @@ async fn run(lease: &mut Option<services::library_guard::LibraryLease>) {
         )
         .route("/calendar", get(handlers::calendar::page))
         .route("/wanted", get(handlers::wanted::page))
+        .route("/wanted/history", get(handlers::wanted::history::page))
         .route("/review", get(handlers::review::page))
         .route(
             "/review/companion/{id}",

@@ -348,6 +348,18 @@ async fn bounded_recovery_dispatches_one_missing_episode_once_and_records_the_ou
     assert_eq!(client.adds.load(Ordering::SeqCst), 1);
     let finished:i64=sqlx::query_scalar("SELECT COUNT(*) FROM library_activity WHERE action=? AND json_extract(detail,'$.episode')=7 AND json_extract(detail,'$.outcome')='queued'").bind(FINISHED).fetch_one(&state.db).await.unwrap();
     assert_eq!(finished, 1);
+    let search: String = sqlx::query_scalar(
+        "SELECT json_extract(detail,'$.search') FROM library_activity WHERE action=?",
+    )
+    .bind(FINISHED)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let evidence: crate::services::auto_search::evidence::Evidence =
+        serde_json::from_str(&search).unwrap();
+    assert!(evidence.episode_search);
+    assert!(evidence.ranked > 0);
+    assert!(evidence.indexers > 0);
 }
 #[tokio::test]
 async fn recovery_cooldown_uses_one_release_hold_and_leaves_search_slots_available() {
