@@ -1,11 +1,14 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Xml;
 using System.Xml.Linq;
+using MediaBrowser.Controller.Entities.TV;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-// The group keeps its own title and stable Ryokan identity. Only the catalog's
-// local owner can supply a second identity, never the first season by position.
+// The group keeps its own title and stable Ryokan identity. Its presentation
+// source can change independently as earlier releases arrive.
 internal sealed record FranchiseMetadata(string Provider, string Value, string? OriginalTitle, string? Plot,
     int? Year, float? Rating, string[] Genres)
 {
@@ -31,17 +34,17 @@ internal sealed record FranchiseMetadata(string Provider, string Value, string? 
                 && long.TryParse(e.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var number) && number > 0));
     }
 
-    internal static FranchiseMetadata? Read(FranchiseGuide guide, string folder)
+    internal static FranchiseMetadata? Read(FranchiseGuide guide, int releaseId, string folder)
     {
-        var owner = guide.Releases.Single(r => r.AniListId == guide.Owner);
-        if (owner.SourceProviderId != guide.Owner || owner.Alias != Path.GetFileName(folder)) return null;
+        var owner = guide.Releases.Single(r => r.AniListId == releaseId);
+        if (owner.SourceProviderId != releaseId || owner.Alias != Path.GetFileName(folder)) return null;
         var path = new FileInfo(Path.Combine(folder, "tvshow.nfo"));
         if (!path.Exists || path.LinkTarget is not null || path.Length is 0 or > 65536) return null;
         XElement? source;
         try { source = Parse(File.ReadAllText(path.FullName)); }
         catch (XmlException) { return null; }
-        var provider = guide.Owner > 0 ? "AniList" : "MyAnimeList";
-        var value = Math.Abs((long)guide.Owner).ToString(CultureInfo.InvariantCulture);
+        var provider = releaseId > 0 ? "AniList" : "MyAnimeList";
+        var value = Math.Abs((long)releaseId).ToString(CultureInfo.InvariantCulture);
         if (source is null || source.Elements("uniqueid").Where(e =>
             provider.Equals((string?)e.Attribute("type"), StringComparison.OrdinalIgnoreCase)).ToArray()
             is not [var id] || id.HasElements || id.Value != value) return null;
@@ -58,12 +61,51 @@ internal sealed record FranchiseMetadata(string Provider, string Value, string? 
                 .Where(g => g.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
     }
 
-    internal bool Apply(XElement series)
+    // Keep a receipt for the exact generated fields. Source ratings and plots
+    // can change independently of the already indexed group.
+    internal string Stamp() => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this)));
+
+    internal static FranchiseMetadata Indexed(Series series, string provider, string value) =>
+        new(provider, value, string.IsNullOrEmpty(series.OriginalTitle) ? null : series.OriginalTitle,
+            string.IsNullOrEmpty(series.Overview) ? null : series.Overview,
+            series.ProductionYear, series.CommunityRating, series.Genres);
+
+    internal bool Matches(XElement series)
     {
-        var first = !series.Elements("uniqueid").Any(e => (string?)e.Attribute("type") == Provider);
+        var expected = new XElement("tvshow");
+        WriteFields(expected, true);
+        return new[] { "originaltitle", "plot", "year", "rating", "genre" }.All(key =>
+            series.Elements(key).All(e => !e.HasElements && !e.HasAttributes)
+            && series.Elements(key).Select(e => e.Value).Where(v => v.Length != 0)
+                .SequenceEqual(expected.Elements(key).Select(e => e.Value)));
+    }
+
+    internal bool Apply(XElement series, string? previous = null)
+    {
+        var binding = series.Elements("uniqueid").SingleOrDefault(e => (string?)e.Attribute("type") == Provider);
+        if (binding is null)
+        {
+            binding = new XElement("uniqueid", new XAttribute("type", Provider),
+                new XAttribute("ryokanSource", Stamp()),
+                previous is not null ? new XAttribute("ryokanPrevious", previous) : null, Value);
+            series.Add(binding);
+            return WriteFields(series, true);
+        }
+        var changed = WriteFields(series, false);
+        if (previous is null && binding.Attribute("ryokanPrevious") is { } receipt)
+        {
+            // The index has caught up. A subsequent user edit is not a retry.
+            receipt.Remove();
+            changed = true;
+        }
+        if (changed && binding.Attribute("ryokanSource") is { } stamp && Matches(series))
+            stamp.Value = Stamp();
+        return changed;
+    }
+
+    private bool WriteFields(XElement series, bool first)
+    {
         var changed = first;
-        if (first)
-            series.Add(new XElement("uniqueid", new XAttribute("type", Provider), Value));
         // A later metadata sync can enrich a minimal NFO. Fill missing values
         // without continually overwriting edits to an already bound series.
         void Set(string key, object? value)

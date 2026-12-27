@@ -2,6 +2,7 @@
 import json
 import os
 import uuid
+import xml.etree.ElementTree as ET
 
 from library import ACTIVATE, PREPARE, group, release
 from verify import GUID, Jellyfin, main, wait_for, write_media
@@ -24,14 +25,30 @@ def run(args, root, container, base):
     sequel = release(720002, "An Adventure Season 2 -Across the Water-", "tv", "sequel", 720001)
     sequel["episodes"] = 2
     later = release(720004, "An Adventure: The Finale", "movie", "sequel", 720002)
-    other = release(710001, "Other Show Season 3")
+    other = release(-710001, "Other Show Season 3")
     standalone = release(710002, "Unrelated Show")
     side = release(710003, "Branch Show Season 2", "tv", "side-story")
     branch = saved_group(side, "Branch Show", [side])
     story = saved_group(recap, "An Adventure", [prequel, recap, sequel, later])
+    # A higher-ranked release with an NFO but no indexed media cannot supply the group's metadata.
+    story["metadataReleaseIds"] = [later["aniListId"], sequel["aniListId"]]
     single = saved_group(standalone, "Unrelated Show", [standalone])
     media = root / "media"
     write_media(root, container, [sequel, standalone, side])
+
+    def enrich(part, year):
+        source = media / part["alias"] / "tvshow.nfo"
+        xml = ET.parse(source)
+        ET.SubElement(xml.getroot(), "year").text = str(year)
+        ET.SubElement(xml.getroot(), "plot").text = part["title"] + " synopsis"
+        xml.write(source, encoding="utf-8")
+
+    def has_source(key, part, year):
+        item = app.call(f"/Items/{key}?userId={user}")
+        return (item["ProviderIds"].get("AniList") == str(part["aniListId"])
+                and item.get("ProductionYear") == year and item.get("Overview") == part["title"] + " synopsis")
+
+    enrich(sequel, 2022)
     season = media / sequel["alias"] / "Season 01"
     video, = season.glob("*.mp4")
     os.link(video, season / video.name.replace("E01", "E02"))
@@ -81,6 +98,7 @@ def run(args, root, container, base):
     app.run_task(PREPARE)
     app.run_task(ACTIVATE)
     series = shows()["An Adventure"]
+    assert has_source(series, sequel, 2022)
     current = shows()
     assert current["Unrelated Show"] == original["Unrelated Show"]
     assert current[side["title"]] == original[side["title"]]
@@ -96,7 +114,14 @@ def run(args, root, container, base):
 
     # One new release joins the existing franchise, another starts its own group automatically.
     write_media(root, container, [later, other])
+    source = media / other["alias"] / "tvshow.nfo"
+    xml = ET.parse(source)
+    xml.find("uniqueid").set("type", "MyAnimeList")
+    xml.find("uniqueid").text = "710001"
+    xml.write(source, encoding="utf-8")
     third = saved_group(other, "Other Show", [other])
+    third["metadataReleaseIds"] = []
+    story["metadataReleaseIds"] = [sequel["aniListId"]]
     publish(story, single, branch, third)
     automatic(True)
     app.run_task("RefreshLibrary")
@@ -104,6 +129,8 @@ def run(args, root, container, base):
     current = shows()
     assert current["An Adventure"] == series and current["Unrelated Show"] == original["Unrelated Show"]
     assert [(s["Name"], s["IndexNumber"]) for s in shelf(current["Other Show"])] == [("Season 3", 3)]
+    assert "MyAnimeList" not in app.call(f"/Items/{current['Other Show']}?userId={user}")["ProviderIds"]
+    assert has_source(series, sequel, 2022)
     first, added = shelf(series)
     assert first["Id"] == row["Id"] and first["Name"] == row["Name"]
     assert added["ProviderIds"]["AniList"] == "720004" and len(episodes(added["Id"])) == 1
@@ -113,10 +140,21 @@ def run(args, root, container, base):
 
     # Leave the unowned recap as catalog owner. The new viewer should start with the actual first season.
     prequel.update(alias=prequel["title"], sourceProviderId=prequel["aniListId"], episodes=1)
+    # A provider refresh can change source metadata after the previous binding.
+    # The receipt still verifies the original, untouched grouped details.
+    source = media / sequel["alias"] / "tvshow.nfo"
+    xml = ET.parse(source)
+    ET.SubElement(xml.getroot(), "rating").text = "8.5"
+    xml.write(source, encoding="utf-8")
     write_media(root, container, [prequel])
+    enrich(prequel, 2020)
+    story["metadataReleaseIds"].insert(0, prequel["aniListId"])
+    third["metadataReleaseIds"] = [other["aniListId"]]
     publish(story, single, branch, third)
     app.run_task("RefreshLibrary")
     wait_for(lambda: len(shelf(series)) == 3 and len(app.items("Series")) == 4, 120)
+    wait_for(lambda: has_source(series, prequel, 2020), 120)
+    wait_for(lambda: app.call(f"/Items/{current['Other Show']}?userId={user}")["ProviderIds"].get("MyAnimeList") == "710001", 120)
     assert shows() == current and current[side["title"]] == original[side["title"]]
     opening, middle, movie = shelf(series)
     assert opening["IndexNumber"] == 1 and opening["ProviderIds"]["AniList"] == "720001"

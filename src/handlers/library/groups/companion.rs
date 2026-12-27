@@ -22,6 +22,7 @@ struct Guide {
     schema_version: u8,
     franchise_id: String,
     owner_id: i64,
+    metadata_release_ids: Vec<i64>,
     title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     replaces_movie_title: Option<String>,
@@ -163,6 +164,19 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         })
         .collect();
     let by_id: HashMap<_, _> = releases.iter().map(|r| (r.ani_list_id, r)).collect();
+    // A promoted MAL identity is useful for browsing but cannot authenticate
+    // a local AniList metadata source. Companion also validates the indexed item.
+    let metadata_release_ids = group
+        .metadata_release_ids
+        .into_iter()
+        .filter(|id| {
+            by_id.get(id).is_some_and(|r| {
+                r.source_provider_id == Some(*id)
+                    && r.alias.as_ref().is_some_and(|a| !a.trim().is_empty())
+                    && !r.optional
+            })
+        })
+        .collect();
     let storylines = storylines::sections(&entries);
     let sections: Vec<_> = storylines
         .iter()
@@ -287,6 +301,7 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         schema_version: 1,
         franchise_id,
         owner_id,
+        metadata_release_ids,
         title,
         replaces_movie_title,
         route_label,
@@ -328,6 +343,7 @@ mod tests {
     fn sample(ids: &[i64]) -> Group {
         Group {
             owner: Some(ids[0]),
+            metadata_release_ids: Vec::new(),
             page_id: None,
             title: "Fixture".into(),
             tracked: ids.len(),
@@ -343,6 +359,112 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn metadata_requires_an_exact_provider_including_direct_mal_releases() {
+        let mut group = sample(&[-700001, 700002]);
+        group.metadata_release_ids = vec![-700001, 700002];
+        group.entries[0].library_provider_id = Some(-700001);
+        group.entries[1].library_provider_id = Some(-700002);
+        let aliases = HashMap::from([(-700001, "Direct".into()), (700002, "Promoted".into())]);
+        assert_eq!(
+            guide(group, &aliases).unwrap().metadata_release_ids,
+            [-700001]
+        );
+    }
+
+    #[tokio::test]
+    async fn future_storage_owner_does_not_displace_the_first_tracked_season() {
+        let db = crate::test_support::in_memory_pool().await;
+        // Simulate adopting the folder in reverse order with an upcoming owner.
+        for id in [700003, 700002, 700001] {
+            let row = crate::test_support::seed_series(&db, id, &format!("Adventure {id}")).await;
+            sqlx::query("INSERT INTO series_library_aliases(series_id,folder_name) VALUES(?,?)")
+                .bind(row)
+                .bind(format!("Alias {id}"))
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE series SET format='TV', status=CASE anilist_id
+                WHEN 700003 THEN 'NOT_YET_RELEASED' ELSE 'FINISHED' END;
+            INSERT INTO library_franchises(folder,owner_provider_id,page_id)
+                VALUES ('Adventure',700003,'1234567890abcdef1234567890abcdef');
+            INSERT INTO library_franchise_members(provider_id,folder) SELECT anilist_id,'Adventure' FROM series;
+            INSERT INTO series_relations_cache(series_id,related_provider_id,title_romaji,format,media_type,relation_type)
+                SELECT id,anilist_id-1,'Previous season','TV','ANIME','PREQUEL' FROM series WHERE anilist_id>700001;
+            PRAGMA query_only=ON")
+            .execute(&db).await.unwrap();
+        let group = super::super::load_groups(&db, false, None)
+            .await
+            .unwrap()
+            .groups
+            .remove(0);
+        assert_eq!(
+            crate::handlers::library::summary::franchise_title_provider(&group),
+            Some(700001)
+        );
+        let guide = catalog(&db).await.unwrap().franchises.remove(0);
+        assert_eq!(guide.owner_id, 700003);
+        assert_eq!(
+            guide.franchise_id,
+            "ryokan:1234567890abcdef1234567890abcdef"
+        );
+        assert_eq!(guide.release_order, [700001, 700002, 700003]);
+        assert_eq!(
+            serde_json::to_value(guide).unwrap()["metadataReleaseIds"],
+            serde_json::json!([700001, 700002])
+        );
+    }
+
+    #[tokio::test]
+    async fn recap_keeps_its_identity_while_metadata_advances_from_local_sequel_to_original() {
+        let db = crate::test_support::in_memory_pool().await;
+        let second = crate::test_support::seed_series(&db, 700002, "Adventure 2").await;
+        sqlx::query(
+            "INSERT INTO series_library_aliases(series_id,folder_name) VALUES(?, 'Second')",
+        )
+        .bind(second)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE series SET format='TV', status='FINISHED';
+            INSERT INTO library_franchises(folder,owner_provider_id,page_id)
+                VALUES ('Adventure',700003,'1234567890abcdef1234567890abcdef');
+            INSERT INTO library_franchise_members(provider_id,folder) VALUES (700002,'Adventure');
+            INSERT INTO series_relations_cache(series_id,related_provider_id,title_romaji,format,media_type,relation_type)
+                SELECT id,700001,'Adventure','TV','ANIME','PREQUEL' FROM series;
+            INSERT INTO series_relations_cache(series_id,related_provider_id,title_romaji,format,media_type,relation_type)
+                SELECT id,700003,'Recap','MOVIE','ANIME','PREQUEL' FROM series;
+            INSERT INTO provider_relations_cache(provider_id,related_provider_id,title_romaji,format,media_type,relation_type)
+                VALUES (700001,700003,'Recap','MOVIE','ANIME','SUMMARY')")
+            .execute(&db).await.unwrap();
+        let before = catalog(&db).await.unwrap().franchises.remove(0);
+        assert_eq!(before.metadata_release_ids, [700002]);
+        let first = crate::test_support::seed_series(&db, 700001, "Adventure").await;
+        sqlx::query(
+            "UPDATE series SET format='TV', status='FINISHED';
+            INSERT INTO library_franchise_members(provider_id,folder) VALUES (700001,'Adventure')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        // A missing alias cannot claim an indexed Jellyfin season.
+        assert_eq!(
+            catalog(&db).await.unwrap().franchises[0].metadata_release_ids,
+            [700002]
+        );
+        sqlx::query("INSERT INTO series_library_aliases(series_id,folder_name) VALUES(?, 'First')")
+            .bind(first)
+            .execute(&db)
+            .await
+            .unwrap();
+        let after = catalog(&db).await.unwrap().franchises.remove(0);
+        assert_eq!(after.metadata_release_ids, [700001, 700002]);
+        assert_eq!(after.owner_id, 700003);
+        assert_eq!(after.franchise_id, before.franchise_id);
+        assert_eq!(after.release_order, before.release_order);
     }
 
     #[tokio::test]

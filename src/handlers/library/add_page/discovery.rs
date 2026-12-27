@@ -133,25 +133,22 @@ pub(super) fn representative(group: &Group) -> &Entry {
 }
 
 fn representative_index(group: &Group) -> usize {
+    if let Some(&main) = group.metadata_release_ids.first()
+        && let Some(index) = group.entries.iter().position(|e| e.provider_id == main)
+    {
+        return index;
+    }
     // A picture drama can premiere on the very same day as its parent.
-    // Keep saved owners authoritative, otherwise prefer a series on the
-    // main path. The catalogue already orders peers by premiere.
+    // Fall back to the catalogue for new discoveries without a library source.
     group
         .entries
         .iter()
         .enumerate()
         .min_by_key(|(_, entry)| {
-            let extra = entry.relationships().any(|(label, _, _)| {
-                // "Related to" is the reverse label of a parent-only edge.
-                matches!(
-                    label,
-                    "Side story of" | "Spin-off of" | "Summary of" | "Related to"
-                )
-            });
             (
                 group.owner != Some(entry.provider_id),
-                extra,
-                !matches!(entry.format.as_str(), "TV" | "TV_SHORT" | "ONA"),
+                entry.is_extra(),
+                !entry.is_series(),
             )
         })
         .expect("discovery groups are nonempty")
@@ -328,7 +325,7 @@ pub(super) async fn find_results(state: &AppState, view: &mut AddPage) -> Result
             facts: info,
             franchise: None,
             grouped: group.entries.len() > 1,
-            rating: main.rating,
+            rating: main.rating.filter(|_| !group.unresolved_main()),
             genres: poster_genres(&main.genres),
             preview_path: format!("/discover/preview/{}", main.provider_id),
             href: view.franchise_path(id),
@@ -664,7 +661,7 @@ pub(super) async fn project(
         library_url: group.page_id.as_ref().map(|id| format!("/franchises/{id}")),
         future_owner,
         future_follow_url,
-        rating: main.rating,
+        rating: main.rating.filter(|_| !group.unresolved_main()),
         can_select: sections
             .iter()
             .flat_map(|section| &section.releases)

@@ -215,6 +215,7 @@ mod tests {
         let group = Group {
             page_id: None,
             owner: None,
+            metadata_release_ids: Vec::new(),
             title: "Fixture".into(),
             tracked: 1,
             outside: 2,

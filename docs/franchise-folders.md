@@ -10,11 +10,15 @@ The library opens with one poster per franchise, including one-off titles. Selec
 
 Franchise posters show up to two alternate names for the main release when available. Library search finds a franchise by any known member title, including English, Romaji, and native names. A custom-list filter includes a franchise when one of its tracked releases belongs to the list. Sorting uses the franchise title, its latest addition, or the main title's personal score.
 
+Ryokan chooses the main release for display independently of the release that created the folder or started the follow. It prefers a verified first-watch guide when available. Otherwise it looks for a clear sequence of tracked TV or online seasons that have started airing. It skips recaps and side stories and can also represent a film or OVA series. If only season 2 is in your library, it can supply the poster and rating until season 1 joins.
+
+Jellyfin Companion 0.16.1 or later checks these choices against the actual seasons and their local metadata. It keeps existing images, including custom artwork. An uncertain match leaves the grouped metadata in place. Choosing a display release never moves files, changes a follow or reorders playback.
+
 Open a franchise poster to see release rows with covers, formats, dates, monitoring and follow settings. The default order is **Premiere date**. **Watch order** uses known prequel and sequel links within the franchise and falls back to premiere order if the links conflict or are unavailable. Releases with no episode monitoring or follow selection appear dimmed. Use **Hide releases with no monitoring or follow** to hide those rows.
 
 Parent and release bars distinguish available, downloading, missing, future, unmonitored and unknown episodes. Only aired, monitored episodes absent from disk and active downloads count as missing. Unreleased and unmonitored episodes stay neutral. Partial premiere dates retain their precision.
 
-**Choose releases & follow** separates current release choices from future formats. Existing library entries keep their monitoring and files. Selected outside entries are added with episodes monitored. One follow covers the franchise. Main-title, folder and file-preview details are under **Advanced organization**. **Save selection and follow** saves the choices; **Back to franchise** and **Cancel** leave without saving.
+**Choose releases & follow** separates current release choices from future formats. Existing library entries keep their monitoring and files. Selected outside entries are added with episodes monitored. One follow covers the franchise. Under **Advanced organization**, **Release to follow from** supplies the default folder name. You can also preview files there. **Save selection and follow** saves the choices. **Back to franchise** and **Cancel** leave without saving.
 
 A release detail page links back with **Part of [franchise]**. Releases with no saved parent still offer **Explore franchise**.
 

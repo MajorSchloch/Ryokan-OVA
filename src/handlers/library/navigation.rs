@@ -152,10 +152,11 @@ fn representative<'a>(
     group: &groups::Group,
     library: &HashMap<i64, &'a series::Series>,
 ) -> Option<&'a series::Series> {
+    let main = super::summary::franchise_title_provider(group);
     group
         .entries
         .iter()
-        .find(|e| Some(e.provider_id) == group.owner)
+        .find(|e| Some(e.provider_id) == main)
         .and_then(|e| e.series_id)
         .and_then(|id| library.get(&id).copied())
         .or_else(|| {
@@ -318,8 +319,11 @@ pub(super) fn build_cards(
                 searchable.push_str(names);
             }
         }
-        if let Some(names) =
-            super::summary::franchise_title_provider(&group).and_then(|id| owner_aliases.get(&id))
+        let main = super::summary::franchise_title_provider(&group);
+        for names in main
+            .into_iter()
+            .chain(group.owner.filter(|id| Some(*id) != main))
+            .filter_map(|id| owner_aliases.get(&id))
         {
             searchable.push('\n');
             searchable.push_str(names);
@@ -343,8 +347,7 @@ pub(super) fn build_cards(
         );
         let editor = follows.editors.remove(&index);
         p.following = editor.is_some();
-        let owner = super::summary::franchise_title_provider(&group);
-        let root_poster = owner.and_then(|id| follows.by_root.get(&id));
+        let root_poster = group.owner.or(main).and_then(|id| follows.by_root.get(&id));
         let upcoming_releases = upcoming_releases(&group, &library);
         p.upcoming |= upcoming_releases > 0;
         let upcoming = next_airing(
@@ -371,11 +374,14 @@ pub(super) fn build_cards(
             statuses: poster_statuses(&p),
             title: group.display_title().to_owned(),
             alternate_titles: super::summary::franchise_display_aliases(&group, &owner_aliases),
-            provider_rating: owner.and_then(|id| provider_ratings.get(&id).copied()),
+            provider_rating: main.and_then(|id| provider_ratings.get(&id).copied()),
             cover_url: representative
                 .filter(|s| !s.cover_url.is_empty())
                 .map(|s| s.cover_url.clone())
-                .or_else(|| root_poster.map(|p| p.cover_url.clone()))
+                .or_else(|| {
+                    main.and_then(|id| follows.by_root.get(&id))
+                        .map(|p| p.cover_url.clone())
+                })
                 .unwrap_or_default(),
             search_titles: searchable,
             matches_search,

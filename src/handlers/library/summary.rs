@@ -536,6 +536,12 @@ pub async fn provider_titles(
 }
 
 pub(super) fn franchise_title_provider(group: &super::groups::Group) -> Option<i64> {
+    if let Some(&main) = group.metadata_release_ids.first() {
+        return Some(main);
+    }
+    if group.unresolved_main() {
+        return None;
+    }
     match group.owner {
         Some(id) if id != 0 => Some(id),
         _ if group.page_id.is_none() => group
@@ -570,6 +576,10 @@ pub(super) async fn franchise_owner_titles(
 ) -> Result<HashMap<i64, String>, sqlx::Error> {
     let mut owners = HashMap::<i64, Vec<String>>::new();
     for group in groups {
+        // Keep cached alternate names of an untracked storage owner searchable.
+        if let Some(owner) = group.owner {
+            owners.entry(owner).or_default();
+        }
         let Some(provider_id) = franchise_title_provider(group) else {
             continue;
         };

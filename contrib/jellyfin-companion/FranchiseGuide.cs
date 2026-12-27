@@ -30,7 +30,8 @@ public sealed record FranchiseGuide(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] PlaybackStoryline[]? PlaybackStorylines = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ParentFranchiseId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CuratedReleaseOrder = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ReplacesMovieTitle = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ReplacesMovieTitle = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int[]? MetadataReleaseIds = null)
 {
     internal static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -51,6 +52,30 @@ public sealed record FranchiseGuide(
     }
 
     internal int Owner => OwnerId ?? int.Parse(FranchiseId.AsSpan("anilist:".Length), CultureInfo.InvariantCulture);
+
+    // Older catalogs only had an owner. An explicit empty list means the
+    // publisher could not identify a safe source. Never guess from season order.
+    internal NativeSeason? MetadataSeason(NativeSeason[] seasons)
+    {
+        var releases = Releases.ToDictionary(r => r.AniListId);
+        if (MetadataReleaseIds is { } candidates && (candidates.Distinct().Count() != candidates.Length
+            || candidates.Any(id => id == 0 || !releases.TryGetValue(id, out var r)
+                || r.SourceProviderId != id || r.Alias is null))) return null;
+        foreach (var id in MetadataReleaseIds ?? [Owner])
+        {
+            var release = releases[id];
+            if (MetadataReleaseIds is not null && (release.Optional || release.SpecialSource is not null
+                || release.Format == ReleaseFormat.Special || release.Relation is ReleaseRelation.Recap
+                    or ReleaseRelation.Compilation or ReleaseRelation.SharedUniverse
+                || (!CuratedReleaseOrder && release.Relation is ReleaseRelation.SpinOff or ReleaseRelation.SideStory))) continue;
+            var matches = seasons.Where(s => !s.IsSpecials && s.AniListId == id && s.Videos.Length > 0).ToArray();
+            if (matches.Length == 0) continue;
+            // An enrolled but conflicting identity must be resolved first.
+            if (matches is not [var season] || release.SourceProviderId != id || release.Alias is null) return null;
+            return season;
+        }
+        return null;
+    }
 
     // A saved franchise can begin with a numbered sequel. Never use a
     // season-like filename or an unrelated movie to establish membership.
@@ -211,6 +236,7 @@ internal sealed record FranchiseCatalog(int SchemaVersion, FranchiseGuide[] Fran
         GuideRelease[] Keep(IEnumerable<GuideRelease> rows) => rows.Where(r => remaining.Contains(r.AniListId)).Select(r => Local(r, remaining)).ToArray();
         GuideBranch[] KeepBranches(IEnumerable<GuideBranch> rows) => rows.Select(s => s with { Releases = Keep(s.Releases) }).Where(s => s.Releases.Count > 0).ToArray();
         var parent = whole with { PlaybackStorylines = null, Route = Keep(whole.Route), OptionalBranches = KeepBranches(whole.OptionalBranches),
+            MetadataReleaseIds = whole.MetadataReleaseIds?.Where(remaining.Contains).ToArray(),
             Storylines = KeepBranches(whole.Storylines ?? []), ReleaseOrder = whole.Releases.Select(r => r.AniListId).Where(remaining.Contains).ToArray() };
         parent.Validate();
         result.Insert(0, parent);
