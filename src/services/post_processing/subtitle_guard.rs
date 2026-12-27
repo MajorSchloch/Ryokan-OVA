@@ -31,6 +31,10 @@ pub(super) fn is_unlabelled_hold(reason: &str) -> bool {
     reason.starts_with(UNLABELLED_HOLD_PREFIX)
 }
 
+pub(super) fn timeout_reason() -> String {
+    format!("{UNLABELLED_HOLD_PREFIX}{}.", unlabelled::TIMEOUT)
+}
+
 pub(super) fn is_target_audio_rejection(reason: &str) -> bool {
     reason
         .strip_prefix(CONTENT_REJECTION_PREFIX)
@@ -57,7 +61,7 @@ pub(super) enum EditionReview<'a> {
         current_identity: &'a str,
         allow_equal: bool,
     },
-    PackBackfill,
+    PackBackfill(Option<&'a super::subtitle_retry::Verified>),
 }
 
 pub(super) struct EditionEvidence {
@@ -93,6 +97,32 @@ pub(crate) async fn prepare(
     span: Option<EpisodeSpan>,
     videos_in_download: usize,
     rejected_identity: &mut Option<FileIdentity>,
+) -> Result<Option<RequiredSubtitleImport>, String> {
+    prepare_with_retry(
+        db,
+        cfg,
+        source,
+        dest_video,
+        candidates,
+        span,
+        videos_in_download,
+        rejected_identity,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_with_retry(
+    db: &SqlitePool,
+    cfg: &Config,
+    source: &Path,
+    dest_video: &Path,
+    candidates: &[PathBuf],
+    span: Option<EpisodeSpan>,
+    videos_in_download: usize,
+    rejected_identity: &mut Option<FileIdentity>,
+    retry: Option<&super::subtitle_retry::Verified>,
 ) -> Result<Option<RequiredSubtitleImport>, String> {
     *rejected_identity = None;
     if !self::required(cfg) {
@@ -136,11 +166,16 @@ pub(crate) async fn prepare(
     }
     let verdict =
         media_info::evaluate_subtitle_requirements(&info, &required, &cfg.subtitle_language_match);
-    let recovered = if !verdict.satisfied
+    let needs_dialogue = !verdict.satisfied
         && verdict.missing_languages.iter().any(|lang| lang == "en")
-        && (verdict.match_mode == "any" || verdict.missing_languages.len() == 1)
-    {
-        match unlabelled::verify(source, &info).await {
+        && (verdict.match_mode == "any" || verdict.missing_languages.len() == 1);
+    let recovered = if let Some(retry) = retry {
+        if !needs_dialogue || !enforce_subtitles || !policy.enabled {
+            return Err("The subtitle requirements or available tracks changed.".into());
+        }
+        Some(retry.dialogue_for(source, &info.identity).await?)
+    } else if needs_dialogue {
+        match unlabelled::verify(source, &info, false).await {
             Ok(result) => result,
             Err(reason) if enforce_subtitles => {
                 return Err(format!("{UNLABELLED_HOLD_PREFIX}{reason}."));
@@ -355,9 +390,14 @@ impl RequiredSubtitleImport {
         Ok(())
     }
 
-    pub(crate) async fn commit_sidecars(&mut self) -> Result<(), String> {
+    async fn commit_sidecars(&mut self, no_replace: bool) -> Result<(), String> {
         for (staged, dest) in &self.sidecars {
-            tokio::fs::rename(staged, dest).await.map_err(|e| {
+            let installed = if no_replace {
+                tokio::fs::hard_link(staged, dest).await
+            } else {
+                tokio::fs::rename(staged, dest).await
+            };
+            installed.map_err(|e| {
                 format!(
                     "Subtitle requirement: cannot install required subtitles at {}: {e}",
                     dest.display()
@@ -497,7 +537,7 @@ pub(super) async fn import_required_with_edition(
     slot: Option<super::content_guard::Slot<'_>>,
     rejected_identity: &mut Option<FileIdentity>,
 ) -> Result<(), String> {
-    let mut transaction = prepare(
+    let mut transaction = prepare_with_retry(
         db,
         cfg,
         source,
@@ -506,6 +546,10 @@ pub(super) async fn import_required_with_edition(
         span,
         videos_in_download,
         rejected_identity,
+        match &edition {
+            EditionReview::PackBackfill(retry) => *retry,
+            _ => None,
+        },
     )
     .await?
     .ok_or_else(|| "Subtitle requirement: policy is disabled".to_string())?;
@@ -605,7 +649,14 @@ pub(super) async fn import_required_with_edition(
             })?;
         }
     }
-    transaction.snapshot(old_videos).await?;
+    let retained_retry = matches!(edition, EditionReview::PackBackfill(Some(_)));
+    if retained_retry {
+        if !old_videos.is_empty() {
+            return Err("The missing episode already has a library file.".into());
+        }
+    } else {
+        transaction.snapshot(old_videos).await?;
+    }
     let landing = super::staging_path(dest);
     // Copy mode for a move request keeps the source recoverable until
     // the complete video/subtitle bundle has committed.
@@ -615,6 +666,9 @@ pub(super) async fn import_required_with_edition(
             .await
             .map_err(|e| format!("Subtitle requirement: could not stage video: {e}"))?;
         transaction.check_placement(&landing).await?;
+        if let EditionReview::PackBackfill(Some(retry)) = &edition {
+            retry.check_before_install(db).await?;
+        }
         if let EditionReview::Confirm(review) = &edition {
             review.check_files().await?;
             if tokio::fs::symlink_metadata(dest).await.is_ok()
@@ -695,7 +749,7 @@ pub(super) async fn import_required_with_edition(
                 retirement = None;
             }
         }
-        if repair.is_some() || matches!(&edition, EditionReview::PackBackfill) {
+        if repair.is_some() || matches!(&edition, EditionReview::PackBackfill(_)) {
             tokio::fs::hard_link(&landing, dest).await.map_err(|e| {
                 if repair.is_some() {
                     format!("{}. The replacement could not be installed safely: {e}", super::content_guard::HOLD)
@@ -722,7 +776,7 @@ pub(super) async fn import_required_with_edition(
             Err(recovery) => format!("{reason}; {recovery}"),
         });
     }
-    if let Err(reason) = transaction.commit_sidecars().await {
+    if let Err(reason) = transaction.commit_sidecars(retained_retry).await {
         let rollback = transaction.rollback(true, repair.is_some()).await;
         return Err(match rollback {
             Ok(()) => reason,
@@ -1316,7 +1370,7 @@ mod tests {
         tokio::fs::remove_file(&transaction.sidecars[0].0)
             .await
             .unwrap();
-        assert!(transaction.commit_sidecars().await.is_err());
+        assert!(transaction.commit_sidecars(false).await.is_err());
         transaction.rollback(true, false).await.unwrap();
         assert_eq!(tokio::fs::read_to_string(&old).await.unwrap(), "old video");
         assert_eq!(

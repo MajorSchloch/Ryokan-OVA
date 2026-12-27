@@ -39,6 +39,7 @@ pub const POLL_SECONDS: u64 = 60;
 mod rejected_source;
 mod state;
 pub(crate) mod subtitle_guard;
+mod subtitle_retry;
 pub mod temp_sweep;
 
 use artwork_copy::{copy_series_and_season_poster, copy_series_banner_and_backdrop};
@@ -1418,6 +1419,7 @@ async fn import_torrent(
     client: &std::sync::Arc<dyn DownloadClient>,
     completed_attempt: Option<&str>,
     edition_review: Option<&crate::models::edition_review::Review>,
+    subtitle_retry: Option<&subtitle_retry::Verified>,
 ) -> Result<ImportOutcome, String> {
     let migration_replay = grabbed_torrents::get_migration_replay(&state.db, grab.id).await?;
     let reviewed_pack = crate::models::reviewed_pack::get(&state.db, grab.id).await?;
@@ -1516,6 +1518,11 @@ async fn import_torrent(
     let missing_backfill = release_mapping
         .as_ref()
         .is_some_and(|mapping| mapping.missing_backfill());
+    if subtitle_retry.is_some()
+        && (!missing_backfill || mirror.is_some() || replacement_episode.is_some())
+    {
+        return Err("The original backfill decision changed.".into());
+    }
     // The automatic sweep already holds POST_PROC_LOCK. Do not wait for
     // the manual importer, which may need that lock to classify its files.
     let mut _manual_import = if missing_backfill || reviewed_pack.is_some() {
@@ -2169,6 +2176,18 @@ async fn import_torrent(
         )
         .await?;
     }
+    // Narrow only after the entire saved pack has passed preflight. Never
+    // replay a sibling, including one removed since the original import.
+    if let Some(retry) = subtitle_retry {
+        video_files.retain(|(index, _)| {
+            batch_episode_plan.slots.get(index).is_some_and(|slot| {
+                slot.episode == retry.episode() && slot.episode_last == retry.episode()
+            })
+        });
+        if video_files.len() != 1 {
+            return Err("The retained episode no longer maps to a unique file.".into());
+        }
+    }
     // Specials of a TV series imported into (or already in) the
     // Specials folder; they carry no episode rows, so they count apart
     // from `imported_count`. `specials_written` dedupes the S00 names
@@ -2234,6 +2253,7 @@ async fn import_torrent(
         && migration_replay.is_none()
         && reviewed_pack.is_none()
         && edition_review.is_none()
+        && subtitle_retry.is_none()
         && matches!(cfg.post_processing_mode.as_str(), "copy" | "hardlink")
         && (nzbget_cleanup::is_nzbget(client.as_ref())
             || client.sonarr_impl_name() == "QBittorrent"
@@ -2817,6 +2837,14 @@ async fn import_torrent(
             .is_some_and(|tag| tag.manual_override);
         let backfill_slot_changed = (missing_backfill || retained_pack_videos > 0)
             && (!existing_for_ep.is_empty() || manual_override);
+        if let Some(retry) = subtitle_retry
+            && (backfill_slot_changed
+                || target_series_id != grab.series_id
+                || ep_num != retry.episode()
+                || ep_num != ep_last)
+        {
+            return Err("The retained episode is no longer an empty backfill slot.".into());
+        }
         let mut approved_pack_movie = false;
         let mut reviewed_slot_changed = false;
         if let Some(plan) = &reviewed_pack {
@@ -3017,7 +3045,10 @@ async fn import_torrent(
             None
         };
         let required_transaction = subtitle_guard::required(&import_cfg);
-        if (edition_review.is_some() || grouped_upgrade || reviewed_pack.is_some())
+        if (edition_review.is_some()
+            || grouped_upgrade
+            || reviewed_pack.is_some()
+            || subtitle_retry.is_some())
             && (!required_transaction || !import_cfg.media_requirements_enabled)
         {
             return Err("Media requirements changed. The existing file was kept.".into());
@@ -3057,8 +3088,8 @@ async fn import_torrent(
                 .collect();
             let edition = match edition_review {
                 Some(review) => subtitle_guard::EditionReview::Confirm(review),
-                None if reviewed_tv.contains_key(file_idx) => {
-                    subtitle_guard::EditionReview::PackBackfill
+                None if reviewed_tv.contains_key(file_idx) || subtitle_retry.is_some() => {
+                    subtitle_guard::EditionReview::PackBackfill(subtitle_retry)
                 }
                 None if reviewed_pack.is_some() => subtitle_guard::EditionReview::PackMovie {
                     current_identity: reviewed_pack
@@ -3114,6 +3145,7 @@ async fn import_torrent(
             .await
             {
                 Ok(()) => Ok(None),
+                Err(reason) if subtitle_retry.is_some() => return Err(reason),
                 Err(reason)
                     if subtitle_guard::is_unlabelled_hold(&reason)
                         || reason.starts_with(content_guard::HOLD) =>
@@ -3607,7 +3639,7 @@ async fn import_torrent(
                 // Subtitles that travel with the video (Sonarr's "Import
                 // Extra Files"): named after the episode file so the
                 // recycle bin retires them with it.
-                if edition_review.is_none() && cfg.import_extra_files {
+                if edition_review.is_none() && subtitle_retry.is_none() && cfg.import_extra_files {
                     let extensions = extras::parse_extensions(&cfg.extra_file_extensions);
                     // The download's own files with a wanted extension:
                     // from the client's list, or a walk of the video's
@@ -3977,7 +4009,9 @@ async fn import_torrent(
                     if is_upgrade { "Upgraded" } else { "Imported" },
                     Some(target_series_id),
                     &ctx.series.title,
-                    if edition_review.is_some() {
+                    if subtitle_retry.is_some() {
+                        "Verified selectable English dialogue on the retained file and imported it after the configured checks passed."
+                    } else if edition_review.is_some() {
                         "Replaced the current file after an explicit edition review and verification of media requirements."
                     } else if is_upgrade {
                         "Replaced existing media after the incoming file passed the import and replacement checks."
@@ -4122,9 +4156,15 @@ async fn import_torrent(
             episodes.dedup();
         }
     }
-    grabbed_torrents::stamp_imported_episode_coverage(&state.db, grab.id, &coverage)
-        .await
-        .map_err(|e| format!("Import protection: cannot save imported coverage: {e}"))?;
+    if let Some(retry) = subtitle_retry {
+        retry
+            .merge(&state.db, &coverage, &imported_source_paths)
+            .await?;
+    } else {
+        grabbed_torrents::stamp_imported_episode_coverage(&state.db, grab.id, &coverage)
+            .await
+            .map_err(|e| format!("Import protection: cannot save imported coverage: {e}"))?;
+    }
 
     if imported_count == 0 && protected_count == 0 {
         // Distinguish "no video files visible yet" (handled earlier as
@@ -4186,9 +4226,14 @@ async fn import_torrent(
     // bug — SAB's history `storage` field can be the parent
     // complete dir while the actual extracted .mkv lives in a
     // subfolder created by the rar archive contents).
-    let _ =
-        grabbed_torrents::stamp_imported_source_paths(&state.db, grab.id, &imported_source_paths)
-            .await;
+    if subtitle_retry.is_none() {
+        let _ = grabbed_torrents::stamp_imported_source_paths(
+            &state.db,
+            grab.id,
+            &imported_source_paths,
+        )
+        .await;
+    }
 
     // Flush the `grabbed_torrents.state = 'replaced'` updates collected
     // during the file loop. One UPDATE per distinct old grab instead
@@ -4533,6 +4578,7 @@ async fn resolve_edition_locked(
         &client,
         None,
         Some(&compared),
+        None,
     )
     .await?;
     if !matches!(outcome, ImportOutcome::Imported(_)) {
@@ -4696,6 +4742,9 @@ pub async fn run_once(state: &AppState) {
     };
 
     if pending.is_empty() {
+        if subtitle_retry::run_due(state, &cfg).await {
+            refresh_after_import(state, &cfg).await;
+        }
         return;
     }
 
@@ -5210,6 +5259,7 @@ pub async fn run_once(state: &AppState) {
             &client,
             completed_attempt.as_deref(),
             None,
+            None,
         )
         .await
         {
@@ -5543,7 +5593,13 @@ pub async fn run_once(state: &AppState) {
         }
     }
 
-    if any_imported && let Err(e) = super::jellyfin_view::sync(&state.db, &cfg.media_root).await {
+    if subtitle_retry::run_due(state, &cfg).await || any_imported {
+        refresh_after_import(state, &cfg).await;
+    }
+}
+
+async fn refresh_after_import(state: &AppState, cfg: &config::Config) {
+    if let Err(e) = super::jellyfin_view::sync(&state.db, &cfg.media_root).await {
         logger::error(
             &state.db,
             LogCategory::PostProcess,
@@ -5553,7 +5609,7 @@ pub async fn run_once(state: &AppState) {
         .await;
         return;
     }
-    if any_imported && let Some(jellyfin) = state.jellyfin.read().await.as_ref() {
+    if let Some(jellyfin) = state.jellyfin.read().await.as_ref() {
         if let Err(e) = jellyfin.refresh_library().await {
             logger::warn(
                 &state.db,

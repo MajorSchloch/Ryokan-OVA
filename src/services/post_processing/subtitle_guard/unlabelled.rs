@@ -21,20 +21,25 @@ const MAX_ASS_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILTERED_ASS_SRT_BYTES: usize = 2 * 1024 * 1024;
 const SIZE_LIMIT: &str = "the unlabelled subtitle track exceeded the inspection size limit";
 const TIME_LIMIT: Duration = Duration::from_secs(20);
+const RETRY_LIMIT: Duration = Duration::from_secs(90);
+pub(in crate::services::post_processing) const TIMEOUT: &str =
+    "unlabelled subtitle inspection timed out";
 const RECHECK_DELAY: Duration = Duration::from_secs(300);
 const MAX_HOLDS: usize = 512;
 
 type HeldProbes = HashMap<String, (Instant, &'static str)>;
 static HELD_PROBES: LazyLock<Mutex<HeldProbes>> = LazyLock::new(Default::default);
 
-pub(super) struct EnglishDialogue {
+#[derive(Clone)]
+pub(in crate::services::post_processing) struct EnglishDialogue {
     pub(super) stream_index: u32,
     pub(super) srt: String,
 }
 
-pub(super) async fn verify(
+pub(in crate::services::post_processing) async fn verify(
     source: &Path,
     info: &MediaInfo,
+    retained_retry: bool,
 ) -> Result<Option<EnglishDialogue>, &'static str> {
     let tracks: Vec<_> = info
         .subtitles
@@ -52,13 +57,11 @@ pub(super) async fn verify(
         .map_err(|_| "the subtitle source is unavailable")?;
     check_identity(&source, &info.identity).await?;
     let key = info.identity.cache_key();
-    if let Some(reason) = remembered_hold(&key) {
-        return Err(reason);
-    }
+    let budget = inspection_budget(&key, retained_retry)?;
     let indices = tracks
         .iter()
         .filter_map(|stream| text_stream_index(stream).map(|index| (index, stream.codec.as_str())));
-    let verification = tokio::time::timeout(TIME_LIMIT, async {
+    let verification = tokio::time::timeout(budget, async {
         let mut readable = false;
         let mut last_error = "there are no supported unlabelled text tracks";
         for (index, codec) in indices.take(MAX_STREAMS) {
@@ -94,18 +97,32 @@ pub(super) async fn verify(
         }
     })
     .await
-    .unwrap_or(Err("unlabelled subtitle inspection timed out"));
+    .unwrap_or(Err(TIMEOUT));
     check_identity(&source, &info.identity).await?;
     if let Err(reason) = verification.as_ref() {
         remember_hold(key, reason);
+    } else {
+        HELD_PROBES.lock().unwrap().remove(&key);
     }
     verification
 }
 
-fn remembered_hold(key: &str) -> Option<&'static str> {
+fn inspection_budget(key: &str, retained_retry: bool) -> Result<Duration, &'static str> {
     let held = HELD_PROBES.lock().unwrap();
-    let (when, reason) = held.get(key)?;
-    (when.elapsed() < RECHECK_DELAY).then_some(*reason)
+    if let Some(&(when, reason)) = held.get(key) {
+        if when.elapsed() < RECHECK_DELAY && !(retained_retry && reason == TIMEOUT) {
+            return Err(reason);
+        }
+        // A still-pending import may also need another pass on slow storage.
+        if reason == TIMEOUT {
+            return Ok(RETRY_LIMIT);
+        }
+    }
+    Ok(if retained_retry {
+        RETRY_LIMIT
+    } else {
+        TIME_LIMIT
+    })
 }
 
 fn remember_hold(key: String, reason: &'static str) {
@@ -475,9 +492,29 @@ pub(in crate::services::post_processing) fn timestamp_seconds(raw: &str) -> Opti
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::services::post_processing) mod tests {
     use super::*;
     use std::fmt::Write;
+
+    pub(in crate::services::post_processing) fn timed_out(identity: &FileIdentity) {
+        remember_hold(identity.cache_key(), TIMEOUT);
+    }
+
+    pub(in crate::services::post_processing) fn english() -> String {
+        fixture([ENGLISH; 3])
+    }
+
+    #[test]
+    fn only_a_due_timeout_gets_the_longer_budget() {
+        let key = "retained-subtitle-test";
+        assert_eq!(inspection_budget(key, false), Ok(TIME_LIMIT));
+        remember_hold(key.into(), TIMEOUT);
+        assert_eq!(inspection_budget(key, false), Err(TIMEOUT));
+        assert_eq!(inspection_budget(key, true), Ok(RETRY_LIMIT));
+        remember_hold(key.into(), SIZE_LIMIT);
+        assert_eq!(inspection_budget(key, true), Err(SIZE_LIMIT));
+        HELD_PROBES.lock().unwrap().remove(key);
+    }
 
     const ENGLISH: &[&str] = &[
         "You already know what happened the last time we went there.",

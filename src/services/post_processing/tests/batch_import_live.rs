@@ -614,6 +614,7 @@ async fn migration_replay_guard_keeps_source_and_library_unchanged_across_ticks(
 /// Everything else is inert. `save_path` points at a real temp dir the
 /// test populated, so `import_torrent` walks and moves real files.
 struct BatchClient {
+    writes: AtomicUsize,
     protocol: &'static str,
     file_list_unavailable: bool,
     torrent: DownloadItem,
@@ -626,6 +627,7 @@ struct BatchClient {
 impl BatchClient {
     fn new(torrent: DownloadItem, files: Vec<DownloadFile>) -> Self {
         Self {
+            writes: AtomicUsize::new(0),
             protocol: "torrent",
             file_list_unavailable: false,
             torrent,
@@ -644,6 +646,7 @@ impl DownloadClient for BatchClient {
         Ok("mock".into())
     }
     async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
         Ok(AddOutcome::Added)
     }
     async fn add_torrent_with_file_filter(
@@ -652,6 +655,7 @@ impl DownloadClient for BatchClient {
         _hash: &str,
         _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<SelectiveOutcome, String> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
         Ok(SelectiveOutcome::FullDownload)
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
@@ -664,12 +668,15 @@ impl DownloadClient for BatchClient {
         Ok(self.files.clone())
     }
     async fn pause(&self, _hash: &str) -> Result<(), String> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     async fn resume(&self, _hash: &str) -> Result<(), String> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
         self.deleted.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -679,6 +686,7 @@ impl DownloadClient for BatchClient {
         _files: &[usize],
         _wanted: bool,
     ) -> Result<(), String> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     fn sonarr_impl_name(&self) -> &'static str {
@@ -3357,3 +3365,6 @@ async fn edition_review_routes_protect_preview_and_allow_stale_dismissal() {
     assert!(edition_review::get_open(&db, id).await.unwrap().is_none());
     assert_eq!(grab_state(&db, gid).await, "failed");
 }
+
+#[path = "subtitle_retry.rs"]
+mod subtitle_retry;
