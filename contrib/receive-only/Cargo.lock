@@ -2164,6 +2164,7 @@ dependencies = [
  "anyhow",
  "hex",
  "librqbit",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

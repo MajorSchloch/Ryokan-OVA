@@ -2384,6 +2384,23 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .await
     .ok();
 
+    // A native tag alone cannot prove that a populated pack is safe to
+    // select. Remember only acknowledged adds interrupted before selection.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS interrupted_pack_adds (
+            client_id INTEGER NOT NULL REFERENCES download_clients(id) ON DELETE CASCADE,
+            info_hash TEXT NOT NULL,
+            marker TEXT NOT NULL,
+            added_on INTEGER,
+            isolated INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            recorded_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            PRIMARY KEY(client_id,info_hash)
+        )",
+    )
+    .execute(db)
+    .await?;
+
     // Per-indexer client pinning. NULL means "use the row marked
     // is_default=1 in download_clients." `ON DELETE SET NULL`
     // can't be added via ALTER on SQLite, so the

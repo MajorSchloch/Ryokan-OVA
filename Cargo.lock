@@ -2672,6 +2672,7 @@ dependencies = [
  "reqwest",
  "roxmltree",
  "rstest",
+ "rustix",
  "scraper",
  "serde",
  "serde_json",

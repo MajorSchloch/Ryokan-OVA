@@ -37,6 +37,7 @@ struct StrictClient {
     existing_hash: Option<String>,
     recoverable_metadata: bool,
     change_selection_on_finish: bool,
+    deselect_during_exclude: bool,
 }
 
 impl StrictClient {
@@ -61,6 +62,7 @@ impl StrictClient {
             existing_hash: None,
             recoverable_metadata: false,
             change_selection_on_finish: false,
+            deselect_during_exclude: false,
         }
     }
     fn events(&self) -> Vec<&'static str> {
@@ -117,6 +119,14 @@ impl DownloadClient for StrictClient {
             AddOutcome::Added
         })
     }
+    async fn check_recovered_files(
+        &self,
+        _: &str,
+        _: &MetadataRecovery,
+        _: Option<&[usize]>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     async fn finish_torrent_metadata_recovery(
         &self,
         _: &str,
@@ -138,9 +148,18 @@ impl DownloadClient for StrictClient {
         if !self.recoverable_metadata {
             return Ok(None);
         }
+        let manifest = self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| (f.name.clone(), f.size))
+            .collect();
         Ok(Some(MetadataRecovery {
             isolated_path: None,
             marker: "fixture".into(),
+            selected: None,
+            manifest,
             added_on: 1,
             _permit: std::sync::Arc::new(tokio::sync::Mutex::new(()))
                 .lock_owned()
@@ -200,6 +219,9 @@ impl DownloadClient for StrictClient {
             for index in indices {
                 files[*index].wanted = wanted;
             }
+            if self.deselect_during_exclude && !wanted {
+                files[1].wanted = false;
+            }
         }
         Ok(())
     }
@@ -217,13 +239,15 @@ fn source_url() -> String {
 }
 
 #[rstest::rstest]
-#[case::recoverable(true, false)]
-#[case::unowned(false, false)]
-#[case::edited(true, true)]
+#[case::recoverable(true, false, false)]
+#[case::unowned(false, false, false)]
+#[case::edited(true, true, false)]
+#[case::changed_while_narrowing(true, false, true)]
 #[tokio::test]
 async fn missing_backfill_reuses_only_its_owned_empty_attempt(
     #[case] recoverable: bool,
     #[case] edited: bool,
+    #[case] deselect_during_exclude: bool,
 ) {
     use crate::services::source_numbering::{
         DomainEntry,
@@ -267,6 +291,7 @@ async fn missing_backfill_reuses_only_its_owned_empty_attempt(
     let client = StrictClient {
         existing_hash: Some(hash.into()),
         recoverable_metadata: recoverable,
+        deselect_during_exclude,
         files: Mutex::new(
             files
                 .into_iter()
@@ -281,13 +306,27 @@ async fn missing_backfill_reuses_only_its_owned_empty_attempt(
         ),
         ..StrictClient::fixture()
     };
-    let prepared = add_new_bound(&client, &url, hash, &mapping).await.unwrap();
+    let result = add_new_bound(&client, &url, hash, &mapping).await;
+    if deselect_during_exclude {
+        assert!(result.is_err());
+        let events = client.events();
+        assert!(events.contains(&"exclude"));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(*e, "select" | "resume" | "pause"))
+        );
+        assert!(!client.files.lock().unwrap()[1].wanted);
+        return;
+    }
+    let prepared = result.unwrap();
     if recoverable && !edited {
         let prepared = prepared.expect("the verified metadata attempt is recoverable");
         assert_eq!(prepared.kept, Some(vec![1, 3]));
         assert!(prepared.newly_added);
         let events = client.events();
         assert!(events.contains(&"exclude"));
+        assert!(!events.contains(&"pause") && !events.contains(&"select"));
         assert!(!events.contains(&"add paused") && !events.contains(&"resume"));
         prepared.resume_after_record(&client).await.unwrap();
         assert_eq!(client.events().last(), Some(&"resume"));
@@ -488,6 +527,8 @@ async fn strict_source_grab_recovery_rechecks_selection_before_resume_and_releas
             recovery: Some(MetadataRecovery {
                 isolated_path: None,
                 marker: "fixture".into(),
+                selected: None,
+                manifest: Vec::new(),
                 added_on: 1,
                 _permit: permit.clone().lock_owned().await,
             }),

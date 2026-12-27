@@ -202,9 +202,11 @@ async fn reviewed_metadata_existing_empty_stopped_job_is_never_taken_over() {
 
 #[tokio::test]
 async fn reviewed_metadata_recovery_fills_only_owned_stopped_entry_and_keeps_marker_until_finish() {
+    let _fixture = RECOVERY_FIXTURE.lock().await;
     const MARKER: &str = "ryokan-metadata-00112233445566778899aabbccddeeff";
     const RECOVERY: &str = "ryokan-recovery-00112233445566778899aabbccddeeff";
-    const INFO: &str = "d6:lengthi5e4:name10:source.mkv12:piece lengthi16384e6:pieces0:e";
+    const INFO: &str =
+        "d6:lengthi5e4:name10:source.mkv12:piece lengthi16384e6:pieces20:12345678901234567890e";
     const TRACKER: &str = "http://localhost:9999/announce";
     let (server, client, _) = fixture().await;
     versions(&server, "v5.3.0", "2.11.9").await;
@@ -257,7 +259,7 @@ async fn reviewed_metadata_recovery_fills_only_owned_stopped_entry_and_keeps_mar
                 return ResponseTemplate::new(404);
             }
             ResponseTemplate::new(200).set_body_json(json!([
-                {"name":"source.mkv","size":5,"progress":0.0,"priority":1}
+                {"index":0,"name":"source.mkv","size":5,"progress":0.0,"priority":1}
             ]))
         })
         .mount(&server)
@@ -373,6 +375,7 @@ async fn reviewed_metadata_recovery_fills_only_owned_stopped_entry_and_keeps_mar
 
 #[tokio::test]
 async fn reviewed_metadata_recovery_does_not_adopt_empty_foreign_job() {
+    let _fixture = RECOVERY_FIXTURE.lock().await;
     let (server, client, _) = fixture().await;
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
@@ -401,6 +404,7 @@ async fn reviewed_metadata_recovery_does_not_adopt_empty_foreign_job() {
 
 #[tokio::test]
 async fn reviewed_metadata_recovery_preserves_claimed_native_jobs() {
+    let _fixture = RECOVERY_FIXTURE.lock().await;
     let (server, client, _) = fixture().await;
     let db = crate::test_support::in_memory_pool().await;
     let series = crate::test_support::seed_series(&db, 42, "Test source").await;
@@ -849,3 +853,6 @@ async fn retired_pack_requires_isolated_native_paths_before_file_selection() {
         assert!(!requests.iter().any(|r| r.url.path().ends_with("/start")));
     }
 }
+
+static RECOVERY_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+mod interrupted_pack;
