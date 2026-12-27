@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.16.4.0",
+        "changelog": "Recover interrupted imports and missing grouped episodes automatically. Refresh media details for changed files at the same path. Preserve conflicting viewing histories and show them in Companion Health.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.16.4/Jellyfin.Plugin.RyokanCompanion-v0.16.4.zip",
+        "checksum": "a1a576aa19c1b550bb82b4e5b83db04a",
+        "timestamp": "2026-12-27T18:05:21Z"
+      },
+      {
         "version": "0.16.3.0",
         "changelog": "Update verified franchise details independently. Keep local names, artwork and genre changes. Companion settings separate preserved edits from conflicting metadata.",
         "targetAbi": "12.4.0.0",
