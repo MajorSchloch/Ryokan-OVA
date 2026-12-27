@@ -1610,9 +1610,13 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                     .as_ref()
                     .and_then(|m| m.bound_source())
                     .and_then(|proof| proof.origin().ok());
-                if origin
-                    == Some(crate::services::source_numbering::ProofOrigin::AutomaticNamedPack)
-                    && wanted.is_none()
+                if matches!(
+                    origin,
+                    Some(
+                        crate::services::source_numbering::ProofOrigin::AutomaticNamedPack
+                            | crate::services::source_numbering::ProofOrigin::AutomaticProloguePack
+                    )
+                ) && wanted.is_none()
                     && upgrade_proofs.is_none()
                 {
                     continue;
@@ -1673,6 +1677,27 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 continue;
             }
             Ok(None) => {}
+        }
+        // Only a whole-pack check can be shared. A new review, a provider
+        // mapping or a corrected plan above always gets the first chance.
+        let pack_check = upgrade_proofs
+            .as_ref()
+            .map(|(scope, _)| *scope)
+            .filter(|_| {
+                wanted.is_none()
+                    && !root_pack
+                    && context.as_ref().is_ok_and(|ctx| {
+                        ctx.provider_plan
+                            .as_ref()
+                            .is_some_and(|plan| plan.unsupported)
+                    })
+            })
+            .and_then(|scope| scope.responses.pack_check(detail, &candidate, deferred));
+        if pack_check.as_ref().is_some_and(|check| check.held())
+            && let Some((_, diagnostics)) = upgrade_proofs.as_mut()
+        {
+            diagnostics.push(crate::services::anibridge::UNSUPPORTED_RANGES.into());
+            continue;
         }
         let proof_resolver = upgrade_proofs
             .as_ref()
@@ -1753,7 +1778,12 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                     accepted.push(candidate);
                     continue;
                 }
-                Err(reason) => diagnostics.push(reason),
+                Err(reason) => {
+                    if let Some(check) = pack_check {
+                        check.record(&reason);
+                    }
+                    diagnostics.push(reason);
+                }
             }
         }
         if deferred {

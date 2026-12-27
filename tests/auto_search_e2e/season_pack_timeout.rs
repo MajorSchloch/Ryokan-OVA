@@ -65,7 +65,7 @@ async fn iruma_season(server: &MockServer, alternate: bool) -> (Source, String) 
     (pack, first)
 }
 
-async fn enable_season_checks(state: &AppState) {
+pub(super) async fn enable_season_checks(state: &AppState) {
     let mut cfg = config::get_config(&state.db).await.unwrap().unwrap();
     cfg.rss_master_enabled = true;
     cfg.recent_episode_search_enabled = true;
@@ -375,7 +375,9 @@ async fn unsupported_pack_numbering_reaches_the_episode_hold_without_a_grab() {
     let _gate = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
     let (pack, _) = iruma_season(&server, false).await;
-    let (_temp, state, sid, client) = fixture(&pack, pack.root, &[6, 7], &[6, 7]).await;
+    let wanted = (6..=13).collect::<Vec<_>>();
+    let (_temp, state, sid, client) =
+        fixture(&pack, pack.root, &wanted, &(6..=13).collect::<Vec<_>>()).await;
     enable_season_checks(&state).await;
     ryokan::services::anibridge::seed_mapping_data_for_tests(&json!({
         "mal:44444":{"anilist:139092":{"1-42":"1-21|2"}}
@@ -393,10 +395,17 @@ async fn unsupported_pack_numbering_reaches_the_episode_hold_without_a_grab() {
         .unwrap();
     let reasons:Vec<String>=sqlx::query_scalar("SELECT reason FROM library_activity WHERE series_id=? AND action='Automatic episode check finished'")
         .bind(sid).fetch_all(&state.db).await.unwrap();
-    unset_nyaa_base();
+    let views = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path() == format!("/view/{}", pack.view))
+        .count();
+    assert_eq!(views, 1, "Share only the unsupported pack verdict");
     assert_eq!(client.adds.load(Ordering::SeqCst), 0);
     assert_eq!(client.resumes.load(Ordering::SeqCst), 0);
-    assert_eq!(reasons.len(), 2, "{summary} {reasons:?}");
+    assert_eq!(reasons.len(), wanted.len(), "{summary} {reasons:?}");
     assert!(
         reasons
             .iter()
@@ -404,4 +413,24 @@ async fn unsupported_pack_numbering_reaches_the_episode_hold_without_a_grab() {
         "{summary} {reasons:?} {}",
         dump_logs(&state.db).await
     );
+
+    // The failed proof lives for one recovery pass. A corrected mapping can
+    // reach the ordinary pack selection immediately on the next due pass.
+    ryokan::services::anibridge::seed_mapping_data_for_tests(&json!({
+        "mal:44444":{"anilist:139092":{"1-21":"1-21"}}
+    }))
+    .await;
+    let retry = ryokan::services::recent_episodes::run_once(&state, &mut Default::default())
+        .await
+        .unwrap();
+    assert!(
+        retry.contains("1 queued"),
+        "{retry}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.adds.load(Ordering::SeqCst), 1);
+    let mapping = pending_mapping(&state, &wanted).await;
+    assert_eq!(mapping.bound_source().unwrap().info_hash, pack.hash);
+    unset_nyaa_base();
+    ryokan::services::anibridge::clear_cache_for_tests().await;
 }

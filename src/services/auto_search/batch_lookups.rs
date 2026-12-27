@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use crate::services::anilist::AnimeDetail;
 use crate::services::indexers::{self, Indexer, IndexerSearchOutcome, Release, SearchQuery};
 use crate::services::nyaa::{self, SearchOptions, SearchResult};
 
@@ -9,12 +10,43 @@ struct CachedIndexerQuery {
     releases: Vec<Release>,
 }
 
-/// Only raw, successful lookups can cross episode boundaries. Filtering,
-/// numbering proofs, ownership and client selection still run for each target.
+/// Raw provider results can cross episode boundaries within a pass. Older
+/// gaps can also share an unsupported numbering verdict for the exact pack.
+/// Positive proofs, ownership and client selection still run for each target.
 #[derive(Default)]
 pub(crate) struct ProviderResponses {
     nyaa: Mutex<HashMap<SearchOptions, Vec<SearchResult>>>,
     indexers: Mutex<HashMap<(i64, SearchQuery), CachedIndexerQuery>>,
+    numbering_holds: Option<Mutex<HashSet<PackIdentity>>>,
+}
+
+#[derive(Hash, Eq, PartialEq)]
+struct PackIdentity {
+    owner: i64,
+    mal: Option<i64>,
+    count: Option<i32>,
+    deferred: bool,
+    hash: String,
+    publication: String,
+    title: String,
+}
+
+pub(crate) struct PackCheck<'a> {
+    holds: &'a Mutex<HashSet<PackIdentity>>,
+    key: PackIdentity,
+}
+
+impl PackCheck<'_> {
+    pub(crate) fn held(&self) -> bool {
+        self.holds.lock().unwrap().contains(&self.key)
+    }
+
+    pub(crate) fn record(self, reason: &str) {
+        // Transient failures and exhausted publication budgets must retry.
+        if super::unsupported_pack_range(reason) {
+            self.holds.lock().unwrap().insert(self.key);
+        }
+    }
 }
 
 // Bound retained results even for prolific providers and large alias sets.
@@ -52,6 +84,37 @@ impl BatchLookups {
 }
 
 impl ProviderResponses {
+    pub(crate) fn for_recovery() -> Arc<Self> {
+        Arc::new(Self {
+            numbering_holds: Some(Mutex::default()),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn pack_check(
+        &self,
+        detail: &AnimeDetail,
+        candidate: &SearchResult,
+        deferred: bool,
+    ) -> Option<PackCheck<'_>> {
+        let holds = self.numbering_holds.as_ref()?;
+        if candidate.indexer_id.is_some() || !candidate.is_batch {
+            return None;
+        }
+        Some(PackCheck {
+            holds,
+            key: PackIdentity {
+                owner: detail.id,
+                mal: detail.id_mal,
+                count: detail.episodes,
+                deferred,
+                hash: candidate.info_hash.to_ascii_lowercase(),
+                publication: nyaa::view_page_url(&candidate.link)?,
+                title: candidate.title.clone(),
+            },
+        })
+    }
+
     pub(super) async fn nyaa(&self, options: SearchOptions) -> Result<Vec<SearchResult>, String> {
         if let Some(results) = self.nyaa.lock().unwrap().get(&options) {
             return Ok(results.clone());

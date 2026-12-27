@@ -7,6 +7,7 @@ use tokio::sync::{Mutex, RwLock};
 use crate::services::episode_mapping::{self, MappingError, MappingRule};
 
 mod episode_maps;
+pub(crate) mod prologue;
 mod split_seasons;
 pub(crate) use episode_maps::UNSUPPORTED_RANGES;
 pub use episode_maps::{MalEpisodePlan, MalSource};
@@ -166,6 +167,7 @@ pub struct AnimeIds {
 
 #[derive(Debug)]
 struct MappingCache {
+    prologues: HashMap<i64, prologue::Plan>,
     mal_episode_plans: HashMap<i64, MalEpisodePlan>,
     split_seasons: HashMap<i64, split_seasons::Pair>,
     /// (TMDB show ID, season) → Vec of anime IDs. Every show key in the
@@ -740,6 +742,7 @@ pub async fn seed_mal_to_anilist_for_tests(pairs: &[(i64, i64)]) {
         mal_to_anilist.insert(mal, al);
     }
     let data = MappingCache {
+        prologues: HashMap::new(),
         mal_episode_plans: HashMap::new(),
         split_seasons: HashMap::new(),
         tmdb_to_anime: HashMap::new(),
@@ -919,6 +922,7 @@ pub async fn seed_external_mappings_for_tests(
         }
     }
     let data = MappingCache {
+        prologues: HashMap::new(),
         mal_episode_plans: HashMap::new(),
         split_seasons: HashMap::new(),
         tmdb_to_anime,
@@ -974,6 +978,7 @@ pub async fn seed_tmdb_episode_spans_for_tests(spans: &[(i64, i32, i32, i32, i64
         v.sort_by_key(|s| s.tmdb_start);
     }
     let data = MappingCache {
+        prologues: HashMap::new(),
         mal_episode_plans: HashMap::new(),
         split_seasons: HashMap::new(),
         tmdb_to_anime,
@@ -1230,6 +1235,7 @@ fn build_cache(data: &serde_json::Value) -> MappingCache {
         Some(o) => o,
         None => {
             return MappingCache {
+                prologues: HashMap::new(),
                 mal_episode_plans: HashMap::new(),
                 split_seasons: HashMap::new(),
                 tmdb_to_anime,
@@ -1371,6 +1377,7 @@ fn build_cache(data: &serde_json::Value) -> MappingCache {
 
     let mal_episode_plans = episode_maps::build_mal_plans(data);
     MappingCache {
+        prologues: prologue::candidates(data, &mal_episode_plans),
         split_seasons: split_seasons::candidates(data, &mal_episode_plans),
         mal_episode_plans,
         tmdb_to_anime,

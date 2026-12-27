@@ -234,6 +234,30 @@ impl Resolver {
         let hash = normalized_hash(&candidate.info_hash)?;
         let url = nyaa::view_page_url(&candidate.link)
             .ok_or_else(|| fail("entry pack needs a same-hash published file manifest"))?;
+        if prologue::advertised(&candidate.title)
+            && let Some(plan) = anibridge::prologue::lookup(detail.id).await?
+        {
+            let publication = self.publication(&hash, &url).await?;
+            let proof = prologue::prove(
+                db,
+                self.catalogue(db).await?,
+                detail.id,
+                &plan,
+                &hash,
+                &url,
+                &publication,
+            )
+            .await?;
+            if !prologue::matches_title(&candidate.title, &proof.domain)
+                || detail.id_mal != Some(plan.primary_mal)
+                || detail.episodes != Some(plan.count)
+            {
+                return Err(fail("prologue pack differs from the requested entry"));
+            }
+            return Ok(crate::models::source_numbering::save_automatic(db, &proof)
+                .await?
+                .proof);
+        }
         let interpretation = self.load_interpretation(db, &hash, &url).await?;
         verify_complete_entry(detail, &interpretation).await?;
         let proof = interpretation
@@ -506,6 +530,28 @@ pub(crate) async fn refresh(db: &SqlitePool, proof: &BoundSourceProof) -> Result
             return Err(fail(
                 "this range needs fresh stopped-client metadata before reuse",
             ));
+        }
+        Some(ProofProvenance::AutomaticProloguePack { evidence }) => {
+            proof.validate()?;
+            let owner = proof.target_anilist_id;
+            let plan = anibridge::prologue::lookup(owner)
+                .await?
+                .ok_or_else(|| fail("prologue provider ranges are no longer verified"))?;
+            let published =
+                fetch_source_publication(&evidence.publication_url, &proof.info_hash).await?;
+            let current = prologue::prove(
+                db,
+                &catalogue(db).await?,
+                owner,
+                &plan,
+                &proof.info_hash,
+                &evidence.publication_url,
+                &published,
+            )
+            .await?;
+            if !proof.is_within_review(&current) {
+                return Err(fail("prologue pack evidence changed"));
+            }
         }
         Some(ProofProvenance::AutomaticNamedPack { evidence }) => {
             named_pack::refresh(db, proof, evidence).await?;

@@ -533,11 +533,9 @@ impl EpisodeChoices {
     // Keep diagnostics across both pack searches. Raw listings and detailed
     // provider errors stay in the log, even when dozens of candidates fail.
     fn note_pack_holds(&mut self, diagnostics: &[String]) {
-        // The resolver can wrap the provider error with the affected root.
-        self.pack_numbering_held |= diagnostics.iter().any(|d| {
-            d.starts_with("Episode mapping: ")
-                && d.ends_with(crate::services::anibridge::UNSUPPORTED_RANGES)
-        });
+        self.pack_numbering_held |= diagnostics
+            .iter()
+            .any(|reason| auto_search::unsupported_pack_range(reason));
     }
 
     /// Prefer the remaining verified packs. Keep one retry of the first pack

@@ -36,6 +36,12 @@ pub(crate) mod verified_source;
 
 pub(crate) const PACK_NUMBERING_HOLD: &str = "Ryokan could not verify the pack numbering against the provider's episode ranges. No verified alternative was found.";
 
+/// The resolver can wrap the provider error with the affected root.
+pub(crate) fn unsupported_pack_range(reason: &str) -> bool {
+    reason.starts_with("Episode mapping: ")
+        && reason.ends_with(crate::services::anibridge::UNSUPPORTED_RANGES)
+}
+
 /// Bound the number of client collisions we follow for one target.
 pub(crate) const MAX_OCCUPIED_SOURCES: usize = 5;
 

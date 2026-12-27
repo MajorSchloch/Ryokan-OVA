@@ -16,6 +16,8 @@ mod existing_bound_sources;
 mod finished_add_backfill;
 #[path = "indexed_range.rs"]
 mod indexed_range;
+#[path = "prologue_pack.rs"]
+mod prologue_pack;
 #[path = "root_pack_discovery.rs"]
 mod root_pack_discovery;
 #[path = "season_pack_timeout.rs"]
