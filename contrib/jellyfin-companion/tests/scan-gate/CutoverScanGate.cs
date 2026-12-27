@@ -1,13 +1,18 @@
 using System.Text.Json;
+using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Plugins;
+using MediaBrowser.Model.Serialization;
 
 namespace RyokanCompanion.Testing;
 
-public sealed class ScanGatePlugin : BasePlugin
+public sealed class ScanGatePlugin(IApplicationPaths paths, IXmlSerializer serializer)
+    : BasePlugin<BasePluginConfiguration>(paths, serializer)
 {
     public override Guid Id => new("4d37e282-6d43-45ae-ad3d-c4ce8e40eb8f");
     public override string Name => "Ryokan cutover test";
+    public override string Description => "Disposable library scan barrier.";
 }
 
 public sealed class CutoverScanGate : ILibraryPostScanTask
@@ -33,12 +38,18 @@ public sealed class CutoverScanGate : ILibraryPostScanTask
         {
             return;
         }
-        var target = Guid.Parse(File.ReadAllText(arm));
+        var target = File.ReadAllText(arm);
         var revision = registry.RootElement.GetProperty("revision").GetGuid();
         var applying = Path.Combine(NativePath, "preview/applying");
-        var reached = File.Exists(Path.Combine(TestPath, "before-publish"))
-            ? revision != target && File.Exists(applying) && Guid.Parse(File.ReadAllText(applying)) == target
-            : revision == target;
+        var applyingId = File.Exists(applying) ? Guid.Parse(File.ReadAllText(applying)) : (Guid?)null;
+        var reached = target switch
+        {
+            "automatic-staging" => applyingId.HasValue && applyingId != revision,
+            "automatic-cutover" => applyingId == revision && File.Exists(Path.Combine(NativePath, "preview/rollback.json")),
+            _ when File.Exists(Path.Combine(TestPath, "before-publish")) =>
+                applyingId == Guid.Parse(target) && revision != applyingId,
+            _ => revision == Guid.Parse(target)
+        };
         if (!reached)
         {
             return;

@@ -13,16 +13,16 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 
 public sealed partial class NativeFranchiseMigration
 {
-    private DateTime nextTitleCheck;
+    private DateTime nextEpisodeCheck;
 
     // A guide can stay identical while an episode title arrives days later.
     // Read sidecars only for indexed placeholders, never during a page request.
-    private async Task RefreshEpisodeTitles(Guid libraryId, string root, Series[] sources,
-        HashSet<string> scope, SyncPass pass, CancellationToken token)
+    private async Task RefreshEpisodeDetails(Guid libraryId, string root, Series[] sources,
+        HashSet<string> scope, Dictionary<string, SourceCursor> cursors, SyncPass pass, CancellationToken token)
     {
         // Playback stops and scan completions can arrive in bursts. The
         // ordinary 15-minute inventory pass also checks for late titles.
-        if (DateTime.UtcNow < nextTitleCheck) return;
+        if (DateTime.UtcNow < nextEpisodeCheck) return;
         var registered = state.Registry().Groups;
         var owners = registered.SelectMany(group => group.Layout.Seasons
             .SelectMany(season => season.Videos.Select(video => (group, season, video))))
@@ -40,9 +40,9 @@ public sealed partial class NativeFranchiseMigration
         foreach (var episode in indexed)
         {
             token.ThrowIfCancellationRequested();
-            if (episode.IndexNumber is not int n || n <= 0 || (episode.IndexNumberEnd ?? n) != n
-                || episode.Name != $"Episode {n}" || episode.IsLocked || episode.LockedFields.Contains(MetadataField.Name)
-                || string.IsNullOrEmpty(episode.Path)) continue;
+            if (episode.IndexNumber is not int n || n <= 0 || episode.IsLocked || string.IsNullOrEmpty(episode.Path)) continue;
+            var placeholder = (episode.IndexNumberEnd ?? n) == n && episode.Name == $"Episode {n}"
+                && !episode.LockedFields.Contains(MetadataField.Name);
             try
             {
                 string? title;
@@ -50,23 +50,32 @@ public sealed partial class NativeFranchiseMigration
                 {
                     if (owners[episode.Path].ToArray() is not [var owner]) continue;
                     var (group, season, video) = owner;
-                    if (group.Guide is not { } guide || season.IsSpecials || video.SpecialAniListId.HasValue
-                        || (scope.Count > 0 && !scope.Contains(guide.FranchiseId)
-                            && !(guide.ParentFranchiseId is { } parent && scope.Contains(parent)))
+                    if (group.Guide is not { } guide || !InScope(guide, scope)
                         || pass.DeferredMaintenance.Contains(guide.FranchiseId)
                         || pass.Findings.Keys.Any(key => key.Id == guide.FranchiseId)
-                        || season.Number != episode.ParentIndexNumber || video.Number != n || (video.End ?? n) != n
+                        || season.Number != episode.ParentIndexNumber || video.Number != n || (video.End ?? n) != (episode.IndexNumberEnd ?? n)
                         || !NativeViewBuilder.IsBelow(video.SourcePath, season.SourceFolder)
                         || !NativeViewBuilder.IsBelow(season.SourceFolder, root)
                         || !NativeViewBuilder.IsBelow(video.TargetPath, group.Layout.SeriesPath)
                         || new FileInfo(video.TargetPath).LinkTarget != video.SourcePath
                         || guide.Releases.SingleOrDefault(r => r.AniListId == season.AniListId) is not
                             { SourceProviderId: int provider, Alias: { } alias } release
-                        || Path.Combine(root, alias) != season.SourceFolder
-                        || release.Format is ReleaseFormat.Movie or ReleaseFormat.Special || release.Episodes == 1
-                        || library.GetItemById(episode.ParentId) is not Season parentSeason
+                        || Path.Combine(root, alias) != season.SourceFolder) continue;
+                    var sourceInfo = new FileInfo(video.SourcePath);
+                    var changed = episode.Size is > 0 && sourceInfo.Exists && sourceInfo.LinkTarget is null
+                        && sourceInfo.Length > 0 && (sourceInfo.Length != episode.Size
+                            || (episode.DateModified != default && sourceInfo.LastWriteTimeUtc - episode.DateModified > TimeSpan.FromSeconds(1)))
+                        && cursors.TryGetValue(group.Layout.SeriesPath, out var cursor)
+                        && cursor.Episodes.GetValueOrDefault(episode.Path) == episode.Id;
+                    if ((!changed && !placeholder) || library.GetItemById(episode.ParentId) is not Season parentSeason
                         || parentSeason.Path != Path.GetDirectoryName(video.TargetPath)
                         || !NativeViewBuilder.HasProvider(parentSeason, provider)) continue;
+                    // A same-path upgrade changes neither the guide nor the link.
+                    // Ask Jellyfin to probe the exact grouped item on its own queue.
+                    if (changed && !ScanRunning() && !PlayingSeries(group.Layout))
+                        monitor.ReportFileSystemChanged(episode.Path);
+                    if (!placeholder || season.IsSpecials || video.SpecialAniListId.HasValue
+                        || release.Format is ReleaseFormat.Movie or ReleaseFormat.Special || release.Episodes == 1) continue;
                     title = PublishedTitle(video.SourcePath, n, id => id == provider);
                     if (title is null || !UpdateGeneratedTitle(episode, title)) continue;
                 }
@@ -74,7 +83,7 @@ public sealed partial class NativeFranchiseMigration
                 {
                     // A standalone release has no native registration. Require the exact
                     // indexed series and the signed provider ID in Ryokan's title marker.
-                    if (scope.Count != 0 || episode.ParentIndexNumber != 1
+                    if (!placeholder || scope.Count != 0 || episode.ParentIndexNumber != 1
                         || originals[episode.SeriesId].ToArray() is not [var source]
                         || !NativeViewBuilder.IsBelow(episode.Path, source.Path)
                         || registered.Any(g => g.Layout.Seasons.Any(s => s.SourceFolder == source.Path))) continue;
@@ -99,10 +108,10 @@ public sealed partial class NativeFranchiseMigration
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or XmlException
                 or InvalidDataException or InvalidOperationException or ArgumentException)
             {
-                log.LogWarning(error, "Could not apply a late episode title for {Episode}. Will retry.", episode.Id);
+                log.LogWarning(error, "Could not refresh episode details for {Episode}. Will retry.", episode.Id);
             }
         }
-        nextTitleCheck = DateTime.UtcNow.AddMinutes(5);
+        nextEpisodeCheck = DateTime.UtcNow.AddMinutes(5);
         if (updated > 0) log.LogInformation("Updated {Count} placeholder episode titles", updated);
     }
 
