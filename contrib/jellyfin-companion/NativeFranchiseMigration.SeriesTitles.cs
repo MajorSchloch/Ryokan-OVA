@@ -1,5 +1,4 @@
 using System.Xml;
-using System.Xml.Linq;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
@@ -91,16 +90,9 @@ public sealed partial class NativeFranchiseMigration
 
     private static string? GeneratedSeriesTitle(string text, NativeLayout layout)
     {
-        using var reader = XmlReader.Create(new StringReader(text), new XmlReaderSettings
-        {
-            DtdProcessing = DtdProcessing.Prohibit,
-            MaxCharactersInDocument = 65536
-        });
-        var root = XDocument.Load(reader).Root;
-        return root?.Name == "tvshow" && root.Elements("title").SingleOrDefault() is { HasElements: false } name
-            && root.Elements("uniqueid").SingleOrDefault() is { } id
-            && id.Attribute("type")?.Value == "RyokanFranchise" && id.Value == layout.FranchiseId
-            && !root.Elements().Any(e => e.Name.LocalName.ToLowerInvariant() is "lockdata" or "lockedfields")
+        var root = FranchiseMetadata.Parse(text);
+        return root is not null && root.Elements("title").SingleOrDefault() is { HasElements: false } name
+            && FranchiseMetadata.Owned(root, layout.FranchiseId)
             ? name.Value : null;
     }
 }

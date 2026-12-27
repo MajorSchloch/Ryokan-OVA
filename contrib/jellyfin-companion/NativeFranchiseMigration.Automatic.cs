@@ -214,6 +214,7 @@ public sealed partial class NativeFranchiseMigration
             if (pendingWatch is null && !File.Exists(WatchChangePath) && !ScanRunning())
             {
                 await RefreshSeriesTitles(catalog, root, scope, pass, token).ConfigureAwait(false);
+                await RefreshFranchiseMetadata(catalog, root, scope, pass, token).ConfigureAwait(false);
                 await RefreshEpisodeTitles(id, root, candidates, scope, pass, token).ConfigureAwait(false);
             }
             RecordAutomaticHolds(held);

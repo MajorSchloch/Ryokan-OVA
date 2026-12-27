@@ -343,12 +343,19 @@ internal static class NativeViewBuilder
         }
         if (previous is null)
         {
-            var owner = sources.GetValueOrDefault(guide.Owner) ?? sources.GetValueOrDefault(regular[0].AniListId);
-            WriteNfo(Path.Combine(stage, "tvshow.nfo"), new XElement("tvshow",
+            var owner = sources.GetValueOrDefault(guide.Owner);
+            var series = new XElement("tvshow",
                 new XElement("title", title), new XElement("plot", owner?.Overview),
                 owner?.Genres.Select(genre => new XElement("genre", genre)),
-                new XElement("uniqueid", new XAttribute("type", "RyokanFranchise"), guide.FranchiseId)));
-            CopyPoster(owner, stage);
+                new XElement("uniqueid", new XAttribute("type", "RyokanFranchise"), guide.FranchiseId));
+            if (legacy) CopyPoster(owner, stage);
+            else if (owner is not null && regular.Any(s => s.AniListId == guide.Owner)
+                && FranchiseMetadata.Read(guide, owner.Path) is { } metadata)
+            {
+                metadata.Apply(series);
+                FranchiseArtwork.Supply(stage, owner.Path, owner);
+            }
+            WriteNfo(Path.Combine(stage, "tvshow.nfo"), series);
         }
 
         return new NativeLayout(previous?.FranchiseId ?? guide.FranchiseId, libraryName, title, finalSeries,
@@ -436,7 +443,7 @@ internal static class NativeViewBuilder
             foreach (var previous in old.Seasons.Where(s => s.AniListId == release.AniListId).OrderBy(s => s.Number))
             {
                 var source = (Season)indexed[Path.GetDirectoryName(previous.Videos[0].TargetPath)!];
-                cover ??= source;
+                if (release.AniListId == guide.Owner && !previous.IsSpecials) cover = source;
                 var originals = previous.Videos.ToDictionary(v => v.TargetPath, StringComparer.Ordinal);
                 foreach (var video in previous.Videos)
                 {
@@ -449,10 +456,16 @@ internal static class NativeViewBuilder
                 seasons.Add(season with { SourceFolder = previous.SourceFolder, SourceSeasonId = previous.SourceSeasonId });
             }
         }
-        WriteNfo(Path.Combine(stage, "tvshow.nfo"), new XElement("tvshow", new XElement("title", guide.Title),
+        var series = new XElement("tvshow", new XElement("title", guide.Title),
             new XElement("plot", cover?.Overview), ContentTags(parent),
-            new XElement("uniqueid", new XAttribute("type", "RyokanFranchise"), guide.FranchiseId)));
-        CopyPoster(cover, stage);
+            new XElement("uniqueid", new XAttribute("type", "RyokanFranchise"), guide.FranchiseId));
+        if (cover is not null && seasons.Single(s => s.AniListId == guide.Owner && !s.IsSpecials) is { } anchor
+            && FranchiseMetadata.Read(guide, anchor.SourceFolder) is { } metadata)
+        {
+            metadata.Apply(series);
+            FranchiseArtwork.Supply(stage, anchor.SourceFolder, cover);
+        }
+        WriteNfo(Path.Combine(stage, "tvshow.nfo"), series);
         return new NativeLayout(guide.FranchiseId, old.LibraryName, guide.Title, target, seasons.ToArray());
     }
 
