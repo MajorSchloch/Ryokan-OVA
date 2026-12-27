@@ -377,6 +377,8 @@ fn with_notes(report: &auto_search::AutoSearchReport, lines: Vec<String>) -> Str
 async fn record_search_activity(
     db: &SqlitePool,
     id: Option<i64>,
+    episode: Option<i32>,
+    search: auto_search::evidence::Evidence,
     result: &Result<auto_search::AutoSearchReport, (axum::http::StatusCode, String)>,
 ) {
     let Some(id) = id else { return };
@@ -397,16 +399,21 @@ async fn record_search_activity(
                     r.skipped.len()
                 )
             },
-            serde_json::to_string(r).unwrap_or_default(),
+            serde_json::json!(r),
         ),
-        Err((_, e)) => ("Search failed", e.clone(), String::new()),
+        Err((_, e)) => ("Search failed", e.clone(), serde_json::json!({})),
     };
     let key = format!(
         "search:{id}:{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
     );
     let mut event = crate::models::library_activity::Event::new(key, action, Some(id), "", &reason);
-    event.detail = detail;
+    let mut detail = detail;
+    detail["search"] = serde_json::json!(search);
+    if let Some(ep) = episode {
+        detail["episode"] = ep.into();
+    }
+    event.detail = detail.to_string();
     crate::models::library_activity::append(db, event).await;
 }
 
@@ -2674,17 +2681,18 @@ async fn search_series(
     let state_clone = state.clone();
     let progress_for_task = progress_handle.clone();
     let handle = shutdown::spawn(progress::run_with_progress(progress_for_task, async move {
-        let result = run_auto_search_targets_with_upgrades(
-            &state_clone,
-            request_id,
-            by_anilist,
-            targets,
-            expected.is_none(),
-            series_id_for_grab,
-            upgrades,
-        )
-        .await;
-        record_search_activity(&state_clone.db, series_id_for_grab, &result).await;
+        let (result, evidence) =
+            auto_search::evidence::capture(run_auto_search_targets_with_upgrades(
+                &state_clone,
+                request_id,
+                by_anilist,
+                targets,
+                expected.is_none(),
+                series_id_for_grab,
+                upgrades,
+            ))
+            .await;
+        record_search_activity(&state_clone.db, series_id_for_grab, None, evidence, &result).await;
         emit_auto_search_terminal(&result).await;
         result
     }));
@@ -2772,17 +2780,25 @@ pub async fn auto_search_episode(
     let state_clone = state.clone();
     let progress_for_task = progress_handle.clone();
     let handle = shutdown::spawn(progress::run_with_progress(progress_for_task, async move {
-        let result = run_auto_search_targets_with_upgrades(
-            &state_clone,
-            request_id,
-            by_anilist,
-            vec![target],
-            false,
+        let (result, evidence) =
+            auto_search::evidence::capture(run_auto_search_targets_with_upgrades(
+                &state_clone,
+                request_id,
+                by_anilist,
+                vec![target],
+                false,
+                series_id_for_grab,
+                UpgradeContext::default(),
+            ))
+            .await;
+        record_search_activity(
+            &state_clone.db,
             series_id_for_grab,
-            UpgradeContext::default(),
+            Some(episode_number),
+            evidence,
+            &result,
         )
         .await;
-        record_search_activity(&state_clone.db, series_id_for_grab, &result).await;
         emit_auto_search_terminal(&result).await;
         result
     }));

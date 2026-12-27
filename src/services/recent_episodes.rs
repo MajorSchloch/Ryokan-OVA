@@ -23,8 +23,8 @@ pub const TASK: &str = "recent_episode_search";
 pub const STARTED: &str = "Automatic episode check started";
 pub const FINISHED: &str = "Automatic episode check finished";
 const RETRY_DISABLED: &str = "Automatic retry of failed downloads is disabled";
-const COOLDOWN_HELD: &str = "Automatic recovery held";
-const PACK_CHECK: &str = "Automatic season pack check started";
+pub(crate) const COOLDOWN_HELD: &str = "Automatic recovery held";
+pub(crate) const PACK_CHECK: &str = "Automatic season pack check started";
 const PASS_LIMIT: usize = 12;
 const PRIORITY_SHARE: usize = 4;
 static RUN_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
@@ -915,13 +915,15 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
             // also reuse the initial pack lookup in its own fallback.
             Some(responses.remove(&release).unwrap_or_default())
         };
-        let outcome = crate::handlers::library::search::run_recent_missing_target(
-            state,
-            t.clone(),
-            check_finished_pack,
-            checks.contains_key(&(t.series_id, t.episode)),
-            shared,
-            pack_timeouts.entry(release).or_default(),
+        let (outcome, search) = crate::services::auto_search::evidence::capture(
+            crate::handlers::library::search::run_recent_missing_target(
+                state,
+                t.clone(),
+                check_finished_pack,
+                checks.contains_key(&(t.series_id, t.episode)),
+                shared,
+                pack_timeouts.entry(release).or_default(),
+            ),
         )
         .await;
         let (status, reason) = match outcome {
@@ -960,7 +962,7 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
             &reason,
         );
         event.provider_id = Some(t.provider_id);
-        event.detail = serde_json::to_string(&pacing::check_detail(
+        let mut detail = serde_json::to_value(pacing::check_detail(
             &t,
             status,
             &reason,
@@ -968,6 +970,8 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
             chrono::Utc::now().timestamp(),
         ))
         .map_err(|e| e.to_string())?;
+        detail["search"] = serde_json::json!(search);
+        event.detail = detail.to_string();
         if !library_activity::try_append(&state.db, event)
             .await
             .map_err(|e| e.to_string())?

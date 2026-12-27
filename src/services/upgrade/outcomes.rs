@@ -215,6 +215,33 @@ pub(crate) async fn record(
     Ok(())
 }
 
+pub(crate) const FINISHED: &str = "Automatic upgrade check finished";
+
+/// Only the final per-release result belongs in history. Early writes to
+/// episode_upgrade_outcomes are checkpoints for in-flight dispatches.
+pub(super) async fn record_history(db: &SqlitePool, series: &Series, outcomes: &[(i32, Outcome)]) {
+    use crate::models::library_activity::{self, Event};
+    let mut checks = std::collections::BTreeMap::<_, Vec<i32>>::new();
+    for &(episode, outcome) in outcomes {
+        if episode > 0 {
+            checks.entry(outcome.storage().0).or_default().push(episode);
+        }
+    }
+    if checks.is_empty() {
+        return;
+    }
+    let mut event = Event::new(
+        format!("upgrade:check:{}:{}", series.id, rand::random::<u64>()),
+        FINISHED,
+        Some(series.id),
+        &series.title,
+        "Checked replacements for episodes below the upgrade target",
+    );
+    event.provider_id = Some(series.anilist_id);
+    event.detail = serde_json::json!({"checks": checks}).to_string();
+    library_activity::append(db, event).await;
+}
+
 /// Refine a recorded scheduled attempt only. Other imports and a newer grab
 /// generation must leave the report alone.
 pub(crate) async fn record_import_rejection(
@@ -288,6 +315,35 @@ mod tests {
     use super::*;
     use crate::models::{grabbed_torrents, series};
     use crate::test_support::{in_memory_pool, seed_grabbed_torrent, seed_series};
+
+    #[tokio::test]
+    async fn history_groups_final_outcomes_without_counting_checkpoints() {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 701, "Example").await;
+        let release = series::get_by_id(&db, id).await.unwrap().unwrap();
+        record(&db, &release, &[(1, Outcome::SourceMetadataRetry)])
+            .await
+            .unwrap();
+        record_history(&db, &release, &[]).await;
+        record_history(
+            &db,
+            &release,
+            &[
+                (1, Outcome::Queued(23)),
+                (2, Outcome::NumberingHold),
+                (3, Outcome::NumberingHold),
+            ],
+        )
+        .await;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT detail FROM library_activity WHERE series_id=? AND provider_id=701 AND action=?"
+        ).bind(id).bind(FINISHED).fetch_all(&db).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&rows[0]).unwrap(),
+            serde_json::json!({"checks":{"numbering_hold":[2,3], "queued":[1]}})
+        );
+    }
 
     #[tokio::test]
     async fn latest_upgrade_outcome_tracks_partial_import_and_exact_attempt() {

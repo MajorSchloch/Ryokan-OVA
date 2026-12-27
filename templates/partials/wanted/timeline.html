@@ -1,0 +1,36 @@
+{% if let Some(release) = view.release.as_ref() %}
+{% if view.unavailable %}
+<p role="alert">History could not be loaded. Try again shortly.</p>
+{% else if view.timeline.is_empty() %}
+<p>No acquisition activity recorded in this period.</p>
+{% else %}
+<ol class="acq-timeline">
+    {% for item in view.timeline %}
+    <li data-status="{{ item.status }}">
+        <div class="acq-line">
+            <time datetime="{{ item.at.to_rfc3339() }}">{{ item.at.format("%b %-d, %H:%M UTC") }}</time>
+            <strong>{{ item.stage }}</strong>
+            {% if !item.episodes.is_empty() %}<span class="acq-slots">{{ item.label() }}</span>{% endif %}
+            <span class="acq-status">{{ item.status }}</span>
+        </div>
+        {% if let Some(cause) = item.blocker %}<p>{{ cause }}</p>{% endif %}
+        {% if !item.explanation.is_empty() %}<p>{{ item.explanation }}</p>{% endif %}
+        {% if !item.metrics.is_empty() %}
+        <ul class="acq-metrics">{% for stat in item.metrics %}<li>{{ stat }}</li>{% endfor %}</ul>
+        {% endif %}
+        {% if let Some(at) = item.retry_at %}
+        <p class="acq-muted">Retry set for <time datetime="{{ at.to_rfc3339() }}">{{ at.format("%b %-d, %H:%M UTC") }}</time></p>
+        {% endif %}
+    </li>
+    {% endfor %}
+</ol>
+{% if view.has_metrics() %}
+<p class="acq-muted">Search counts include repeat lookups. A ranked result still needs verification.</p>
+{% endif %}
+{% endif %}
+{% if inline %}
+<a class="link-accent" href="/wanted/history?series_id={{ release.id }}&amp;provider_id={{ release.provider }}&amp;days={{ view.days }}&amp;tab={{ view.tab }}">Full history · Last 7 days</a>
+{% else if let Some(before) = view.more %}
+<a class="btn btn-secondary btn-sm" href="/wanted/history?series_id={{ release.id }}&amp;provider_id={{ release.provider }}&amp;days={{ view.days }}&amp;tab={{ view.tab }}&amp;before={{ before }}">Older events</a>
+{% endif %}
+{% endif %}

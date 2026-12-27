@@ -22,6 +22,7 @@ use crate::services::{
 mod aliases;
 mod batch_lookups;
 mod episode_pack_fallback;
+pub(crate) mod evidence;
 mod numeric_title;
 mod pack_detection;
 mod provenance;
@@ -1039,6 +1040,7 @@ async fn collect_scored_batches_for_target_filtered(
         quality::batch_probe_queries(&probe_aliases),
         &series_ctx.custom_tokens,
     );
+    evidence::observe(|e| e.pack_search = true);
     run_queries(
         &batch_queries,
         AutoQueryCtx {
@@ -1248,7 +1250,12 @@ async fn collect_scored_batches_for_target_filtered(
     if !blocklist.is_empty() {
         let before = scored.len();
         scored.retain(|c| {
-            !blocklist.rejects_source(&c.info_hash, &c.title, availability.result_protocol(c))
+            let blocked =
+                blocklist.rejects_source(&c.info_hash, &c.title, availability.result_protocol(c));
+            if blocked {
+                evidence::observe(|e| e.blocked += 1);
+            }
+            !blocked
         });
         if scored.len() != before {
             tracing::debug!(
@@ -1324,6 +1331,7 @@ async fn collect_scored_batches_for_target_filtered(
     if !allow_single_episode_pack {
         scored.retain(|candidate| !is_single_episode_pack(candidate));
     }
+    evidence::observe(|e| e.packs_ranked += scored.len());
     (scored, diagnostics)
 }
 
@@ -1581,7 +1589,12 @@ async fn collect_scored_for_target_filtered(
     // Keep the final blocklist check for releases discovered in later phases.
     let blocklist = crate::models::grabbed_torrents::blocklist_snapshot(db, detail.id).await;
     let allowed = |c: &SearchResult| {
-        !blocklist.rejects_source(&c.info_hash, &c.title, availability.result_protocol(c))
+        let blocked =
+            blocklist.rejects_source(&c.info_hash, &c.title, availability.result_protocol(c));
+        if blocked {
+            evidence::observe(|e| e.blocked += 1);
+        }
+        !blocked
     };
     // A proxy result may only reveal its excluded hash at preflight. Include
     // the other common episode spelling in the same ranked pool on retries.
@@ -1593,6 +1606,7 @@ async fn collect_scored_for_target_filtered(
     } else {
         Vec::new()
     };
+    evidence::observe(|e| e.episode_search = true);
     run_queries_with_indexer_probes(&queries, &extra, ctx, &mut seen, &mut candidates).await;
     candidates.retain(allowed);
 
@@ -1895,7 +1909,12 @@ async fn collect_scored_for_target_filtered(
                 .is_some_and(|classification| eligible(candidate, classification))
         });
     }
-    (scored, fuzzy_rejected.into_inner().unwrap_or_default())
+    let titles = fuzzy_rejected.into_inner().unwrap_or_default();
+    evidence::observe(|e| {
+        e.ranked += scored.len();
+        e.title_holds += titles.len();
+    });
+    (scored, titles)
 }
 
 // Separate indexer listings can share an exact display title. The GUID is
@@ -2267,9 +2286,20 @@ async fn run_queries_with_indexer_probes(
     // Run both lookups together, then process Nyaa first for the same
     // cross-source deduplication and scoring regardless of response order.
     let (responses, indexer_outcomes) = tokio::join!(nyaa_responses, indexer_outcomes);
+    if !responses.is_empty() {
+        evidence::indexer(None, responses.iter().any(Result::is_err));
+        evidence::observe(|e| {
+            *e.listings.get_or_insert(0) +=
+                responses.iter().flatten().map(|r| r.len()).sum::<usize>();
+        });
+    }
     let mut indexer_releases = Vec::new();
     for (query, outcomes) in indexer_outcomes {
         for outcome in outcomes {
+            evidence::indexer(Some(outcome.indexer_id), outcome.result.is_err());
+            if let Ok(releases) = &outcome.result {
+                evidence::observe(|e| *e.listings.get_or_insert(0) += releases.len());
+            }
             match outcome.result {
                 Ok(rs) => indexer_releases.extend(rs.into_iter().filter(|release| {
                     ctx.availability

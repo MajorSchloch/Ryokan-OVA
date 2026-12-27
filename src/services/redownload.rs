@@ -24,6 +24,8 @@ use crate::models::{
 };
 use crate::services::{auto_search, logger, media};
 
+pub(crate) const REPLACEMENT_FINISHED: &str = "Replacement search finished";
+
 mod duplicate;
 pub(crate) use duplicate::CopyRetry;
 
@@ -359,13 +361,43 @@ async fn search_replacement_with_retry(
                     Ok(Some(cached)) => auto_search::SearchTarget::for_episode(&cached.detail, ep),
                     _ => auto_search::SearchTarget::Episode(ep),
                 };
-                if let Some(retry) = retry {
-                    run_failed_download_search(&state, series_id, target, retry).await
-                } else {
-                    run_auto_search_targets(&state, series_id, vec![target], false, Some(series_id))
+                let (result, search) = auto_search::evidence::capture(async {
+                    if let Some(retry) = retry {
+                        run_failed_download_search(&state, series_id, target, retry).await
+                    } else {
+                        run_auto_search_targets(
+                            &state,
+                            series_id,
+                            vec![target],
+                            false,
+                            Some(series_id),
+                        )
                         .await
-                }
-                .map(|r| r.grabbed.len())
+                    }
+                })
+                .await;
+                // Keep replacement attempts distinct from scheduled checks.
+                // In particular they must never advance the recovery cooldown.
+                let (outcome, reason) = match &result {
+                    Ok(r) if !r.grabbed.is_empty() => {
+                        ("queued", "Queued a replacement after a failed download")
+                    }
+                    Ok(r) if r.cancelled => ("stopped", "Stopped the replacement search"),
+                    Ok(_) => ("held", "No replacement was queued"),
+                    Err(_) => ("error", "The replacement search failed"),
+                };
+                let mut event = crate::models::library_activity::Event::new(
+                    format!("replacement-search:{series_id}:{}", rand::random::<u64>()),
+                    REPLACEMENT_FINISHED,
+                    Some(series_id),
+                    &series_row.title,
+                    reason,
+                );
+                event.provider_id = Some(series_row.anilist_id);
+                event.detail =
+                    serde_json::json!({"episode":ep,"outcome":outcome,"search":search}).to_string();
+                crate::models::library_activity::append(&state.db, event).await;
+                result.map(|r| r.grabbed.len())
             }
             None => auto_search_series_with_retry(
                 state.clone(),

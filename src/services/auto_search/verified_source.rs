@@ -139,6 +139,7 @@ impl RankedSources {
                     .await
                     .map_err(|e| format!("Source exclusion check unavailable: {e}"))?
             {
+                super::evidence::observe(|e| e.policy_exclusions += 1);
                 reasons
                     .push("Previously blocked mirror is still excluded by seeding policy".into());
                 continue;
@@ -180,6 +181,7 @@ impl RankedSources {
                 }
                 Err(SourceCheckError::Unavailable(reason)) => return Err(reason),
                 Err(SourceCheckError::Excluded(hash)) => {
+                    super::evidence::observe(|e| e.policy_exclusions += 1);
                     if let Some(id) = listing {
                         remember_exclusion(id, &hash);
                     }

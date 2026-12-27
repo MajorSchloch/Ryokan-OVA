@@ -12,6 +12,7 @@ pub(super) struct Transfers {
 }
 
 pub(super) struct Transfer {
+    pub series_id: i64,
     pub anilist_id: i64,
     pub title: String,
     pub episodes: String,
@@ -75,6 +76,7 @@ pub(super) async fn load(
             })
         };
         view.rows.push(Transfer {
+            series_id: s.id,
             anilist_id: s.anilist_id,
             episodes: recovery_episode_label(&episodes),
             title: naming::SeriesNames::from_series(s).preferred_title(&cfg.title_language),

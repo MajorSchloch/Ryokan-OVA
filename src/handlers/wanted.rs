@@ -16,6 +16,7 @@
 //! when several episodes of one season are missing, an episode search
 //! otherwise; here the per-series auto-search makes that choice.
 
+pub mod history;
 mod transfers;
 use transfers::Transfers;
 
