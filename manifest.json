@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.16.3.0",
+        "changelog": "Update verified franchise details independently. Keep local names, artwork and genre changes. Companion settings separate preserved edits from conflicting metadata.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.16.3/Jellyfin.Plugin.RyokanCompanion-v0.16.3.zip",
+        "checksum": "6c396f930854c52febd732cae1498d8f",
+        "timestamp": "2026-12-27T16:32:25Z"
+      },
+      {
         "version": "0.16.2.0",
         "changelog": "Use verified Ryokan display names on existing series, seasons and episode cards. Keep edited names, separate storylines, paths, viewing history and watch order.",
         "targetAbi": "12.4.0.0",
