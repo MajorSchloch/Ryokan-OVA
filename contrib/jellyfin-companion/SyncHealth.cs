@@ -5,7 +5,7 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 internal enum SyncProblem
 {
     Playback, Indexing, Storage, Source, Mapping, Special, Progress, Storyline,
-    WatchOrder, Activation, Recovery, Catalog, Library, Export, Check
+    WatchOrder, Activation, Recovery, Catalog, Library, Export, Check, Metadata
 }
 
 internal sealed class MappingConflict(string message, SyncProblem problem = SyncProblem.Mapping)
@@ -17,6 +17,7 @@ internal sealed class MappingConflict(string message, SyncProblem problem = Sync
 internal enum SyncState { Starting, Busy, Scanning, Recovering, Disabled, Setup, Preview, Unavailable, Updating, Checked, Failed }
 
 internal sealed record VerifiedChange(string Title, int Replaced, int Removed, DateTimeOffset At);
+internal sealed record MetadataStatus(string Title, string[] Kept, string[] Conflicts);
 
 internal sealed class SyncPass
 {
@@ -25,6 +26,8 @@ internal sealed class SyncPass
     internal readonly Dictionary<(string Id, SyncProblem Problem), string> Findings = new();
     internal readonly HashSet<string> DeferredMaintenance = new(StringComparer.Ordinal);
     internal readonly List<ProgressDecision> Decisions = [];
+    internal readonly Dictionary<string, MetadataStatus> Metadata = new();
+    internal HashSet<string>? MetadataScope { get; set; }
 
     internal void Report(FranchiseGuide guide, SyncProblem problem) => Report(guide.FranchiseId, guide.Title, problem);
 
@@ -38,6 +41,7 @@ internal sealed class SyncHealth
     private sealed record Observation(string Title, DateTimeOffset Since, bool Review);
     private readonly object gate = new();
     private readonly Dictionary<(string Id, SyncProblem Problem), Observation> observations = new();
+    private readonly Dictionary<string, MetadataStatus> metadata = new();
     private DateTimeOffset? started, finished, lastFull;
     private SyncState status = SyncState.Starting;
     private int? registered;
@@ -56,6 +60,7 @@ internal sealed class SyncHealth
             if (next != scope)
             {
                 observations.Clear();
+                metadata.Clear();
                 finished = lastFull = null;
                 registered = null;
                 lastChange = null;
@@ -81,6 +86,13 @@ internal sealed class SyncHealth
             // cannot prove an earlier hold elsewhere in the library has cleared.
             if (result == SyncState.Checked)
             {
+                // Publish only after episode updates. A local metadata edit
+                // cannot block unrelated episode work or request a playback decision.
+                if (pass.MetadataScope is { } active)
+                    foreach (var id in metadata.Keys.Except(active).ToArray()) metadata.Remove(id);
+                foreach (var (id, info) in pass.Metadata) metadata[id] = info;
+                foreach (var (id, info) in metadata)
+                    if (info.Conflicts.Length != 0) pass.Report(id, info.Title, SyncProblem.Metadata);
                 decisions = pass.Decisions.ToArray();
                 lastFull = now;
                 foreach (var key in observations.Keys.Except(pass.Findings.Keys).ToArray()) observations.Remove(key);
@@ -91,7 +103,8 @@ internal sealed class SyncHealth
                 bool review = key.Problem switch
                 {
                     SyncProblem.Playback => false,
-                    SyncProblem.Mapping or SyncProblem.Special or SyncProblem.Progress or SyncProblem.Library or SyncProblem.Export => true,
+                    SyncProblem.Mapping or SyncProblem.Special or SyncProblem.Progress or SyncProblem.Library or SyncProblem.Export
+                        or SyncProblem.Metadata => true,
                     _ => now - since >= AutomaticFranchiseUpdates.CatchUpInterval
                 };
                 observations[key] = new(title, since, review);
@@ -167,9 +180,12 @@ internal sealed class SyncHealth
                 intervalMinutes = (int)interval.TotalMinutes,
                 registered = current ? registered : null,
                 lastChange = current ? lastChange : null,
+                protectedMetadata = metadata.Values.Where(m => current && m.Kept.Length > 0)
+                    .OrderBy(m => m.Title).Select(m => new { m.Title, fields = m.Kept }).ToArray(),
                 issues = observations.Where(_ => current).Select(pair => new
                 {
-                    pair.Value.Title, kind = pair.Key.Problem.ToString(), pair.Value.Since, pair.Value.Review
+                    pair.Value.Title, kind = pair.Key.Problem.ToString(), pair.Value.Since, pair.Value.Review,
+                    fields = pair.Key.Problem == SyncProblem.Metadata ? metadata[pair.Key.Id].Conflicts : null
                 }).OrderByDescending(item => item.Review).ThenBy(item => item.Title).ToArray()
             };
         }

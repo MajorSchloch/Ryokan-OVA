@@ -15,7 +15,8 @@ async function check(browser, mode, width, height) {
 
     const settings = page.locator('#RyokanSettings');
     const refresh = settings.locator('#ryokanRefresh');
-    const journey = settings.getByText('The Journey').first();
+    const example = fixture.metadata || 'The Journey';
+    const journey = settings.getByText(example).first();
     async function request(action, expected) {
         const [response] = await Promise.all([page.waitForResponse(health), action()]);
         assert.equal(response.request().method(), 'GET');
@@ -23,7 +24,7 @@ async function check(browser, mode, width, height) {
     }
     async function issueVisible() {
         await journey.waitFor({ state: 'attached' });
-        const collapsed = settings.locator('details:not([open])').filter({ hasText: 'The Journey' });
+        const collapsed = settings.locator('details:not([open])').filter({ hasText: example });
         if (await collapsed.count()) await collapsed.first().locator('summary').first().click();
         await journey.waitFor();
         assert.ok(await settings.evaluate(el => el.scrollWidth <= el.clientWidth + 1), mode + ' overflow');
@@ -33,8 +34,16 @@ async function check(browser, mode, width, height) {
     await settings.getByText('Ryokan Companion', { exact: true }).first().waitFor();
     await issueVisible();
     const section = fixture.review ? '#ryokanReview' : '#ryokanRetry';
-    assert.ok((await settings.locator(section).innerText()).includes('The Journey'));
-    if (fixture.review) assert.match(await settings.locator(section).innerText(), /Compare provider IDs/);
+    const issues = await settings.locator(section).innerText();
+    assert.ok(issues.includes(example));
+    if (fixture.metadata) {
+        assert.match(issues, /Synopsis/);
+        assert.doesNotMatch(issues, /Additional genres/);
+        const kept = settings.locator('#ryokanKept');
+        if (await kept.locator('details:not([open])').count()) await kept.locator('summary').click();
+        assert.match(await kept.innerText(), /No action needed/);
+        assert.match(await kept.innerText(), /Additional genres/);
+    } else if (fixture.review) assert.match(issues, /Compare provider IDs/);
     if (fixture.output) {
         const prefix = fixture.review ? 'Review-' : 'Health-';
         await page.screenshot({ path: path.join(fixture.output, prefix + mode + '.png') });
