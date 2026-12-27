@@ -11,6 +11,7 @@ use tokio::time::Instant;
 
 use crate::AppState;
 use crate::models::{config, download_clients, library_activity, pending_grabs, series};
+use crate::services::auto_search::ProviderResponses;
 use crate::services::{custom_formats::CompiledCustomFormat, media};
 
 mod pacing;
@@ -909,11 +910,19 @@ pub async fn run_once(state: &AppState, turn: &mut SearchTurn) -> Result<String,
             .iter()
             .any(|other| (other.series_id, other.provider_id) == release)
         {
-            Some(Arc::clone(responses.entry(release).or_default()))
+            Some(Arc::clone(
+                responses
+                    .entry(release)
+                    .or_insert_with(ProviderResponses::for_recovery),
+            ))
         } else {
             // Drop this release's data after its last gap. A lone gap can
             // also reuse the initial pack lookup in its own fallback.
-            Some(responses.remove(&release).unwrap_or_default())
+            Some(
+                responses
+                    .remove(&release)
+                    .unwrap_or_else(ProviderResponses::for_recovery),
+            )
         };
         let (outcome, search) = crate::services::auto_search::evidence::capture(
             crate::handlers::library::search::run_recent_missing_target(

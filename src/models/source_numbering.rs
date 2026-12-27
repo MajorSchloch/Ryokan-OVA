@@ -32,7 +32,7 @@ pub async fn save_automatic(
     proof: &BoundSourceProof,
 ) -> Result<SavedDecision, String> {
     let origin = match proof.origin()? {
-        ProofOrigin::AutomaticNamedPack => ProofOrigin::AutomaticNamedPack,
+        origin @ (ProofOrigin::AutomaticNamedPack | ProofOrigin::AutomaticProloguePack) => origin,
         _ => ProofOrigin::AutomaticUnique,
     };
     save_decision(db, proof, origin).await

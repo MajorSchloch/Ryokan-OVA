@@ -24,6 +24,8 @@ pub mod automatic;
 pub(crate) mod loader;
 #[path = "source_numbering_named_pack.rs"]
 mod named_pack;
+#[path = "source_numbering_prologue.rs"]
+mod prologue;
 pub(crate) use named_pack::names_owner as publication_names_owner;
 
 fn fail(message: &str) -> String {
@@ -167,6 +169,7 @@ pub enum ProofOrigin {
     AutomaticUnique,
     AutomaticEntryPack,
     AutomaticNamedPack,
+    AutomaticProloguePack,
 }
 
 impl ProofOrigin {
@@ -181,6 +184,19 @@ pub struct AutomaticEvidence {
     pub verifier_version: u32,
     pub scope_fingerprint: String,
     pub publication_url: String,
+}
+
+impl AutomaticEvidence {
+    fn valid(&self) -> bool {
+        self.verifier_version == 1
+            && self.scope_fingerprint.len() == 64
+            && self
+                .scope_fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && crate::services::nyaa::view_page_url(&self.publication_url).as_deref()
+                == Some(self.publication_url.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -199,6 +215,9 @@ pub enum ProofProvenance {
         verifier_version: u32,
         first: i32,
         last: i32,
+    },
+    AutomaticProloguePack {
+        evidence: AutomaticEvidence,
     },
     AutomaticNamedPack {
         evidence: NamedPackEvidence,
@@ -253,14 +272,28 @@ fn display_title(detail: &AnimeDetail) -> String {
 }
 
 async fn cached_detail(db: &SqlitePool, id: i64) -> Result<AnimeDetail, String> {
+    let tracked = series::get_by_anilist_id(db, id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let cached = matching_snapshot(db, id, tracked.map(|row| row.id)).await?;
+    if cached.is_stale {
+        return Err(fail(
+            "source metadata identity is missing, changed, or stale",
+        ));
+    }
+    Ok(cached.detail)
+}
+
+async fn matching_snapshot(
+    db: &SqlitePool,
+    id: i64,
+    series_id: Option<i64>,
+) -> Result<metadata_cache::CachedSeriesMetadata, String> {
     let mut cached = metadata_cache::get_by_provider_id(db, id)
         .await
         .map_err(|error| error.to_string())?;
-    if let Some(entry) = series::get_by_anilist_id(db, id)
-        .await
-        .map_err(|error| error.to_string())?
-    {
-        let tracked = metadata_cache::get_by_series_id(db, entry.id)
+    if let Some(series_id) = series_id {
+        let tracked = metadata_cache::get_by_series_id(db, series_id)
             .await
             .map_err(|error| error.to_string())?;
         if tracked.as_ref().is_some_and(|tracked| {
@@ -272,12 +305,12 @@ async fn cached_detail(db: &SqlitePool, id: i64) -> Result<AnimeDetail, String> 
         }
     }
     let cached = cached.ok_or_else(|| fail(&format!("AniList {id} needs cached metadata")))?;
-    if cached.provider_id != id || cached.detail.id != id || cached.is_stale {
+    if cached.provider_id != id || cached.detail.id != id {
         return Err(fail(
             "source metadata identity is missing, changed, or stale",
         ));
     }
-    Ok(cached.detail)
+    Ok(cached)
 }
 
 pub async fn load_domain(db: &SqlitePool, root_anilist_id: i64) -> Result<SourceDomain, String> {
@@ -795,7 +828,10 @@ impl ReviewPreview {
 impl BoundSourceProof {
     pub(crate) fn publication_url(&self) -> Option<&str> {
         match self.provenance.as_ref()? {
-            ProofProvenance::AutomaticUnique { evidence } => Some(&evidence.publication_url),
+            ProofProvenance::AutomaticUnique { evidence }
+            | ProofProvenance::AutomaticProloguePack { evidence } => {
+                Some(&evidence.publication_url)
+            }
             ProofProvenance::AutomaticEntryPack {
                 publication_url, ..
             } => Some(publication_url),
@@ -882,18 +918,11 @@ impl BoundSourceProof {
     pub fn origin(&self) -> Result<ProofOrigin, String> {
         match (self.version, &self.provenance) {
             (1, None) => Ok(ProofOrigin::HumanReviewed),
-            (2, Some(ProofProvenance::AutomaticUnique { evidence }))
-                if evidence.verifier_version == 1
-                    && evidence.scope_fingerprint.len() == 64
-                    && evidence
-                        .scope_fingerprint
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    && crate::services::nyaa::view_page_url(&evidence.publication_url)
-                        .as_deref()
-                        == Some(evidence.publication_url.as_str()) =>
-            {
+            (2, Some(ProofProvenance::AutomaticUnique { evidence })) if evidence.valid() => {
                 Ok(ProofOrigin::AutomaticUnique)
+            }
+            (2, Some(ProofProvenance::AutomaticProloguePack { evidence })) if evidence.valid() => {
+                Ok(ProofOrigin::AutomaticProloguePack)
             }
             (
                 2,
@@ -984,6 +1013,16 @@ impl BoundSourceProof {
         )?;
         if let Some(evidence) = named {
             named_pack::complete_selection(&preview, evidence)?;
+        }
+        if origin == ProofOrigin::AutomaticProloguePack {
+            let allowed = prologue::complete_selection(&preview)?;
+            if self
+                .selected_files
+                .iter()
+                .any(|f| !allowed.contains(&f.name))
+            {
+                return Err(fail("extra selected outside the verified prologue pack"));
+            }
         }
         let names: Vec<_> = self
             .selected_files
@@ -1123,7 +1162,9 @@ impl BoundSourceProof {
         let strict_selection = exact_selection
             || matches!(
                 self.origin()?,
-                ProofOrigin::AutomaticEntryPack | ProofOrigin::AutomaticNamedPack
+                ProofOrigin::AutomaticEntryPack
+                    | ProofOrigin::AutomaticNamedPack
+                    | ProofOrigin::AutomaticProloguePack
             );
         for &(name, wanted) in files {
             if !seen.insert(name) {

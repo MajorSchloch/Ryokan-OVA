@@ -88,7 +88,9 @@ pub(crate) async fn mapping_for_selection(
     crate::services::source_numbering::loader::refresh(db, &saved.proof).await?;
     let exact_selection = matches!(
         saved.proof.origin()?,
-        ProofOrigin::AutomaticEntryPack | ProofOrigin::AutomaticNamedPack
+        ProofOrigin::AutomaticEntryPack
+            | ProofOrigin::AutomaticNamedPack
+            | ProofOrigin::AutomaticProloguePack
     );
     let selected: Vec<_> = filenames
         .iter()

@@ -430,8 +430,13 @@ async fn exact_source_match(
         );
     }
     if saved_sources.iter().any(|saved| {
-        saved.proof.origin()
-            == Ok(crate::services::source_numbering::ProofOrigin::AutomaticNamedPack)
+        matches!(
+            saved.proof.origin(),
+            Ok(
+                crate::services::source_numbering::ProofOrigin::AutomaticNamedPack
+                    | crate::services::source_numbering::ProofOrigin::AutomaticProloguePack
+            )
+        )
     }) {
         return Err("Episode mapping: this source needs a scoped episode search".into());
     }

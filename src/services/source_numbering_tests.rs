@@ -405,3 +405,71 @@ fn v2_mapping_keeps_exact_coverage_and_legacy_serialization_unchanged() {
             .is_err()
     );
 }
+
+#[test]
+fn prologue_receipt_requires_complete_unique_files_even_for_one_slot() {
+    let owner = 9000001;
+    let title = "Quiet Horizon";
+    let mut domain = domain(owner, title, 3, vec![entry(owner, title, 3)]);
+    domain.rules[0].source_first = 0;
+    domain.rules[0].source_last = 2;
+    domain.entries[0].format = "ONA".into();
+    domain.rules_fingerprint = domain.content_fingerprint().unwrap();
+    let folder = "[Fixture] Quiet Horizon #00-02+Specials [complete]";
+    assert!(prologue::matches_title(folder, &domain));
+    for label in [
+        "Quiet Horizon 01-03",
+        "Quiet Horizon 00-03",
+        "Quiet Horizon S2 00-02",
+        "Quiet Horizon 00-02+Movie",
+    ] {
+        assert!(!prologue::matches_title(label, &domain));
+    }
+    let hash = "aa".repeat(20);
+    let name = |suffix: &str| {
+        format!("{folder}/[Fixture] Quiet Horizon - {suffix} [C0FFEE00] (1080p_H264-AAC).mkv")
+    };
+    let files = ["00", "01", "02", "Special 01", "Self-introduction 01"].map(name);
+    let check = |files: &[String]| {
+        let preview = prepare_review(domain.clone(), &hash, files, owner)?;
+        let names = prologue::complete_selection(&preview)?;
+        let mut proof = preview.confirm(&names)?;
+        proof.version = 2;
+        proof.provenance = Some(ProofProvenance::AutomaticProloguePack {
+            evidence: AutomaticEvidence {
+                verifier_version: 1,
+                scope_fingerprint: "b".repeat(64),
+                publication_url: "https://nyaa.si/view/990100".to_string(),
+            },
+        });
+        proof.validate()?;
+        Ok::<_, String>(proof)
+    };
+    let full = check(&files).unwrap();
+    assert_eq!(full.episodes(), [1, 2, 3]);
+    let first = full.narrow_to(&files[..1]).unwrap();
+    assert_eq!(first.episodes(), [1]);
+    assert!(first.is_within_review(&full));
+    assert!(full.narrow_to(&files[3..4]).is_err());
+    let mut changed = files.clone();
+    changed[4] = name("Special 02");
+    assert!(!first.is_within_review(&check(&changed).unwrap()));
+    assert!(first.selected_indices(&changed).is_err());
+    for bad in [
+        "03",
+        "01",
+        "02-03",
+        "02.5",
+        "02 Special",
+        "S02E02",
+        "Self-introduction 02",
+    ] {
+        let mut changed = files.clone();
+        changed[2] = name(bad);
+        assert!(check(&changed).is_err(), "{bad}");
+    }
+    let mut mixed = files.clone();
+    mixed[2] = mixed[2].replace("Quiet Horizon -", "Another Show -");
+    assert!(check(&mixed).is_err());
+    assert!(check(&files[1..]).is_err());
+}
