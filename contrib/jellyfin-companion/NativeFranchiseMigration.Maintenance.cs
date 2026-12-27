@@ -108,12 +108,11 @@ public sealed partial class NativeFranchiseMigration
     }
 
     private async Task<bool> MaintainSources(FranchiseCatalog catalog, string root, HashSet<string> scope,
-        ILookup<string, Series> indexed, List<string> held, Dictionary<string, string> needsScan,
+        ILookup<string, Series> indexed, Dictionary<string, SourceCursor> cursors, List<string> held, Dictionary<string, string> needsScan,
         SyncPass pass, CancellationToken token)
     {
         if (catalog.RetirementRevision is not long revision || revision < 0) return false;
         var events = catalog.Retirements ?? [];
-        var cursors = Cursors();
         var changed = false;
         var registry = state.Registry();
         var receipts = Receipts(events, revision);
@@ -184,8 +183,8 @@ public sealed partial class NativeFranchiseMigration
             {
                 // A verified receipt can arrive before Jellyfin indexes its file.
                 // Share the ordinary scan budget, even across repeated retries.
-                var inventory = $"replacement:{revision}:{waiting.Path}";
-                if (indexRequested.GetValueOrDefault(guide.FranchiseId) != inventory)
+                var inventory = $"replacement:{waiting.Path}";
+                if (IndexDue(guide.FranchiseId, inventory))
                     needsScan[guide.FranchiseId] = inventory;
                 pass.DeferredMaintenance.Add(guide.FranchiseId);
                 pass.Report(guide, SyncProblem.Indexing);

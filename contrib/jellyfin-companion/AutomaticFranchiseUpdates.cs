@@ -1,5 +1,7 @@
 using System.Threading.Channels;
 using Jellyfin.Data.Events;
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.Hosting;
@@ -7,8 +9,8 @@ using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-/// <summary>Ryokan requests a Jellyfin scan after import. A periodic check also covers missed notifications.</summary>
-public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManager sessions, NativeFranchiseMigration migration,
+/// <summary>Observe targeted imports and scans. A periodic check also covers missed notifications.</summary>
+public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManager sessions, ILibraryManager library, NativeFranchiseMigration migration,
     SeasonPosters posters, ILogger<AutomaticFranchiseUpdates> log) : BackgroundService
 {
     internal static readonly TimeSpan CatchUpInterval = TimeSpan.FromMinutes(15);
@@ -20,6 +22,7 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
         // A post-scan notification arrives too late to protect a dangling link.
         // Also listen for publication during a scan already in progress.
         FileSystemWatcher? watcher = null;
+        string? sourceRoot = null;
         var watcherFailed = 0;
         var handoff = new object();
         void Protect()
@@ -44,9 +47,25 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
             if (args.Argument.ScheduledTask.Key == "RefreshLibrary") Protect();
         }
 
+        void SourceAdded(object? sender, ItemChangeEventArgs args)
+        {
+            // Targeted media updates can expose an original without completing
+            // a library scan or changing the guide. Never react to our own links.
+            if (args.Item is Episode episode && Volatile.Read(ref sourceRoot) is { } root
+                && NativeViewBuilder.IsBelow(episode.Path, root))
+                changes.Writer.TryWrite(true);
+        }
+
+        void Published(object? sender, FileSystemEventArgs args)
+        {
+            Protect();
+            changes.Writer.TryWrite(true);
+        }
+
         void WatchCatalog()
         {
             var root = migration.CatalogRoot();
+            Volatile.Write(ref sourceRoot, root);
             if (Interlocked.Exchange(ref watcherFailed, 0) == 0 && root == watcher?.Path) return;
             watcher?.Dispose();
             watcher = null;
@@ -55,8 +74,8 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
             {
                 NotifyFilter = NotifyFilters.FileName
             };
-            next.Created += (_, _) => Protect();
-            next.Renamed += (_, _) => Protect();
+            next.Created += Published;
+            next.Renamed += Published;
             next.Error += (_, _) =>
             {
                 Interlocked.Exchange(ref watcherFailed, 1);
@@ -69,7 +88,8 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
 
         void ScanCompleted(object? sender, TaskCompletionEventArgs args)
         {
-            if (args.Task.ScheduledTask.Key == "RefreshLibrary" && args.Result.Status == TaskCompletionStatus.Completed)
+            if (args.Task.ScheduledTask.Key == "RefreshLibrary"
+                && args.Result.Status is TaskCompletionStatus.Completed or TaskCompletionStatus.Cancelled)
             {
                 changes.Writer.TryWrite(true);
             }
@@ -78,6 +98,7 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
         void PlaybackStopped(object? sender, EventArgs args) => changes.Writer.TryWrite(true);
         void DecisionSubmitted() => changes.Writer.TryWrite(true);
         migration.Health.DecisionSubmitted += DecisionSubmitted;
+        library.ItemAdded += SourceAdded;
         sessions.PlaybackStopped += PlaybackStopped;
         tasks.TaskExecuting += ScanStarting;
         tasks.TaskCompleted += ScanCompleted;
@@ -123,6 +144,7 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
         finally
         {
             tasks.TaskExecuting -= ScanStarting;
+            library.ItemAdded -= SourceAdded;
             watcher?.Dispose();
             tasks.TaskCompleted -= ScanCompleted;
             migration.Health.DecisionSubmitted -= DecisionSubmitted;

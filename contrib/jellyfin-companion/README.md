@@ -43,9 +43,13 @@ The first batch may take time because Jellyfin processes the media at its new pa
 
 ## Automatic updates
 
-Companion updates an enrolled Anime library after ordinary Jellyfin scans, at startup, and every 15 minutes. Ryokan requests an ordinary scan after an import. Companion checks the source files even when the franchise catalog is identical. A new episode, release, or attached special can join its franchise automatically. New franchises use the same eligibility checks as a manual preview.
+Starting with 0.16.4, Companion checks an enrolled library when Jellyfin indexes an incoming episode or Ryokan publishes a new catalog. Ryokan can report individual imported files to Jellyfin. Even if the guide stays the same, new episodes, releases and specials can join their franchise. Companion combines repeated notifications. It also checks at startup, after library scans and every 15 minutes in case a notification was missed. New franchises use the same eligibility checks as a manual preview.
 
-Companion waits while someone plays the affected franchise and checks again when playback stops. Adding episodes keeps the item IDs of previously grouped episodes. If the source and Jellyfin index disagree, Companion can request a scan. Repeated checks of the same incomplete inventory share that request. Uncertain mappings appear in the Jellyfin log and in the plugin’s `native-franchise/automatic-review.json`. Companion keeps the registration if a source disappears without a confirmed Ryokan change. Jellyfin may temporarily hide an unavailable episode until storage comes back and it scans again.
+Companion waits while someone plays the affected franchise and checks again when playback stops. Adding episodes keeps the item IDs of previously grouped episodes. If storage drops out, Jellyfin may temporarily hide an unavailable episode. Companion keeps the registration unless Ryokan confirms a removal. Once files and links are back, Companion checks the saved episode IDs and requests a scan for missing items. Repeated scans for the same incomplete inventory back off from 15 minutes to eight hours. A canceled scan with no successor allows automatic rollback and retry.
+
+For replacements at the same path, Companion checks the size and modification time against the indexed episode during its periodic episode checks. It asks Jellyfin to refresh the verified grouped path if the size differs or the file is newer by more than one second. A replacement that preserves both values can escape detection. Jellyfin handles the refresh asynchronously.
+
+Uncertain mappings appear in the Jellyfin log and in the plugin’s `native-franchise/automatic-review.json`. If incoming and grouped items already have different playback histories, Companion keeps both records and reports the affected group in **Needs attention**. A rollback does not immediately retry that conflict. Other groups can continue.
 
 Automatic updates start after the first successful library activation. Set `EnableAutomaticUpdates` to `false` to pause them. For a limited rollout, set `AutomaticFranchiseIds` to the catalog IDs to update. An empty list covers the enrolled library. An outstanding manual preview or a nonempty `PreviewFranchiseIds` reserves the library for the operator.
 
@@ -195,6 +199,8 @@ python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.d
 python3 tests/native_routes.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/watch_gaps.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/maintenance.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+dotnet build -c Release tests/scan-gate/ScanGate.csproj
+python3 tests/recovery.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll --scan-gate tests/scan-gate/bin/Release/net10.0/ScanGate.dll
 python3 tests/storylines.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/single_release.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/season_shelf.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
@@ -209,5 +215,7 @@ Pass `--playwright` with the Playwright package directory to `tests/season_shelf
 Pass the same option to `tests/maintenance.py` for desktop and phone checks of the administrator settings page, including a temporary outage, a mapping conflict and a failed status request. The maintenance test also verifies two viewers’ progress across a replacement, an episode removal and restoration, and full franchise re-enrollment.
 
 Pass `--catalog` with the published manifest to check that the plugin installer extracts the exact build.
+
+The recovery test interrupts only its own disposable server. It checks repeat notifications, an offline import, a restart during activation, canceled scans, missing storage, same-path replacements, playback deferral and conflicting data. It compares episode IDs, watched status, resume positions, favorites, play counts and last-played dates for two viewers.
 
 The Monogatari example uses the published first-watch route. The Koyomi Vamp compilation is an optional branch. The Darker than Black example places the Origins OVA between the two TV seasons. [Monogatari watch order](https://animeinorder.com/monogatari-watch-order#recommended) · [Koyomi Vamp](https://anilist.co/anime/181970) · [Darker than Black guide](examples/darker-than-black.json) · [Origins](https://anilist.co/anime/7338)

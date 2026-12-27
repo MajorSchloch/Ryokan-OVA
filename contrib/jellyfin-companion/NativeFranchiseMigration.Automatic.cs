@@ -10,7 +10,11 @@ public sealed partial class NativeFranchiseMigration
 {
     private enum Availability { Current, Ready, Indexing, Playing }
 
-    private readonly Dictionary<string, string> indexRequested = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Inventory, DateTime Retry, int Attempts)> indexRequested = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (DateTime Until, SyncProblem Problem, string Reason)> activationRetries = new(StringComparer.Ordinal);
+
+    private bool IndexDue(string id, string inventory) =>
+        !indexRequested.TryGetValue(id, out var previous) || previous.Inventory != inventory || DateTime.UtcNow >= previous.Retry;
 
     internal SyncHealth Health { get; } = new();
 
@@ -133,7 +137,8 @@ public sealed partial class NativeFranchiseMigration
                 held.Add(reason);
                 pass.Report("", "Watch order recovery", SyncProblem.Recovery);
             }
-            if (pendingWatch is null && await MaintainSources(catalog, root, scope, indexed, held, needsScan, pass, token).ConfigureAwait(false))
+            var cursors = Cursors();
+            if (pendingWatch is null && await MaintainSources(catalog, root, scope, indexed, cursors, held, needsScan, pass, token).ConfigureAwait(false))
             {
                 RecordAutomaticHolds(held);
                 pass.Registered = state.Registry().Groups.Length;
@@ -145,6 +150,14 @@ public sealed partial class NativeFranchiseMigration
                 pass.Registered = state.Registry().Groups.Length;
                 return SyncState.Updating;
             }
+            // A scan during an outage can prune an episode without changing
+            // its restored file, symlink or guide. Compare IDs in one query.
+            var episodeIds = new Lazy<HashSet<Guid>>(() => library.GetItemIds(new InternalItemsQuery
+            {
+                AncestorIds = [id], IsVirtualItem = false,
+                GroupByPresentationUniqueKey = false, CollapseBoxSetItems = false,
+                IncludeItemTypes = [BaseItemKind.Episode]
+            }).ToHashSet());
             foreach (var guide in catalog.Franchises.Where(g => scope.Count == 0 || scope.Contains(g.FranchiseId)
                 || (g.ParentFranchiseId is { } parent && scope.Contains(parent))))
             {
@@ -155,23 +168,28 @@ public sealed partial class NativeFranchiseMigration
                 {
                     var previous = NativeLibraryPlan.PreviousRegistration(guide, current, name);
                     if (pendingWatch is not null && previous?.Layout.SeriesPath == pendingWatch.SeriesPath) continue;
-                    var availability = CheckAvailability(guide, previous, root, indexed, playing, out var inventory);
+                    var availability = CheckAvailability(guide, previous, root, indexed, playing, cursors, episodeIds, out var inventory);
                     if (availability == Availability.Playing) pass.Report(guide, SyncProblem.Playback);
                     if (availability == Availability.Indexing)
                     {
                         pass.Report(guide, SyncProblem.Indexing);
-                        if (indexRequested.GetValueOrDefault(guide.FranchiseId) != inventory)
+                        if (IndexDue(guide.FranchiseId, inventory))
                         {
                             needsScan.Add(guide.FranchiseId, inventory);
                         }
                     }
-                    else
+                    else if (availability != Availability.Playing)
                     {
                         indexRequested.Remove(guide.FranchiseId);
-                        if (availability == Availability.Ready)
+                        if (availability == Availability.Ready && activationRetries.TryGetValue(guide.FranchiseId, out var retry)
+                            && retry.Until > DateTime.UtcNow)
                         {
-                            ready.Add(guide.FranchiseId);
+                            pass.Report(guide, retry.Problem);
+                            held.Add($"{guide.Title} ({guide.FranchiseId}): {retry.Reason}");
+                            continue;
                         }
+                        activationRetries.Remove(guide.FranchiseId);
+                        if (availability == Availability.Ready) ready.Add(guide.FranchiseId);
                     }
                 }
                 catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
@@ -207,7 +225,10 @@ public sealed partial class NativeFranchiseMigration
                 }
                 foreach (var (franchise, inventory) in needsScan)
                 {
-                    indexRequested[franchise] = inventory;
+                    var previous = indexRequested.GetValueOrDefault(franchise);
+                    var attempts = previous.Inventory == inventory ? Math.Min(5, previous.Attempts + 1) : 0;
+                    var delay = AutomaticFranchiseUpdates.CatchUpInterval * (1 << attempts);
+                    indexRequested[franchise] = (inventory, DateTime.UtcNow + delay, attempts);
                 }
             }
             if (pendingWatch is null) await UpdateWatchOrder(catalog, held, pass, token).ConfigureAwait(false);
@@ -215,7 +236,7 @@ public sealed partial class NativeFranchiseMigration
             {
                 await RefreshSeriesTitles(catalog, root, scope, pass, token).ConfigureAwait(false);
                 await RefreshFranchiseMetadata(catalog, root, scope, pass, token).ConfigureAwait(false);
-                await RefreshEpisodeTitles(id, root, candidates, scope, pass, token).ConfigureAwait(false);
+                await RefreshEpisodeDetails(id, root, candidates, scope, cursors, pass, token).ConfigureAwait(false);
             }
             RecordAutomaticHolds(held);
             pass.Registered = state.Registry().Groups.Length;
@@ -228,7 +249,8 @@ public sealed partial class NativeFranchiseMigration
     }
 
     private Availability CheckAvailability(FranchiseGuide guide, NativeRegistration? previous, string root,
-        ILookup<string, Series> indexed, string[] playing, out string inventory)
+        ILookup<string, Series> indexed, string[] playing, Dictionary<string, SourceCursor> cursors,
+        Lazy<HashSet<Guid>> episodeIds, out string inventory)
     {
         inventory = "";
         var releases = guide.Releases.Where(release => release.Alias is not null && release.SourceProviderId is not null)
@@ -280,8 +302,7 @@ public sealed partial class NativeFranchiseMigration
                 }).Select(episode => episode.Path).ToArray();
             if (!files.SetEquals(indexedFiles))
             {
-                // Request at most one successful source scan per outstanding file set.
-                // A later ordinary scan can still resolve it without a fresh file notification.
+                // Identical outstanding inventories share a scan and back off if it misses.
                 waitingForIndex.AddRange(files.Except(indexedFiles, StringComparer.Ordinal).Select(path => "+" + path));
                 waitingForIndex.AddRange(indexedFiles.Except(files, StringComparer.Ordinal).Select(path => "-" + path));
             }
@@ -290,7 +311,18 @@ public sealed partial class NativeFranchiseMigration
         {
             return Availability.Current;
         }
-        if (!newFiles && previous?.Guide is { } registered && SameGuide(registered, guide))
+        if (previous is not null && cursors.TryGetValue(previous.Layout.SeriesPath, out var cursor))
+        {
+            foreach (var season in previous.Layout.Seasons)
+            {
+                // A bonus moved to Extras is intentionally absent from the episode index.
+                if (previous.Features?.Any(feature => feature.ReleaseId == season.AniListId) == true) continue;
+                foreach (var video in season.Videos)
+                    if (cursor.Episodes.TryGetValue(video.TargetPath, out var savedId) && !episodeIds.Value.Contains(savedId))
+                        waitingForIndex.Add("grouped:" + savedId.ToString("N"));
+            }
+        }
+        if (waitingForIndex.Count == 0 && !newFiles && previous?.Guide is { } registered && SameGuide(registered, guide))
         {
             return Availability.Current;
         }

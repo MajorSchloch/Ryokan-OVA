@@ -5,7 +5,7 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 internal enum SyncProblem
 {
     Playback, Indexing, Storage, Source, Mapping, Special, Progress, Storyline,
-    WatchOrder, Activation, Recovery, Catalog, Library, Export, Check, Metadata
+    WatchOrder, Activation, Recovery, Catalog, Library, Export, Check, Metadata, History
 }
 
 internal sealed class MappingConflict(string message, SyncProblem problem = SyncProblem.Mapping)
@@ -104,7 +104,7 @@ internal sealed class SyncHealth
                 {
                     SyncProblem.Playback => false,
                     SyncProblem.Mapping or SyncProblem.Special or SyncProblem.Progress or SyncProblem.Library or SyncProblem.Export
-                        or SyncProblem.Metadata => true,
+                        or SyncProblem.Metadata or SyncProblem.History => true,
                     _ => now - since >= AutomaticFranchiseUpdates.CatchUpInterval
                 };
                 observations[key] = new(title, since, review);

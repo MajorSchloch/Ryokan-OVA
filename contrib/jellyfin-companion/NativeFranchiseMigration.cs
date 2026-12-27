@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Threading.Channels;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Collections;
@@ -30,10 +31,14 @@ internal sealed record PlaybackRecord(Guid UserId, Guid OriginalId, Guid NativeI
 internal sealed record LibraryRollback(Guid PlanId, NativeRegistry Previous, bool RootWasAttached, bool RestorePlayback);
 
 public sealed partial class NativeFranchiseMigration(
-    ILibraryManager library, IUserManager users, IUserDataManager userData, ISessionManager sessions,
+    ILibraryManager library, ILibraryMonitor monitor, IUserManager users, IUserDataManager userData, ISessionManager sessions,
     ICollectionManager collections, ITaskManager tasks, NativeLayoutState state, ILogger<NativeFranchiseMigration> log)
 {
     private readonly SemaphoreSlim operation = new(1);
+    private sealed class PlaybackConflict(string path) : InvalidOperationException("A native item already has different playback progress.")
+    {
+        internal string Path { get; } = path;
+    }
 
     public async Task Prepare(CancellationToken cancellationToken)
     {
@@ -214,12 +219,7 @@ public sealed partial class NativeFranchiseMigration(
         {
             throw new InvalidOperationException("Prepare a fresh preview for the current library.");
         }
-        var configuration = Plugin.Instance.Configuration;
-        if (plan.Automatic && (!configuration.EnableAutomaticUpdates || configuration.PreviewFranchiseIds is not { Length: 0 }))
-        {
-            throw new InvalidOperationException("The automatic update settings changed before activation.");
-        }
-        plan.VerifyScope(plan.Automatic ? configuration.AutomaticFranchiseIds : configuration.PreviewFranchiseIds);
+        VerifyActivationScope(plan);
 
         var deferred = await ApplyLibraryPlan(plan, locations, cancellationToken).ConfigureAwait(false);
         if (deferred.Length == 0)
@@ -235,6 +235,7 @@ public sealed partial class NativeFranchiseMigration(
         }
 
         var retry = BuildLibraryPreview(name, id, plan.SourceRoot, plan.PreviewFranchiseIds ?? [], deferred, plan.Automatic, pass);
+        VerifyActivationScope(retry);
         log.LogInformation("Prepared a fresh preview for {Count} changed native franchises", retry.Changes.Length);
         foreach (var reason in retry.Held)
         {
@@ -247,6 +248,16 @@ public sealed partial class NativeFranchiseMigration(
             log.LogWarning("Held native franchise {FranchiseId} because more videos appeared during its retry. Prepare a fresh preview.",
                 change.Next.Layout.FranchiseId);
         }
+    }
+
+    private static void VerifyActivationScope(NativeLibraryPlan plan)
+    {
+        var configuration = Plugin.Instance.Configuration;
+        if (plan.Automatic && (!configuration.EnableAutomaticUpdates || configuration.PreviewFranchiseIds is not { Length: 0 }))
+        {
+            throw new InvalidOperationException("The automatic update settings changed before activation.");
+        }
+        plan.VerifyScope(plan.Automatic ? configuration.AutomaticFranchiseIds : configuration.PreviewFranchiseIds);
     }
 
     private async Task<FranchiseChange[]> ApplyLibraryPlan(NativeLibraryPlan plan, string[] locations, CancellationToken cancellationToken)
@@ -355,6 +366,19 @@ public sealed partial class NativeFranchiseMigration(
             {
                 throw new InvalidOperationException("Anime library recovery is incomplete. Run Activate again to resume it.",
                     new AggregateException(activationError, recoveryError));
+            }
+            // Rollback scans also wake the worker. Don't repeat a failed
+            // activation on every wake or block an unrelated group on retry.
+            if (plan.Automatic && activationError is not OperationCanceledException)
+            {
+                foreach (var change in plan.Changes)
+                {
+                    if (activationError is PlaybackConflict conflict
+                        && !NativeViewBuilder.IsBelow(conflict.Path, change.Next.Layout.SeriesPath)) continue;
+                    var problem = activationError is PlaybackConflict ? SyncProblem.History : SyncProblem.Activation;
+                    activationRetries[change.Next.Guide!.FranchiseId] =
+                        (DateTime.UtcNow + AutomaticFranchiseUpdates.CatchUpInterval, problem, activationError.Message);
+                }
             }
             throw;
         }
@@ -592,14 +616,13 @@ public sealed partial class NativeFranchiseMigration(
     {
         var scan = tasks.ScheduledTasks.Single(task => task.ScheduledTask.Key == "RefreshLibrary");
         var requestedAt = DateTime.UtcNow;
-        var completion = new TaskCompletionSource<TaskResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var results = Channel.CreateUnbounded<TaskResult>(new UnboundedChannelOptions { SingleReader = true });
 
         void ScanCompleted(object? sender, TaskCompletionEventArgs args)
         {
-            if (ReferenceEquals(args.Task, scan) && args.Result.StartTimeUtc >= requestedAt
-                && args.Result.Status != TaskCompletionStatus.Cancelled)
+            if (ReferenceEquals(args.Task, scan) && args.Result.StartTimeUtc >= requestedAt)
             {
-                completion.TrySetResult(args.Result);
+                results.Writer.TryWrite(args.Result);
             }
         }
 
@@ -609,7 +632,18 @@ public sealed partial class NativeFranchiseMigration(
             cancellationToken.ThrowIfCancellationRequested();
             // Jellyfin replaces a running scan when a client requests a library refresh.
             tasks.QueueScheduledTask(scan.ScheduledTask, new TaskOptions());
-            var result = await completion.Task.WaitAsync(TimeSpan.FromHours(4), cancellationToken).ConfigureAwait(false);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromHours(4));
+            var result = await results.Reader.ReadAsync(timeout.Token).ConfigureAwait(false);
+            while (result.Status == TaskCompletionStatus.Cancelled)
+            {
+                // Allow the scheduler to start a queued successor. A plain
+                // cancellation must release the worker for rollback and retry.
+                await Task.Delay(TimeSpan.FromSeconds(2), timeout.Token).ConfigureAwait(false);
+                if (scan.State == TaskState.Idle && !results.Reader.TryPeek(out _))
+                    throw new OperationCanceledException("The Jellyfin library scan was cancelled without a successor.");
+                result = await results.Reader.ReadAsync(timeout.Token).ConfigureAwait(false);
+            }
             if (result.Status != TaskCompletionStatus.Completed)
             {
                 throw new InvalidOperationException($"The Jellyfin library scan ended with status {result.Status}.");
@@ -703,17 +737,29 @@ public sealed partial class NativeFranchiseMigration(
     private void TransferProgress(IEnumerable<PlaybackRecord> records, CancellationToken cancellationToken,
         IReadOnlyDictionary<(Guid Viewer, Guid Target), UpdateUserItemDataDto>? priorTransfer = null, bool requireBaseline = false)
     {
-        foreach (var record in records)
+        void CheckTarget(PlaybackRecord record, User viewer, BaseItem target)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var (viewer, target) = PlaybackTarget(record);
             var existing = Capture(userData.GetUserData(viewer, target));
             if ((requireBaseline || (HasHistory(existing) && !EqualProgress(existing, record.Data)))
                 && !(priorTransfer?.TryGetValue((record.UserId, record.NativeId), out var baseline) == true && EqualProgress(existing, baseline)))
             {
-                throw new InvalidOperationException("A native item already has different playback progress.");
+                throw new PlaybackConflict(target.Path);
             }
+        }
 
+        // Check every viewer before the first write. Also recheck each row
+        // at the point of use in case progress changed during the preflight.
+        foreach (var record in records)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (viewer, target) = PlaybackTarget(record);
+            CheckTarget(record, viewer, target);
+        }
+        foreach (var record in records)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (viewer, target) = PlaybackTarget(record);
+            CheckTarget(record, viewer, target);
             userData.SaveUserData(viewer, target, record.Data, UserDataSaveReason.Import);
         }
 
