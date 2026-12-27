@@ -28,7 +28,7 @@
             data-airing-at="{{ ep.airing_at }}"
             data-episode="{{ ep.episode }}"
             data-monitored="{% if ep.monitored %}1{% else %}0{% endif %}">
-            <a class="calendar-episode-link" href="/series/{{ ep.series_id }}">
+            <a class="calendar-episode-link" href="{{ crate::handlers::library::detail::path(ep.provider_id) }}?episode={{ ep.episode }}">
                 {% if !ep.cover_url.is_empty() %}
                 <img class="calendar-episode-cover" src="{{ ep.cover_url }}" alt="" loading="lazy">
                 {% else %}

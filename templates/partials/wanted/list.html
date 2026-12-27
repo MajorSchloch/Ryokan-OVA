@@ -12,7 +12,7 @@
     {% for job in transfers.rows %}
         <li class="wanted-row">
             <div class="wanted-row-content">
-                <a class="link-accent" href="/series/{{ job.series_id }}">{{ job.title }}</a>
+                <a class="link-accent" href="{{ crate::handlers::library::detail::path(job.anilist_id) }}">{{ job.title }}</a>
                 {% if let Some(score) = provider_ratings.get(&job.anilist_id).copied() %}{% call provider_rating::badge(score) %}{% endcall %}{% endif %}
                 {% if !job.episodes.is_empty() %}<strong>{{ job.episodes }}</strong>{% endif %}
                 <p>{{ job.reason }}</p>
@@ -46,15 +46,17 @@
             <input type="checkbox" class="wanted-select" value="{{ row.series_id }}" aria-label="Select {{ row.title }}">
         </label>
         <div class="wanted-row-content">
-            <a class="wanted-row-link" href="/series/{{ row.series_id }}">
+            <div class="wanted-row-link">
+                <a href="{{ crate::handlers::library::detail::path(row.anilist_id) }}" aria-label="Open {{ row.title }}" tabindex="-1">
                 {% if !row.cover_url.is_empty() %}
                 <img class="wanted-row-cover" src="{{ row.cover_url }}" alt="" loading="lazy">
                 {% else %}
                 <div class="wanted-row-cover wanted-row-cover-placeholder" aria-hidden="true"></div>
                 {% endif %}
+                </a>
                 <div class="wanted-row-meta">
                     <div class="wanted-row-heading">
-                        <div class="wanted-row-title">{{ row.title }}</div>
+                        <a class="wanted-row-title" href="{{ crate::handlers::library::detail::path(row.anilist_id) }}">{{ row.title }}</a>
                         {% if let Some(score) = provider_ratings.get(&row.anilist_id).copied() %}{% call provider_rating::badge(score) %}{% endcall %}{% endif %}
                     </div>
                     <div class="wanted-row-slots">
@@ -62,15 +64,15 @@
                            The total sits beside the buttons. #}
                         {% for slot in row.slots %}
                         {% if loop.index0 < crate::handlers::wanted::SLOT_CHIPS_SHOWN %}
-                        <span class="tag wanted-slot"{% if !slot.quality.is_empty() %} title="On disk: {{ slot.quality }}"{% endif %}>{{ slot.label }}{% if !slot.quality.is_empty() %} · {{ slot.quality }}{% endif %}</span>
+                        <a href="{{ crate::handlers::library::detail::path(row.anilist_id) }}?episode={{ slot.episode }}"><span class="tag wanted-slot"{% if !slot.quality.is_empty() %} title="On disk: {{ slot.quality }}"{% endif %}>{{ slot.label }}{% if !slot.quality.is_empty() %} · {{ slot.quality }}{% endif %}</span></a>
                         {% endif %}
                         {% endfor %}
                         {% if row.slots.len() > crate::handlers::wanted::SLOT_CHIPS_SHOWN %}
-                        <span class="tag wanted-slot wanted-slot-more">+{{ row.slots.len() - crate::handlers::wanted::SLOT_CHIPS_SHOWN }} more</span>
+                        <a class="tag wanted-slot wanted-slot-more" href="{{ crate::handlers::library::detail::path(row.anilist_id) }}">+{{ row.slots.len() - crate::handlers::wanted::SLOT_CHIPS_SHOWN }} more</a>
                         {% endif %}
                     </div>
                 </div>
-            </a>
+            </div>
             {% if !row.recovery.is_empty() %}
             <div class="wanted-recovery">
                 <ul class="wanted-recovery-list">

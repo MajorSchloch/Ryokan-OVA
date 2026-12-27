@@ -1,54 +1,111 @@
 // Shared navigation and display state. This module never starts acquisition.
 (() => {
     window.__ryokanLibraryManagementCleanup?.();
-    function safePath(value) {
+    const libraryPath = /^\/(?:library\/(?:table|activity))?$/;
+    const originPath = /^\/(?:calendar|wanted)$/;
+    const franchisePath = /^\/franchises\/[^/]+$/;
+    const releasePath = /^\/(?:series\/\d+|anime\/(?:anilist|mal)\/\d+)$/;
+    function localUrl(value) {
+        if (!value || !/^\/(?!\/)/.test(value)) return null;
         try {
-            const u = new URL(value, location.origin);
-            if (u.origin !== location.origin || !(/^\/(?:$|franchises\/|anime\/|library\/(?:table|activity))/).test(u.pathname)) return null;
-            return u.pathname + u.search;
-        } catch { return null; }
+            const url = new URL(value, location.origin);
+            if (url.origin === location.origin && !url.pathname.startsWith('//')) return url;
+        } catch { /* Invalid navigation parameters are ignored. */ }
+        return null;
+    }
+    const path = url => url.pathname + url.search;
+    const pageSelector = '[data-title-page], #library-grid, #library-table, #wanted-list, #calendar-list';
+    // Store view state only. The server still supplies fresh rows on every return.
+    function rememberPosition(key, state) {
+        const positions = read('ryokan.libraryScroll', {});
+        delete positions[key];
+        if (state) positions[key] = state;
+        write('ryokan.libraryScroll', Object.fromEntries(Object.entries(positions).slice(-80)));
+    }
+    function sourcePath() {
+        const url = new URL(location.href);
+        // Keep relative calendar views (including Today) on the displayed day.
+        const period = document.querySelector('#calendar-list .calendar-period');
+        if (period) {
+            url.searchParams.set('date', period.dataset.date);
+            url.searchParams.set('range', period.dataset.range);
+        }
+        return path(url);
     }
     function read(key, fallback) { try { return JSON.parse(sessionStorage.getItem(key)) || fallback; } catch { return fallback; } }
     function write(key, value) { try { sessionStorage.setItem(key, JSON.stringify(value)); } catch { /* storage optional */ } }
     let cleanup = () => {}, mountedRoot = null;
     const lifecycle = {
-        check: () => !!document.querySelector('[data-title-page], #library-grid, #library-table'),
+        check: () => !!document.querySelector(pageSelector),
         mount() {
-            const root = document.querySelector('[data-title-page], #library-grid, #library-table');
+            const root = document.querySelector(pageSelector);
             if (!root || mountedRoot === root) return;
             cleanup();
             mountedRoot = root;
             const titlePage = document.querySelector('[data-title-page]');
             const params = new URLSearchParams(location.search);
-            const library = safePath(params.get('return_to')) || safePath(read('ryokan.libraryContext', {}).url) || '/?individual=0';
-            const parent = safePath(params.get('franchise_return'));
-            document.querySelectorAll('[data-library-back]').forEach(a => { a.href = library; });
-            document.querySelectorAll('[data-franchise-back]').forEach(a => { if (parent?.startsWith('/franchises/')) a.href = parent; });
+            const origin = localUrl(params.get('return_to'));
+            const fromQueue = origin && originPath.test(origin.pathname);
+            const savedLibrary = localUrl(read('ryokan.libraryContext', {}).url);
+            const library = [origin, savedLibrary].find(url => url && libraryPath.test(url.pathname));
+            const libraryUrl = library ? path(library) : '/?individual=0';
+            const returnUrl = fromQueue ? path(origin) : libraryUrl;
+            const parent = localUrl(params.get('franchise_return'));
+            document.querySelectorAll('[data-library-back]').forEach(a => { a.href = libraryUrl; });
+            const back = titlePage?.querySelector('[data-context-back]');
+            if (back) {
+                back.href = returnUrl;
+                if (fromQueue) {
+                    back.hidden = false;
+                    back.textContent = origin.pathname === '/wanted' ? '← Back to Wanted' : '← Back to Calendar';
+                }
+            }
+            document.querySelectorAll('[data-franchise-back]').forEach(a => {
+                if (parent && parent.pathname === a.pathname) {
+                    a.href = path(parent);
+                } else {
+                    const url = new URL(a.href);
+                    url.searchParams.set('return_to', returnUrl);
+                    a.href = path(url);
+                }
+            });
             let timer = null, controller = null;
+            const groups = [...document.querySelectorAll('details[data-franchise-section]')];
+            const groupKey = group => group.querySelector('[data-franchise-release]')?.id;
             const saveScroll = () => {
-                const saved = read('ryokan.libraryScroll', {});
-                saved[location.pathname + location.search] = scrollY;
-                write('ryokan.libraryScroll', Object.fromEntries(Object.entries(saved).slice(-80)));
+                rememberPosition(sourcePath(), {
+                    y: scrollY,
+                    options: !!document.querySelector('[data-filter-options][open]'),
+                    groups: Object.fromEntries(groups.map(group => [groupKey(group), group.open])),
+                });
             };
             const click = event => {
                 const a = event.target.closest('a[href]');
-                if (!a) return;
+                if (!a || a.origin !== location.origin || a.matches('[data-franchise-reset]')) return;
+                const destination = new URL(a.href);
+                const toRelease = releasePath.test(destination.pathname);
+                const toFranchise = franchisePath.test(destination.pathname);
+                if (!titlePage && (toRelease || toFranchise)) {
+                    // A fast click can beat the Library search debounce.
+                    const search = document.getElementById('library-search');
+                    if (search && search.value.trim() !== (new URL(location.href).searchParams.get('search') || '')) {
+                        window.filterLibraryStatus?.();
+                    }
+                }
                 saveScroll();
-                if (a.hasAttribute('data-franchise-review') || a.hasAttribute('data-library-return')) {
-                    const destination = new URL(a.href);
-                    destination.searchParams.set('return_to', location.pathname + location.search);
-                    a.href = destination.pathname + destination.search + destination.hash;
-                    return;
-                }
-                const path = safePath(a.getAttribute('href'));
-                if (!path) return;
-                if (!titlePage) write('ryokan.libraryContext', {url: location.pathname + location.search});
-                if (!a.matches('[data-title-tab], [data-franchise-back], [data-graph-pick], [data-graph-timeline-link]') && /^\/(franchises|anime)\//.test(path)) {
-                    const u = new URL(path, location.origin);
-                    u.searchParams.set('return_to', titlePage ? library : location.pathname + location.search);
-                    if (location.pathname.startsWith('/franchises/')) u.searchParams.set('franchise_return', location.pathname + location.search);
-                    a.href = u.pathname + u.search;
-                }
+                if (a.matches('[data-franchise-review], [data-library-return]')) {
+                    destination.searchParams.set('return_to', sourcePath());
+                } else if ((toRelease || toFranchise) && !a.matches('[data-title-tab], [data-franchise-back], [data-graph-pick], [data-graph-timeline-link]')) {
+                    const source = sourcePath();
+                    if (libraryPath.test(location.pathname)) write('ryokan.libraryContext', {url: source});
+                    destination.searchParams.set('return_to', titlePage ? returnUrl : source);
+                    if (toRelease && franchisePath.test(location.pathname)) {
+                        destination.searchParams.set('franchise_return', source);
+                    }
+                    // A fresh poster or status click should not restore old collapsed groups.
+                    if (!titlePage) rememberPosition(path(destination), null);
+                } else return;
+                a.href = path(destination) + destination.hash;
             };
             document.addEventListener('click', click, true);
             window.addEventListener('pagehide', saveScroll);
@@ -78,7 +135,7 @@
             }
             if (active === 'downloads') { refreshDownloads(); timer = setInterval(refreshDownloads, 15000); }
             const filters = titlePage?.querySelector('[data-franchise-filters]');
-            const filterNames = ['f_q', 'f_monitor', 'f_type', 'f_status', 'f_order', 'f_hide_unfollowed'];
+            const filterNames = ['f_q', 'f_monitor', 'f_type', 'f_status', 'f_hide_unfollowed'];
             const rows = [...(titlePage?.querySelectorAll('[data-franchise-list] > [data-franchise-release]') ?? [])];
             const sections = [...(titlePage?.querySelectorAll('[data-franchise-section]') ?? [])];
             const releaseOrder = filters?.elements.f_order.value;
@@ -88,14 +145,40 @@
                 const url = new URL(location.href);
                 if (update) {
                     filterNames.forEach(name => { values[name] ? url.searchParams.set(name, values[name]) : url.searchParams.delete(name); });
+                    if (values.f_order) url.searchParams.set('f_order', values.f_order);
+                    else url.searchParams.delete('f_order');
                     // Order changes can regroup the rows. Let the server render
                     // the chosen order while carrying the current filters along.
                     if (values.f_order !== releaseOrder) {
-                        url.hash = 'franchise-releases-title';
-                        location.assign(url);
+                        const keyboard = filters.querySelector('input[name=f_order]:focus-visible');
+                        rememberPosition(path(url), {ordering: true, options: !!keyboard});
+                        // Use the same boosted navigation as a normal tab click.
+                        const releases = tabs.find(a => a.dataset.titleTab === 'releases');
+                        releases.href = path(url);
+                        releases.click();
                         return;
                     }
                 }
+                const applied = filterNames.filter(name => values[name]);
+                const chips = filters.querySelector('[data-active-filters]');
+                chips.replaceChildren();
+                for (const name of applied) {
+                    const label = name === 'f_q' ? '“' + values[name] + '”'
+                        : filters.querySelector('input[name="' + name + '"]:checked').labels[0].textContent.trim();
+                    const chip = document.createElement('button');
+                    chip.type = 'button';
+                    chip.dataset.removeFilter = name;
+                    chip.setAttribute('aria-label', 'Remove filter ' + label);
+                    const text = document.createElement('span');
+                    text.textContent = label;
+                    chip.append(text, ' ×');
+                    chips.append(chip);
+                }
+                const reset = filters.querySelector('[data-franchise-reset]');
+                reset.hidden = !applied.length;
+                const all = new URL(url);
+                filterNames.forEach(name => all.searchParams.delete(name));
+                reset.href = path(all) + '#franchise-releases-title';
                 const term = values.f_q.toLowerCase();
                 let shown = 0;
                 rows.forEach(row => {
@@ -115,27 +198,36 @@
                         const total = Number(count.dataset.storylineCount);
                         const matching = visible < total ? `${visible} of ` : '';
                         count.textContent = `${matching}${total} release${total === 1 ? '' : 's'}`;
-                        if (visible && term) section.open = true;
+                        if (visible && applied.length) section.open = true;
                     }
                 });
                 filters.querySelector('[data-franchise-count]').textContent = `${shown} of ${rows.length} releases`;
-                titlePage.querySelector('[data-franchise-empty]').hidden = shown > 0;
+                const empty = titlePage.querySelector('[data-franchise-empty]');
+                empty.hidden = shown > 0;
+                empty.textContent = applied.length === 1 && values.f_status === 'missing'
+                    ? 'No releases have missing episodes right now.'
+                    : 'No releases match these filters.';
                 if (update) {
                     history.replaceState(history.state, '', url.pathname + url.search);
                     tabs.forEach(a => { const destination = new URL(url); destination.searchParams.set('tab', a.dataset.titleTab); a.href = destination.pathname + destination.search; });
                 }
             }
-            if (filters && titlePage.querySelector('[data-franchise-list]')) {
+            if (filters) {
                 filters.addEventListener('input', () => filterReleases(true));
                 filters.addEventListener('submit', e => { e.preventDefault(); filterReleases(true); });
-                filters.querySelector('[data-franchise-reset]').addEventListener('click', event => {
+                filters.addEventListener('click', event => {
+                    const remove = event.target.closest('[data-remove-filter], [data-franchise-reset]');
+                    if (!remove || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
                     event.preventDefault();
-                    filterNames.forEach(name => {
-                        const control = filters.elements[name];
-                        if (control.type === 'checkbox') control.checked = false;
+                    const name = remove.dataset.removeFilter;
+                    for (const key of name ? [name] : filterNames) {
+                        const control = filters.elements[key];
+                        if (control instanceof RadioNodeList) control[0].checked = true;
+                        else if (control.type === 'checkbox') control.checked = false;
                         else control.value = '';
-                    });
+                    }
                     filterReleases(true);
+                    (filters.querySelector('[data-remove-filter]') || filters.elements.f_q).focus({preventScroll: true});
                 });
                 filterReleases(false);
             }
@@ -181,12 +273,43 @@
                 enhance();
             };
             document.addEventListener('change', change); document.addEventListener('htmx:after:settle', enhance); enhance();
-            const previous = read('ryokan.libraryScroll', {})[location.pathname + location.search];
-            if (location.hash === '#franchise-future-releases') {
-                requestAnimationFrame(() => document.getElementById('franchise-future-releases')?.scrollIntoView());
-            } else if (Number.isFinite(previous)) {
-                requestAnimationFrame(() => requestAnimationFrame(() => scrollTo(0, previous)));
+            const previous = read('ryokan.libraryScroll', {})[sourcePath()];
+            if (previous && filters) {
+                filters.querySelector('[data-filter-options]').open = previous.options;
+                for (const group of groups) {
+                    const open = previous.groups?.[groupKey(group)];
+                    if (typeof open === 'boolean') group.open = open;
+                }
             }
+            const episode = params.get('episode');
+            const row = active === 'episodes' && /^\d+$/.test(episode)
+                ? document.getElementById('episode-' + episode) : null;
+            if (row) {
+                row.dataset.currentEpisode = '';
+                if (fromQueue && back && !row.querySelector('[data-context-back]')) {
+                    const link = back.cloneNode(true);
+                    link.className = 'episode-return';
+                    row.querySelector('.ep-col-title').append(link);
+                }
+            }
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+                if (!root.isConnected) return;
+                if (filters && previous?.ordering && previous.options) {
+                    filters.querySelector('[data-filter-options]').open = true;
+                    const order = filters.querySelector('input[name=f_order]:checked');
+                    order.focus({preventScroll: true});
+                    order.labels[0].scrollIntoView({block: 'center'});
+                } else if (location.hash) {
+                    document.getElementById(location.hash.slice(1))?.scrollIntoView();
+                } else if (Number.isFinite(previous?.y)) {
+                    scrollTo(0, previous.y);
+                } else if (row) {
+                    row.focus({preventScroll: true});
+                    row.scrollIntoView({block: 'center'});
+                } else if (active === 'releases' && filters && (previous?.ordering || !filters.querySelector('[data-franchise-reset]').hidden)) {
+                    document.getElementById('franchise-releases-title').scrollIntoView();
+                }
+            }));
             cleanup = () => {
                 mountedRoot = null;
                 controller?.abort(); if (timer !== null) clearInterval(timer);

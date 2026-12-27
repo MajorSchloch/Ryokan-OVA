@@ -83,7 +83,7 @@
 
 {% block content %}
 <div data-title-page data-default-tab="releases">
-<a class="btn btn-secondary btn-sm franchise-back" href="/?individual=0" data-library-back>&larr; Back to library</a>
+<a class="btn btn-secondary btn-sm franchise-back" href="/?individual=0" data-context-back>&larr; Back to library</a>
 <nav class="franchise-breadcrumb" aria-label="Breadcrumb"><a href="/?individual=0" data-library-back>Anime Library</a><span aria-hidden="true">/</span><span>{{ title }}</span></nav>
 <section class="franchise-heading" aria-labelledby="franchise-title">
     <div class="franchise-heading-cover">{% if !cover_url.is_empty() %}<img src="{{ cover_url }}" alt="">{% else %}<div class="series-cover-placeholder">No Image</div>{% endif %}</div>
@@ -109,18 +109,50 @@
 
 <nav class="management-tabs" aria-label="Franchise sections"><a href="{{ releases_path }}" data-title-tab="releases">Releases</a>{% if let Some(path) = watch_path %}<a href="{{ path }}" data-title-tab="watch" hx-boost="false"{% if self.watch_active() %} aria-current="page"{% endif %}>Watch guide</a>{% endif %}<a href="?tab=downloads" data-title-tab="downloads">Downloads</a><a href="?tab=activity" data-title-tab="activity">Activity</a><a href="?tab=settings" data-title-tab="settings">Settings</a></nav>
 <section data-title-panel="releases" aria-labelledby="franchise-releases-title"{% if self.watch_active() %} hidden{% endif %}>
-    <h3 id="franchise-releases-title">Releases</h3>
-    <form class="franchise-filters management-panel" data-franchise-filters method="get" hx-boost="false">
+    <form class="franchise-filters" data-franchise-filters method="get" hx-boost="false">
         <input type="hidden" name="tab" value="releases">
-        <label class="form-group">Search this franchise<input type="search" name="f_q" value="{{ filters.f_q }}" placeholder="Title or synonym"></label>
-        <label class="form-group">Monitoring<select name="f_monitor"><option value="">All releases</option>{% for (key, label) in [("monitored", "Monitored"), ("unmonitored", "Unmonitored"), ("outside", "Outside library")] %}<option value="{{ key }}"{% if filters.f_monitor == *key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-        <label class="form-group">Format<select name="f_type"><option value="">All formats</option>{% for (key, label) in [("tv", "TV / online series"), ("movie", "Movies"), ("ova", "OVAs"), ("other", "Other")] %}<option value="{{ key }}"{% if filters.f_type == *key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-        <label class="form-group">Status<select name="f_status"><option value="">All states</option>{% for (key, label) in [("following", "Selected in follow"), ("available", "Has downloads"), ("downloading", "Downloading"), ("missing", "Missing"), ("upcoming", "Upcoming"), ("review", "Needs review"), ("attention", "Quality or metadata checks")] %}<option value="{{ key }}"{% if filters.f_status == *key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-        <label class="form-group">Release order<select name="f_order">{% if has_grouped_order %}<option value="">{% if partial_guide %}Guide order (partial){% else if source.is_some() %}Recommended order{% else %}Storylines{% endif %}</option><option value="premiere"{% if filters.f_order == "premiere" %} selected{% endif %}>Premiere date</option>{% else %}<option value="">Premiere date</option>{% endif %}{% if source.is_none() || filters.f_order == "watch" %}<option value="watch"{% if filters.f_order == "watch" %} selected{% endif %}>Watch order</option>{% endif %}<option value="storylines"{% if filters.f_order == "storylines" %} selected{% endif %}>{% if has_grouped_order %}Provider relationships{% else %}Storylines{% endif %}</option></select></label>
-        <label class="checkbox-row franchise-hide-unfollowed"><input type="checkbox" name="f_hide_unfollowed" value="1"{% if filters.f_hide_unfollowed == "1" %} checked{% endif %}> Hide releases with no monitoring or follow</label>
+        <div class="release-filter-summary">
+            <h3 id="franchise-releases-title">Releases</h3>
+            <span data-franchise-count role="status">{{ visible_releases }} of {{ total_releases }} releases</span>
+            <div class="release-filter-chips" data-active-filters></div>
+            <a href="?tab=releases{% if !filters.f_order.is_empty() %}&amp;f_order={{ filters.f_order }}{% endif %}#franchise-releases-title" hx-boost="false" data-franchise-reset{% if !filters.is_filtered() %} hidden{% endif %}>Show all releases</a>
+        </div>
+        <div class="release-filter-controls">
+            <label class="visually-hidden" for="release-filter-query">Search this franchise</label>
+            <input id="release-filter-query" class="library-search-input" type="search" name="f_q" value="{{ filters.f_q }}" placeholder="Search titles and synonyms">
+            <details data-filter-options>
+                <summary>Filters &amp; order</summary>
+                <div class="release-filter-options">
+                    <fieldset class="filter-options">
+                        <legend>Status</legend>
+                        {% for (key, label) in [("", "All"), ("following", "Selected in follow"), ("available", "Has downloads"), ("downloading", "Downloading"), ("missing", "Missing"), ("upcoming", "Upcoming"), ("review", "Needs review"), ("attention", "Quality or metadata checks")] %}
+                        <label><input type="radio" name="f_status" value="{{ key }}"{% if filters.f_status == *key %} checked{% endif %}>{{ label }}</label>
+                        {% endfor %}
+                    </fieldset>
+                    <fieldset class="filter-options">
+                        <legend>Monitoring</legend>
+                        {% for (key, label) in [("", "All"), ("monitored", "Monitored"), ("unmonitored", "Unmonitored"), ("outside", "Outside library")] %}
+                        <label><input type="radio" name="f_monitor" value="{{ key }}"{% if filters.f_monitor == *key %} checked{% endif %}>{{ label }}</label>
+                        {% endfor %}
+                    </fieldset>
+                    <fieldset class="filter-options">
+                        <legend>Format</legend>
+                        {% for (key, label) in [("", "All"), ("tv", "TV / online series"), ("movie", "Movies"), ("ova", "OVAs"), ("other", "Other")] %}
+                        <label><input type="radio" name="f_type" value="{{ key }}"{% if filters.f_type == *key %} checked{% endif %}>{{ label }}</label>
+                        {% endfor %}
+                    </fieldset>
+                    <label class="checkbox-row franchise-hide-unfollowed"><input type="checkbox" name="f_hide_unfollowed" value="1"{% if filters.f_hide_unfollowed == "1" %} checked{% endif %}> Hide releases with no monitoring or follow</label>
+                    <fieldset class="filter-options">
+                        <legend>Release order</legend>
+                        <label><input type="radio" name="f_order" value=""{% if filters.f_order.is_empty() || (!has_grouped_order && filters.f_order == "premiere") %} checked{% endif %}>{% if !has_grouped_order %}Premiere date{% else if partial_guide %}Guide order (partial){% else if source.is_some() %}Recommended order{% else %}Storylines{% endif %}</label>
+                        {% if has_grouped_order %}<label><input type="radio" name="f_order" value="premiere"{% if filters.f_order == "premiere" %} checked{% endif %}>Premiere date</label>{% endif %}
+                        {% if source.is_none() || filters.f_order == "watch" %}<label><input type="radio" name="f_order" value="watch"{% if filters.f_order == "watch" %} checked{% endif %}>Watch order</label>{% endif %}
+                        <label><input type="radio" name="f_order" value="storylines"{% if filters.f_order == "storylines" %} checked{% endif %}>{% if has_grouped_order %}Provider relationships{% else %}Storylines{% endif %}</label>
+                    </fieldset>
+                </div>
+            </details>
+        </div>
         <noscript><button type="submit" class="btn btn-secondary">Apply filters</button></noscript>
-        <a href="?tab=releases" class="btn btn-secondary" data-franchise-reset hx-boost="false">Reset filters</a>
-        <span data-franchise-count role="status">{{ visible_releases }} of {{ total_releases }} releases</span>
     </form>
     {% if showing_guide_order %}{% if let Some((name, url)) = source %}<p class="form-hint">{% if partial_guide %}Showing the entries Ryokan can identify in this guide. {% endif %}Watch order from <a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ name }}</a>.</p>{% endif %}{% endif %}
     {% if watch_fallback %}<p class="form-hint">Ryokan could not identify one watch sequence. Releases appear in premiere order.</p>{% endif %}
@@ -128,7 +160,7 @@
     {% for section in release_sections %}
     {% let shown = section.matching_count() %}
     {% if let Some(kind) = section.kind %}
-        <details class="library-franchise-section storyline-outline" data-franchise-section{% if shown == 0 %} hidden{% else if !filters.f_q.is_empty() || (showing_guide_order && kind == &StorylineKind::Sequence) %} open{% endif %}>
+        <details class="library-franchise-section storyline-outline" data-franchise-section{% if shown == 0 %} hidden{% else if filters.is_filtered() || (showing_guide_order && kind == &StorylineKind::Sequence) %} open{% endif %}>
             <summary class="storyline-outline__summary" id="franchise-storyline-{{ loop.index }}">
                 <span class="storyline-outline__heading">{{ section.title }}</span>
                 {% if showing_guide_order && kind == &StorylineKind::SpinOff %}<span class="storyline-outline__kind">Side story</span>{% else if !showing_guide_order && section.title.as_str() != kind.label() %}<span class="storyline-outline__kind">{{ kind.label() }}</span>{% endif %}

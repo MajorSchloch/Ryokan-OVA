@@ -204,6 +204,10 @@ async fn availability_filter_is_shared_by_full_partial_list_and_grid_and_preserv
                 expected,
                 "{body}"
             );
+            if expected {
+                let episode = if range == "month" { 7 } else { 1 };
+                assert!(body.contains(&format!("href=\"/anime/anilist/100?episode={episode}\"")));
+            }
             assert!(body.contains(&format!("status={status}")));
             assert!(body.contains("monitored=true"));
             assert!(body.contains("search=Calendar"));

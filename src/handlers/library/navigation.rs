@@ -501,6 +501,18 @@ pub struct FranchiseFilters {
 }
 
 impl FranchiseFilters {
+    fn is_filtered(&self) -> bool {
+        [
+            &self.f_q,
+            &self.f_monitor,
+            &self.f_type,
+            &self.f_status,
+            &self.f_hide_unfollowed,
+        ]
+        .iter()
+        .any(|value| !value.is_empty())
+    }
+
     fn normalize(&mut self) {
         self.f_q = self.f_q.trim().to_owned();
         for (value, allowed) in [
