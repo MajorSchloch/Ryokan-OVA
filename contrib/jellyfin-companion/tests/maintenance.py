@@ -247,7 +247,7 @@ def run(args, root, container, base):
     wait_for(lambda: (1, 3) in slots() and verified({**ids, (1, 3): slots()[1, 3]})
              and os.readlink(two) == "/media/" + new.relative_to(media).as_posix(), 120)
     ids[1, 3] = slots()[1, 3]
-    assert progress(ids[1, 1], second)["PlaybackPositionTicks"] == paused["PositionTicks"]
+    assert progress(second, ids[1, 1])["PlaybackPositionTicks"] == paused["PositionTicks"]
     changed = wait_for(complete)["lastChange"]
     assert changed["title"] == title and changed["replaced"] == 1 and changed["removed"] == 0
     actions = health()["recentChanges"]
