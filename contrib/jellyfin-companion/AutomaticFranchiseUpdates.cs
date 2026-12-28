@@ -56,6 +56,12 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
                 changes.Writer.TryWrite(true);
         }
 
+        void TrackIndexUpdated(object? sender, ItemChangeEventArgs args)
+        {
+            if (args.Item is Episode { Path: { } path } && migration.AwaitingTracks(path))
+                changes.Writer.TryWrite(true);
+        }
+
         void Published(object? sender, FileSystemEventArgs args)
         {
             Protect();
@@ -99,6 +105,7 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
         void DecisionSubmitted() => changes.Writer.TryWrite(true);
         migration.Health.DecisionSubmitted += DecisionSubmitted;
         library.ItemAdded += SourceAdded;
+        library.ItemUpdated += TrackIndexUpdated;
         sessions.PlaybackStopped += PlaybackStopped;
         tasks.TaskExecuting += ScanStarting;
         tasks.TaskCompleted += ScanCompleted;
@@ -145,6 +152,7 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
         {
             tasks.TaskExecuting -= ScanStarting;
             library.ItemAdded -= SourceAdded;
+            library.ItemUpdated -= TrackIndexUpdated;
             watcher?.Dispose();
             tasks.TaskCompleted -= ScanCompleted;
             migration.Health.DecisionSubmitted -= DecisionSubmitted;

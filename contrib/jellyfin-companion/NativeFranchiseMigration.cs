@@ -7,6 +7,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Dto;
@@ -32,7 +33,7 @@ internal sealed record LibraryRollback(Guid PlanId, NativeRegistry Previous, boo
 
 public sealed partial class NativeFranchiseMigration(
     ILibraryManager library, ILibraryMonitor monitor, IUserManager users, IUserDataManager userData, ISessionManager sessions,
-    ICollectionManager collections, ITaskManager tasks, NativeLayoutState state, ILogger<NativeFranchiseMigration> log)
+    ICollectionManager collections, IMediaStreamRepository streams, ITaskManager tasks, NativeLayoutState state, ILogger<NativeFranchiseMigration> log)
 {
     private readonly SemaphoreSlim operation = new(1);
     private sealed class PlaybackConflict(string path) : InvalidOperationException("A native item already has different playback progress.")

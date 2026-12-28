@@ -17,14 +17,42 @@ internal static class WatchRoute
     internal static WatchPlan For(IReadOnlyList<GuideRelease> route, Func<GuideRelease, IReadOnlyList<WatchFile>> files,
         EpisodeAvailability availability)
     {
-        return For(route.SelectMany(release => Slots(release, files(release), availability)).ToArray());
+        return For(route.SelectMany(release => Slots(release, files(release), availability)).ToArray(),
+            ContinuationIndex(route, files));
     }
 
-    internal static WatchPlan For(Slot[] slots)
+    // A prequel can arrive after this viewer started the original series.
+    // Only pass a complete, untouched prefix explicitly linked to the next
+    // release. The full route stays available for Play All and direct starts.
+    internal static int ContinuationIndex(IReadOnlyList<GuideRelease> route, Func<GuideRelease, IReadOnlyList<WatchFile>> files)
+    {
+        var index = 0;
+        for (var i = 0; i + 1 < route.Count; i++)
+        {
+            var before = route[i];
+            var next = route[i + 1];
+            if (before.Relation != ReleaseRelation.Prequel || before.RelatedTo != next.AniListId
+                || before.Optional || next.Optional) break;
+            var covered = 0;
+            foreach (var file in files(before))
+            {
+                if (file.Played || file.Position > 0 || file.Number != covered + 1 || file.End < file.Number)
+                    return 0;
+                covered = file.End;
+                index++;
+            }
+            if (covered == 0 || covered != (before.Episodes ?? (before.Format == ReleaseFormat.Movie ? 1 : 0)))
+                break;
+            if (files(next).FirstOrDefault() is { Number: 1, Played: true }) return index;
+        }
+        return 0;
+    }
+
+    internal static WatchPlan For(Slot[] slots, int continuationIndex)
     {
         var resume = slots.Where(slot => !slot.Played && slot.Step.PositionTicks > 0)
             .OrderByDescending(slot => slot.LastPlayed).FirstOrDefault();
-        var start = resume is null ? Array.FindIndex(slots, slot => !slot.Played) : Array.IndexOf(slots, resume);
+        var start = resume is null ? Array.FindIndex(slots, continuationIndex, slot => !slot.Played) : Array.IndexOf(slots, resume);
         // A viewer may already have started the next release themselves. Only
         // pass whole unavailable releases followed by watched progress. Never
         // step over an unwatched file, a missing episode or an unknown total.

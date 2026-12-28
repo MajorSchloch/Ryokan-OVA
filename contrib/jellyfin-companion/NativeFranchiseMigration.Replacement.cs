@@ -93,8 +93,10 @@ public sealed partial class NativeFranchiseMigration
             || !CompleteRelease(season.SourceFolder, seasons)
             || !ConfirmedEpisode(layout, season, video, cursor, request.SourceProviderId)) return false;
 
-        return Readable(video.SourcePath, request.PreviousBytes)
-            && Readable(Path.Combine(season.SourceFolder, request.Staged), request.StagedBytes);
+        var staged = Path.Combine(season.SourceFolder, request.Staged);
+        if (!Readable(video.SourcePath, request.PreviousBytes) || !Readable(staged, request.StagedBytes)) return false;
+        RememberTracks(layout, video, cursor.Episodes[video.TargetPath], request.SourceProviderId, staged);
+        return true;
     }
 
     private bool ConfirmedEpisode(NativeLayout layout, NativeSeason season, NativeVideo video, SourceCursor cursor, int provider)
