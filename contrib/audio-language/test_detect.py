@@ -1,5 +1,9 @@
 """Run with python3 -B -m unittest discover -s contrib/audio-language."""
 
+import contextlib
+import io
+import os
+import subprocess
 import sys
 import unittest
 from unittest.mock import Mock, patch
@@ -16,6 +20,32 @@ def voiced(_start):
 
 
 class Sampling(unittest.TestCase):
+    @patch.object(detect, "detect")
+    def test_exit_codes_distinguish_technical_failure_and_uncertainty(self, probe):
+        args = ["/models", "/retained", "1", "2", "480"]
+        for error, code in [
+            (TimeoutError(), 75),
+            (subprocess.TimeoutExpired("ffprobe", 15), 75),
+            (detect.MediaReadError("media path"), 74),
+            (RuntimeError("detector error"), 74),
+            (FileNotFoundError("private path"), 78),
+            (ValueError("inconclusive speech"), 65),
+            (KeyError("invalid data"), 1),
+        ]:
+            probe.side_effect = error
+            with self.subTest(error=error), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(detect.main(args), code)
+                self.assertEqual(out.getvalue(), "")
+
+    @patch.object(detect, "detect", side_effect=TimeoutError)
+    def test_retry_uses_the_same_file_and_streams(self, probe):
+        args = ["/models", "/retained", "1", "2", "480"]
+        for flag in ["0", "1"]:
+            with patch.dict(os.environ, RYOKAN_AUDIO_RETRY=flag):
+                self.assertEqual(detect.main(args), 75)
+            probe.assert_called_with(detect.Path("/models"), detect.Path("/retained"),
+                                     1, 2, 480.0, retry=flag == "1")
+
     def test_selects_independent_dense_dialogue_windows(self):
         cues = list(range(0, 360, 6))
         for start in [32, 152, 272]:

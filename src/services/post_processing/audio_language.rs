@@ -25,6 +25,10 @@ use crate::services::{
 const DETECTOR: &str = include_str!("../../../contrib/audio-language/detect.py");
 pub(super) const HOLD: &str = "Import protection: audio language review. ";
 pub(super) const UNCERTAIN: &str = "Could not verify the same dialogue language in three separate samples. Review the retained audio.";
+pub(super) const TIMEOUT: &str =
+    "The audio check timed out. The original file is retained for review.";
+pub(super) const EXECUTION: &str = "The audio detector could not finish reading or processing the file. The original is retained for review.";
+pub(super) const UNAVAILABLE: &str = "The audio detector is unavailable or returned invalid data. Check the offline model and media tools.";
 pub(super) const INELIGIBLE: &str = "The file does not qualify for an audio tag correction. Normal recovery can try another source.";
 pub(super) const MISMATCH: &str = "The retained dialogue does not match the required audio. Automatic search can try another source.";
 
@@ -57,6 +61,10 @@ pub(super) struct Evidence {
     declared: Option<String>,
     detected: String,
     samples: [Sample; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retried_after: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmed_hold: Option<i64>,
     #[serde(skip)]
     policy: Policy,
 }
@@ -142,15 +150,51 @@ fn consensus(samples: &[Sample; 3], duration: f64) -> Result<&str, &'static str>
     Ok(first)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    Timeout,
+    Execution,
+    Unavailable,
+    Uncertain,
+}
+
+impl Failure {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Timeout => TIMEOUT,
+            Self::Execution => EXECUTION,
+            Self::Unavailable => UNAVAILABLE,
+            Self::Uncertain => UNCERTAIN,
+        }
+    }
+
+    fn from_exit(code: Option<i32>) -> Self {
+        match code {
+            Some(75) => Self::Timeout,
+            Some(74) | None => Self::Execution,
+            Some(65) => Self::Uncertain,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 async fn detect(
     root: &Path,
     path: &Path,
     audio: u32,
     subtitle: u32,
     duration: f64,
-) -> Result<[Sample; 3], &'static str> {
+    retry: bool,
+) -> Result<[Sample; 3], Failure> {
     #[cfg(test)]
-    if let Ok(result) = MOCK.try_with(|result| result.clone()) {
+    if let Ok(result) = MOCK.try_with(|results| {
+        let mut results = results.borrow_mut();
+        if results.len() > 1 {
+            results.remove(0)
+        } else {
+            results[0].clone()
+        }
+    }) {
         return result;
     }
     let mut child = Command::new("python3");
@@ -158,6 +202,7 @@ async fn detect(
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", "/nonexistent")
+        .env("RYOKAN_AUDIO_RETRY", if retry { "1" } else { "0" })
         .args(["-I", "-B", "-c", DETECTOR])
         .arg(root)
         .arg(path)
@@ -167,14 +212,17 @@ async fn detect(
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(100), child.output())
-        .await
-        .map_err(|_| UNCERTAIN)?
-        .map_err(|_| UNCERTAIN)?;
-    if !output.status.success() || output.stdout.len() > 2048 {
-        return Err(UNCERTAIN);
+    let output = child.output().await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => Failure::Unavailable,
+        _ => Failure::Execution,
+    })?;
+    if !output.status.success() {
+        return Err(Failure::from_exit(output.status.code()));
     }
-    serde_json::from_slice(&output.stdout).map_err(|_| UNCERTAIN)
+    if output.stdout.len() > 2048 {
+        return Err(Failure::Unavailable);
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| Failure::Unavailable)
 }
 
 async fn unchanged(path: &Path, expected: &FileIdentity) -> Result<(), &'static str> {
@@ -192,6 +240,7 @@ pub(super) async fn verify(
     source: &Path,
     info: &MediaInfo,
     cfg: &Config,
+    legacy_hold: Option<i64>,
 ) -> Result<Option<Evidence>, &'static str> {
     let policy = Policy::from_config(cfg);
     let Some((stream, subtitle, duration)) = candidate(info, &policy) else {
@@ -200,10 +249,52 @@ pub(super) async fn verify(
     let source = tokio::fs::canonicalize(source)
         .await
         .map_err(|_| UNCERTAIN)?;
-    unchanged(&source, &info.identity).await?;
-    let samples = detect(root, &source, stream, subtitle, duration).await?;
-    unchanged(&source, &info.identity).await?;
-    let detected = consensus(&samples, duration)?.to_owned();
+    // Keep the original overall wall-clock budget, including any retry or
+    // confirmation. Never re-sample a low score to get a more favorable result.
+    let mut retried_after = None;
+    let mut confirmation: Option<[Sample; 3]> = None;
+    let samples = tokio::time::timeout(Duration::from_secs(100), async {
+        loop {
+            unchanged(&source, &info.identity).await?;
+            let retry = retried_after.is_some();
+            let result = detect(root, &source, stream, subtitle, duration, retry).await;
+            unchanged(&source, &info.identity).await?;
+            let samples = match result {
+                Ok(samples) => samples,
+                Err(failure @ (Failure::Timeout | Failure::Execution)) if !retry => {
+                    tracing::warn!(
+                        ?failure,
+                        "Retrying the offline audio check once on the same file"
+                    );
+                    retried_after = Some(match failure {
+                        Failure::Timeout => "timeout",
+                        _ => "execution",
+                    });
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                Err(failure) => return Err(failure.reason()),
+            };
+            consensus(&samples, duration)?;
+            // Old releases grouped runtime errors and inconclusive speech
+            // together. Require reproducibility on the exact same windows.
+            if legacy_hold.is_some() {
+                let Some(first) = &confirmation else {
+                    confirmation = Some(samples);
+                    continue;
+                };
+                if !first.iter().zip(&samples).all(|(a, b)| {
+                    a.start == b.start && a.speech == b.speech && a.language == b.language
+                }) {
+                    return Err(UNCERTAIN);
+                }
+            }
+            return Ok(samples);
+        }
+    })
+    .await
+    .map_err(|_| TIMEOUT)??;
+    let detected = samples[0].language.clone();
     if !policy
         .required_audio_languages
         .iter()
@@ -219,6 +310,8 @@ pub(super) async fn verify(
         declared: info.audio[0].language.clone(),
         detected,
         samples,
+        retried_after,
+        confirmed_hold: legacy_hold,
         policy,
     }))
 }
@@ -310,7 +403,7 @@ impl Import<'_> {
                 Err(reason)
             };
         }
-        match verify(&root, source, &info, cfg).await {
+        match verify(&root, source, &info, cfg, None).await {
             Ok(found) => Ok(found),
             Err(MISMATCH) => {
                 self.record(db, "Checked", MISMATCH).await;
@@ -516,25 +609,36 @@ impl Staged {
 
 #[cfg(test)]
 tokio::task_local! {
-    static MOCK: Result<[Sample; 3], &'static str>;
+    static MOCK: std::cell::RefCell<Vec<Result<[Sample; 3], Failure>>>;
 }
 
 #[cfg(test)]
 pub(super) async fn simulate<T>(language: Option<&str>, action: impl Future<Output = T>) -> T {
-    MOCK.scope(
-        language
-            .map(|l| {
-                [80., 500., 1000.].map(|start| Sample {
-                    start,
-                    speech: 10.,
-                    language: l.into(),
-                    score: 0.99,
-                })
-            })
-            .ok_or(UNCERTAIN),
-        action,
-    )
-    .await
+    simulate_checks(&[language.ok_or(UNCERTAIN)], Box::pin(action)).await
+}
+
+#[cfg(test)]
+pub(super) async fn simulate_checks<T>(
+    checks: &[Result<&str, &str>],
+    action: impl Future<Output = T>,
+) -> T {
+    let results = checks
+        .iter()
+        .map(|check| match *check {
+            Ok(l) => Ok([80., 500., 1000.].map(|start| Sample {
+                start,
+                speech: 10.,
+                language: l.into(),
+                score: 0.99,
+            })),
+            Err(TIMEOUT) => Err(Failure::Timeout),
+            Err(EXECUTION) => Err(Failure::Execution),
+            Err(UNCERTAIN) => Err(Failure::Uncertain),
+            _ => Err(Failure::Unavailable),
+        })
+        .collect();
+    MOCK.scope(std::cell::RefCell::new(results), Box::pin(action))
+        .await
 }
 
 #[cfg(test)]

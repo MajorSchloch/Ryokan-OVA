@@ -41,7 +41,10 @@ async fn latest(db: &SqlitePool, ids: &[i64]) -> Result<Vec<FailedCheck>, sqlx::
         )
         SELECT r.series_id, r.episode,
             (SELECT review.reason FROM library_activity review WHERE review.grab_id=g.id
-                 AND review.action='Held' AND review.operation_key='audio-retry:'||a.id||':'||r.episode||':done') AS audio_hold,
+                 AND review.series_id=r.series_id AND review.action='Held'
+                 AND review.operation_key IN ('audio-retry:'||a.id||':'||r.episode||':done',
+                                              'audio-retry:'||a.id||':'||r.episode||':recheck')
+                 ORDER BY review.id DESC LIMIT 1) AS audio_hold,
             CASE WHEN a.detail<>g.torrent_name AND json_valid(a.detail) THEN
                 CASE WHEN json_extract(a.detail,'$.release')=g.torrent_name
                       AND json_extract(a.detail,'$.completed_at')=g.completed_seen_at
