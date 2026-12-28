@@ -16,6 +16,7 @@ struct FailedCheck {
     episode: i32,
     check_kind: Option<String>,
     legacy_reason: Option<String>,
+    audio_hold: Option<String>,
 }
 
 // Rank attempts *before* selecting failures. A later grab, including one
@@ -39,6 +40,8 @@ async fn latest(db: &SqlitePool, ids: &[i64]) -> Result<Vec<FailedCheck>, sqlx::
             WHERE e.type='integer' AND e.value BETWEEN 1 AND 2147483647
         )
         SELECT r.series_id, r.episode,
+            (SELECT review.reason FROM library_activity review WHERE review.grab_id=g.id
+                 AND review.action='Held' AND review.operation_key='audio-retry:'||a.id||':'||r.episode||':done') AS audio_hold,
             CASE WHEN a.detail<>g.torrent_name AND json_valid(a.detail) THEN
                 CASE WHEN json_extract(a.detail,'$.release')=g.torrent_name
                       AND json_extract(a.detail,'$.completed_at')=g.completed_seen_at
@@ -150,6 +153,11 @@ pub(super) async fn explain(
         if status.timing == RetryTiming::Checking
             || (status.timing == RetryTiming::Blocked && status.reason != super::RETRY_DISABLED)
         {
+            continue;
+        }
+        if let Some(reason) = failure.audio_hold {
+            status.timing = RetryTiming::Blocked;
+            status.reason = reason;
             continue;
         }
         if !cfg.auto_redownload_failed {

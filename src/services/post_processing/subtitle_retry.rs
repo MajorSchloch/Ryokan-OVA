@@ -1,11 +1,11 @@
-//! A partially imported backfill is terminal for acquisition. Revisit only
-//! the retained file whose dialogue inspection ran out of time. Keep the
-//! original hold as the durable receipt and never reopen the client job.
+//! Revisit a specific retained file after a subtitle timeout or a recorded
+//! dialogue audio rejection. Reuse the frozen selection, never reopen a job.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use sqlx::SqlitePool;
 
+use super::audio_language;
 use super::subtitle_guard::{self, unlabelled};
 use super::{
     ImportOutcome, ImportUpdates, import_torrent, ready_wanted_video_indices,
@@ -35,6 +35,8 @@ struct Hold {
     coverage: String,
     paths: String,
     attempt: i32,
+    #[sqlx(default)]
+    audio: bool,
 }
 
 async fn due(db: &SqlitePool, hold_id: Option<i64>) -> Result<Option<Hold>, String> {
@@ -46,11 +48,43 @@ async fn due(db: &SqlitePool, hold_id: Option<i64>) -> Result<Option<Hold>, Stri
         .map_err(|e| e.to_string())
 }
 
+async fn audio_due(
+    db: &SqlitePool,
+    slot: Option<(i64, i32)>,
+    include_waiting: bool,
+) -> Result<Option<Hold>, String> {
+    sqlx::query_as(include_str!("audio_retry.sql"))
+        .bind(slot.map(|s| s.0))
+        .bind(slot.map(|s| s.1))
+        .bind(grabs::REQUIREMENTS_FAILURE)
+        .bind(include_waiting)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) async fn checking_audio(
+    db: &SqlitePool,
+    cfg: &config::Config,
+    sid: i64,
+    ep: i32,
+) -> Result<bool, String> {
+    Ok(cfg.post_processing_enabled
+        && matches!(cfg.post_processing_mode.as_str(), "hardlink" | "copy")
+        && audio_language::model_dir().is_some()
+        && audio_due(db, Some((sid, ep)), true).await?.is_some())
+}
+
+enum Inspection {
+    Subtitle(unlabelled::EnglishDialogue),
+    Audio(Box<audio_language::Evidence>),
+}
+
 pub(super) struct Verified {
     hold: Hold,
     source: PathBuf,
     identity: media_info::FileIdentity,
-    dialogue: unlabelled::EnglishDialogue,
+    inspection: Inspection,
 }
 
 impl Verified {
@@ -77,7 +111,17 @@ impl Verified {
         {
             return Err("The inspected subtitle source changed.".into());
         }
-        Ok(self.dialogue.clone())
+        match &self.inspection {
+            Inspection::Subtitle(dialogue) => Ok(dialogue.clone()),
+            Inspection::Audio(_) => Err("Audio evidence cannot verify subtitles.".into()),
+        }
+    }
+
+    pub(super) fn audio(&self) -> Option<&audio_language::Evidence> {
+        match &self.inspection {
+            Inspection::Audio(evidence) => Some(evidence),
+            _ => None,
+        }
     }
 
     // Neither ordinary stamp is safe here. A one-file replay must preserve
@@ -142,7 +186,12 @@ impl Hold {
     }
 
     async fn still_current(&self, db: &SqlitePool) -> Result<bool, String> {
-        Ok(due(db, Some(self.hold_id)).await?.as_ref() == Some(self)
+        let current = if self.audio {
+            audio_due(db, Some((self.series_id, self.episode)), false).await?
+        } else {
+            due(db, Some(self.hold_id)).await?
+        };
+        Ok(current.as_ref() == Some(self)
             && pending_grabs::get_by_hash(db, &self.hash).await?.is_none()
             && !grabs::is_blocklisted_for(db, &self.hash, Some(self.series_id))
                 .await
@@ -243,7 +292,7 @@ async fn attempt(
         let span = mapping.resolve_bound_file(&f.name)?;
         if (span.first..=span.last).contains(&hold.episode) {
             if span.first != span.last || matched.is_some() {
-                return Err("Subtitle retry requires one file for one episode.".into());
+                return Err("Retained retry requires one file for one episode.".into());
             }
             matched = Some(f);
         }
@@ -282,9 +331,22 @@ async fn attempt(
     // Slow extraction precedes the import lock. Re-read the owner, settings
     // and client after it. import_torrent revalidates the full manifest and
     // selection before restricting the ordinary import to the one held slot.
-    let dialogue = unlabelled::verify(&source, &info, true)
-        .await?
-        .ok_or("Unlabelled dialogue unavailable.")?;
+    let inspection = if hold.audio {
+        let root = audio_language::model_dir().ok_or(audio_language::UNCERTAIN)?;
+        let effective =
+            crate::services::language_preferences::effective_config(db, cfg, hold.series_id)
+                .await?;
+        let evidence = audio_language::verify(&root, &source, &info, &effective)
+            .await?
+            .ok_or(audio_language::INELIGIBLE)?;
+        Inspection::Audio(Box::new(evidence))
+    } else {
+        Inspection::Subtitle(
+            unlabelled::verify(&source, &info, true)
+                .await?
+                .ok_or("Unlabelled dialogue unavailable.")?,
+        )
+    };
     let fresh = config::get_config(db)
         .await
         .map_err(|e| e.to_string())?
@@ -307,7 +369,7 @@ async fn attempt(
         hold,
         source,
         identity: info.identity,
-        dialogue,
+        inspection,
     };
     import_torrent(
         state,
@@ -328,6 +390,13 @@ pub(super) async fn run_due(state: &AppState, cfg: &config::Config, updates: &mu
     if !matches!(cfg.post_processing_mode.as_str(), "hardlink" | "copy") {
         return;
     }
+    if audio_language::model_dir().is_some() {
+        match audio_due(&state.db, None, false).await {
+            Ok(Some(hold)) => run_one(state, cfg, updates, hold).await,
+            Ok(None) => (),
+            Err(e) => tracing::warn!(%e,"Could not check retained audio retries"),
+        }
+    }
     let hold = match due(&state.db, None).await {
         Ok(Some(hold)) => hold,
         Ok(None) => return,
@@ -336,6 +405,11 @@ pub(super) async fn run_due(state: &AppState, cfg: &config::Config, updates: &mu
             return;
         }
     };
+    run_one(state, cfg, updates, hold).await;
+}
+
+async fn run_one(state: &AppState, cfg: &config::Config, updates: &mut ImportUpdates, hold: Hold) {
+    let audio = hold.audio;
     let (id, grab, series, episode, n) = (
         hold.hold_id,
         hold.grab_id,
@@ -351,6 +425,36 @@ pub(super) async fn run_due(state: &AppState, cfg: &config::Config, updates: &mu
         Ok(_) => "The original pack could not be imported safely.".to_string(),
         Err(e) => e,
     };
+    if audio {
+        let (suffix, action, reason) = match (error.as_str(), n) {
+            (CLIENT_UNAVAILABLE, 1) => (
+                "1",
+                "Held",
+                "The original client is unavailable. Retrying the retained audio check in 15 minutes.",
+            ),
+            (audio_language::INELIGIBLE, _) => ("done", "Checked", audio_language::INELIGIBLE),
+            (audio_language::MISMATCH, _) => ("done", "Checked", audio_language::MISMATCH),
+            (audio_language::UNCERTAIN, _) => ("done", "Held", audio_language::UNCERTAIN),
+            _ => (
+                "done",
+                "Held",
+                "The retained file, selection or requirements could not be verified safely. Review the download.",
+            ),
+        };
+        tracing::info!(grab_id=grab,episode,attempt=n,%error,"Retained audio check finished without import");
+        let mut event = library_activity::Event::new(
+            format!("audio-retry:{id}:{episode}:{suffix}"),
+            action,
+            Some(series),
+            "",
+            reason,
+        );
+        event.grab_id = Some(grab);
+        event.detail =
+            serde_json::json!({"episodes":[episode],"attempt":n,"verification":id}).to_string();
+        library_activity::append(&state.db, event).await;
+        return;
+    }
     let (suffix, reason) = match (
         matches!(error.as_str(), unlabelled::TIMEOUT | CLIENT_UNAVAILABLE),
         n,

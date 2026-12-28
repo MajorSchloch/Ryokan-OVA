@@ -13,7 +13,7 @@ use crate::services::media::EpisodeSpan;
 use crate::services::media_info::{self, FileIdentity};
 use crate::services::recycle;
 
-use super::{do_file_op, extras};
+use super::{audio_language, do_file_op, extras};
 
 pub(super) mod unlabelled;
 
@@ -514,9 +514,11 @@ pub(crate) async fn import_required(
         automatic,
         EditionReview::None,
         None,
+        None,
         &mut None,
     )
     .await
+    .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -535,9 +537,14 @@ pub(super) async fn import_required_with_edition(
     automatic: bool,
     mut edition: EditionReview<'_>,
     slot: Option<super::content_guard::Slot<'_>>,
+    audio: Option<&audio_language::Import<'_>>,
     rejected_identity: &mut Option<FileIdentity>,
-) -> Result<(), String> {
-    let mut transaction = prepare_with_retry(
+) -> Result<Option<audio_language::Evidence>, String> {
+    let retry = match &edition {
+        EditionReview::PackBackfill(retry) => *retry,
+        _ => None,
+    };
+    let original = prepare_with_retry(
         db,
         cfg,
         source,
@@ -546,12 +553,47 @@ pub(super) async fn import_required_with_edition(
         span,
         videos_in_download,
         rejected_identity,
-        match &edition {
-            EditionReview::PackBackfill(retry) => *retry,
-            _ => None,
-        },
+        retry.filter(|r| r.audio().is_none()),
     )
-    .await?
+    .await;
+    // Keep the normal success path to a single inspection. Only a failed
+    // minimum check can trigger a speech check on a new download.
+    let evidence = match (retry, audio) {
+        (Some(retry), _) => retry.audio().cloned(),
+        (None, Some(guard)) if original.is_err() => guard.screen(db, cfg, source).await?,
+        _ => None,
+    };
+    let correction = if let Some(evidence) = evidence {
+        if !automatic
+            || !old_videos.is_empty()
+            || !matches!(mode, "hardlink" | "copy")
+            || slot.is_none()
+            || audio.is_none()
+        {
+            return Err(format!(
+                "{}The episode is no longer an empty slot.",
+                audio_language::HOLD
+            ));
+        }
+        Some(
+            evidence
+                .stage(db, cfg, source, dest)
+                .await
+                .map_err(|e| format!("{}{e}", audio_language::HOLD))?,
+        )
+    } else {
+        None
+    };
+    // Verify the exact bytes that will be installed. An audio correction must
+    // have its own selectable subtitles and may never borrow a different file.
+    let mut transaction = if let Some(c) = &correction {
+        *rejected_identity = None;
+        prepare_with_retry(db, cfg, &c.path, dest, &[], span, 1, &mut None, None)
+            .await
+            .map_err(|e| format!("{}{e}", audio_language::HOLD))?
+    } else {
+        original?
+    }
     .ok_or_else(|| "Subtitle requirement: policy is disabled".to_string())?;
     let mut repair = None;
     if automatic && cfg.media_requirements_enabled {
@@ -561,7 +603,9 @@ pub(super) async fn import_required_with_edition(
                     db,
                     cfg,
                     source,
-                    &transaction.source_identity,
+                    correction
+                        .as_ref()
+                        .map_or(&transaction.source_identity, |c| &c.evidence.identity),
                     transaction.observed_source.duration_seconds,
                 )
                 .await?
@@ -650,21 +694,26 @@ pub(super) async fn import_required_with_edition(
         }
     }
     let retained_retry = matches!(edition, EditionReview::PackBackfill(Some(_)));
-    if retained_retry {
+    let no_replace = retained_retry || correction.is_some();
+    if no_replace {
         if !old_videos.is_empty() {
             return Err("The missing episode already has a library file.".into());
         }
     } else {
         transaction.snapshot(old_videos).await?;
     }
-    let landing = super::staging_path(dest);
+    let landing = correction
+        .as_ref()
+        .map_or_else(|| super::staging_path(dest), |c| c.path.clone());
     // Copy mode for a move request keeps the source recoverable until
     // the complete video/subtitle bundle has committed.
     let placement_mode = if mode == "move" { "copy" } else { mode };
     let staged = async {
-        do_file_op(placement_mode, source, &landing)
-            .await
-            .map_err(|e| format!("Subtitle requirement: could not stage video: {e}"))?;
+        if correction.is_none() {
+            do_file_op(placement_mode, source, &landing)
+                .await
+                .map_err(|e| format!("Subtitle requirement: could not stage video: {e}"))?;
+        }
         transaction.check_placement(&landing).await?;
         if let EditionReview::PackBackfill(Some(retry)) = &edition {
             retry.check_before_install(db).await?;
@@ -749,7 +798,10 @@ pub(super) async fn import_required_with_edition(
                 retirement = None;
             }
         }
-        if repair.is_some() || matches!(&edition, EditionReview::PackBackfill(_)) {
+        if let (Some(c),Some(guard)) = (&correction, audio) {
+            c.recheck(db,guard,cfg,source,&landing).await.map_err(|e|format!("{}{e}",audio_language::HOLD))?;
+        }
+        if repair.is_some() || no_replace || matches!(&edition, EditionReview::PackBackfill(_)) {
             tokio::fs::hard_link(&landing, dest).await.map_err(|e| {
                 if repair.is_some() {
                     format!("{}. The replacement could not be installed safely: {e}", super::content_guard::HOLD)
@@ -776,7 +828,7 @@ pub(super) async fn import_required_with_edition(
             Err(recovery) => format!("{reason}; {recovery}"),
         });
     }
-    if let Err(reason) = transaction.commit_sidecars(retained_retry).await {
+    if let Err(reason) = transaction.commit_sidecars(no_replace).await {
         let rollback = transaction.rollback(true, repair.is_some()).await;
         return Err(match rollback {
             Ok(()) => reason,
@@ -796,7 +848,7 @@ pub(super) async fn import_required_with_edition(
         )
         .await;
     }
-    Ok(())
+    Ok(correction.map(|c| c.evidence))
 }
 
 /// Safe same-download walk for manual import and client-less imports.
@@ -885,6 +937,7 @@ mod tests {
                 1,
                 true,
                 EditionReview::None,
+                None,
                 None,
                 &mut failed_identity,
             )

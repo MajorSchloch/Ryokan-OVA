@@ -212,6 +212,11 @@ pub(crate) async fn retry_policy(
     if let Some((id, state, reason, retired_stall)) =
         last.as_ref().filter(|(_, state, ..)| state != "pending")
     {
+        if state == "imported"
+            && crate::services::post_processing::checking_audio(db, cfg, sid, ep).await?
+        {
+            return Err("Waiting for the retained audio language check.".into());
+        }
         let partial_attempts = retry::partial_import_attempts(db, sid, ep)
             .await
             .map_err(|error| error.to_string())?;

@@ -1,6 +1,7 @@
 use super::*;
 use crate::models::{config, episode_tags, media_probe_cache};
 use crate::services::media_info::FileIdentity;
+use crate::services::post_processing::audio_language;
 use crate::services::post_processing::subtitle_guard::unlabelled;
 use crate::services::release_numbering::ReleaseMapping;
 use crate::services::source_numbering::{DomainEntry, prepare_review, tests::domain};
@@ -28,6 +29,14 @@ async fn receipts(db: &sqlx::SqlitePool) -> (String, String) {
 }
 
 async fn fixture(real_track: bool) -> Fixture {
+    pack(real_track, false).await
+}
+
+async fn pack(real_track: bool, audio: bool) -> Fixture {
+    make_pack(real_track, audio.then_some(2)).await
+}
+
+async fn make_pack(real_track: bool, mislabeled_from: Option<i32>) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let downloads = root.join("downloads");
@@ -114,7 +123,8 @@ async fn fixture(real_track: bool) -> Fixture {
         .await
         .unwrap();
         let path = downloads.join(name);
-        if real_track && ep == 2 {
+        let mislabeled = mislabeled_from.is_some_and(|first| ep >= first);
+        if real_track && ep == 2 || mislabeled {
             let text = root.join("dialogue.srt");
             std::fs::write(&text, unlabelled::tests::english()).unwrap();
             assert!(
@@ -150,9 +160,17 @@ async fn fixture(real_track: bool) -> Fixture {
                         "-c:s",
                         "ass",
                         "-metadata:s:a:0",
-                        "language=jpn",
+                        if mislabeled {
+                            "language=zho"
+                        } else {
+                            "language=jpn"
+                        },
                         "-metadata:s:s:0",
-                        "language=und"
+                        if mislabeled {
+                            "language=eng"
+                        } else {
+                            "language=und"
+                        }
                     ])
                     .arg(&path)
                     .status()
@@ -177,7 +195,14 @@ async fn fixture(real_track: bool) -> Fixture {
             &facts.to_string(),
         )
         .await;
-        if ep == 2 {
+        if mislabeled {
+            // Use real probe data and real media for both stream-copy passes.
+            sqlx::query("DELETE FROM media_probe_cache WHERE path=?")
+                .bind(path.to_string_lossy())
+                .execute(&db)
+                .await
+                .unwrap();
+        } else if ep == 2 {
             unlabelled::tests::timed_out(&identity);
         }
         files.push(DownloadFile {
@@ -188,6 +213,15 @@ async fn fixture(real_track: bool) -> Fixture {
     let client = Arc::new(BatchClient::new(complete_torrent(HASH, &downloads), files));
     let state = build_test_app_state(db.clone(), Some(client.clone()));
     post_processing::run_once(&state).await;
+    if mislabeled_from.is_some() {
+        return Fixture {
+            _temp: temp,
+            state,
+            client,
+            library,
+            sid,
+        };
+    }
     assert_eq!(receipts(&db).await.0, format!("{{\"{sid}\":[1,3]}}"));
     let reason: String = sqlx::query_scalar(
         "SELECT reason FROM library_activity WHERE operation_key GLOB 'subtitle-hold:*'",
@@ -392,4 +426,194 @@ async fn retained_retry_preserves_new_files_and_applies_current_audio_and_qualit
         assert_eq!(receipts(db).await, before);
         assert_eq!(f.client.writes.load(Ordering::SeqCst), 0);
     }
+}
+
+async fn verification_events(db: &sqlx::SqlitePool) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT action,reason FROM library_activity ORDER BY id")
+        .fetch_all(db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn retained_audio_checks_one_failed_slot_at_a_time_without_client_writes() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let _guard = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = pack(true, true).await;
+    let db = &f.state.db;
+    let sid = f.sid;
+    let (coverage, paths) = receipts(db).await;
+    assert_eq!(
+        coverage,
+        format!("{{\"{sid}\":[1]}}"),
+        "{:?}",
+        verification_events(db).await
+    );
+    let sources: Vec<String> = serde_json::from_str(&paths).unwrap();
+    let original = Path::new(&f.client.torrent.save_path).join(&f.client.files[1].name);
+    let before = std::fs::read(&original).unwrap();
+    let cfg = config::get_config(db).await.unwrap().unwrap();
+    let retry = || post_processing::run_once(&f.state);
+    audio_language::simulate(Some("ja"), async {
+        assert!(
+            post_processing::checking_audio(db, &cfg, sid, 2)
+                .await
+                .unwrap()
+        );
+        assert!(
+            crate::services::recent_episodes::retry_policy(db, &cfg, sid, 2)
+                .await
+                .err()
+                .unwrap()
+                .contains("audio language check")
+        );
+        retry().await;
+    })
+    .await;
+    assert_eq!(
+        receipts(db).await.0,
+        format!("{{\"{sid}\":[1,2]}}"),
+        "{:?}",
+        verification_events(db).await
+    );
+    let installed:String=sqlx::query_scalar("SELECT json_extract(detail,'$.installed_path') FROM library_activity WHERE action='Imported' AND json_extract(detail,'$.audio_verification.detected')='ja'").fetch_one(db).await.unwrap();
+    let info = crate::services::media_info::inspect(db, Path::new(&installed))
+        .await
+        .unwrap();
+    assert_eq!(info.audio[0].language.as_deref(), Some("ja"));
+    assert_eq!(info.subtitles[0].language.as_deref(), Some("en"));
+    assert_eq!(std::fs::read(&original).unwrap(), before);
+    assert_ne!(
+        info.identity,
+        FileIdentity::from_metadata(&original.metadata().unwrap()).unwrap()
+    );
+    audio_language::simulate(Some("ja"), retry()).await;
+    let after = receipts(db).await;
+    assert_eq!(after.0, format!("{{\"{sid}\":[1,2,3]}}"));
+    let merged: Vec<String> = serde_json::from_str(&after.1).unwrap();
+    assert_eq!(merged.len(), 3);
+    assert!(merged.starts_with(&sources));
+    audio_language::simulate(None, retry()).await;
+    assert_eq!(receipts(db).await, after);
+    assert_eq!(collect_files(&f.library, "mkv").len(), 3);
+    let history: Vec<i32>=sqlx::query_scalar("SELECT episode_number FROM episode_grab_history WHERE state='completed' ORDER BY episode_number").fetch_all(db).await.unwrap();
+    assert_eq!(history, [1, 2, 3]);
+    assert_eq!(f.client.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn retained_audio_ambiguity_stays_held_but_real_mismatch_allows_another_source() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let _guard = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = pack(true, true).await;
+    let db = &f.state.db;
+    let cfg = config::get_config(db).await.unwrap().unwrap();
+    let before = receipts(db).await;
+    for lang in [None, Some("zh"), Some("ja")] {
+        audio_language::simulate(lang, post_processing::run_once(&f.state)).await;
+    }
+    assert_eq!(receipts(db).await, before);
+    assert_eq!(collect_files(&f.library, "mkv").len(), 1);
+    let events = verification_events(db).await;
+    assert!(
+        events
+            .iter()
+            .any(|(a, r)| a == "Held" && r == audio_language::UNCERTAIN),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(a, r)| a == "Checked" && r == audio_language::MISMATCH),
+        "{events:?}"
+    );
+    assert!(
+        crate::services::recent_episodes::retry_policy(db, &cfg, f.sid, 2)
+            .await
+            .is_err()
+    );
+    assert!(
+        crate::services::recent_episodes::retry_policy(db, &cfg, f.sid, 3)
+            .await
+            .is_ok()
+    );
+    assert_eq!(f.client.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn fresh_audio_correction_keeps_originals_out_of_cleanup_and_unverified_seeding() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let _guard = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = audio_language::simulate(Some("ja"), pack(true, true)).await;
+    let db = &f.state.db;
+    assert_eq!(
+        collect_files(&f.library, "mkv").len(),
+        3,
+        "{:?}",
+        verification_events(db).await
+    );
+    let mode: String = sqlx::query_scalar("SELECT import_mode FROM grabbed_torrents")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(mode, "protected");
+    assert_eq!(f.client.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn fresh_audio_unresolved_pack_stops_after_one_check_per_slot() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let _guard = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = audio_language::simulate(None, make_pack(true, Some(1))).await;
+    let db = &f.state.db;
+    // A second pass would resolve every file if the detector ran again.
+    audio_language::simulate(Some("ja"), post_processing::run_once(&f.state)).await;
+    assert!(collect_files(&f.library, "mkv").is_empty());
+    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM library_activity WHERE operation_key GLOB 'audio-check:*' AND action='Held'").fetch_one(db).await.unwrap();
+    assert_eq!(count, 3, "{:?}", verification_events(db).await);
+    let status: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(status, "pending");
+    assert_eq!(f.client.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn retained_audio_ineligible_minimum_does_not_block_replacement() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let _guard = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = pack(true, true).await;
+    let db = &f.state.db;
+    let before = receipts(db).await;
+    sqlx::query("UPDATE config SET minimum_resolution='1080'")
+        .execute(db)
+        .await
+        .unwrap();
+    audio_language::simulate(Some("ja"), post_processing::run_once(&f.state)).await;
+    assert_eq!(receipts(db).await, before);
+    let events = verification_events(db).await;
+    assert!(
+        events
+            .iter()
+            .any(|(a, r)| a == "Checked" && r == audio_language::INELIGIBLE),
+        "{events:?}"
+    );
+    let cfg = config::get_config(db).await.unwrap().unwrap();
+    assert!(
+        crate::services::recent_episodes::retry_policy(db, &cfg, f.sid, 2)
+            .await
+            .is_ok()
+    );
+    assert_eq!(f.client.writes.load(Ordering::SeqCst), 0);
 }
