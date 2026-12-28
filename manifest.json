@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.3.0",
+        "changelog": "Wait for playing and paused viewers before updating their series. Recover interrupted updates after playback stops. Companion settings now show recent automatic changes, pending work and issues needing attention.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.3/Jellyfin.Plugin.RyokanCompanion-v0.18.3.zip",
+        "checksum": "3f91572d67944e3bf450beeffe5c40f1",
+        "timestamp": "2026-12-28T21:22:27Z"
+      },
+      {
         "version": "0.18.2.0",
         "changelog": "Keep remembered audio and subtitles through a Jellyfin restart during replacement. Check native episode order after library changes and repair verified numbering errors. Locked and uncertain entries stay untouched.",
         "targetAbi": "12.4.0.0",
