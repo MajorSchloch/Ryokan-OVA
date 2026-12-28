@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.1.0",
+        "changelog": "Keep remembered audio and subtitles when a verified Ryokan upgrade reorders tracks. Next Up keeps your place when a complete prequel arrives. Optional films resume separately in Continue Watching.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.1/Jellyfin.Plugin.RyokanCompanion-v0.18.1.zip",
+        "checksum": "6b5f08c9e03358ab3d321f953c009097",
+        "timestamp": "2026-12-28T13:09:04Z"
+      },
+      {
         "version": "0.18.0.0",
         "changelog": "Keep grouped episodes playable during same-format upgrades. Ryokan waits for Companion to confirm the staged replacement and retries while the series is playing or verification is unavailable. Update Ryokan as well to enable this protection.",
         "targetAbi": "12.4.0.0",
