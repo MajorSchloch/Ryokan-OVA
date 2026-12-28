@@ -14,7 +14,7 @@ permissions:
 jobs:
   watch-route:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: contrib/jellyfin-companion
@@ -41,6 +41,7 @@ jobs:
       - run: python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
       - run: python3 tests/native_routes.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
       - run: python3 tests/late_releases.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+      - run: python3 tests/watch_audit.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
       - run: python3 tests/watch_gaps.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
       - run: python3 tests/single_release.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
       - run: python3 tests/episode_titles.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
@@ -52,7 +53,7 @@ jobs:
 
   recovery:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 22
     defaults:
       run:
         working-directory: contrib/jellyfin-companion

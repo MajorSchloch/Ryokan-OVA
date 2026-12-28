@@ -56,15 +56,22 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
                 changes.Writer.TryWrite(true);
         }
 
-        void TrackIndexUpdated(object? sender, ItemChangeEventArgs args)
+        void GroupChanged(object? sender, ItemChangeEventArgs args)
         {
-            if (args.Item is Episode { Path: { } path } && migration.AwaitingTracks(path))
+            // A targeted metadata refresh can change an episode's position
+            // without a scan, a new ID or a new catalog. Coalesce the burst.
+            if (args.Item is Episode or Season && args.Item.Path is { Length: > 0 } path
+                && NativeViewBuilder.IsBelow(path, NativeLayoutState.LibraryPath))
+            {
+                migration.RequestOrderCheck();
                 changes.Writer.TryWrite(true);
+            }
         }
 
         void Published(object? sender, FileSystemEventArgs args)
         {
             Protect();
+            migration.RequestOrderCheck();
             changes.Writer.TryWrite(true);
         }
 
@@ -97,6 +104,7 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
             if (args.Task.ScheduledTask.Key == "RefreshLibrary"
                 && args.Result.Status is TaskCompletionStatus.Completed or TaskCompletionStatus.Cancelled)
             {
+                migration.RequestOrderCheck();
                 changes.Writer.TryWrite(true);
             }
         }
@@ -105,7 +113,9 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
         void DecisionSubmitted() => changes.Writer.TryWrite(true);
         migration.Health.DecisionSubmitted += DecisionSubmitted;
         library.ItemAdded += SourceAdded;
-        library.ItemUpdated += TrackIndexUpdated;
+        library.ItemAdded += GroupChanged;
+        library.ItemUpdated += GroupChanged;
+        library.ItemRemoved += GroupChanged;
         sessions.PlaybackStopped += PlaybackStopped;
         tasks.TaskExecuting += ScanStarting;
         tasks.TaskCompleted += ScanCompleted;
@@ -152,7 +162,9 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
         {
             tasks.TaskExecuting -= ScanStarting;
             library.ItemAdded -= SourceAdded;
-            library.ItemUpdated -= TrackIndexUpdated;
+            library.ItemAdded -= GroupChanged;
+            library.ItemUpdated -= GroupChanged;
+            library.ItemRemoved -= GroupChanged;
             watcher?.Dispose();
             tasks.TaskCompleted -= ScanCompleted;
             migration.Health.DecisionSubmitted -= DecisionSubmitted;

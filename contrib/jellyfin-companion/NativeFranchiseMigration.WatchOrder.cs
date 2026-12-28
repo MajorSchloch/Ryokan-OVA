@@ -42,14 +42,12 @@ public sealed partial class NativeFranchiseMigration
             || NativeViewBuilder.IsBelow(item.Path, layout.SeriesPath)
             || layout.Seasons.Any(season => NativeViewBuilder.IsBelow(item.Path, season.SourceFolder))));
 
-    private async Task UpdateWatchOrder(FranchiseCatalog catalog, List<string> held, SyncPass pass, CancellationToken token)
+    private async Task UpdateWatchOrder(FranchiseCatalog catalog, HashSet<string> scope, List<string> held, SyncPass pass, CancellationToken token)
     {
         foreach (var group in state.Registry().Groups.Where(group => group.Guide is not null))
         {
             var guide = group.Guide!;
-            if (pass.DeferredMaintenance.Contains(guide.FranchiseId)) continue;
-            var scope = Plugin.Instance.Configuration.AutomaticFranchiseIds;
-            if (scope.Length != 0 && !scope.Contains(guide.FranchiseId, StringComparer.Ordinal)) continue;
+            if (!ReadyForOrderCheck(guide, scope, pass)) continue;
             var enrolled = NativeWatchOrder.Enrolled(guide.FranchiseId);
             var before = group.Features ?? [];
             if (!enrolled && before.Length == 0) continue;

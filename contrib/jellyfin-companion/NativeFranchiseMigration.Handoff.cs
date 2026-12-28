@@ -84,6 +84,11 @@ public sealed partial class NativeFranchiseMigration
             || library.GetItemById(episode.ParentId) is not Season parent || !NativeViewBuilder.HasProvider(parent, provider))
             return false;
 
+        return PublishedEpisode(season, video, path, provider);
+    }
+
+    private static bool PublishedEpisode(NativeSeason season, NativeVideo video, string path, int provider)
+    {
         // NFO numbers are release-relative. A grouped season may have a
         // completely different number. Never infer the slot from a filename.
         if (!CheckEpisodeEvidence(path, video, provider, indexed: false)

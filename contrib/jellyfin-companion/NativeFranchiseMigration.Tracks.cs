@@ -1,7 +1,5 @@
-using System.Collections.Concurrent;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Persistence;
-using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging;
 
@@ -9,15 +7,13 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 
 public sealed partial class NativeFranchiseMigration
 {
-    // Keep only transient observations across a confirmed Ryokan handoff.
-    // Readiness never edits the library or playback data. The operation lock
-    // serializes these snapshots with the regular post-indexing check.
-    private sealed record Choice(Guid UserId, int? Audio, int? Subtitle, UpdateUserItemDataDto Progress);
-    private sealed record TrackChange(string Series, int Provider, int Number, Guid Original, long? OldSize, DateTime OldModified,
-        string Staged, long Bytes, DateTime Modified, DateTime Until, Track[] Before, Choice[] Viewers);
-    private readonly ConcurrentDictionary<string, TrackChange> pendingTracks = new(StringComparer.Ordinal);
-
-    internal bool AwaitingTracks(string path) => pendingTracks.ContainsKey(path);
+    // The operation lock serializes the private handoff journal with the
+    // post-indexing check. Keep only a fingerprint of a viewer's progress.
+    private sealed record Choice(Guid UserId, int? Audio, int? Subtitle, string Progress);
+    private sealed record TrackChange(string Series, string Franchise, int Release, int Provider, int Number,
+        long Revision, Guid Original, string OriginalTarget, string Staged, long Bytes, DateTime Modified,
+        string Sample, DateTime Until, Track[] Before, Choice[] Viewers, DateTime? UnchangedSince = null);
+    private readonly Dictionary<string, TrackChange> pendingTracks = new(StringComparer.Ordinal);
 
     private sealed record Track(int Index, MediaStreamType Kind, string Language, string Title, bool Forced, bool HearingImpaired);
 
@@ -62,58 +58,106 @@ public sealed partial class NativeFranchiseMigration
             .Select(s => s.Path)) && files.All(File.Exists);
     }
 
-    private void RememberTracks(NativeLayout layout, NativeVideo video, Guid id, int provider, string staged)
+    // Jellyfin can update the item's size and date before replacing its stream
+    // rows. Require two stable observations before retiring a no-op handoff.
+    // A later replacement can make the second observation without waiting
+    // for the periodic check. Start the clock only after publication.
+    private bool StableTrackLayout(string target, TrackChange change)
     {
-        var target = Path.ChangeExtension(video.TargetPath, Path.GetExtension(staged[..^".ryokan-new".Length]));
-        pendingTracks.TryRemove(target, out _);
+        if (change.UnchangedSince is { } since) return DateTime.UtcNow >= since.AddMinutes(2);
+        SaveTracks(target, change with { UnchangedSince = DateTime.UtcNow });
+        return false;
+    }
+
+    private bool RememberTracks(NativeLayout layout, NativeSeason season, NativeVideo video, SourceCursor cursor,
+        int provider, string staged)
+    {
+        var id = cursor.Episodes[video.TargetPath];
         try
         {
-            if (library.GetItemById(id) is not Episode episode || episode.PrimaryVersionId.HasValue) return;
+            if (!LoadTrackChanges() || library.GetItemById(id) is not Episode episode || episode.PrimaryVersionId.HasValue)
+                return false;
+            foreach (var (target, prior) in pendingTracks)
+            {
+                if ((target != video.TargetPath && prior.Original != id) || prior.Staged == staged) continue;
+                // Never snapshot the old stream numbers for a second handoff
+                // before the first has been applied. An abandoned stage is safe
+                // to forget if the original file is still in place.
+                if (File.Exists(prior.Staged)) return false;
+                if (MatchesStage(new FileInfo(video.SourcePath), prior))
+                {
+                    if (target != video.TargetPath || id != prior.Original || episode.Size != prior.Bytes) return false;
+                    var indexed = IndexedStreams(id);
+                    if (!SidecarsIndexed(video, indexed) || !Tracks(indexed).SequenceEqual(prior.Before)
+                        || !StableTrackLayout(target, prior)) return false;
+                }
+                ForgetTracks(target);
+            }
+            var destination = TrackDestination(video.TargetPath, staged);
             var choices = new List<Choice>();
             foreach (var viewer in users.GetUsers())
             {
                 if (userData.GetUserData(viewer, episode) is not { } prior) continue;
                 var audio = viewer.RememberAudioSelections ? prior.AudioStreamIndex : null;
                 var subs = viewer.RememberSubtitleSelections ? prior.SubtitleStreamIndex : null;
-                if (audio.HasValue || subs.HasValue)
-                    choices.Add(new(viewer.Id, audio, subs, Capture(prior)));
+                var progress = Capture(prior);
+                if (audio.HasValue || subs.HasValue || (destination != video.TargetPath && HasHistory(progress)))
+                    choices.Add(new(viewer.Id, audio, subs, Fingerprint(progress)));
             }
-            if (choices.Count == 0) return;
+            if (choices.Count == 0)
+            {
+                if (pendingTracks.ContainsKey(destination)) ForgetTracks(destination);
+                return true;
+            }
             var file = new FileInfo(staged);
             var before = Tracks(IndexedStreams(id));
-            if (before.Length == 0) return;
-            pendingTracks[target] = new(layout.SeriesPath, provider, video.Number, id, episode.Size, episode.DateModified,
-                staged, file.Length, file.LastWriteTimeUtc, DateTime.UtcNow.AddHours(24), before, choices.ToArray());
+            if (before.Length == 0 && choices.Any(c => c.Audio.HasValue || c.Subtitle.HasValue)) return false;
+            SaveTracks(destination, new(layout.SeriesPath, layout.FranchiseId, season.AniListId, provider, video.Number,
+                cursor.Revision, id, video.TargetPath, staged, file.Length, file.LastWriteTimeUtc,
+                TrackSample(file), DateTime.UtcNow.AddHours(24), before, choices.ToArray()));
+            return true;
         }
         catch (Exception error)
         {
-            log.LogWarning(error, "Could not read the previous track selections for this replacement");
+            log.LogWarning(error, "Could not preserve track selections. Deferring the replacement.");
+            return false;
         }
     }
 
     private void RestoreTracks(NativeRegistration group, SourceCursor cursor)
     {
-        if (pendingTracks.IsEmpty) return;
+        if (pendingTracks.Count == 0) return;
         var layout = group.Layout;
         foreach (var (target, change) in pendingTracks)
         {
-            if (DateTime.UtcNow > change.Until) { pendingTracks.TryRemove(target, out _); continue; }
-            if (change.Series != layout.SeriesPath || !cursor.Episodes.TryGetValue(target, out var id)
+            if (DateTime.UtcNow >= change.Until || change.Series != layout.SeriesPath || change.Franchise != layout.FranchiseId
+                || !cursor.Episodes.TryGetValue(target, out var id)
                 || File.Exists(change.Staged) || ScanRunning() || PlayingSeries(layout)) continue;
             try
             {
                 var slots = from season in layout.Seasons
                             from video in season.Videos
-                            where video.TargetPath == target && video.Number == change.Number
+                            where season.AniListId == change.Release && video.TargetPath == target && video.Number == change.Number
                             select (season, video);
                 if (slots.ToArray() is not [var slot]
+                    || !TrackIdentity(cursor, target, id, change)
+                    || Path.GetDirectoryName(change.Staged) != Path.GetDirectoryName(slot.video.SourcePath)
                     || group.Guide!.Releases.Single(r => r.AniListId == slot.season.AniListId).SourceProviderId != change.Provider
                     || !ConfirmedEpisode(layout, slot.season, slot.video, cursor, change.Provider)
                     || library.GetItemById(id) is not Episode episode || episode.PrimaryVersionId.HasValue
                     || new FileInfo(target).LinkTarget != slot.video.SourcePath
-                    || new FileInfo(slot.video.SourcePath) is not { Exists: true, LinkTarget: null } source
-                    || source.Length != change.Bytes || source.LastWriteTimeUtc != change.Modified
-                    || episode.Size != change.Bytes) continue;
+                    || new FileInfo(slot.video.SourcePath) is not { Exists: true, LinkTarget: null } source) continue;
+                if (!MatchesStage(source, change))
+                {
+                    ForgetTracks(target); // Cancelled or superseded before indexing.
+                    continue;
+                }
+                if (change.Viewers.All(c => !c.Audio.HasValue && !c.Subtitle.HasValue))
+                {
+                    ForgetTracks(target); // Progress verification was the only work.
+                    continue;
+                }
+                if (episode.Size != change.Bytes) continue;
 
                 // Both sides use Jellyfin's indexed language codes. FFprobe
                 // can report a different spelling (e.g. ger instead of deu).
@@ -123,8 +167,7 @@ public sealed partial class NativeFranchiseMigration
                 if (after.Length == 0) continue;
                 if (id == change.Original && after.SequenceEqual(change.Before))
                 {
-                    if (episode.Size != change.OldSize || episode.DateModified != change.OldModified)
-                        pendingTracks.TryRemove(target, out _);
+                    if (StableTrackLayout(target, change)) ForgetTracks(target);
                     continue;
                 }
                 foreach (var choice in change.Viewers)
@@ -132,7 +175,7 @@ public sealed partial class NativeFranchiseMigration
                     if (users.GetUserById(choice.UserId) is not { } viewer
                         || library.GetItemById(id) is not Episode current || current.Path != target
                         || userData.GetUserData(viewer, current) is not { } fresh
-                        || !EqualProgress(Capture(fresh), choice.Progress)) continue;
+                        || Fingerprint(Capture(fresh)) != choice.Progress) continue;
                     bool Unchanged(int? prior, int? value) => prior.HasValue &&
                         (value == prior || (id != change.Original && value is null));
                     var audio = fresh.AudioStreamIndex;
@@ -147,7 +190,7 @@ public sealed partial class NativeFranchiseMigration
                     fresh.SubtitleStreamIndex = subs;
                     userData.SaveUserData(viewer, current, fresh, UserDataSaveReason.Import, CancellationToken.None);
                 }
-                pendingTracks.TryRemove(target, out _);
+                ForgetTracks(target);
             }
             catch (Exception error)
             {
