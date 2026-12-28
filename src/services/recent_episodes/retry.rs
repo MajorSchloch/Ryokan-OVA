@@ -290,7 +290,11 @@ pub(super) async fn partial_import_attempts(
                          AND r.grabbed_at=g.grabbed_at AND r.series_id=?1 AND r.episode=?2)
           AND NOT EXISTS(SELECT 1 FROM library_activity a
                          WHERE a.series_id=?1 AND a.grab_id=g.id AND a.action='Held'
-                           AND a.occurred_at BETWEEN g.grabbed_at AND g.imported_at
+                           AND ((a.occurred_at BETWEEN g.grabbed_at AND g.imported_at
+                                 AND a.operation_key NOT LIKE 'audio-retry:%')
+                                OR EXISTS(SELECT 1 FROM library_activity v
+                                   WHERE v.operation_key='verification:'||g.id||':'||g.grabbed_at||':'||g.completed_seen_at||':'||?1
+                                     AND a.operation_key='audio-retry:'||v.id||':'||?2||':done'))
                            AND CASE WHEN json_valid(a.detail) THEN
                                CASE WHEN json_type(a.detail,'$.episodes')='array'
                                     THEN EXISTS(SELECT 1 FROM json_each(a.detail,'$.episodes') WHERE value=?2)

@@ -64,6 +64,8 @@ jobs:
           tool: cargo-nextest
       - name: Format check
         run: cargo fmt --all -- --check
+      - name: Offline speech sampling tests
+        run: python3 -m unittest discover -s contrib/audio-language
       - name: Source cleanup tests
         run: python3 -m unittest discover -s scripts/tests -p 'test_source_cleanup.py'
       - name: AniList repair tests

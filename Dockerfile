@@ -20,6 +20,7 @@ RUN cargo build --release --locked
 # include_str!("../../static/default_custom_formats.json") to embed the
 # bundled CF defaults into the binary.
 COPY src/ src/
+COPY contrib/audio-language/detect.py contrib/audio-language/detect.py
 COPY contrib/receive-only/src/payload.rs contrib/receive-only/src/payload.rs
 COPY templates/ templates/
 COPY static/ static/
@@ -43,6 +44,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ffmpeg \
     gosu \
+    python3 \
     passwd \
     && rm -rf /var/lib/apt/lists/*
 

@@ -17,6 +17,7 @@ use crate::services::upgrade::outcomes::{self, ImportRejection};
 use crate::services::{logger, media, naming, nfo};
 
 mod artwork_copy;
+mod audio_language;
 pub mod client_cleanup;
 pub(crate) mod content_guard;
 mod excluded_archives;
@@ -40,6 +41,7 @@ mod rejected_source;
 mod state;
 pub(crate) mod subtitle_guard;
 mod subtitle_retry;
+pub(crate) use subtitle_retry::checking_audio;
 pub mod temp_sweep;
 
 use artwork_copy::{copy_series_and_season_poster, copy_series_banner_and_backdrop};
@@ -1794,6 +1796,7 @@ async fn import_torrent(
         && crate::services::download_client::normalize_info_hash(&grab.hash)
             .is_some_and(|hash| hash.eq_ignore_ascii_case(torrent_hash))
         && client.protocol() == "torrent"
+        && !torrent_hash.starts_with("receive-")
         && !files_from_walk
         && matches!(cfg.post_processing_mode.as_str(), "copy" | "hardlink")
         && routes.is_empty()
@@ -2233,6 +2236,13 @@ async fn import_torrent(
     let mut imported_eps_by_series: std::collections::BTreeMap<i64, Vec<(i32, i64, String)>> =
         std::collections::BTreeMap::new();
     let mut import_activity = Vec::new();
+    let mut corrected_audio = false;
+    let automatic_audio = audio_language::model_dir().is_some()
+        && client.protocol() == "torrent"
+        && !files_from_walk
+        && replacement_episode.is_none()
+        && migration_replay.is_none()
+        && matches!(cfg.post_processing_mode.as_str(), "copy" | "hardlink");
     let mut imported_count = 0_usize;
     let mut protected_count = 0_usize;
     let mut protected_missing = false;
@@ -3056,6 +3066,7 @@ async fn import_torrent(
             return Err("Media requirements changed. The existing file was kept.".into());
         }
         let mut edition_hold = None;
+        let mut audio_receipt = None;
         let placed = if required_transaction {
             let extensions = [cfg.extra_file_extensions.as_str(), "srt,ass,ssa"].join(",");
             let extensions = extras::parse_extensions(&extensions);
@@ -3103,6 +3114,26 @@ async fn import_torrent(
                 None if edition_scope => subtitle_guard::EditionReview::Capture(&mut edition_hold),
                 None => subtitle_guard::EditionReview::None,
             };
+            let audio = (automatic_audio
+                && (completed_attempt.is_some()
+                    || subtitle_retry.is_some_and(|r| r.audio().is_some()))
+                && old_paths.is_empty()
+                && ep_num == ep_last
+                && ep_num > 0
+                && !manual_override
+                && !uses_movie_name
+                && !grouped_upgrade
+                && edition_review.is_none()
+                && reviewed_pack.is_none())
+            .then_some(audio_language::Import {
+                grab,
+                completed: completed_attempt,
+                client: client.as_ref(),
+                files: &files,
+                series: &ctx.series,
+                folder: &ctx.folder_name,
+                episode: ep_num,
+            });
             let mut rejected_identity = None;
             match subtitle_guard::import_required_with_edition(
                 &state.db,
@@ -3142,18 +3173,28 @@ async fn import_torrent(
                         && !manual_override
                         && ctx.series.allow_upgrades,
                 }),
+                audio.as_ref(),
                 &mut rejected_identity,
             )
             .await
             {
-                Ok(()) => Ok(None),
+                Ok(receipt) => {
+                    audio_receipt = receipt;
+                    Ok(None)
+                }
                 Err(reason) if subtitle_retry.is_some() => return Err(reason),
                 Err(reason)
                     if subtitle_guard::is_unlabelled_hold(&reason)
+                        || reason.starts_with(audio_language::HOLD)
                         || reason.starts_with(content_guard::HOLD) =>
                 {
                     if edition_review.is_some() {
                         return Err(reason);
+                    }
+                    if reason.starts_with(audio_language::HOLD)
+                        && let Some(check) = &audio
+                    {
+                        check.record(&state.db, "Held", &reason).await;
                     }
                     inspection_holds.push((
                         target_series_id,
@@ -3609,8 +3650,13 @@ async fn import_torrent(
                 }
                 // Tie this placement to the installed file even when no download
                 // copy is retained. A later source cleanup rechecks its identity.
-                let installed_identity = retained_cleanup::identity(&dest_video)
-                    .await
+                let installed = retained_cleanup::identity(&dest_video).await;
+                let installed_size = if audio_receipt.is_some() {
+                    installed.as_ref().map_or(file.size, |id| id.size as i64)
+                } else {
+                    file.size
+                };
+                let installed_identity = installed
                     .filter(|value| value.inode.is_some() && value.device.is_some())
                     .map(|value| value.cache_key());
                 if uses_movie_name {
@@ -3753,7 +3799,8 @@ async fn import_torrent(
                 // file reaching this point is a legitimate import,
                 // and its source path is safe to stamp.
                 imported_source_paths.push(src.display().to_string());
-                if let Some(before) = retained_input.as_ref()
+                if audio_receipt.is_none()
+                    && let Some(before) = retained_input.as_ref()
                     && let Some(pair) = retained_cleanup::Observation::capture(
                         &src,
                         &dest_video,
@@ -3990,7 +4037,7 @@ async fn import_torrent(
                         &grab.torrent_name,
                         &name_ctx.release_group,
                         &post.label(),
-                        file.size,
+                        installed_size,
                         grab.is_batch,
                     )
                     .await
@@ -4001,9 +4048,12 @@ async fn import_torrent(
                     imported_eps_by_series
                         .entry(target_series_id)
                         .or_default()
-                        .push((ep, file.size, dest_basename.clone()));
+                        .push((ep, installed_size, dest_basename.clone()));
                 }
 
+                let audio_reason = audio_receipt
+                    .as_ref()
+                    .map(audio_language::Evidence::explanation);
                 let mut event = crate::models::library_activity::Event::new(
                     format!(
                         "import:{}:{}:{}:{}",
@@ -4012,7 +4062,9 @@ async fn import_torrent(
                     if is_upgrade { "Upgraded" } else { "Imported" },
                     Some(target_series_id),
                     &ctx.series.title,
-                    if subtitle_retry.is_some() {
+                    if let Some(reason) = audio_reason.as_deref() {
+                        reason
+                    } else if subtitle_retry.is_some() {
                         "Verified selectable English dialogue on the retained file and imported it after the configured checks passed."
                     } else if edition_review.is_some() {
                         "Replaced the current file after an explicit edition review and verification of media requirements."
@@ -4024,7 +4076,12 @@ async fn import_torrent(
                 );
                 event.provider_id = Some(ctx.series.anilist_id);
                 event.grab_id = Some(grab.id);
-                event.detail=serde_json::json!({"release":grab.torrent_name,"file":dest_basename,"installed_path":dest_video,"installed_identity":installed_identity,"episodes":resolved.episodes().collect::<Vec<_>>(),"previous_files":existing_for_ep.iter().map(|(p,_)|p.display().to_string()).collect::<Vec<_>>(),"rules_at_import":{"minimum":import_cfg.minimum_resolution,"target":import_cfg.target_resolution,"quality_gates_enabled":import_cfg.media_requirements_enabled,"required_audio":import_cfg.required_audio_languages,"target_audio":import_cfg.target_audio_languages,"required_subtitles":import_cfg.required_subtitle_languages,"minimum_selectable_subtitles":import_cfg.minimum_subtitle_check,"target_selectable_subtitles":import_cfg.target_subtitle_check}}).to_string();
+                let mut details = serde_json::json!({"release":grab.torrent_name,"file":dest_basename,"installed_path":dest_video,"installed_identity":installed_identity,"episodes":resolved.episodes().collect::<Vec<_>>(),"previous_files":existing_for_ep.iter().map(|(p,_)|p.display().to_string()).collect::<Vec<_>>(),"rules_at_import":{"minimum":import_cfg.minimum_resolution,"target":import_cfg.target_resolution,"quality_gates_enabled":import_cfg.media_requirements_enabled,"required_audio":import_cfg.required_audio_languages,"target_audio":import_cfg.target_audio_languages,"required_subtitles":import_cfg.required_subtitle_languages,"minimum_selectable_subtitles":import_cfg.minimum_subtitle_check,"target_selectable_subtitles":import_cfg.target_subtitle_check}});
+                if let Some(evidence) = audio_receipt.as_ref() {
+                    corrected_audio = true;
+                    details["audio_verification"] = serde_json::json!(evidence);
+                }
+                event.detail = details.to_string();
                 import_activity.push(event);
 
                 // Issue #118 — fire `Imported` once per file, like Sonarr,
@@ -4098,7 +4155,9 @@ async fn import_torrent(
         let mut event = crate::models::library_activity::Event::new(
             format!(
                 "{}-hold:{}:{}:{series_id}:{episodes:?}",
-                if reason.starts_with(content_guard::HOLD) {
+                if reason.starts_with(audio_language::HOLD) {
+                    "audio"
+                } else if reason.starts_with(content_guard::HOLD) {
                     "content"
                 } else {
                     "subtitle"
@@ -4394,11 +4453,18 @@ async fn import_torrent(
         crate::models::library_activity::append(&state.db, event).await;
     }
 
-    if protected_count > 0 || retained_pack_videos > 0 {
+    // A remux never proves that the underlying torrent passed its own
+    // requirements. Preserve partial jobs and exclude corrected originals
+    // from automatic cleanup and seeding.
+    if protected_count > 0
+        || retained_pack_videos > 0
+        || (corrected_audio && subtitle_retry.is_none() && failed_episodes.is_empty())
+    {
         Ok(ImportOutcome::Protected {
             imported_files: imported_count,
             skipped_files: protected_count + retained_pack_videos,
-            needs_review: retained_pack_videos > 0
+            needs_review: corrected_audio
+                || retained_pack_videos > 0
                 || protected_missing
                 || !failed_episodes.is_empty()
                 || specials_refused > 0,
