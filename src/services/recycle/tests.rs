@@ -228,7 +228,11 @@ fn rollback_keeps_the_verified_copy_if_its_source_has_been_recreated() {
     write(&original, b"new arrival");
     write(&payload, b"previous payload");
 
-    rollback(&[(original.clone(), payload.clone())], &entry);
+    rollback(
+        &[(original.clone(), payload.clone())],
+        &entry,
+        Transfer::Move { force_copy: false },
+    );
 
     assert_eq!(fs::read(original).unwrap(), b"new arrival");
     assert_eq!(fs::read(&payload).unwrap(), b"previous payload");
@@ -351,7 +355,7 @@ fn recycle_blocking_force_copy_matches_rename_path() {
         "Show",
         &video,
         "Replaced during import.",
-        true,
+        Transfer::Move { force_copy: true },
     );
     let Ok(Inner::Recycled { manifest, .. }) = out else {
         panic!("expected Recycled");
@@ -779,4 +783,195 @@ async fn restore_refuses_a_link_planted_in_the_entry() {
         "the entry is left as it was"
     );
     assert!(secret.is_file());
+}
+
+#[tokio::test]
+async fn preserve_episode_keeps_originals_and_saves_independent_sidecars() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (season, video) = seed_series(tmp.path());
+    let bin = tmp.path().join("recycle");
+    let bin = bin.to_str().unwrap();
+    let backup = preserve_episode(&db, bin, 42, "Show", &video, "Upgrade")
+        .await
+        .unwrap();
+    assert!(list_entries(bin).await.unwrap().is_empty());
+    assert_eq!(empty(bin).await.unwrap().entries, 0);
+    let RecycleOutcome::Recycled { entry_id } = backup.commit(&db).await.unwrap() else {
+        panic!("missing backup");
+    };
+    let entry = find_entry(bin, &entry_id).await.unwrap().unwrap();
+    assert_eq!(entry.manifest.series_id, Some(42));
+    assert_eq!(entry.manifest.reason, "Upgrade");
+    assert_eq!(entry.manifest.original_path, video.display().to_string());
+    assert_eq!(entry.manifest.files.len(), 4);
+    assert_eq!(entry.manifest.size_bytes, 22 + 6 + 2 + 3);
+    for name in &entry.manifest.files {
+        assert_eq!(
+            fs::read(entry.dir.join(name)).unwrap(),
+            fs::read(season.join(name)).unwrap()
+        );
+    }
+    let old = entry.dir.join(video.file_name().unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::metadata(&old).unwrap().ino(),
+            fs::metadata(&video).unwrap().ino()
+        );
+    }
+    let staged = season.join(".upgrade");
+    write(&staged, b"new");
+    fs::rename(staged, &video).unwrap();
+    write(&video.with_extension("nfo"), b"new NFO");
+    assert_eq!(fs::read(old.with_extension("nfo")).unwrap(), b"<nfo/>");
+    assert_eq!(fs::read(old).unwrap(), b"video-bytes-0123456789");
+    assert_eq!(fs::read(video).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn preserve_episode_never_deletes_when_bin_is_disabled_or_unwritable() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, video) = seed_series(tmp.path());
+    assert_eq!(
+        preserve_episode(&db, " ", 42, "Show", &video, "")
+            .await
+            .unwrap()
+            .commit(&db)
+            .await
+            .unwrap(),
+        RecycleOutcome::DirectDeleted
+    );
+    let bin = tmp.path().join("blocked");
+    write(&bin, b"occupied");
+    assert!(
+        preserve_episode(&db, bin.to_str().unwrap(), 42, "Show", &video, "")
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&video).unwrap(), b"video-bytes-0123456789");
+    assert_eq!(companions(&video).len(), 3);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn preserve_episode_refuses_links_in_source_sidecars_and_bin() {
+    use std::os::unix::fs::symlink;
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, video) = seed_series(tmp.path());
+    let bin = tmp.path().join("recycle");
+    fs::create_dir(&bin).unwrap();
+    let alias = tmp.path().join("alias");
+    symlink(&bin, &alias).unwrap();
+    assert!(
+        preserve_episode(&db, alias.to_str().unwrap(), 42, "Show", &video, "")
+            .await
+            .is_err()
+    );
+    let bin = bin.to_str().unwrap();
+    let linked = video.with_extension("de.srt");
+    symlink(&video, &linked).unwrap();
+    for path in [&video, &linked] {
+        assert!(
+            preserve_episode(&db, bin, 42, "Show", path, "")
+                .await
+                .is_err()
+        );
+    }
+    assert!(list_entries(bin).await.unwrap().is_empty());
+    assert_eq!(fs::read(video).unwrap(), b"video-bytes-0123456789");
+}
+
+#[tokio::test]
+async fn preserve_episode_rolls_back_only_backups_on_manifest_name_collision() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("recycle");
+    let video = tmp.path().join("manifest.mkv");
+    write(&video, b"original");
+    let subtitle = video.with_extension("en.srt");
+    write(&subtitle, b"subtitle");
+    let reserved = video.with_extension("json.tmp");
+    write(&reserved, b"collision");
+    assert!(
+        preserve_episode(&db, bin.to_str().unwrap(), 42, "Show", &video, "")
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(bin).unwrap().count(), 0);
+    assert_eq!(fs::read(video).unwrap(), b"original");
+    assert_eq!(fs::read(subtitle).unwrap(), b"subtitle");
+    assert_eq!(fs::read(reserved).unwrap(), b"collision");
+}
+
+#[test]
+fn preserve_copy_is_exclusive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let original = tmp.path().join("episode.mkv");
+    let existing = tmp.path().join("existing");
+    write(&original, b"source");
+    write(&existing, b"occupied");
+    for link in [true, false] {
+        assert!(helpers::preserve_file(&original, &existing, link).is_err());
+    }
+    assert_eq!(fs::read(existing).unwrap(), b"occupied");
+    assert_eq!(fs::read(original).unwrap(), b"source");
+}
+
+#[tokio::test]
+async fn rejected_rechecks_drop_private_backups_and_require_live_episode() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, video) = seed_series(tmp.path());
+    let bin = tmp.path().join("bin");
+    for _ in 0..2 {
+        let pending = preserve_episode(&db, bin.to_str().unwrap(), 42, "Show", &video, "Upgrade")
+            .await
+            .unwrap();
+        drop(pending);
+        assert_eq!(fs::read_dir(&bin).unwrap().count(), 0);
+        assert_eq!(fs::read(&video).unwrap(), b"video-bytes-0123456789");
+        assert_eq!(companions(&video).len(), 3);
+    }
+    let missing = video.with_extension("missing");
+    for path in ["", bin.to_str().unwrap()] {
+        assert!(
+            preserve_episode(&db, path, 42, "Show", &missing, "")
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn pending_backup_refuses_foreign_files_and_leaves_them_alone() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, video) = seed_series(tmp.path());
+    let bin = tmp.path().join("bin");
+    let bin = bin.to_str().unwrap();
+    let pending = preserve_episode(&db, bin, 42, "Show", &video, "Upgrade")
+        .await
+        .unwrap();
+    let Inner::Recycled {
+        pending: Some(backup),
+        ..
+    } = &pending.result
+    else {
+        panic!("no staged backup")
+    };
+    let other = backup.dir.join("foreign");
+    let changed = backup
+        .dir
+        .join(video.with_extension("nfo").file_name().unwrap());
+    write(&other, b"foreign");
+    write(&changed, b"restored from elsewhere");
+    assert!(pending.commit(&db).await.is_err());
+    assert!(list_entries(bin).await.unwrap().is_empty());
+    assert_eq!(fs::read(other).unwrap(), b"foreign");
+    assert_eq!(fs::read(changed).unwrap(), b"restored from elsewhere");
+    assert_eq!(fs::read(video).unwrap(), b"video-bytes-0123456789");
 }

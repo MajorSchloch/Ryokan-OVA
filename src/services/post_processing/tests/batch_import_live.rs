@@ -36,6 +36,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::POST_PROC_TEST_SERIALIZER;
 
+#[path = "companion_upgrade.rs"]
+mod companion_upgrade;
 #[path = "receive_only_import.rs"]
 mod receive_only_import;
 #[path = "reviewed_pack_import.rs"]

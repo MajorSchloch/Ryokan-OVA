@@ -8,6 +8,7 @@ use sqlx::SqlitePool;
 use tempfile::TempDir;
 
 use crate::models::config::Config;
+use crate::services::jellyfin::replacement::{self, Replacement};
 use crate::services::jellyfin_view::retirements;
 use crate::services::media::EpisodeSpan;
 use crate::services::media_info::{self, FileIdentity};
@@ -15,6 +16,8 @@ use crate::services::recycle;
 
 use super::{audio_language, do_file_op, extras};
 
+mod publish;
+pub(super) use publish::completed_files;
 pub(super) mod unlabelled;
 
 /// A readable source that cannot meet the configured content rules gets this
@@ -45,7 +48,7 @@ pub(crate) struct RequiredSubtitleImport {
     dir: Option<TempDir>,
     source: PathBuf,
     source_identity: FileIdentity,
-    observed_source: crate::services::media_requirements::Observed,
+    observed_source: Option<crate::services::media_requirements::Observed>,
     dest_video: PathBuf,
     sidecars: Vec<(PathBuf, PathBuf)>,
     source_sidecars: Vec<(PathBuf, FileIdentity)>,
@@ -313,7 +316,7 @@ async fn prepare_with_retry(
         dir: Some(dir),
         source: source.to_path_buf(),
         source_identity: info.identity,
-        observed_source: policy.observe(&staged),
+        observed_source: Some(policy.observe(&staged)),
         dest_video: dest_video.to_path_buf(),
         sidecars,
         source_sidecars,
@@ -323,6 +326,47 @@ async fn prepare_with_retry(
 }
 
 impl RequiredSubtitleImport {
+    // Configurations with no media requirements still need copy-on-move
+    // and identity checks. Do not silently turn on ffprobe or a policy.
+    async fn without_policy(source: &Path, dest: &Path) -> Result<Self, String> {
+        let parent = dest.parent().ok_or("Missing episode directory")?.to_owned();
+        let dir = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new()
+                .prefix(".ryokan-subtitle-import-")
+                .tempdir_in(parent)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        let meta = tokio::fs::metadata(source)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            dir: Some(dir),
+            source: source.to_owned(),
+            source_identity: FileIdentity::from_metadata(&meta).map_err(|e| e.to_string())?,
+            observed_source: None,
+            dest_video: dest.to_owned(),
+            sidecars: Vec::new(),
+            source_sidecars: Vec::new(),
+            backups: Vec::new(),
+            installed: Vec::new(),
+        })
+    }
+
+    async fn finish_or_warn(&self, db: &SqlitePool, mode: &str) {
+        if let Err(reason) = self.finish(mode).await {
+            // A source cleanup failure does not undo a valid library file.
+            crate::services::logger::warn(
+                db,
+                crate::models::log::LogCategory::PostProcess,
+                "Imported video and required subtitles; source cleanup needs attention",
+                &reason,
+            )
+            .await;
+        }
+    }
+
     /// Keep complete old video + sidecars even when recycle is disabled.
     /// A backup failure stops the operation before any old file is touched.
     pub(crate) async fn snapshot(&mut self, old_videos: &[PathBuf]) -> Result<(), String> {
@@ -499,6 +543,40 @@ pub(crate) async fn import_required(
     videos_in_download: usize,
     automatic: bool,
 ) -> Result<(), String> {
+    import_slot(
+        db,
+        cfg,
+        mode,
+        source,
+        dest,
+        old_videos,
+        series_id,
+        series_title,
+        candidates,
+        span,
+        videos_in_download,
+        automatic,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn import_slot(
+    db: &SqlitePool,
+    cfg: &Config,
+    mode: &str,
+    source: &Path,
+    dest: &Path,
+    old_videos: &[PathBuf],
+    series_id: i64,
+    series_title: &str,
+    candidates: &[PathBuf],
+    span: Option<EpisodeSpan>,
+    videos_in_download: usize,
+    automatic: bool,
+    replacement: Option<&mut Replacement>,
+) -> Result<(), String> {
     import_required_with_edition(
         db,
         cfg,
@@ -516,6 +594,7 @@ pub(crate) async fn import_required(
         None,
         None,
         &mut None,
+        replacement,
     )
     .await
     .map(|_| ())
@@ -539,6 +618,7 @@ pub(super) async fn import_required_with_edition(
     slot: Option<super::content_guard::Slot<'_>>,
     audio: Option<&audio_language::Import<'_>>,
     rejected_identity: &mut Option<FileIdentity>,
+    replacement: Option<&mut Replacement>,
 ) -> Result<Option<audio_language::Evidence>, String> {
     let retry = match &edition {
         EditionReview::PackBackfill(retry) => *retry,
@@ -586,17 +666,27 @@ pub(super) async fn import_required_with_edition(
     };
     // Verify the exact bytes that will be installed. An audio correction must
     // have its own selectable subtitles and may never borrow a different file.
-    let mut transaction = if let Some(c) = &correction {
+    let inspected = if let Some(c) = &correction {
         *rejected_identity = None;
         prepare_with_retry(db, cfg, &c.path, dest, &[], span, 1, &mut None, None)
             .await
             .map_err(|e| format!("{}{e}", audio_language::HOLD))?
     } else {
         original?
-    }
-    .ok_or_else(|| "Subtitle requirement: policy is disabled".to_string())?;
+    };
+    let mut transaction = match inspected {
+        Some(transaction) => transaction,
+        None if replacement.is_some() && !required(cfg) => {
+            RequiredSubtitleImport::without_policy(source, dest).await?
+        }
+        None => return Err("Subtitle requirement: policy is disabled".into()),
+    };
     let mut repair = None;
     if automatic && cfg.media_requirements_enabled {
+        let after = transaction
+            .observed_source
+            .as_ref()
+            .ok_or("Missing source inspection")?;
         if let Some(slot) = &slot
             && let Some(conflict) = slot
                 .inspect(
@@ -606,7 +696,7 @@ pub(super) async fn import_required_with_edition(
                     correction
                         .as_ref()
                         .map_or(&transaction.source_identity, |c| &c.evidence.identity),
-                    transaction.observed_source.duration_seconds,
+                    after.duration_seconds,
                 )
                 .await?
         {
@@ -621,7 +711,6 @@ pub(super) async fn import_required_with_edition(
                 .await
                 .map_err(|e| format!("Media requirement: cannot verify existing file: {e}"))?;
             let before = policy.observe(&info);
-            let after = &transaction.observed_source;
             let reviewed = matches!(&edition, EditionReview::Confirm(_));
             if let EditionReview::Confirm(review) = &edition
                 && (info.identity.cache_key() != review.current_identity
@@ -702,9 +791,11 @@ pub(super) async fn import_required_with_edition(
     } else {
         transaction.snapshot(old_videos).await?;
     }
-    let landing = correction
-        .as_ref()
-        .map_or_else(|| super::staging_path(dest), |c| c.path.clone());
+    let landing = match (&correction, &replacement) {
+        (Some(c), _) => c.path.clone(),
+        (_, Some(plan)) => plan.staged.clone(),
+        _ => super::staging_path(dest),
+    };
     // Copy mode for a move request keeps the source recoverable until
     // the complete video/subtitle bundle has committed.
     let placement_mode = if mode == "move" { "copy" } else { mode };
@@ -752,13 +843,6 @@ pub(super) async fn import_required_with_edition(
         let _ = tokio::fs::remove_file(&landing).await;
         return Err(reason);
     }
-    let mut retirement = retirements::capture(
-        db,
-        series_id,
-        &cfg.media_root,
-        retirements::Change::Upgrade(old_videos, dest),
-    )
-    .await;
     // No original was retired yet. Never roll back over a concurrently
     // replaced file merely because the proof expired while staging.
     if let Some(conflict) = &repair
@@ -772,6 +856,80 @@ pub(super) async fn import_required_with_edition(
             super::content_guard::HOLD
         ));
     }
+    let reason = if let Some(conflict) = &repair {
+        conflict.recovery_reason()
+    } else {
+        match &edition {
+            EditionReview::Confirm(_) => "You selected another edition in Review.",
+            EditionReview::PackMovie { .. } => {
+                "Retired for a movie replacement from a reviewed pack."
+            }
+            _ => "Retired for a replacement that passed the import checks.",
+        }
+    };
+    if let Some(plan) = replacement {
+        let staged = replacement::identity(&landing).await?;
+        let result = async {
+            plan.recheck(db, &staged).await?;
+            let tracks = transaction.tracks(&plan.previous).await?;
+            let ready = plan.ready(cfg, &staged).await?;
+            plan.recheck(db, &staged).await?;
+            transaction.check_placement(&landing).await?;
+            if ready {
+                if old_videos != std::slice::from_ref(&plan.previous) {
+                    return Err("Import protection: the replacement slot changed".into());
+                }
+                // A different container needs a new Jellyfin path and the
+                // existing playback-transfer receipt, but only after readiness.
+                if !dest.extension().zip(plan.previous.extension()).is_some_and(|(a,b)|a.eq_ignore_ascii_case(b)) {
+                    return Ok(());
+                }
+                if super::files_share_inode(&landing, &plan.previous) {
+                    // rename(2) is a no-op on two names for one inode.
+                    // Reuse only an exact video with no new external tracks.
+                    if !transaction.sidecars.is_empty() {
+                        return Err("Import protection: this video is already linked with different external tracks".into());
+                    }
+                    tokio::fs::remove_file(&landing).await.map_err(|_| replacement::HOLD)?;
+                    plan.published = true;
+                    transaction.dest_video = plan.previous.clone();
+                    return Ok(());
+                }
+                transaction
+                    .publish(
+                        db,
+                        cfg,
+                        plan,
+                        &staged,
+                        &tracks,
+                        series_id,
+                        series_title,
+                        reason,
+                    )
+                    .await?;
+                plan.published = true;
+            }
+            Ok::<_, String>(())
+        }
+        .await;
+        if let Err(reason) = result {
+            if replacement::identity(&landing).await.as_ref() == Ok(&staged) {
+                let _ = tokio::fs::remove_file(&landing).await;
+            }
+            return Err(reason);
+        }
+        if plan.published {
+            transaction.finish_or_warn(db, mode).await;
+            return Ok(None);
+        }
+    }
+    let mut retirement = retirements::capture(
+        db,
+        series_id,
+        &cfg.media_root,
+        retirements::Change::Upgrade(old_videos, dest),
+    )
+    .await;
     let outcome = async {
         for old in old_videos {
             let retired = recycle::recycle_with_reason(
@@ -781,13 +939,7 @@ pub(super) async fn import_required_with_edition(
                 Some(series_id),
                 series_title,
                 old,
-                if let Some(conflict) = &repair {
-                    conflict.recovery_reason()
-                } else { match &edition {
-                    EditionReview::Confirm(_) => "You selected another edition in Review.",
-                    EditionReview::PackMovie { .. } => "Retired for a movie replacement from a reviewed pack.",
-                    _ => "Retired for a replacement that passed the import checks.",
-                } },
+                reason,
             )
             .await
             .map_err(|e| format!("Subtitle requirement: could not retire existing media: {e}"))?;
@@ -838,16 +990,7 @@ pub(super) async fn import_required_with_edition(
     if let Some(receipt) = retirement {
         receipt.commit(db).await;
     }
-    if let Err(reason) = transaction.finish(mode).await {
-        // A source cleanup failure does not undo a valid library file.
-        crate::services::logger::warn(
-            db,
-            crate::models::log::LogCategory::PostProcess,
-            "Imported video and required subtitles; source cleanup needs attention",
-            &reason,
-        )
-        .await;
-    }
+    transaction.finish_or_warn(db, mode).await;
     Ok(correction.map(|c| c.evidence))
 }
 
@@ -940,6 +1083,7 @@ mod tests {
                 None,
                 None,
                 &mut failed_identity,
+                None,
             )
             .await;
             assert_eq!(failed_identity.is_some(), matches!(language, "eng" | "jpn"));

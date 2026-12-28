@@ -33,36 +33,132 @@ pub fn is_valid_entry_id(id: &str) -> bool {
 /// subtitle convention (`Show - S01E07.en.srt`) and `-thumb.jpg`. The
 /// main file itself is excluded; only regular files qualify.
 pub fn companions(main: &Path) -> Vec<PathBuf> {
-    let Some(parent) = main.parent() else {
-        return Vec::new();
-    };
-    let Some(stem) = main.file_stem().and_then(|s| s.to_str()) else {
-        return Vec::new();
-    };
-    let Some(main_name) = main.file_name() else {
-        return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(parent) else {
-        return Vec::new();
-    };
-    let mut out: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|e| e.file_name() != main_name)
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .filter(|e| {
-            let name = e.file_name();
-            let Some(name) = name.to_str() else {
-                return false;
-            };
-            match name.strip_prefix(stem) {
-                Some(rest) => rest.starts_with('.') || rest.starts_with('-'),
-                None => false,
+    discover_companions(main, false).unwrap_or_default()
+}
+
+pub(super) fn checked_companions(main: &Path) -> io::Result<Vec<PathBuf>> {
+    discover_companions(main, true)
+}
+
+// Keep best-effort discovery for ordinary deletes. Before an upgrade we
+// require a complete backup and must refuse unreadable or linked sidecars.
+fn discover_companions(main: &Path, strict: bool) -> io::Result<Vec<PathBuf>> {
+    let parent = main
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent"))?;
+    let stem = main
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| io::Error::other("invalid episode name"))?;
+    let mut out = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = match entry {
+            Err(_) if !strict => continue,
+            other => other?,
+        };
+        let name = entry.file_name();
+        if Some(name.as_os_str()) == main.file_name()
+            || !name
+                .to_string_lossy()
+                .strip_prefix(stem)
+                .is_some_and(|tail| tail.starts_with(['.', '-']))
+        {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(ty) if ty.is_file() && (strict || name.to_str().is_some()) => out.push(entry.path()),
+            Ok(ty) if strict && ty.is_symlink() => {
+                return Err(io::Error::other(format!(
+                    "{} is a symlink",
+                    entry.path().display()
+                )));
             }
-        })
-        .map(|e| e.path())
-        .collect();
+            Err(e) if strict => return Err(e),
+            _ => {}
+        }
+    }
     out.sort();
-    out
+    Ok(out)
+}
+
+pub(super) fn reject_links(path: &Path) -> io::Result<()> {
+    for component in path.ancestors() {
+        #[cfg(target_os = "macos")]
+        if component == Path::new("/var") || component == Path::new("/tmp") {
+            // macOS redirects these system roots into /private.
+            continue;
+        }
+        match fs::symlink_metadata(component) {
+            Ok(m) if m.is_symlink() => {
+                return Err(io::Error::other(format!(
+                    "{} is a symlink",
+                    component.display()
+                )));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// Hardlink creation changes ctime. Compare identity, size and mtime.
+pub(super) fn unchanged(path: &Path, before: &fs::Metadata) -> bool {
+    let Ok(after) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (after.dev(), after.ino()) != (before.dev(), before.ino()) {
+            return false;
+        }
+    }
+    after.is_file()
+        && after.len() == before.len()
+        && matches!((after.modified(), before.modified()), (Ok(a), Ok(b)) if a == b)
+}
+
+// The caller owns a fresh entry directory. Nothing is visible to restore
+// until its manifest is published. Never overwrite an existing destination.
+pub(super) fn preserve_file(src: &Path, dst: &Path, link: bool) -> io::Result<()> {
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| super::is_plain_name(n))
+        .ok_or_else(|| io::Error::other("invalid recycle name"))?;
+    if name.eq_ignore_ascii_case(super::MANIFEST_FILE) {
+        return Err(io::Error::other("reserved recycle name"));
+    }
+    let before = fs::symlink_metadata(src)?;
+    if !before.is_file() {
+        return Err(io::Error::other("source is not a regular file"));
+    }
+    if link && fs::hard_link(src, dst).is_ok() {
+        if unchanged(dst, &before) {
+            return Ok(());
+        }
+        let _ = fs::remove_file(dst);
+        return Err(io::Error::other("episode changed while backing up"));
+    }
+
+    let stamp = FileStamp::read(before)?;
+    let mut input = fs::File::open(src)?;
+    let mut output = fs::File::create_new(dst)?;
+    let result = (|| {
+        if stamp != FileStamp::read(input.metadata()?)?
+            || io::copy(&mut input, &mut output)? != stamp.size
+            || output.metadata()?.len() != stamp.size
+            || stamp != FileStamp::read(fs::symlink_metadata(src)?)?
+        {
+            return Err(io::Error::other("incomplete or changed backup"));
+        }
+        output.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(dst);
+    }
+    result
 }
 
 /// Move `src` to `dst`. Same-filesystem rename is the happy path (atomic,

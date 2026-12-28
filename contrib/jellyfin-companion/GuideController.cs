@@ -47,6 +47,16 @@ public sealed class GuideController(
         return migration.Health.Submit(Plugin.Instance.Configuration, id, choice) ? NoContent() : Conflict();
     }
 
+    [Authorize, HttpPost("Replacement")]
+    public async Task<IActionResult> Replacement([FromBody] ReplacementRequest request,
+        [FromServices] NativeFranchiseMigration migration)
+    {
+        var identity = await auth.GetAuthorizationInfo(HttpContext).ConfigureAwait(false);
+        if (!identity.IsAuthenticated || !identity.IsApiKey) return Forbid();
+        var status = migration.CheckReplacement(request);
+        return status is null ? Conflict() : new JsonResult(new { request.Nonce, status }, GuideJson);
+    }
+
     [Authorize, HttpGet("Guide/{itemId:guid}")]
     public Task<IActionResult> Guide(Guid itemId) => OpenGuide(itemId, play: false);
 
