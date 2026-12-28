@@ -670,7 +670,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 .await;
             }
 
-            let Some(result) = best else {
+            let Some(mut result) = best else {
                 if matches!(
                     previous,
                     Outcome::SourceMetadataRetry | Outcome::PackOccupied
@@ -944,6 +944,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 continue;
             }
             let mut prepared_bound = None;
+            let mut prepared_receive = None;
             let dispatch = if let Some(mapping) = result
                 .release_mapping
                 .as_ref()
@@ -951,17 +952,51 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             {
                 let prepared = if used_batch_fallback {
                     attempted_packs.insert(result.info_hash.to_ascii_lowercase());
-                    match crate::services::source_numbering_grab::add_new_bound(
+                    let native = crate::services::source_numbering_grab::add_new_bound(
                         client.as_ref(),
                         &url,
                         &result.info_hash,
                         mapping,
                     )
-                    .await
-                    {
+                    .await;
+                    // Only an explicit occupied result can authorize a separate
+                    // transfer. Never retry an uncertain native submission.
+                    let recovery = if matches!(native, Ok(None))
+                        && requirements.enabled
+                        && result.replay_episodes.is_none()
+                        && !result
+                            .indexer_id
+                            .is_some_and(|id| pt_indexer_ids.contains(&id))
+                        && mapping.episodes().iter().all(|ep| {
+                            let mut files = disk_files.iter().filter(|file| file.holds(*ep));
+                            files.next().is_some_and(|f| !f.is_multi_episode())
+                                && files.next().is_none()
+                                && observed
+                                    .files
+                                    .get(ep)
+                                    .is_some_and(|o| !requirements.target_met(o))
+                        }) {
+                        crate::services::receive_only::stranded::prepare(
+                            &state.db,
+                            client.as_ref(),
+                            dispatch_client_id,
+                            row.id,
+                            &result.title,
+                            mapping,
+                        )
+                        .await
+                    } else {
+                        Ok(None)
+                    };
+                    match (native, recovery) {
+                        (Ok(None), Ok(Some((worker, decision)))) => {
+                            let key = worker.key.clone();
+                            prepared_receive = Some((worker, decision));
+                            Ok((true, key))
+                        }
                         // Only an explicit existing-job result can advance to
                         // another pack. An uncertain add or readback stays held.
-                        Ok(None) => {
+                        (Ok(None), Ok(None)) => {
                             for ep in mapping.episodes() {
                                 if !matches!(results.get(&ep), Some(Outcome::Queued(_))) {
                                     results.insert(ep, Outcome::PackOccupied);
@@ -980,8 +1015,12 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             }
                             continue;
                         }
-                        Ok(Some(prepared)) => Ok(prepared),
-                        Err(error) => Err(error),
+                        (Ok(Some(prepared)), _) => {
+                            let submitted = (prepared.newly_added, prepared.info_hash.clone());
+                            prepared_bound = Some(prepared);
+                            Ok(submitted)
+                        }
+                        (Err(error), _) | (_, Err(error)) => Err(error),
                     }
                 } else {
                     crate::services::source_numbering_grab::add_bound(
@@ -991,6 +1030,11 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         mapping,
                     )
                     .await
+                    .map(|prepared| {
+                        let submitted = (prepared.newly_added, prepared.info_hash.clone());
+                        prepared_bound = Some(prepared);
+                        submitted
+                    })
                 };
                 // Once a new job may exist, a later slot must not mistake it
                 // for a pre-existing job and submit another pack. Protect all
@@ -1005,12 +1049,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         results.insert(ep, Outcome::SourceHold);
                     }
                 }
-                prepared.map(|prepared| {
-                    let submitted = prepared.newly_added;
-                    let id = prepared.info_hash.clone();
-                    prepared_bound = Some(prepared);
-                    (submitted, id)
-                })
+                prepared
             } else {
                 client
                     .add_torrent_returning_id(
@@ -1027,7 +1066,28 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             };
             match dispatch {
                 Ok((submitted, canonical_id)) => {
-                    upgrades_submitted += usize::from(submitted);
+                    let receiver = prepared_receive.is_some();
+                    if let Some((_, decision)) = &prepared_receive {
+                        result.is_batch = true;
+                        result.release_mapping = Some(decision.clone());
+                        if !pack_selection_is_current(
+                            &state.db,
+                            row,
+                            &requirements,
+                            &cfg,
+                            &disk_files,
+                            &result,
+                            false,
+                        )
+                        .await?
+                        {
+                            for ep in decision.episodes() {
+                                results.insert(ep, Outcome::PolicyHold);
+                            }
+                            continue;
+                        }
+                    }
+                    upgrades_submitted += usize::from(submitted && !receiver);
                     if used_batch_fallback
                         && let Some(mapping) = &result.release_mapping
                         && let Err(reason) =
@@ -1106,6 +1166,25 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             .collect();
                         record_outcomes(&state.db, row, &checked).await;
                     }
+                    if let Some((worker, _)) = prepared_receive {
+                        let Some(grab) = &saved else { continue };
+                        if let Err(reason) = worker.publish().await {
+                            logger::warn(&state.db, LogCategory::Grab,
+                                "Receive-only upgrade recorded. Post-processing will retry publication.", &reason).await;
+                        } else {
+                            upgrades_submitted += 1;
+                            logger::info(
+                                &state.db,
+                                LogCategory::Grab,
+                                "Stranded pack upgrade queued receive-only",
+                                &format!(
+                                    "series={}, episodes={:?}, original selection unchanged",
+                                    row.id, grab.episodes
+                                ),
+                            )
+                            .await;
+                        }
+                    }
                     if let Some(prepared) = &prepared_bound {
                         if prepared.newly_added && saved.is_none() {
                             results.insert(slot, Outcome::SourceHold);
@@ -1183,12 +1262,19 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             &result.title,
                             indexer,
                             Some(result.score),
-                            Some(client.sonarr_impl_name().to_string()),
+                            Some(
+                                if receiver {
+                                    crate::services::receive_only_client::KIND
+                                } else {
+                                    client.sonarr_impl_name()
+                                }
+                                .to_string(),
+                            ),
                         )
                         .await;
                     }
                     for ep_num in ep_nums.iter().filter(|_| !replayed) {
-                        let _ = episode_tags::record_grab_with_match(
+                        let _ = episode_tags::record_candidate(
                             &state.db,
                             row.id,
                             *ep_num,
@@ -1198,6 +1284,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             result.size_bytes,
                             result.is_batch,
                             result.match_provenance.as_ref(),
+                            receiver,
                         )
                         .await;
                     }

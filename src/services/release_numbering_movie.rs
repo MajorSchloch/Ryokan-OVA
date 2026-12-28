@@ -149,6 +149,7 @@ impl ReleaseMapping {
             provider_heading: Some(heading),
             bound_source: None,
             grouped_upgrade: false,
+            stranded_upgrade: false,
             missing_backfill: false,
             usenet_mirror: None,
         };

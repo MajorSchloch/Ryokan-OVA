@@ -1,4 +1,4 @@
-//! Reuse an imported pack in a separate receive-only workspace. The native
+//! Reuse a verified pack in a separate receive-only workspace. The native
 //! client's stopped torrent and its original file selection remain independent.
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -12,6 +12,8 @@ use super::download_client::{DownloadClient, DownloadItemState};
 use super::release_numbering::ReleaseMapping;
 use super::source_numbering::BoundSourceProof;
 use super::{nyaa, paths, torrent_file};
+
+pub(crate) mod stranded;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -307,6 +309,15 @@ pub(crate) async fn prepare(
     {
         return Err("Native file size differs from the torrent metainfo".into());
     }
+    stage(proof, metainfo, request, false).await
+}
+
+async fn stage(
+    proof: &BoundSourceProof,
+    metainfo: Vec<u8>,
+    request: Request,
+    fresh: bool,
+) -> Result<Prepared, String> {
     let key = receipt_key(proof)?;
     let dir = job_path(&key)?;
     let indices = request.files.iter().map(|f| f.index).collect();
@@ -321,6 +332,13 @@ pub(crate) async fn prepare(
         }
         create_directory(root)?;
         create_directory(&dir)?;
+        if fresh
+            && std::fs::read_dir(&dir)
+                .map_err(|e| e.to_string())?
+                .any(|entry| !entry.is_ok_and(|e| e.file_name() == "source.torrent"))
+        {
+            return Err("A previous receive-only workspace needs review".into());
+        }
         if dir
             .join("cancelled")
             .try_exists()

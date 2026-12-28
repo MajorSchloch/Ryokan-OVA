@@ -260,6 +260,15 @@ impl DownloadClient for SourceGuard {
         self.allow_regular_add(hash).await?;
         self.inner.add_torrent_metadata_only(hash).await
     }
+    async fn stranded_pack_metadata(
+        &self,
+        hash: &str,
+        publication: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let _guard = self.permit(hash).await?;
+        self.allow_regular_add(hash).await?;
+        self.inner.stranded_pack_metadata(hash, publication).await
+    }
     async fn recover_torrent_metadata_only(
         &self,
         hash: &str,

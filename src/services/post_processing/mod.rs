@@ -1886,7 +1886,7 @@ async fn import_torrent(
             || !routes.is_empty()
             || numbering_snapshot.is_some()
         {
-            return Err("Receive-only job must use its private missing episode selection".into());
+            return Err("Receive-only job must use its private pack selection".into());
         }
         let proof = crate::services::receive_only_client::proof_for(
             torrent_hash,
@@ -1899,6 +1899,7 @@ async fn import_torrent(
             cfg,
             grab,
             proof,
+            grouped_upgrade,
             Path::new(&source_base),
         )
         .await?
@@ -3152,7 +3153,9 @@ async fn import_torrent(
                 .collect();
             let edition = match edition_review {
                 Some(review) => subtitle_guard::EditionReview::Confirm(review),
-                None if reviewed_tv.contains_key(file_idx) || subtitle_retry.is_some() => {
+                None if (reviewed_tv.contains_key(file_idx) && !grouped_upgrade)
+                    || subtitle_retry.is_some() =>
+                {
                     subtitle_guard::EditionReview::PackBackfill(subtitle_retry)
                 }
                 None if reviewed_pack.is_some() => subtitle_guard::EditionReview::PackMovie {

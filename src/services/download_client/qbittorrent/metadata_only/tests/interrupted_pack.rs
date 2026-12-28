@@ -194,3 +194,78 @@ async fn acknowledged_add_lost_ownership_read_then_metadata_arrived(#[case] edit
     );
     assert_no_control(&server).await;
 }
+
+#[rstest::rstest]
+#[case::untouched("unchanged", true)]
+#[case::changed_priority("priority", false)]
+#[case::changed_job("marker", false)]
+#[case::foreign("foreign", false)]
+#[case::nonempty_payload("payload", false)]
+#[case::force_started("force", false)]
+#[tokio::test]
+async fn stranded_pack_reads_only_and_tolerates_completed_empty_credits(
+    #[case] change: &'static str,
+    #[case] expected: bool,
+) {
+    let _fixture = RECOVERY_FIXTURE.lock().await;
+    let (server, client, _) = fixture().await;
+    versions(&server, "v5.3.0", "2.11.9").await;
+    let metadata = TORRENT.replace(
+        "ee4:name4:Pack",
+        "ed6:lengthi0e4:pathl8:note.txteee4:name4:Pack",
+    );
+    let hash = crate::services::torrent_file::torrent_info_hash(metadata.as_bytes()).unwrap();
+    let mut list = files();
+    list.as_array_mut()
+        .unwrap()
+        .push(json!({"index":2,"name":"Pack/note.txt","size":0,"progress":1.0,"priority":1}));
+    let reads = AtomicUsize::new(0);
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/files"))
+        .respond_with(move |_: &wiremock::Request| {
+            let mut rows = list.clone();
+            if change == "priority" && reads.fetch_add(1, Ordering::SeqCst) > 0 {
+                rows[1]["priority"] = json!(0);
+            }
+            ResponseTemplate::new(200).set_body_json(rows)
+        })
+        .mount(&server)
+        .await;
+    let reads = AtomicUsize::new(0);
+    let id = hash.clone();
+    Mock::given(method("GET")).and(path("/api/v2/torrents/info"))
+        .respond_with(move |_: &wiremock::Request| {
+            let nonce = if change=="marker" && reads.fetch_add(1,Ordering::SeqCst)>0 {"2"} else {"1"}.repeat(32);
+            let tags = if change=="foreign" {String::new()} else {format!("ryokan-metadata-{nonce}, ryokan-recovery-{nonce}")};
+            ResponseTemplate::new(200).set_body_json(json!([{"hash":id,"state":"stoppedDL","category":"ryokan-test",
+                "completed":i32::from(change=="payload"),"force_start":change=="force","progress":0.0,"added_on":1234,"tags":tags,
+                "downloaded":0,"downloaded_session":0,"uploaded":0,"uploaded_session":0}]))
+        }).mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/download/42.torrent"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(metadata))
+        .mount(&server)
+        .await;
+    let saved = std::env::var_os("RYOKAN_NYAA_API_BASE");
+    unsafe { std::env::set_var("RYOKAN_NYAA_API_BASE", server.uri()) };
+    let result = client
+        .stranded_pack_metadata(&hash, &format!("{}/view/42", server.uri()))
+        .await;
+    unsafe {
+        if let Some(saved) = saved {
+            std::env::set_var("RYOKAN_NYAA_API_BASE", saved)
+        } else {
+            std::env::remove_var("RYOKAN_NYAA_API_BASE")
+        }
+    }
+    assert_eq!(result.unwrap().is_some(), expected);
+    assert_no_control(&server).await;
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method.as_str() == "GET" || r.url.path() == "/api/v2/auth/login")
+    );
+}

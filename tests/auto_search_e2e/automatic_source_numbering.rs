@@ -141,6 +141,7 @@ struct StrictAutomaticClient {
     expected_provider: i64,
     occupied: Mutex<Option<(DownloadItem, Vec<DownloadFile>)>>,
     occupied_reads: AtomicUsize,
+    stranded: Mutex<Option<Vec<u8>>>,
     expected_episodes: Vec<i32>,
     expected_names: Vec<String>,
     proof_origin: Mutex<ProofOrigin>,
@@ -191,6 +192,13 @@ impl DownloadClient for StrictAutomaticClient {
         );
         self.paused.store(true, Ordering::SeqCst);
         Ok(AddOutcome::Added)
+    }
+    async fn stranded_pack_metadata(&self, hash: &str, _: &str) -> Result<Option<Vec<u8>>, String> {
+        let bytes = self.stranded.lock().unwrap().clone();
+        if bytes.is_some() {
+            assert_eq!(hash, self.hash);
+        }
+        Ok(bytes)
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         let mut items = Vec::new();
@@ -356,6 +364,7 @@ async fn install_client(
         expected_provider: provider_id,
         occupied: Mutex::new(None),
         occupied_reads: AtomicUsize::new(0),
+        stranded: Mutex::new(None),
         expected_episodes: episodes.to_vec(),
         expected_names: raw_numbers
             .iter()

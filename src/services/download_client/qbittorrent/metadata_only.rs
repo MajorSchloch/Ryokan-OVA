@@ -14,7 +14,7 @@ const OWNER_UNAVAILABLE: &str =
     "Could not verify whether this torrent already exists. No ownership was assumed.";
 static RECOVERY_PERMIT: LazyLock<Arc<Mutex<()>>> = LazyLock::new(|| Arc::new(Mutex::new(())));
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 struct NativeJob {
     hash: String,
     state: String,
@@ -29,6 +29,8 @@ struct NativeJob {
     save_path: Option<String>,
     download_path: Option<String>,
     auto_tmm: Option<bool>,
+    completed: Option<i64>,
+    force_start: Option<bool>,
 }
 
 impl NativeJob {

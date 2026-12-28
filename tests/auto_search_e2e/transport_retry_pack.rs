@@ -73,27 +73,7 @@ async fn paused_episode_six(
     source: &Source,
     base: &str,
 ) -> (i64, String) {
-    use ryokan::services::source_numbering::{
-        automatic::{DomainCandidate, resolve_unique},
-        load_domain,
-    };
-    let domain = load_domain(&state.db, source.root).await.unwrap();
-    let decision = resolve_unique(
-        &source.hash,
-        &source.files,
-        &[source.root],
-        &[DomainCandidate {
-            root_anilist_id: source.root,
-            domain: Ok(domain),
-        }],
-    )
-    .unwrap()
-    .build_proof_for_owner(source.root, &format!("{base}/view/{}", source.view))
-    .unwrap()
-    .unwrap();
-    ryokan::models::source_numbering::save_automatic(&state.db, &decision)
-        .await
-        .unwrap();
+    let decision = automatic_decision(state, source, base).await;
     let mapping =
         ReleaseMapping::from_bound_source(&decision.narrow_to(&source.files[5..6]).unwrap())
             .unwrap();
@@ -334,4 +314,216 @@ async fn scheduled_season_pack_respects_the_failed_transport(
         saved(&state, &source, &wanted).await;
     }
     unset_nyaa_base();
+}
+
+async fn automatic_decision(
+    state: &AppState,
+    source: &Source,
+    base: &str,
+) -> ryokan::services::source_numbering::BoundSourceProof {
+    use ryokan::services::source_numbering::{
+        automatic::{DomainCandidate, resolve_unique},
+        load_domain,
+    };
+    let domain = load_domain(&state.db, source.root).await.unwrap();
+    let decision = resolve_unique(
+        &source.hash,
+        &source.files,
+        &[source.root],
+        &[DomainCandidate {
+            root_anilist_id: source.root,
+            domain: Ok(domain),
+        }],
+    )
+    .unwrap()
+    .build_proof_for_owner(source.root, &format!("{base}/view/{}", source.view))
+    .unwrap()
+    .unwrap();
+    ryokan::models::source_numbering::save_automatic(&state.db, &decision)
+        .await
+        .unwrap();
+    decision
+}
+
+#[rstest::rstest]
+#[case::singleton(&[8], "verified")]
+#[case::scattered(&[1,2,5,7,10,12], "verified")]
+#[case::missing_dialogue(&[1,2], "subtitles")]
+#[case::unknown_audio(&[1,2], "unverified")]
+#[case::below_target(&[1,2], "resolution")]
+#[case::prior_claim(&[1,2], "occupied")]
+#[tokio::test]
+async fn stranded_pack_upgrade_only_receives_verified_slots(
+    #[case] wanted: &[i32],
+    #[case] case: &str,
+) {
+    let good = case == "verified";
+    let _gate = ENV_LOCK.lock().await;
+    let id = 99_839;
+    let title = "Harbor Crossings";
+    let (source, metainfo) = torrent_fixture(id, title);
+    let server = MockServer::start().await;
+    serve(
+        &server,
+        &source,
+        Some(published_page(&source, &source.hash, &source.files)),
+    )
+    .await;
+    let raw: Vec<_> = wanted.iter().map(|n| *n as usize).collect();
+    let (temp, state, sid, client) = fixture(&source, id, wanted, &raw).await;
+    automatic_decision(&state, &source, &server.uri()).await;
+    let spool = temp.path().canonicalize().unwrap().join("receive");
+    let _worker_setting = SpoolSetting::set(&spool);
+    std::fs::create_dir(&spool).unwrap();
+    let folder: String =
+        sqlx::query_scalar("UPDATE series SET allow_upgrades=1 WHERE id=? RETURNING folder_name")
+            .bind(sid)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE config SET media_requirements_enabled=1,minimum_resolution='720',target_resolution='1080',required_audio_languages='ja',required_subtitle_languages='en',minimum_subtitle_check=1,target_subtitle_check=1").execute(&state.db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO download_clients(id,name,kind,url) VALUES(1,'Torrent','qbittorrent','test')",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let season = temp.path().join("library").join(folder).join("Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    for ep in 1..=12 {
+        sqlx::query("INSERT INTO episode_quality_tags(series_id,episode_number,quality_tag,release_title,state) VALUES(?,?,'WEB-720p','Installed','completed')")
+            .bind(sid).bind(ep).execute(&state.db).await.unwrap();
+        let height = if wanted.contains(&ep) { 720 } else { 1080 };
+        let path = season.join(format!("{title} - S01E{ep:02}.mkv"));
+        std::fs::write(&path, b"existing").unwrap();
+        seed_probe(&state,&path,&json!({"format":{"duration":"1440"},"streams":[
+            {"index":0,"codec_type":"video","codec_name":"h264","width":height*16/9,"height":height},
+            {"index":1,"codec_type":"audio","codec_name":"aac","tags":{"language":"jpn"}},
+            {"index":2,"codec_type":"subtitle","codec_name":"ass","tags":{"language":"eng","title":"Full subtitles"}}]})).await;
+    }
+    *client.occupied.lock().unwrap() = Some((
+        client.item.lock().unwrap().clone(),
+        client.files.lock().unwrap().clone(),
+    ));
+    *client.stranded.lock().unwrap() = Some(metainfo);
+    if case == "occupied" {
+        sqlx::query("INSERT INTO interrupted_pack_adds(client_id,info_hash,marker,isolated,attempts) VALUES(1,?,'spent',0,1)")
+            .bind(&source.hash).execute(&state.db).await.unwrap();
+    }
+    let result = ryokan::services::upgrade::run_once(&state).await.unwrap();
+    if case == "occupied" {
+        assert_eq!(result.upgrades_submitted, 0);
+        assert!(
+            grabbed_torrents::get_all_pending(&state.db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!spool.join("jobs").exists());
+        assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+        assert_eq!(client.resumes.load(Ordering::SeqCst), 0);
+        return;
+    }
+    assert_eq!(
+        result.upgrades_submitted,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    let pending = grabbed_torrents::get_all_pending(&state.db).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let grab = &pending[0];
+    assert!(grab.is_batch);
+    assert_eq!(grab.episode_numbers, wanted);
+    let dir = spool
+        .join("jobs")
+        .join(grab.hash.strip_prefix("receive-").unwrap());
+    let request: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("request.json")).unwrap()).unwrap();
+    assert_eq!(
+        request["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["index"].as_i64().unwrap() as i32 + 1)
+            .collect::<Vec<_>>(),
+        wanted
+    );
+    std::fs::remove_file(dir.join("request.json")).unwrap();
+    ryokan::services::post_processing::run_once(&state).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(dir.join("request.json")).unwrap()).unwrap(),
+        request
+    );
+    complete_receive_only(&state, &dir, &source, &request).await;
+    if !good {
+        let last = dir.join("output").join(&source.files[1]);
+        let audio = if case == "unverified" { "und" } else { "jpn" };
+        let subtitle = if case == "subtitles" { "ita" } else { "eng" };
+        let height = if case == "resolution" { 720 } else { 1080 };
+        seed_probe(
+            &state,
+            &last,
+            &json!({"format":{"duration":"1440"},"streams":[
+            {"index":0,"codec_type":"video","codec_name":"h264","width":height*16/9,"height":height},
+            {"index":1,"codec_type":"audio","codec_name":"aac","tags":{"language":audio}},
+            {"index":2,"codec_type":"subtitle","codec_name":"ass","tags":{"language":subtitle}}]}),
+        )
+        .await;
+    }
+    ryokan::services::post_processing::run_once(&state).await;
+    let after = grabbed_torrents::get_by_id(&state.db, grab.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.state,
+        match case {
+            "verified" => "imported",
+            "unverified" => "pending",
+            _ => "failed",
+        },
+        "{:?} {}",
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT import_wait FROM grabbed_torrents WHERE id=?"
+        )
+        .bind(grab.id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap(),
+        dump_logs(&state.db).await
+    );
+    let tags = episode_tags::get_for_series(&state.db, sid).await.unwrap();
+    if case == "subtitles" {
+        let rejection: String = sqlx::query_scalar(
+            "SELECT import_rejection FROM episode_upgrade_outcomes WHERE series_id=? AND episode=2",
+        )
+        .bind(sid)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(rejection, "subtitles");
+    }
+    for ep in 1..=12 {
+        assert_eq!(tags[&ep].state, "completed");
+        if good && wanted.contains(&ep) {
+            assert_eq!(tags[&ep].release_title, source.title);
+        } else {
+            assert_eq!(tags[&ep].release_title, "Installed");
+            assert_eq!(
+                std::fs::read(season.join(format!("{title} - S01E{ep:02}.mkv"))).unwrap(),
+                b"existing"
+            );
+        }
+    }
+    assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+    assert_eq!(client.resumes.load(Ordering::SeqCst), 0);
+    assert!(
+        client
+            .get_files(&source.hash)
+            .await
+            .unwrap()
+            .iter()
+            .all(|f| f.wanted && f.progress == 0.0)
+    );
 }

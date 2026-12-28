@@ -226,6 +226,16 @@ pub trait DownloadClient: Send + Sync {
         Ok(None)
     }
 
+    /// Read-only evidence for an independent receive-only transfer. This
+    /// never authorizes controls on the original job, even on success.
+    async fn stranded_pack_metadata(
+        &self,
+        _hash: &str,
+        _publication: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+
     /// Discard any retry witness after observing a conflicting selection.
     async fn forget_interrupted_add(&self, _hash: &str) -> Result<(), String> {
         Ok(())

@@ -224,10 +224,26 @@ pub async fn record(
         let decision = mapping.ok_or_else(|| fail("receive-only job has no source decision"))?;
         let proof = crate::services::receive_only_client::proof_for(hash, decision)
             .map_err(|e| fail(&e))?;
-        let parent = crate::services::receive_only::parent(&mut tx, proof, true)
+        let client_id = source
+            .client_id
+            .ok_or_else(|| fail("missing receive-only client"))?;
+        if decision.stranded_upgrade() {
+            if episodes != proof.episodes()
+                || !crate::services::receive_only::stranded::available(
+                    &mut tx, series_id, client_id, proof, None,
+                )
+                .await
+                .map_err(|e| fail(&e))?
+            {
+                return Err(fail(
+                    "the stranded pack or upgrade slots have another claim",
+                ));
+            }
+        } else if crate::services::receive_only::parent(&mut tx, proof, true)
             .await
-            .map_err(|e| fail(&e))?;
-        if parent.is_none() || parent != source.client_id {
+            .map_err(|e| fail(&e))?
+            != Some(client_id)
+        {
             return Err(fail(
                 "receive-only job no longer has its original stopped parent",
             ));
