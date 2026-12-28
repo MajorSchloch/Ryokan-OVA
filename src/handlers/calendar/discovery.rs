@@ -6,7 +6,6 @@ use crate::{
     services::{
         anilist::{discovery::Premiere, valid_rating},
         calendar::discovery,
-        library_link::pick_title,
     },
 };
 use askama::Template;
@@ -134,6 +133,7 @@ impl Navigation {
 }
 
 struct Card {
+    original: Option<String>,
     id: i64,
     title: String,
     format: String,
@@ -237,7 +237,9 @@ async fn load(db: &SqlitePool, query: &[(String, String)]) -> Result<DiscoveryPa
         {
             continue;
         }
+        let title = discovery::premiere_title(&item, &lang, info);
         if !needle.is_empty()
+            && !title.to_lowercase().contains(&needle)
             && ![
                 &entry.title_english,
                 &entry.title_romaji,
@@ -253,13 +255,12 @@ async fn load(db: &SqlitePool, query: &[(String, String)]) -> Result<DiscoveryPa
         {
             continue;
         }
-        let title = pick_title(
-            &lang,
-            &entry.title_english,
-            &entry.title_romaji,
-            &entry.title_native,
-        );
         let card = Card {
+            original: (lang == "english"
+                && entry.title_english.trim().is_empty()
+                && !entry.title_romaji.is_empty()
+                && title != entry.title_romaji)
+                .then(|| entry.title_romaji.clone()),
             title: title.to_owned(),
             id: entry.id,
             format: entry.format.replace('_', " "),

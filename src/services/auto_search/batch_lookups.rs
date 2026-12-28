@@ -65,6 +65,7 @@ pub(crate) struct PrivateRetry {
 pub(crate) struct BatchLookups {
     pub(crate) receive_only_backfill: bool,
     pub(crate) retry: Option<PrivateRetry>,
+    pub(super) discovery: Option<Box<super::pack_discovery::Window>>,
     pub(crate) responses: Arc<ProviderResponses>,
     upgrade_entry_proofs: crate::services::source_numbering::loader::Resolver,
     upgrade_franchise_proofs: crate::services::source_numbering::loader::Resolver,

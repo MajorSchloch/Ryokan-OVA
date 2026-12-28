@@ -3430,6 +3430,20 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await?;
 
+    // Scheduling hints only. Acquisition always rebuilds evidence from the source.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS upgrade_pack_discovery (
+            series_id INTEGER NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+            provider_id INTEGER NOT NULL,
+            retry_grab INTEGER NOT NULL,
+            turn INTEGER NOT NULL,
+            recent TEXT NOT NULL,
+            PRIMARY KEY(series_id, retry_grab)
+        )",
+    )
+    .execute(db)
+    .await?;
+
     // A retired native job keeps its import receipt and original info hash.
     if !column_exists(db, "grabbed_torrents", "retired_pack_hash").await {
         sqlx::query(

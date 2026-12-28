@@ -1,7 +1,7 @@
 <li class="discovery-card" id="premiere-{{ card.id }}" data-anilist-id="{{ card.id }}">
     {% if !card.cover.is_empty() %}<a href="{{ crate::handlers::library::detail::path(card.id) }}" class="discovery-cover-link" aria-label="Open details for {{ card.title }}"><img src="{{ card.cover }}" alt="" loading="lazy" width="44" height="62"></a>{% endif %}
     <div class="discovery-info">
-        <a href="{{ crate::handlers::library::detail::path(card.id) }}"><strong>{{ card.title }}</strong></a>
+        <a href="{{ crate::handlers::library::detail::path(card.id) }}"{% if let Some(original) = card.original %} title="{{ original }}"{% endif %}><strong>{{ card.title }}</strong></a>
         <small>{% if card.format.is_empty() %}Format unknown{% else %}{{ card.format }}{% endif %}{% if !card.date.is_empty() %} · {{ card.date }}{% endif %} · {% if card.library_id.is_some() %}In library{% else %}Outside library{% endif %}{% if let Some(score) = card.rating %} · {% call provider_rating::badge(score) %}{% endcall %}{% endif %}</small>
         {% if let Some(link) = card.franchise %}<small class="discovery-franchise">{{ link.label }} · <a href="{{ link.href }}">{{ link.title }}</a></small>{% endif %}
     </div>

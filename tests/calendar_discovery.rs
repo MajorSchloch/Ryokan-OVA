@@ -662,3 +662,76 @@ async fn dated_premiere_error_is_distinct_from_an_empty_range() {
     assert!(!unavailable.contains("No saved premieres"));
     assert!(unavailable.contains("All upcoming"));
 }
+
+#[tokio::test]
+async fn upcoming_english_labels_are_searchable_without_renaming_releases() {
+    let db = test_support::in_memory_pool().await;
+    let app = Router::new()
+        .route("/calendar/upcoming", get(calendar::discovery::page))
+        .with_state(test_support::build_test_app_state(db.clone(), None));
+    let related = json!([{"id":100,"media_type":"ANIME","format":"TV","relation_type":"PREQUEL",
+        "title_romaji":"Umi no Tabi Ω","title_english":"Sea Voyage Ω","title_native":"",
+        "status":"FINISHED","status_display":"","cover_url":""}]);
+    let mut item = json!({"entry":{"id":101,"title_romaji":"Umi no Tabi ULT","title_english":"","title_native":"海の旅 ULT",
+        "cover_url":"","format":"TV","status":"NOT_YET_RELEASED","status_display":"","source":"anilist"},
+        "season":"","relations":related});
+    let mut items = vec![item.clone()];
+    for (id, kind, romaji) in [
+        (102, "OVA", "Umi no Tabi OVA"),
+        (103, "TV", "Other Story ULT"),
+        (104, "TV", "Umi no Tabi ABC"),
+    ] {
+        let mut other = item.clone();
+        other["entry"]["id"] = json!(id);
+        other["entry"]["format"] = json!(kind);
+        other["entry"]["title_romaji"] = json!(romaji);
+        if id == 104 {
+            let mut second = other["relations"][0].clone();
+            second["id"] = json!(99);
+            other["relations"].as_array_mut().unwrap().push(second);
+        }
+        items.push(other);
+    }
+    item["entry"]["id"] = json!(105);
+    item["entry"]["title_english"] = json!("Official Title");
+    items.push(item);
+    sqlx::query(
+        "INSERT INTO premiere_discovery(id,entries,refreshed_at,failed) VALUES(1,?,unixepoch(),0)",
+    )
+    .bind(serde_json::to_string(&items).unwrap())
+    .execute(&db)
+    .await
+    .unwrap();
+    for (language, label) in [
+        ("english", "Sea Voyage · ULT"),
+        ("native", "海の旅 ULT"),
+        ("romaji", "Umi no Tabi ULT"),
+    ] {
+        config::save_config(
+            &db,
+            &Config {
+                title_language: language.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let body = fetch(&app, "/calendar/upcoming", None).await;
+        assert!(body.contains(&format!("<strong>{label}</strong>")));
+        if language == "english" {
+            for other in [
+                "Umi no Tabi OVA",
+                "Other Story ULT",
+                "Umi no Tabi ABC",
+                "Official Title",
+            ] {
+                assert!(body.contains(&format!("<strong>{other}</strong>")));
+            }
+            for q in ["Sea+Voyage+%C2%B7+ULT", "Umi+no+Tabi+ULT"] {
+                let found = fetch(&app, &format!("/calendar/upcoming?search={q}"), None).await;
+                assert!(found.contains("provider_id=101"));
+                assert!(found.contains("title=\"Umi no Tabi ULT\""));
+            }
+        }
+    }
+}

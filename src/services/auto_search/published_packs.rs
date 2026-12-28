@@ -112,15 +112,21 @@ pub(super) fn order_lookups(
             .enumerate()
             .filter_map(|(i, c)| {
                 let p = c.match_provenance.as_ref()?;
-                (p.kind == MatchKind::Fuzzy
-                    && (p.phase == super::MatchPhase::Franchise) == franchise)
-                    .then_some(i)
+                let root = p.kind == MatchKind::Fuzzy && p.phase == super::MatchPhase::Franchise;
+                (root == franchise
+                    && (p.kind == MatchKind::Fuzzy
+                        || (p.kind == MatchKind::Verbatim
+                            && c.is_batch
+                            && c.indexer_id.is_none()
+                            && c.replay_episodes.is_none()
+                            && c.release_mapping.is_none())))
+                .then_some(i)
             })
             .collect();
         let limit = source_numbering::loader::MAX_PUBLICATIONS;
         if positions.len() > limit {
             let shift = (turn as usize % positions.len().div_ceil(limit)) * limit;
-            // Rotate only deferred publications, leaving reviewed candidates in place.
+            // Leave reviewed candidates in place while rotating new publications.
             let mut rows: Vec<_> = positions.iter().map(|&i| scored[i].clone()).collect();
             rows.rotate_left(shift);
             for (i, row) in positions.into_iter().zip(rows) {
@@ -332,6 +338,7 @@ pub(super) async fn promote(
     candidates: &mut [SearchResult],
     eligibility: Option<super::CandidateFilter<'_>>,
     automatic: bool,
+    window: Option<&super::pack_discovery::Window>,
 ) -> HashMap<String, ReleaseMapping> {
     let mut mappings = HashMap::new();
     if !supports(detail) {
@@ -372,6 +379,10 @@ pub(super) async fn promote(
             .cmp(&candidates[*a].score)
             .then(candidates[*b].seeders.cmp(&candidates[*a].seeders))
     });
+    if let Some(window) = window {
+        window.rotate_ties(&mut eligible, VIEW_FETCH_CAP);
+        eligible.sort_by_cached_key(|i| window.last_seen(&candidates[*i]));
+    }
     if eligible.is_empty() {
         return mappings;
     }
@@ -384,8 +395,12 @@ pub(super) async fn promote(
         season,
     )
     .await;
+    let capped = eligible.len() > VIEW_FETCH_CAP;
     for index in eligible.into_iter().take(VIEW_FETCH_CAP) {
         let candidate = &mut candidates[index];
+        if capped && let Some(window) = window {
+            window.note_unmarked(&candidate.info_hash);
+        }
         let Ok(published) =
             nyaa::fetch_published_files(&candidate.link, &candidate.info_hash).await
         else {

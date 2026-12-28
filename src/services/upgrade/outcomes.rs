@@ -360,6 +360,29 @@ mod tests {
             if file_rejection {
                 assert!(rows[&(sid, 1)].reason.contains("Another file"));
                 assert!(rows[&(sid, 2)].reason.contains("subtitle"));
+                // A manual or newer upgrade decision for one episode must not
+                // inherit the stale pack's reservation. The rest stay private.
+                use crate::services::{
+                    auto_search::SearchTarget, source::ClassificationResult, upgrade::rejected,
+                };
+                rejected::checked(&mut db.acquire().await.unwrap(), &grab)
+                    .await
+                    .unwrap();
+                record(&db, &release, &[(2, Outcome::NoEligibleCandidate)])
+                    .await
+                    .unwrap();
+                let mut targets = vec![
+                    (SearchTarget::Episode(1), ClassificationResult::unknown()),
+                    (SearchTarget::Episode(2), ClassificationResult::unknown()),
+                ];
+                assert!(
+                    rejected::reserve(&db, sid, 701, &mut targets)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(targets.len(), 1);
+                assert!(matches!(targets[0].0, SearchTarget::Episode(2)));
             } else {
                 assert!(rows.values().all(|r| r.reason.contains("transfer failed")));
             }
