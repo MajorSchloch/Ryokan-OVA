@@ -2280,6 +2280,18 @@ async fn import_torrent(
     // by re-running the file op.
     let mut failed_episodes: Vec<i32> = Vec::new();
     let mut inspection_holds: Vec<(i64, Vec<i32>, String)> = Vec::new();
+    let mut companion_wait = None;
+    // A later file in a pack may have to wait for playback to finish.
+    // Reuse only this attempt's receipts, never just a matching filename.
+    let resume = if migration_replay.is_none()
+        && edition_review.is_none()
+        && subtitle_retry.is_none()
+        && !cfg.jellyfin_api_key.trim().is_empty()
+    {
+        subtitle_guard::completed_files(&state.db, grab).await?
+    } else {
+        HashMap::new()
+    };
     let mut requirements_rejected_episode_count = 0_usize;
     let mut failed_checks = grabbed_torrents::FailedChecks::new();
     let mut unverified_resolution_count = 0_usize;
@@ -2778,7 +2790,6 @@ async fn import_torrent(
             .await;
         }
         let dest_video = ctx.season_dir.join(&episode_name.file_name);
-        let dest_nfo = ctx.season_dir.join(format!("{}.nfo", episode_name.stem));
 
         // Read all folders with the same parser as the library scan. This
         // includes old season templates and stream stubs. A failed scan is a
@@ -2815,6 +2826,25 @@ async fn import_torrent(
                 return Err(reason);
             }
             inspection_holds.push((target_series_id, resolved.episodes().collect(), reason));
+            continue;
+        }
+        if let Some(done) = resume.get(&src) {
+            if !done
+                .matches(target_series_id, &existing_for_ep, ep_num, ep_last, &src)
+                .await
+            {
+                companion_wait = Some(
+                    "Import protection: a previously published file in this pack changed."
+                        .to_string(),
+                );
+                break;
+            }
+            retained_coverage
+                .entry(target_series_id)
+                .or_default()
+                .extend(resolved.episodes());
+            imported_source_paths.push(src.display().to_string());
+            protected_count += 1;
             continue;
         }
         let edition_scope = exact_single
@@ -3056,7 +3086,28 @@ async fn import_torrent(
         } else {
             None
         };
-        let required_transaction = subtitle_guard::required(&import_cfg);
+        let mut replacement = if ep_num == ep_last && !uses_movie_name && migration_replay.is_none()
+        {
+            match crate::services::jellyfin::replacement::Replacement::plan(
+                &state.db,
+                &import_cfg,
+                target_series_id,
+                ep_num,
+                &existing_for_ep,
+                &dest_video,
+            )
+            .await
+            {
+                Ok(plan) => plan,
+                Err(reason) => {
+                    companion_wait = Some(reason);
+                    break;
+                }
+            }
+        } else {
+            None
+        };
+        let required_transaction = subtitle_guard::required(&import_cfg) || replacement.is_some();
         if (edition_review.is_some()
             || grouped_upgrade
             || reviewed_pack.is_some()
@@ -3175,6 +3226,7 @@ async fn import_torrent(
                 }),
                 audio.as_ref(),
                 &mut rejected_identity,
+                replacement.as_mut(),
             )
             .await
             {
@@ -3183,6 +3235,12 @@ async fn import_torrent(
                     Ok(None)
                 }
                 Err(reason) if subtitle_retry.is_some() => return Err(reason),
+                Err(reason)
+                    if replacement.is_some() && reason.starts_with("Import protection:") =>
+                {
+                    companion_wait = Some(reason);
+                    break;
+                }
                 Err(reason)
                     if subtitle_guard::is_unlabelled_hold(&reason)
                         || reason.starts_with(audio_language::HOLD)
@@ -3354,6 +3412,10 @@ async fn import_torrent(
             do_file_op_reporting(&cfg.post_processing_mode, &src, &landing).await
         };
 
+        let dest_video = replacement
+            .filter(|p| p.published)
+            .map_or(dest_video, |p| p.previous);
+        let dest_nfo = dest_video.with_extension("nfo");
         let mut retirement = None;
         if placed.is_ok() && is_upgrade {
             // Check if this is an upgrade replacing a previously imported file.
@@ -4077,6 +4139,14 @@ async fn import_torrent(
                 event.provider_id = Some(ctx.series.anilist_id);
                 event.grab_id = Some(grab.id);
                 let mut details = serde_json::json!({"release":grab.torrent_name,"file":dest_basename,"installed_path":dest_video,"installed_identity":installed_identity,"episodes":resolved.episodes().collect::<Vec<_>>(),"previous_files":existing_for_ep.iter().map(|(p,_)|p.display().to_string()).collect::<Vec<_>>(),"rules_at_import":{"minimum":import_cfg.minimum_resolution,"target":import_cfg.target_resolution,"quality_gates_enabled":import_cfg.media_requirements_enabled,"required_audio":import_cfg.required_audio_languages,"target_audio":import_cfg.target_audio_languages,"required_subtitles":import_cfg.required_subtitle_languages,"minimum_selectable_subtitles":import_cfg.minimum_subtitle_check,"target_selectable_subtitles":import_cfg.target_subtitle_check}});
+                if video_files.len() > 1 && !cfg.jellyfin_api_key.trim().is_empty() {
+                    details["pack_source"] = serde_json::json!(src);
+                    details["pack_source_identity"] = serde_json::json!(
+                        retained_cleanup::identity(&src)
+                            .await
+                            .map(|i| i.cache_key())
+                    );
+                }
                 if let Some(evidence) = audio_receipt.as_ref() {
                     corrected_audio = true;
                     details["audio_verification"] = serde_json::json!(evidence);
@@ -4138,6 +4208,12 @@ async fn import_torrent(
         }
     }
 
+    if imported_count == 0
+        && specials_imported == 0
+        && let Some(reason) = companion_wait.as_ref()
+    {
+        return Err(reason.clone());
+    }
     // An inconclusive subtitle or content check is a hold rather than a failed source.
     // When other files landed, commit their partial coverage and leave the
     // held files in the client. Do not reserve their episode slots indefinitely.
@@ -4453,6 +4529,11 @@ async fn import_torrent(
         crate::models::library_activity::append(&state.db, event).await;
     }
 
+    // Leave the download pending, but only after recording earlier
+    // successful placements, their episode coverage, history and activity.
+    if let Some(reason) = companion_wait {
+        return Err(reason);
+    }
     // A remux never proves that the underlying torrent passed its own
     // requirements. Preserve partial jobs and exclude corrected originals
     // from automatic cleanup and seeding.
@@ -5633,6 +5714,12 @@ pub async fn run_once(state: &AppState) {
                 // it failed would blocklist it and invite another download
                 // under the same unresolved numbering. Do not run the generic
                 // import-stall timer for this explicit mapping hold.
+                if e.starts_with(crate::services::jellyfin::replacement::HOLD) {
+                    // A busy or unreachable Companion says nothing about the
+                    // download. Keep it pending for the next processing tick.
+                    grabbed_torrents::record_import_wait(&state.db, grab, &e).await;
+                    continue;
+                }
                 if e.starts_with("Episode mapping:") || e.starts_with("Import protection:") {
                     grabbed_torrents::record_import_wait(&state.db, grab, &e).await;
                     // Keep retrying every tick. A new reason needs immediate attention,

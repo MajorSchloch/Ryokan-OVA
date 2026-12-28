@@ -169,6 +169,9 @@ public sealed partial class NativeFranchiseMigration
                     var previous = NativeLibraryPlan.PreviousRegistration(guide, current, name);
                     if (pendingWatch is not null && previous?.Layout.SeriesPath == pendingWatch.SeriesPath) continue;
                     var availability = CheckAvailability(guide, previous, root, indexed, playing, cursors, episodeIds, out var inventory);
+                    if (availability == Availability.Current && pendingWatch is null && previous?.Guide is not null
+                        && cursors.TryGetValue(previous.Layout.SeriesPath, out var cursor) && cursor.Revision == catalog.RetirementRevision)
+                        RefreshSubtitles(previous, cursor, catalog, token);
                     if (availability == Availability.Playing) pass.Report(guide, SyncProblem.Playback);
                     if (availability == Availability.Indexing)
                     {

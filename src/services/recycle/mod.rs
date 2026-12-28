@@ -129,7 +129,8 @@ pub fn invalidate_probe_cache() {
 pub enum RecycleOutcome {
     /// Moved into the bin; `entry_id` names the new entry directory.
     Recycled { entry_id: String },
-    /// Recycle disabled (empty path); the path was permanently deleted.
+    /// Recycle disabled (empty path). For preserve_episode the caller
+    /// still owns the atomic replacement and the original is untouched.
     DirectDeleted,
     /// Nothing at `path`; nothing to do.
     Missing,
@@ -169,7 +170,7 @@ pub struct PurgeReport {
 }
 
 /// Move `path` into the recycle bin (or permanently delete it when the bin
-/// is disabled / unwritable). `series_id` / `series_title` only feed the
+/// is disabled). `series_id` / `series_title` only feed the
 /// manifest for the list page; restore never depends on them.
 pub async fn recycle(
     db: &SqlitePool,
@@ -191,6 +192,83 @@ pub async fn recycle_with_reason(
     path: &Path,
     reason: &str,
 ) -> Result<RecycleOutcome, String> {
+    let result = recycle_inner(
+        db,
+        bin_path,
+        kind,
+        (series_id, series_title),
+        path,
+        reason,
+        Transfer::Move { force_copy: false },
+    )
+    .await?;
+    finish(db, path, result, false).await
+}
+
+/// Stage a private backup, leaving the episode and sidecars in place.
+/// Dropping the preparation before approval discards its temporary files.
+pub(crate) async fn preserve_episode(
+    db: &SqlitePool,
+    bin_path: &str,
+    series_id: i64,
+    series_title: &str,
+    path: &Path,
+    reason: &str,
+) -> Result<PreparedEpisode, String> {
+    let result = recycle_inner(
+        db,
+        bin_path,
+        RecycleKind::Episode,
+        (Some(series_id), series_title),
+        path,
+        reason,
+        Transfer::Preserve,
+    )
+    .await?;
+    if matches!(result, Inner::Missing) {
+        return Err(format!(
+            "episode disappeared before backup: {}",
+            path.display()
+        ));
+    }
+    Ok(PreparedEpisode {
+        result,
+        path: path.to_owned(),
+    })
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct PreparedEpisode {
+    result: Inner,
+    path: PathBuf,
+}
+
+impl PreparedEpisode {
+    /// Publish only after the final readiness check, immediately before
+    /// replacing the video. A failed video rename leaves the original and a
+    /// complete recovery entry. The caller rolls back any changed sidecars.
+    pub(crate) async fn commit(self, db: &SqlitePool) -> Result<RecycleOutcome, String> {
+        finish(db, &self.path, self.result, true).await
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Transfer {
+    Move { force_copy: bool },
+    Preserve,
+}
+
+async fn recycle_inner(
+    db: &SqlitePool,
+    bin_path: &str,
+    kind: RecycleKind,
+    (series_id, series_title): (Option<i64>, &str),
+    path: &Path,
+    reason: &str,
+    transfer: Transfer,
+) -> Result<Inner, String> {
+    let preserve = matches!(transfer, Transfer::Preserve);
     let reason = reason.to_owned();
     let bin = bin_path.trim().to_string();
     let path_owned = path.to_path_buf();
@@ -206,22 +284,74 @@ pub async fn recycle_with_reason(
             &title,
             &path_for_task,
             &reason,
-            false,
+            transfer,
         )
     })
     .await
     .map_err(|e| format!("recycle task panicked: {e}"))?;
 
     match inner {
-        Ok(Inner::Recycled { entry_id, manifest }) => {
+        Ok(result) => Ok(result),
+        Err(InnerErr::Unwritable(reason)) => {
+            RECYCLE_UNWRITABLE.store(true, Ordering::Relaxed);
+            logger::warn(
+                db,
+                LogCategory::System,
+                if preserve {
+                    "Recycle bin is not writable. Replacement refused."
+                } else {
+                    "Recycle bin is not writable. Delete refused."
+                },
+                &format!(
+                    "recycle_bin_path={} path={} error={}",
+                    bin,
+                    path_owned.display(),
+                    reason
+                ),
+            )
+            .await;
+            if preserve {
+                return Err(format!(
+                    "Recycle bin '{bin}' is not writable. Replacement refused. ({reason})"
+                ));
+            }
+            Err(format!(
+                "Recycle bin '{}' is not writable. Fix the path or clear it in Settings to delete permanently. ({})",
+                bin, reason
+            ))
+        }
+        Err(InnerErr::Io(msg)) => Err(msg),
+    }
+}
+
+async fn finish(
+    db: &SqlitePool,
+    path: &Path,
+    result: Inner,
+    preserve: bool,
+) -> Result<RecycleOutcome, String> {
+    match result {
+        Inner::Recycled {
+            entry_id,
+            manifest,
+            pending,
+        } => {
+            if let Some(backup) = pending {
+                let id = entry_id.clone();
+                tokio::task::spawn_blocking(move || backup.publish(&id))
+                    .await
+                    .map_err(|e| format!("backup task panicked: {e}"))?
+                    .map_err(|e| format!("publish episode backup: {e}"))?;
+            }
             RECYCLE_UNWRITABLE.store(false, Ordering::Relaxed);
             invalidate_entry_count();
             logger::info(
                 db,
                 LogCategory::Library,
                 &format!(
-                    "Recycled {} for '{}'",
-                    kind.as_str().replace('_', " "),
+                    "{} {} for '{}'",
+                    if preserve { "Backed up" } else { "Recycled" },
+                    manifest.kind.as_str().replace('_', " "),
                     manifest.series_title
                 ),
                 &format!(
@@ -235,44 +365,30 @@ pub async fn recycle_with_reason(
             .await;
             Ok(RecycleOutcome::Recycled { entry_id })
         }
-        Ok(Inner::DirectDeleted) => {
+        Inner::DirectDeleted => {
             logger::info(
                 db,
                 LogCategory::Library,
-                "Recycle bin not configured. Deleted permanently.",
-                &format!("path={}", path_owned.display()),
+                if preserve {
+                    "Recycle bin not configured. Replacement has no backup."
+                } else {
+                    "Recycle bin not configured. Deleted permanently."
+                },
+                &format!("path={}", path.display()),
             )
             .await;
             Ok(RecycleOutcome::DirectDeleted)
         }
-        Ok(Inner::Missing) => Ok(RecycleOutcome::Missing),
-        Err(InnerErr::Unwritable(reason)) => {
-            RECYCLE_UNWRITABLE.store(true, Ordering::Relaxed);
-            logger::warn(
-                db,
-                LogCategory::System,
-                "Recycle bin is not writable. Delete refused.",
-                &format!(
-                    "recycle_bin_path={} path={} error={}",
-                    bin,
-                    path_owned.display(),
-                    reason
-                ),
-            )
-            .await;
-            Err(format!(
-                "Recycle bin '{}' is not writable. Fix the path or clear it in Settings to delete permanently. ({})",
-                bin, reason
-            ))
-        }
-        Err(InnerErr::Io(msg)) => Err(msg),
+        Inner::Missing => Ok(RecycleOutcome::Missing),
     }
 }
 
+#[derive(Debug)]
 enum Inner {
     Recycled {
         entry_id: String,
         manifest: RecycleManifest,
+        pending: Option<Box<PendingEntry>>,
     },
     DirectDeleted,
     Missing,
@@ -296,7 +412,7 @@ fn recycle_blocking(
     series_title: &str,
     path: &Path,
     reason: &str,
-    force_copy: bool,
+    transfer: Transfer,
 ) -> Result<Inner, InnerErr> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -321,6 +437,13 @@ fn recycle_blocking(
         _ => {}
     }
 
+    if matches!(transfer, Transfer::Preserve) {
+        helpers::reject_links(path).map_err(|e| InnerErr::Io(e.to_string()))?;
+        if bin.is_empty() {
+            return Ok(Inner::DirectDeleted);
+        }
+        helpers::reject_links(Path::new(bin)).map_err(|e| InnerErr::Unwritable(e.to_string()))?;
+    }
     if bin.is_empty() {
         permanent_delete(kind, path).map_err(|e| {
             InnerErr::Io(format!(
@@ -365,6 +488,22 @@ fn recycle_blocking(
 
     let date = Utc::now().format("%Y-%m-%d").to_string();
     let date_dir = bin.join(&date);
+    if matches!(transfer, Transfer::Preserve) && date_dir.is_symlink() {
+        return Err(InnerErr::Unwritable(format!(
+            "{} is a symlink",
+            date_dir.display()
+        )));
+    }
+    // Companions first, main payload last.
+    let mut sources = match kind {
+        RecycleKind::Episode if matches!(transfer, Transfer::Preserve) => {
+            helpers::checked_companions(path)
+                .map_err(|e| InnerErr::Io(format!("check companions of {}: {e}", path.display())))?
+        }
+        RecycleKind::Episode => helpers::companions(path),
+        RecycleKind::SeriesFolder => Vec::new(),
+    };
+    sources.push(path.to_path_buf());
     fs::create_dir_all(&date_dir)
         .map_err(|e| InnerErr::Unwritable(format!("create {}: {e}", date_dir.display())))?;
 
@@ -372,7 +511,11 @@ fn recycle_blocking(
         let mut picked = None;
         for _ in 0..8 {
             let id = helpers::new_entry_id();
-            let dir = date_dir.join(&id);
+            // Only 8-hex names are eligible for listing, restore or purge.
+            let dir = match transfer {
+                Transfer::Move { .. } => date_dir.join(&id),
+                Transfer::Preserve => date_dir.join(format!(".{id}.pending")),
+            };
             match fs::create_dir(&dir) {
                 Ok(()) => {
                     picked = Some((id, dir));
@@ -392,25 +535,28 @@ fn recycle_blocking(
         })?
     };
 
-    // Companions first, main payload last, so a mid-way failure is more
-    // likely to have left the important file untouched.
-    let mut sources: Vec<PathBuf> = match kind {
-        RecycleKind::Episode => helpers::companions(path),
-        RecycleKind::SeriesFolder => Vec::new(),
-    };
-    sources.push(path.to_path_buf());
-
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     for src in &sources {
         let Some(name) = src.file_name() else {
             continue;
         };
         let dst = entry_dir.join(name);
-        if let Err(e) = helpers::move_path(src, &dst, force_copy) {
-            rollback(&moved, &entry_dir);
+        let result = match transfer {
+            Transfer::Move { force_copy } => helpers::move_path(src, &dst, force_copy),
+            // Sidecars such as NFOs can be updated in place. Give them
+            // independent copies even when the video can be hardlinked.
+            Transfer::Preserve => helpers::preserve_file(src, &dst, src == path),
+        };
+        if let Err(e) = result {
+            rollback(&moved, &entry_dir, transfer);
             helpers::remove_dir_if_empty(&date_dir);
             return Err(InnerErr::Io(format!(
-                "recycle move {} -> {} failed: {e}",
+                "recycle {} {} -> {} failed: {e}",
+                if matches!(transfer, Transfer::Preserve) {
+                    "backup"
+                } else {
+                    "move"
+                },
                 src.display(),
                 dst.display()
             )));
@@ -433,7 +579,7 @@ fn recycle_blocking(
             .collect(),
     };
     if let Err(e) = write_manifest(&entry_dir, &manifest) {
-        rollback(&moved, &entry_dir);
+        rollback(&moved, &entry_dir, transfer);
         helpers::remove_dir_if_empty(&date_dir);
         return Err(InnerErr::Io(format!(
             "write manifest at {} failed: {e}",
@@ -441,16 +587,98 @@ fn recycle_blocking(
         )));
     }
 
-    Ok(Inner::Recycled { entry_id, manifest })
+    let pending = if matches!(transfer, Transfer::Preserve) {
+        match PendingEntry::capture(&entry_dir, &manifest.files) {
+            Ok(pending) => Some(Box::new(pending)),
+            Err(error) => {
+                let _ = fs::remove_file(entry_dir.join(MANIFEST_FILE));
+                rollback(&moved, &entry_dir, transfer);
+                helpers::remove_dir_if_empty(&date_dir);
+                return Err(InnerErr::Io(format!("verify backup: {error}")));
+            }
+        }
+    } else {
+        None
+    };
+    Ok(Inner::Recycled {
+        entry_id,
+        manifest,
+        pending,
+    })
 }
 
-/// Best-effort undo of a partially completed recycle: move everything
-/// that already landed in the entry back to where it came from. A failed
+// The guard travels back from spawn_blocking with the result, so even a
+// cancelled waiter leaves no published backup. Never recursively delete a
+// staging directory or unlink files another process has replaced.
+#[derive(Debug)]
+struct PendingEntry {
+    dir: PathBuf,
+    files: Vec<(PathBuf, fs::Metadata)>,
+}
+
+impl PendingEntry {
+    fn capture(dir: &Path, files: &[String]) -> io::Result<Self> {
+        let files = files
+            .iter()
+            .map(String::as_str)
+            .chain([MANIFEST_FILE])
+            .map(|name| {
+                let path = dir.join(name);
+                let meta = fs::symlink_metadata(&path)?;
+                if !meta.is_file() {
+                    return Err(io::Error::other("expected regular file in backup"));
+                }
+                Ok((path, meta))
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            files,
+        })
+    }
+
+    fn publish(mut self, id: &str) -> io::Result<()> {
+        helpers::reject_links(&self.dir)?;
+        let dest = self.dir.with_file_name(id);
+        if !matches!(fs::symlink_metadata(&dest), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            || fs::read_dir(&self.dir)?.count() != self.files.len()
+            || !self.files.iter().all(|(p, m)| helpers::unchanged(p, m))
+        {
+            return Err(io::Error::other("backup changed before replacement"));
+        }
+        fs::rename(&self.dir, dest)?;
+        self.files.clear();
+        Ok(())
+    }
+}
+
+impl Drop for PendingEntry {
+    fn drop(&mut self) {
+        if self.files.is_empty() || helpers::reject_links(&self.dir).is_err() {
+            return;
+        }
+        for (path, meta) in &self.files {
+            if helpers::unchanged(path, meta) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        helpers::remove_dir_if_empty(&self.dir);
+        if let Some(date) = self.dir.parent() {
+            helpers::remove_dir_if_empty(date);
+        }
+    }
+}
+
+/// Discard backup files on a failed preservation. For ordinary deletes,
+/// move everything back to where it came from. A failed
 /// copy cleanup or rollback can leave the entry holding the only complete
 /// copy, so only remove the directory if it is empty.
-fn rollback(moved: &[(PathBuf, PathBuf)], entry_dir: &Path) {
+fn rollback(moved: &[(PathBuf, PathBuf)], entry_dir: &Path, transfer: Transfer) {
     for (src, dst) in moved.iter().rev() {
-        if matches!(fs::symlink_metadata(src), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        if matches!(transfer, Transfer::Preserve) {
+            let _ = fs::remove_file(dst);
+        } else if matches!(fs::symlink_metadata(src), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
             let _ = helpers::move_path(dst, src, false);
         }
     }
@@ -474,7 +702,9 @@ fn write_manifest(entry_dir: &Path, manifest: &RecycleManifest) -> io::Result<()
     let json = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
     let final_path = entry_dir.join(MANIFEST_FILE);
     let tmp = entry_dir.join(format!("{MANIFEST_FILE}.tmp"));
-    fs::write(&tmp, json)?;
+    // Never truncate an existing payload (possibly a live hardlink).
+    use std::io::Write;
+    fs::File::create_new(&tmp)?.write_all(&json)?;
     fs::rename(&tmp, &final_path)
 }
 

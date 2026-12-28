@@ -14,7 +14,12 @@ def run(args, root, container, base):
     app = Jellyfin(base)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy", 240)
     first = app.setup("FixtureAdmin", uuid.uuid4().hex)
-    second = app.call("/Users/New", "POST", {"Name": "Viewer", "Password": uuid.uuid4().hex})["Id"]
+    password = uuid.uuid4().hex
+    second = app.call("/Users/New", "POST", {"Name": "Viewer", "Password": password})["Id"]
+    viewer = Jellyfin(base, "ViewerFixture").call("/Users/AuthenticateByName", "POST",
+                                                 {"Username": "Viewer", "Pw": password})["AccessToken"]
+    app.call("/Auth/Keys?app=RyokanFixture", "POST", expected=204)
+    key, = [x["AccessToken"] for x in app.call("/Auth/Keys")["Items"] if x["AppName"] == "RyokanFixture"]
     story = release(931001, "Autumn")
     sequel = release(931002, "Winter", "tv", "sequel", story["aniListId"])
     parts = [story, sequel]
@@ -54,9 +59,9 @@ def run(args, root, container, base):
     def linked(target):
         return os.readlink(link) == "/" + target.relative_to(root).as_posix()
 
-    def verify(target, final=False):
+    def verify(target, final=False, subtitle=".en.srt"):
         assert linked(target), "The generated path still points at the retired source"
-        assert os.readlink(link.with_suffix(".en.srt")) == "/" + target.with_suffix(".en.srt").relative_to(root).as_posix()
+        assert os.readlink(link.with_suffix(subtitle)) == "/" + target.with_suffix(subtitle).relative_to(root).as_posix()
         episodes = app.items("Episode", ParentId=series)
         assert [x["Id"] for x in episodes if x["ParentIndexNumber"] == 2 and x["IndexNumber"] == 1] == [item]
         if final:
@@ -88,6 +93,7 @@ def run(args, root, container, base):
             f'<!-- Ryokan episode title {provider} {number} -->\n'
             f'<episodedetails><title>Winter day</title><season>1</season><episode>{number}</episode></episodedetails>')
 
+    metadata(original)
     publish(0)
     automatic(False)
     app.call("/Library/VirtualFolders?name=Anime&collectionType=tvshows&paths=/media&refreshLibrary=false", "POST",
@@ -112,6 +118,100 @@ def run(args, root, container, base):
     app.run_task("RefreshLibrary")
     wait_for(lambda: settled(0))
     verify(original, True)
+
+    # Keep a staged video with a different release filename beside the original.
+    # The scan has enumerated the library but cannot finish until we release it.
+    arm()
+    try:
+        pause_scan()
+        staged = original.with_name(f".ryokan-{uuid.uuid4().hex}.mp4.ryokan-new")
+        docker("exec", container, "/usr/lib/jellyfin-ffmpeg/ffmpeg", "-hide_banner", "-loglevel", "error",
+               "-f", "lavfi", "-i", "color=c=green:s=320x180:r=8:d=600", "-c:v", "libx264", "-preset", "ultrafast",
+               "-pix_fmt", "yuv420p", "-f", "mp4", "/" + staged.relative_to(root).as_posix())
+        old_bytes, new_bytes = original.read_bytes(), staged.read_bytes()
+        assert old_bytes[:16384] != new_bytes[:16384]
+        inode = link.lstat().st_ino
+        before = registry.read_bytes(), cursors.read_bytes()
+        endpoint = "/RyokanCompanion/Replacement"
+        request = dict(alias=source.name, sourceProviderId=sequel["sourceProviderId"], episode=1,
+                       previous=original.relative_to(source).as_posix(), staged=staged.relative_to(source).as_posix(),
+                       previousBytes=len(old_bytes), stagedBytes=len(new_bytes), nonce=uuid.uuid4().hex)
+
+        def decline(**changes):
+            app.call(endpoint, "POST", dict(request, **changes), expected=409, token=key, raw=True)
+
+        for token, status in (("", 401), (viewer, 403), (app.token, 403)):
+            app.call(endpoint, "POST", request, expected=status, token=token, raw=True)
+        outside = dict(request, alias="Outside", sourceProviderId=932000, nonce=uuid.uuid4().hex)
+        assert app.call(endpoint, "POST", outside, token=key) == {"nonce": outside["nonce"], "status": "unmanaged"}
+        # A player on the same series holds the handoff even if the
+        # replacement itself is ready. Another episode keeps the saved
+        # progress on the fixture episode independent of this session.
+        other, = [e["Id"] for e in app.items("Episode", ParentId=series) if e["Id"] != item]
+        session = {"ItemId": other, "PlaySessionId": uuid.uuid4().hex, "PositionTicks": 0}
+        app.call("/Sessions/Playing", "POST", session, 204)
+        try:
+            decline()
+            verify(original)
+        finally:
+            app.call("/Sessions/Playing/Stopped", "POST", session, 204)
+        decline(alias="Outside")
+        decline(previousBytes=len(old_bytes) + 1)
+        decline(stagedBytes=len(new_bytes) + 1)
+        decline(episode=2)
+        decline(sourceProviderId=story["sourceProviderId"])
+        decline(staged=request["previous"])
+        decline(staged="Season 01/../Season 01/" + staged.name)
+        decline(nonce="invalid")
+        decline(staged="Season 01/.bad.txt.ryokan-new")
+        ambiguous = original.with_name("Winter alternate S01E01.mp4")
+        os.link(staged, ambiguous)
+        decline()
+        ambiguous.unlink()
+        verify(original)
+
+        # A dropped response cannot retire the old path or change the grouped
+        # link. Retry the same request, then confirm a fresh operation nonce.
+        app.call(endpoint, "POST", request, token=key)
+        for nonce in (request["nonce"], uuid.uuid4().hex):
+            result = app.call(endpoint, "POST", dict(request, nonce=nonce), token=key)
+            assert result == {"nonce": nonce, "status": "ready"}
+            assert before == (registry.read_bytes(), cursors.read_bytes())
+            assert original.read_bytes() == old_bytes and staged.read_bytes() == new_bytes
+            assert link.lstat().st_ino == inode
+            verify(original)
+
+        staged.replace(original)
+        assert original.read_bytes() == new_bytes and link.lstat().st_ino == inode
+        verify(original)
+        decline()  # A consumed staging file cannot authorize another swap.
+        original.with_suffix(".en.srt").rename(root / "retained.srt")
+        original.with_suffix(".en.ass").write_text(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Improved dialogue\n")
+        custom = link.with_suffix(".ja.srt")
+        custom.write_text("1\n00:00:00,000 --> 00:00:02,000\nCustom subtitle\n")
+        original.with_suffix(".ja.srt").write_bytes((root / "retained.srt").read_bytes())
+        publish(0)
+    finally:
+        (gate / "release").touch()
+    wait_for(lambda: (gate / "finished").exists())
+    wait_for(lambda: all(t["State"] == "Idle" for t in app.call("/ScheduledTasks") if t["Key"] == "RefreshLibrary"))
+    wait_for(lambda: settled(0) and link.with_suffix(".en.ass").is_symlink()
+             and not os.path.lexists(link.with_suffix(".en.srt")))
+    verify(original, True, ".en.ass")
+    assert not custom.is_symlink() and "Custom subtitle" in custom.read_text()
+    custom.unlink()
+    original.with_suffix(".ja.srt").unlink()
+    (root / "retained.srt").rename(original.with_suffix(".en.srt"))
+    original.with_suffix(".en.ass").unlink()
+    publish(0)
+    wait_for(lambda: link.with_suffix(".en.srt").is_symlink() and not os.path.lexists(link.with_suffix(".en.ass")))
+    verify(original, True)
+    assert before == (registry.read_bytes(), cursors.read_bytes())
+    assert link.lstat().st_ino == inode
+    print("Readiness retries left the original playable until atomic replacement during a slow scan.", flush=True)
 
     # Real publication order: retire the old filename, install the new one and
     # its sidecar, atomically publish the receipt, then request the scan.

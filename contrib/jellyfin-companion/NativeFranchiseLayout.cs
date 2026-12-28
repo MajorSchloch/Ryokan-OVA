@@ -171,9 +171,12 @@ public sealed class NativeFranchiseIgnoreRule(NativeLayoutState state) : IResolv
 internal static class NativeViewBuilder
 {
     private static readonly HashSet<string> VideoExtensions = new(new NamingOptions().VideoFileExtensions, StringComparer.OrdinalIgnoreCase);
-    internal static readonly HashSet<string> CompanionExtensions = new(StringComparer.OrdinalIgnoreCase)
+    internal static readonly HashSet<string> SubtitleExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".srt", ".ass", ".ssa", ".vtt", ".sup", ".sub", ".idx", ".smi",
+        ".srt", ".ass", ".ssa", ".vtt", ".sup", ".sub", ".idx", ".smi"
+    };
+    internal static readonly HashSet<string> CompanionExtensions = new(SubtitleExtensions, StringComparer.OrdinalIgnoreCase)
+    {
         ".mka", ".aac", ".ac3", ".eac3", ".flac", ".mp3", ".opus", ".wav"
     };
 
@@ -612,10 +615,11 @@ internal static class NativeViewBuilder
         }
     }
 
-    internal static IEnumerable<(string Source, string Target)> Companions(string source, string destination, string targetStem)
+    internal static IEnumerable<(string Source, string Target)> Companions(string source, string destination, string targetStem,
+        IEnumerable<string>? candidates = null)
     {
         var sourceStem = Path.GetFileNameWithoutExtension(source);
-        foreach (var sibling in Directory.EnumerateFiles(Path.GetDirectoryName(source)!))
+        foreach (var sibling in candidates ?? Directory.EnumerateFiles(Path.GetDirectoryName(source)!))
         {
             var name = Path.GetFileName(sibling);
             if (name.StartsWith(sourceStem + ".", StringComparison.Ordinal)

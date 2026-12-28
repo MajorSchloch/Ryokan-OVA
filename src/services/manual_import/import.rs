@@ -176,27 +176,39 @@ async fn existing_files_for_episode(
     folder: impl Into<media::LibraryFolder>,
     episode: i32,
     count: i32,
-) -> Vec<(PathBuf, media::EpisodeSpan)> {
+) -> Result<Vec<(PathBuf, media::EpisodeSpan)>, String> {
     let folder = folder.into();
     let release_root = Path::new(media_root).join(&folder.name);
     let last = episode + count.max(1) - 1;
-    let mut matching: Vec<media::EpisodeFile> = media::scan_series_folder(media_root, folder)
-        .await
+    let covers = |f: &media::EpisodeFile| f.episode_number <= last && f.episode_last >= episode;
+    let mut matching: Vec<_> = media::scan_series_folder_checked(media_root, folder.clone())
+        .await?
         .into_iter()
-        .filter(|f| f.episode_number <= last && f.episode_last >= episode)
+        .filter(covers)
         .collect();
-    // Another season's file numbered the same is not this episode's
-    // old file when this season has one (see `is_own_season`).
-    if matching.iter().any(|f| f.is_own_season()) {
-        matching.retain(|f| f.is_own_season());
+    // Only fall back to another season in legacy merged folders after a
+    // complete scan rules out the release's own episode.
+    if matching.is_empty() {
+        matching = media::scan_series_folder(media_root, folder)
+            .await
+            .into_iter()
+            .filter(covers)
+            .collect();
     }
-    matching
+    if matching.is_empty()
+        || (episode..=last).any(|ep| matching.iter().filter(|f| f.holds(ep)).count() > 1)
+    {
+        return Err(
+            "The existing episode is missing or ambiguous. Refresh the import preview.".into(),
+        );
+    }
+    Ok(matching
         .into_iter()
         .map(|f| {
             let span = f.span();
             (release_root.join(f.filename), span)
         })
-        .collect()
+        .collect())
 }
 
 /// Series row for a group: the existing one for a merge, or an upsert
@@ -608,7 +620,6 @@ pub async fn run_import(
                 )
             };
             let dest = season_dir.join(dest_name);
-            let required_transaction = subtitle_guard::required(&cfg);
             let old = if fv.movie_name {
                 let files = match media::scan_series_folder_checked(&media_root, &row).await {
                     Ok(files) => files,
@@ -645,10 +656,36 @@ pub async fn run_import(
                 }
                 if replacing { existing } else { Vec::new() }
             } else if replacing {
-                existing_files_for_episode(&media_root, &row, ep, file.episode_count).await
+                match existing_files_for_episode(&media_root, &row, ep, file.episode_count).await {
+                    Ok(old) => old,
+                    Err(error) => {
+                        gr.errors.push(error);
+                        report.files_failed += 1;
+                        done_files += 1;
+                        continue;
+                    }
+                }
             } else {
                 Vec::new()
             };
+            let mut replacement = if replacing && !fv.movie_name && file.episode_count.max(1) == 1 {
+                match crate::services::jellyfin::replacement::Replacement::plan(
+                    &state.db, &cfg, row.id, ep, &old, &dest,
+                )
+                .await
+                {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        gr.errors.push(error);
+                        report.files_failed += 1;
+                        done_files += 1;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let required_transaction = subtitle_guard::required(&cfg) || replacement.is_some();
             let mut retirement = None;
             if replacing {
                 // Retire the old file(s) first, through the recycle bin
@@ -744,7 +781,7 @@ pub async fn run_import(
                 let (candidates, videos_in_source) =
                     subtitle_guard::nearby_candidates(&file.path, &cfg.extra_file_extensions).await;
                 let old_paths: Vec<PathBuf> = old.iter().map(|(path, _)| path.clone()).collect();
-                subtitle_guard::import_required(
+                subtitle_guard::import_slot(
                     &state.db,
                     &cfg,
                     mode,
@@ -757,6 +794,7 @@ pub async fn run_import(
                     media::parse_episode_span(&file.file_name.to_ascii_lowercase()),
                     videos_in_source,
                     false,
+                    replacement.as_mut(),
                 )
                 .await
             } else {
@@ -766,6 +804,9 @@ pub async fn run_import(
             };
             match outcome {
                 Ok(()) => {
+                    let dest = replacement
+                        .filter(|p| p.published)
+                        .map_or(dest, |p| p.previous);
                     updates.installed(&row.folder_name, &dest, &old);
                     retirements::installed(&state.db, &dest).await;
                     if let Some(receipt) = retirement {
@@ -1065,17 +1106,30 @@ mod tests {
         std::fs::write(s1.join("Show - S01E05.mkv"), b"x").unwrap();
         std::fs::write(s2.join("Show - S02E05.mkv"), b"x").unwrap();
         let root_s = root.to_str().unwrap();
-        let found = existing_files_for_episode(root_s, "Show", 5, 1).await;
+        let found = existing_files_for_episode(root_s, "Show", 5, 1)
+            .await
+            .unwrap();
         let names: Vec<_> = found
             .iter()
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string())
             .collect();
         assert_eq!(names, vec!["Show - S01E05.mkv"]);
 
+        let duplicate = s1.join("Show - 05.mkv");
+        std::fs::write(&duplicate, b"another").unwrap();
+        assert!(
+            existing_files_for_episode(root_s, "Show", 5, 1)
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(duplicate).unwrap();
+
         // With no season-1 file, the other season's still counts, as it
         // does on the series page.
         std::fs::remove_file(s1.join("Show - S01E05.mkv")).unwrap();
-        let found = existing_files_for_episode(root_s, "Show", 5, 1).await;
+        let found = existing_files_for_episode(root_s, "Show", 5, 1)
+            .await
+            .unwrap();
         assert_eq!(found.len(), 1);
     }
 
