@@ -108,6 +108,14 @@ Starting with 0.14.1, Companion checks the catalog when Ryokan publishes it and 
 
 For older installations, multi-episode files, different folders and changes outside the protected import flow, if the old file disappears before the new record is visible, the grouped link can be unavailable until Companion verifies its replacement. A scan that already removed the item needs a later pass to restore it. Missing metadata, active playback, unsupported layouts or storage without change notifications can delay the switch. Renaming a file outside Ryokan provides no replacement record. If another change supersedes the evidence before the index catches up, Companion needs fresh proof to finish. Conflicting evidence stays in **Needs attention** for review.
 
+### Remembered audio and subtitle choices
+
+Companion 0.18.1 uses Jellyfin's per-viewer **Remember audio selections** and **Remember subtitle selections** settings. For a grouped episode that goes through Ryokan's replacement check, Companion compares the old and new tracks after Jellyfin indexes the replacement. For example, Japanese audio can move from track 2 to track 1 while another viewer keeps English audio and subtitles off. Profile language preferences stay unchanged.
+
+Companion matches each selection by language, track type, forced and hearing-impaired flags, and a distinct track title when necessary. If a match is missing or ambiguous, the affected choice falls back to Jellyfin's profile rules. A new viewer choice or playback change takes priority. A separate choice already on a returning item is left alone.
+
+The handoff stays in memory for up to 24 hours. An interrupted handoff, a server restart before reconciliation, a file changed outside Ryokan, or an external track that Jellyfin cannot index can leave the original track numbers in place. A player that asks for tracks during indexing can still receive the previous selection. Choose the track again in that player if needed.
+
 ### Playback decisions in Ryokan
 
 With Companion 0.13.0 and Ryokan’s Jellyfin connection configured, Ryokan checks for playback decisions once a minute using the existing server API key. Both components need the update. The **Review queue** and library badge show decisions for tracked releases. Indexing, playback, missing storage and unverifiable identities stay in Companion diagnostics. A playback choice can never authorize a different episode or bypass a missing replacement record.
@@ -151,6 +159,10 @@ The Web entry loader uses the bounded response capture from WatchGuard. The guid
 ### Use the same route on native TV clients
 
 Companion 0.9 uses Ryokan's reviewed first-watch route when the series has a different physical season order or contains optional releases. **Next Up** on Home and the series page prefers your latest unfinished main episode, then the first unwatched one. For example, after KONOSUBA Season 2, the next item is *Legend of Crimson*, even if the film arrived after Season 3.
+
+**Continue Watching** keeps the episodes you actually started, including optional films. **Next Up** follows the main route. An optional film stays available separately, and a newly available sequel can appear after you finish the previous season.
+
+If a complete prequel appears at the start of the route after you watched episode 1 of the release it directly precedes, Companion keeps your place in the main story. A new viewer still starts with the prequel. **Play All** keeps the full route, and starting the prequel yourself gives it a real resume point. Jellyfin treats a full reset to unwatched like an untouched release, so open that prequel directly to restart it. Partial prequels, uncertain links and films between seasons keep their normal positions.
 
 The same order applies when a client asks Jellyfin for a series queue starting at an episode, its adjacent episodes, or the standard Android TV **Play All** list. A missing required step stops the queue. Open a later episode to start there, or select a bonus directly to watch its own release. Skipped bonuses stay unwatched. These requests leave files, season numbers, item IDs and saved progress untouched.
 
@@ -212,8 +224,10 @@ python3 tests/verify.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/library.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll --legacy /path/to/0.2.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/native_routes.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/late_releases.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/watch_gaps.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/maintenance.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/track_choices.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 dotnet build -c Release tests/scan-gate/ScanGate.csproj
 python3 tests/recovery.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll --scan-gate tests/scan-gate/bin/Release/net10.0/ScanGate.dll
 python3 tests/storylines.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll

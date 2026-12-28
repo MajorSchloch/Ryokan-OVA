@@ -4,7 +4,7 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 
 // Keep storage slots and Jellyfin IDs stable. Resolve only the episodes that
 // Jellyfin returned for this viewer, against the same manifest as the Web guide.
-internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slot[][] optional)
+internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slot[][] optional, int continuationIndex)
 {
     internal static bool Eligible(NativeRegistration group)
     {
@@ -26,6 +26,7 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
         guide.Validate();
         var releases = guide.Releases.ToDictionary(release => release.AniListId);
         var required = guide.Route.Select(release => release.AniListId).ToHashSet();
+        var prequels = guide.Route.TakeWhile(r => r.Relation == ReleaseRelation.Prequel).Select(r => r.AniListId).ToHashSet();
         var byPath = episodes.ToDictionary(item => item.Path, StringComparer.Ordinal);
         var files = new Dictionary<int, List<WatchFile>>();
         var matched = new HashSet<Guid>();
@@ -39,7 +40,7 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
                     || (item.IndexNumberEnd ?? video.Number) != end || end < video.Number
                     || item.PrimaryVersionId.HasValue || !matched.Add(item.Id)) return null;
 
-                if (checkFiles && !EpisodeAvailability.Playable(video)) continue;
+                if ((checkFiles || prequels.Contains(season.AniListId)) && !EpisodeAvailability.Playable(video)) continue;
                 var data = playback(item);
                 var file = new WatchFile(video.Number, end, item.Id, item.Name,
                     data.Played, data.Position, data.LastPlayed, video.SpecialAniListId);
@@ -64,14 +65,14 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
         }
         if (matched.Count != episodes.Count) return null;
 
-        var main = guide.Route.SelectMany(release =>
-            WatchRoute.Slots(release, files.GetValueOrDefault(release.AniListId) ?? [], availability)).ToArray();
+        IReadOnlyList<WatchFile> Files(GuideRelease release) => files.GetValueOrDefault(release.AniListId) ?? [];
+        var main = guide.Route.SelectMany(release => WatchRoute.Slots(release, Files(release), availability)).ToArray();
         var extras = files.Where(pair => !required.Contains(pair.Key))
             .Select(pair => WatchRoute.Slots(releases[pair.Key], pair.Value, availability).ToArray()).ToArray();
-        return new NativePlaybackRoute(main, extras);
+        return new NativePlaybackRoute(main, extras, WatchRoute.ContinuationIndex(guide.Route, Files));
     }
 
-    internal Guid? Next => WatchRoute.For(main).Next?.ItemId;
+    internal Guid? Next => WatchRoute.For(main, continuationIndex).Next?.ItemId;
 
     // Explicit starts (including replays) may enter a later segment. Never cross
     // a required gap, or carry an explicit bonus selection into a different arc.

@@ -171,7 +171,10 @@ public sealed partial class NativeFranchiseMigration
                     var availability = CheckAvailability(guide, previous, root, indexed, playing, cursors, episodeIds, out var inventory);
                     if (availability == Availability.Current && pendingWatch is null && previous?.Guide is not null
                         && cursors.TryGetValue(previous.Layout.SeriesPath, out var cursor) && cursor.Revision == catalog.RetirementRevision)
+                    {
                         RefreshSubtitles(previous, cursor, catalog, token);
+                        RestoreTracks(previous, cursor);
+                    }
                     if (availability == Availability.Playing) pass.Report(guide, SyncProblem.Playback);
                     if (availability == Availability.Indexing)
                     {
