@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.2.0",
+        "changelog": "Keep remembered audio and subtitles through a Jellyfin restart during replacement. Check native episode order after library changes and repair verified numbering errors. Locked and uncertain entries stay untouched.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.2/Jellyfin.Plugin.RyokanCompanion-v0.18.2.zip",
+        "checksum": "599ad493fff3e99986b89bdf0c4d2303",
+        "timestamp": "2026-12-28T16:18:54Z"
+      },
+      {
         "version": "0.18.1.0",
         "changelog": "Keep remembered audio and subtitles when a verified Ryokan upgrade reorders tracks. Next Up keeps your place when a complete prequel arrives. Optional films resume separately in Continue Watching.",
         "targetAbi": "12.4.0.0",
