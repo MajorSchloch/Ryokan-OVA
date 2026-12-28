@@ -140,6 +140,14 @@ Companion only archives generated links and metadata under `native-franchise/mai
 
 For a library without the shared catalog, put a guide at `Jellyfin.Plugin.RyokanCompanion/franchise.json` in Jellyfin's plugin directory. Use **Prepare Ryokan native franchise** and **Activate Ryokan native franchise**. When you connect the library to Ryokan's catalog, the same native items use Ryokan's published watch route. [Monogatari guide](examples/monogatari.json)
 
+## See how many episodes are left
+
+In Companion 0.18.4, bring up the video controls in the server-hosted Jellyfin Web player. Episode 5 of a 12-episode season shows **7 left this season**. A file containing episodes 5 and 6 leaves six. The marks show your position within this release, including on a rewatch. Other seasons, films and extras never increase the count.
+
+The season total includes episodes that have yet to air or arrive. If the total is unknown, **3 more available** means three consecutive episodes are playable for your profile. For grouped seasons, a separate hint can tell you the next episode is pending, upcoming or unavailable. The player reads the count when an episode opens. Native apps keep their own controls. The counter leaves playback order, titles and viewing history alone.
+
+Update Ryokan as well for standalone shows. Companion uses the exact release folder and provider ID in the current availability file. It hides the counter for unmatched releases, single-part titles and movies.
+
 ## Follow the watch order
 
 In Companion 0.5, open a franchise in Jellyfin Web. **Watch next** plays the first unwatched episode on its route. **Resume** continues your most recently started episode on that route at your saved position. The player queues the following unwatched episodes up to the next gap. Each viewer has a separate route through the same files.
@@ -239,6 +247,7 @@ python3 tests/native_routes.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompani
 python3 tests/late_releases.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/watch_audit.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/watch_gaps.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/episode_counter.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/maintenance.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/track_choices.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 dotnet build -c Release tests/scan-gate/ScanGate.csproj
@@ -253,6 +262,8 @@ python3 tests/franchise_metadata.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCo
 The single-guide test accepts the 0.1.0 DLL with `--legacy` to rehearse removal of the old pilot collection. The library test uses 0.2.0 to verify the native pilot upgrade. It also replaces a scan during activation and cancels activation after Jellyfin removes the original items. Pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory for the desktop, mobile and TV-layout checks in Jellyfin Web. The TV check opens and closes **Watch order**, then presses Down to reach a visible Jellyfin card. The browser tests also open the named season and start playback from the saved resume position.
 
 Pass `--playwright` with the Playwright package directory to `tests/season_shelf.py` to test all three home rows in Jellyfin Web. The desktop test opens the movie from Next Up and resumes playback from Continue Watching. The narrow and TV layouts open the season from Recently Added.
+
+Pass the same option to `tests/episode_counter.py` to check the counter while playing generated videos in Jellyfin Web.
 
 Pass the same option to `tests/maintenance.py` for desktop and phone checks of the administrator settings page, including a temporary outage, a mapping conflict and a failed status request. The maintenance test also verifies two viewers’ progress across a replacement, an episode removal and restoration, and full franchise re-enrollment.
 

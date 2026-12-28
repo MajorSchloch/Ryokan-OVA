@@ -7,7 +7,9 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 // layout, schedule a library scan or authorize a new playback target.
 internal sealed class EpisodeAvailabilityCache
 {
-    private sealed record Snapshot(int SchemaVersion, long GeneratedAt, Entry[] Releases, string? Kind);
+    private sealed record Snapshot(int SchemaVersion, long GeneratedAt, Entry[] Releases, string? Kind,
+        JsonElement Seasons = default);
+    internal sealed record SeasonHint(int SourceProviderId, string Alias, int? Total);
     private sealed record Entry(int SourceProviderId, string Alias, Dictionary<int, string> Episodes);
     private static readonly JsonSerializerOptions Options = new(FranchiseGuide.JsonOptions) { AllowDuplicateProperties = false };
 
@@ -15,6 +17,68 @@ internal sealed class EpisodeAvailabilityCache
     private (string Path, DateTime Write, long Length) stamp;
     private long generated;
     private Dictionary<int, Entry> entries = [];
+
+    private Dictionary<string, SeasonHint> seasons = [];
+
+    private static Dictionary<string, SeasonHint> ReadSeasons(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Array) return [];
+        try
+        {
+            var hints = new Dictionary<string, SeasonHint>(StringComparer.OrdinalIgnoreCase);
+            var ids = new HashSet<int>();
+            foreach (var row in value.EnumerateArray())
+            {
+                if (row.Deserialize<SeasonHint>(Options) is not { } season
+                    || season.SourceProviderId == 0 || !FranchiseGuide.IsPlainName(season.Alias)
+                    || !ids.Add(season.SourceProviderId) || !hints.TryAdd(season.Alias, season)) return [];
+            }
+            return hints;
+        }
+        catch (JsonException) { return []; }
+    }
+
+    // Called under gate. Parse the optional display hints separately so bad
+    // counter metadata cannot change the playback boundaries.
+    private bool Load(string root, long now)
+    {
+        var path = Path.Combine(root, ".ryokan-availability.json");
+        var file = new FileInfo(path);
+        if (!file.Exists || file.LinkTarget is not null) return false;
+        var current = (path, file.LastWriteTimeUtc, file.Length);
+        if (current != stamp)
+        {
+            var data = FranchiseGuide.ReadJson<Snapshot>(path, 8 * 1024 * 1024, Options);
+            var next = new Dictionary<int, Entry>();
+            var aliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (data.SchemaVersion != 1 || data.Kind != "ryokan-availability"
+                || data.Releases is null) return false;
+            foreach (var row in data.Releases)
+            {
+                if (row is null || row.SourceProviderId == 0 || !FranchiseGuide.IsPlainName(row.Alias)
+                    || !next.TryAdd(row.SourceProviderId, row) || !aliases.Add(row.Alias)
+                    || row.Episodes is null || row.Episodes.Any(pair => pair.Key is <= 0 or > EpisodeAvailability.MaxEpisode ||
+                        pair.Value is not ("unmonitored" or "pending" or "validating" or "held" or "required"
+                            or "upcoming"))) return false;
+            }
+            seasons = ReadSeasons(data.Seasons);
+            entries = next;
+            generated = data.GeneratedAt;
+            stamp = current;
+        }
+        return generated > 0 && generated <= now + 60;
+    }
+
+    internal SeasonHint? Standalone(string root, string alias)
+    {
+        lock (gate)
+        {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (!Load(root, now) || generated < now - 300
+                || !seasons.TryGetValue(alias, out var hint) || hint.Alias != alias) return null;
+            return hint;
+        }
+    }
 
     internal EpisodeAvailability Read(NativeRegistration group)
     {
@@ -26,32 +90,8 @@ internal sealed class EpisodeAvailabilityCache
         {
             try
             {
-                var path = Path.Combine(root, ".ryokan-availability.json");
-                var file = new FileInfo(path);
-                if (!file.Exists || file.LinkTarget is not null) return EpisodeAvailability.Empty;
-                var current = (path, file.LastWriteTimeUtc, file.Length);
-                if (current != stamp)
-                {
-                    var data = FranchiseGuide.ReadJson<Snapshot>(path, 8 * 1024 * 1024, Options);
-                    var next = new Dictionary<int, Entry>();
-                    var aliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    if (data.SchemaVersion != 1 || data.Kind != "ryokan-availability"
-                        || data.Releases is null) return EpisodeAvailability.Empty;
-                    foreach (var row in data.Releases)
-                    {
-                        if (row is null || row.SourceProviderId == 0 || !FranchiseGuide.IsPlainName(row.Alias)
-                            || !next.TryAdd(row.SourceProviderId, row) || !aliases.Add(row.Alias)
-                            || row.Episodes is null || row.Episodes.Any(pair => pair.Key is <= 0 or > EpisodeAvailability.MaxEpisode ||
-                                pair.Value is not ("unmonitored" or "pending" or "validating" or "held" or "required"
-                                    or "upcoming"))) return EpisodeAvailability.Empty;
-                    }
-                    entries = next;
-                    generated = data.GeneratedAt;
-                    stamp = current;
-                }
                 var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                if (generated <= 0 || generated > now + 60) return EpisodeAvailability.Empty;
-
+                if (!Load(root, now)) return EpisodeAvailability.Empty;
                 var result = new Dictionary<int, IReadOnlyDictionary<int, string>>();
                 foreach (var release in guide.Releases)
                 {

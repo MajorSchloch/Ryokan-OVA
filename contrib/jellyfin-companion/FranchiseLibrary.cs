@@ -16,7 +16,7 @@ public sealed record GuideView(string? RouteLabel, string? RouteNote, IReadOnlyL
     PlaybackChoice? NextRelease, IReadOnlyList<PlaybackChoice> OptionalBeforeNext,
     PlaybackChoice? AvailableStart);
 
-public sealed class FranchiseLibrary(ILibraryManager library, IDtoService dto, NativeLayoutState state)
+public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoService dto, NativeLayoutState state)
 {
     internal static FranchiseGuide? ReadGuide() =>
         FranchiseGuide.Read(Path.Combine(Plugin.Instance.DataFolderPath, "franchise.json"));
