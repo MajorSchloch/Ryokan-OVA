@@ -43,13 +43,14 @@ def wait_for(check, seconds=60):
 
 
 class Jellyfin:
-    def __init__(self, base, client="RyokanFixture"):
+    def __init__(self, base, client="RyokanFixture", device="ryokan-fixture"):
         self.base = base
         self.client = urllib.parse.quote(client)
+        self.device = urllib.parse.quote(device)
         self.token = None
 
     def call(self, route, method="GET", data=None, expected=200, token=None, raw=False):
-        authorization = f'MediaBrowser Client="{self.client}", Device="Disposable", DeviceId="ryokan-fixture", Version="1"'
+        authorization = f'MediaBrowser Client="{self.client}", Device="Disposable", DeviceId="{self.device}", Version="1"'
         credential = self.token if token is None else token
         if credential:
             authorization += f', Token="{credential}"'

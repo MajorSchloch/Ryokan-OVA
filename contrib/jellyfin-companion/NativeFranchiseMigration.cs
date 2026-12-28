@@ -222,7 +222,7 @@ public sealed partial class NativeFranchiseMigration(
         }
         VerifyActivationScope(plan);
 
-        var deferred = await ApplyLibraryPlan(plan, locations, cancellationToken).ConfigureAwait(false);
+        var deferred = await ApplyLibraryPlan(plan, locations, cancellationToken, pass).ConfigureAwait(false);
         if (deferred.Length == 0)
         {
             return;
@@ -242,7 +242,7 @@ public sealed partial class NativeFranchiseMigration(
         {
             log.LogWarning("The franchise needs a new preview before activation. {Reason}", reason);
         }
-        var stillChanging = await ApplyLibraryPlan(retry, updatedLibrary.Locations, cancellationToken).ConfigureAwait(false);
+        var stillChanging = await ApplyLibraryPlan(retry, updatedLibrary.Locations, cancellationToken, pass).ConfigureAwait(false);
         foreach (var change in stillChanging)
         {
             pass?.Report(change.Next.Layout.FranchiseId, change.Next.Layout.Title, SyncProblem.Indexing);
@@ -261,9 +261,10 @@ public sealed partial class NativeFranchiseMigration(
         plan.VerifyScope(plan.Automatic ? configuration.AutomaticFranchiseIds : configuration.PreviewFranchiseIds);
     }
 
-    private async Task<FranchiseChange[]> ApplyLibraryPlan(NativeLibraryPlan plan, string[] locations, CancellationToken cancellationToken)
+    private async Task<FranchiseChange[]> ApplyLibraryPlan(NativeLibraryPlan plan, string[] locations, CancellationToken cancellationToken, SyncPass? pass)
     {
         var current = state.Registry();
+        CheckPlayback(plan.Changes);
         if (!plan.Changes.Any(change => change.Moves.Length > 0))
         {
             state.SaveRegistry(plan.Registry(current));
@@ -306,11 +307,15 @@ public sealed partial class NativeFranchiseMigration(
             }
             await ScanLibrary(cancellationToken).ConfigureAwait(false);
 
+            // Staging can take minutes. A viewer may have opened the new
+            // item since planning. Leave both views intact until they stop.
+            CheckPlayback(accepted);
             var originals = ValidateOriginals(accepted, deferred, groupMoves);
             var indexed = originals.Keys.SelectMany(change => VerifyNative(change.Next.Layout))
                 .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
             var identities = originals.Values.SelectMany(group => group).ToDictionary(pair => pair.Key, pair => indexed[pair.Value]);
             var records = TransferSnapshot(identities, cancellationToken, plan.Id);
+            CheckPlayback(accepted);
             // A scan can remove the original Jellyfin items as soon as the registry becomes active.
             rollback = rollback with { RestorePlayback = true };
             NativeLayoutState.WriteJson(NativeLibraryPlan.RollbackPath, rollback);
@@ -323,6 +328,7 @@ public sealed partial class NativeFranchiseMigration(
                 // Re-expose the changed originals while keeping the verified groups in the library.
                 var restoring = changed.SelectMany(change => originals[change].Keys).ToHashSet();
                 var recovery = records.Where(record => restoring.Contains(record.OriginalId)).ToArray();
+                CheckPlayback(changed);
                 RequireIdle(restoring.Concat(restoring.Select(id => identities[id].Id)));
                 VerifyProgress(recovery);
                 foreach (var change in changed)
@@ -357,13 +363,20 @@ public sealed partial class NativeFranchiseMigration(
                 }
             }
         }
+        catch (PlaybackWait)
+        {
+            // The preview may go stale while a viewer watches. Restore
+            // first, then plan again from current scope and sources.
+            NativeLayoutState.WriteJson(NativeLibraryPlan.RollbackPath, rollback);
+            throw;
+        }
         catch (Exception activationError)
         {
             try
             {
                 await RestoreLibrary(plan, rollback, moves).ConfigureAwait(false);
             }
-            catch (Exception recoveryError)
+            catch (Exception recoveryError) when (recoveryError is not PlaybackWait)
             {
                 throw new InvalidOperationException("Anime library recovery is incomplete. Run Activate again to resume it.",
                     new AggregateException(activationError, recoveryError));
@@ -386,6 +399,10 @@ public sealed partial class NativeFranchiseMigration(
 
         RememberActivated(plan, accepted);
         NativeLibraryPlan.Complete();
+        if (pass is not null)
+            foreach (var change in accepted.Where(c => c.Moves.Length > 0))
+                pass.Record(change.Next.Guide!, SyncAction.Added, change.Next.Layout.Seasons.Sum(s => s.Videos.Length)
+                    - (change.Previous?.Layout.Seasons.Sum(s => s.Videos.Length) ?? 0));
         return deferred.ToArray();
     }
 
@@ -408,6 +425,7 @@ public sealed partial class NativeFranchiseMigration(
                     // The source can gain a file between inventory checks.
                 }
             }
+            CheckPlayback(change.Next.Layout);
             Defer(change, accepted, deferred);
             ReverseMoves(groupMoves[change]);
         }
@@ -426,18 +444,21 @@ public sealed partial class NativeFranchiseMigration(
         (string From, string To, bool Directory)[] moves)
     {
         NativeLayoutState.WriteJson(NativeLibraryPlan.RollbackPath, rollback);
+        CheckPlayback(plan.Changes);
         state.SaveRegistry(rollback.Previous);
         if (!rollback.RootWasAttached && Library().Locations.Contains(NativeLayoutState.LibraryPath, StringComparer.Ordinal))
         {
             library.RemoveMediaPath(plan.LibraryName, NativeLayoutState.LibraryPath);
         }
 
+        CheckPlayback(plan.Changes);
         ReverseMoves(moves);
 
         // Recovery must finish even if the caller stopped the activation task.
         await ScanLibrary(CancellationToken.None).ConfigureAwait(false);
         if (rollback.RestorePlayback)
         {
+            CheckPlayback(plan.Changes);
             var records = FranchiseGuide.ReadJson<PlaybackRecord[]>(PlaybackPath(plan.Id), 64 * 1024 * 1024);
             RestoreProgress(records);
         }
@@ -761,6 +782,7 @@ public sealed partial class NativeFranchiseMigration(
             cancellationToken.ThrowIfCancellationRequested();
             var (viewer, target) = PlaybackTarget(record);
             CheckTarget(record, viewer, target);
+            RequireIdle([record.OriginalId, record.NativeId]);
             userData.SaveUserData(viewer, target, record.Data, UserDataSaveReason.Import);
         }
 
@@ -809,6 +831,7 @@ public sealed partial class NativeFranchiseMigration(
                 continue;
             }
 
+            RequireIdle([record.OriginalId, record.NativeId]);
             userData.SaveUserData(viewer, original, record.Data, UserDataSaveReason.Import);
             if (!EqualProgress(Capture(userData.GetUserData(viewer, original)), record.Data))
             {

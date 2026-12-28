@@ -5,7 +5,7 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 internal enum SyncProblem
 {
     Playback, Indexing, Storage, Source, Mapping, Special, Progress, Storyline,
-    WatchOrder, Activation, Recovery, Catalog, Library, Export, Check, Metadata, History
+    WatchOrder, Activation, Recovery, Catalog, Library, Export, Check, Metadata, History, Tracks
 }
 
 internal sealed class MappingConflict(string message, SyncProblem problem = SyncProblem.Mapping)
@@ -14,7 +14,10 @@ internal sealed class MappingConflict(string message, SyncProblem problem = Sync
     internal SyncProblem Problem => problem;
 }
 
-internal enum SyncState { Starting, Busy, Scanning, Recovering, Disabled, Setup, Preview, Unavailable, Updating, Checked, Failed }
+internal enum SyncState { Starting, Busy, Scanning, Recovering, Disabled, Setup, Preview, Unavailable, Updating, Checked, Failed, WaitingForPlayback }
+
+internal enum SyncAction { Added, Replaced, Removed, Position, Title, Label, Metadata, Artwork, Subtitles, Tracks, Storyline, WatchOrder }
+internal sealed record AutomaticChange(string Title, string Kind, int Count, DateTimeOffset At);
 
 internal sealed record VerifiedChange(string Title, int Replaced, int Removed, DateTimeOffset At);
 internal sealed record MetadataStatus(string Title, string[] Kept, string[] Conflicts);
@@ -23,7 +26,31 @@ internal sealed class SyncPass
 {
     internal int? Registered { get; set; }
     internal VerifiedChange? Change { get; set; }
+    internal readonly Dictionary<(string Id, SyncAction Action), AutomaticChange> Changes = new();
+    internal void Record(string id, string title, SyncAction action, int count = 1)
+    {
+        if (count <= 0) return;
+        var key = (id, action);
+        Changes[key] = new(title, action.ToString(), count + (Changes.GetValueOrDefault(key)?.Count ?? 0), DateTimeOffset.UtcNow);
+    }
+
+    internal void Record(FranchiseGuide guide, SyncAction action, int count = 1) =>
+        Record(guide.FranchiseId, guide.Title, action, count);
     internal readonly Dictionary<(string Id, SyncProblem Problem), string> Findings = new();
+    // Informational waits must not block checks (especially the re-probe
+    // that supplies the stream index needed to finish track reconciliation).
+    internal readonly Dictionary<(string Id, SyncProblem Problem), string> Waiting = new();
+    internal readonly Dictionary<string, string> PlaybackWork = new();
+
+    internal void DeferPlayback(string id, string title, string work)
+    {
+        Report(id, title, SyncProblem.Playback);
+        PlaybackWork[id] = work;
+    }
+
+    internal void DeferPlayback(FranchiseGuide guide, string work) =>
+        DeferPlayback(guide.FranchiseId, guide.Title, work);
+
     internal readonly HashSet<string> DeferredMaintenance = new(StringComparer.Ordinal);
     internal readonly List<ProgressDecision> Decisions = [];
     internal readonly Dictionary<string, MetadataStatus> Metadata = new();
@@ -38,7 +65,7 @@ internal sealed class SyncPass
 // acquires the migration semaphore or opens the library, journal or media.
 internal sealed class SyncHealth
 {
-    private sealed record Observation(string Title, DateTimeOffset Since, bool Review);
+    private sealed record Observation(string Title, DateTimeOffset Since, bool Review, string? Work);
     private readonly object gate = new();
     private readonly Dictionary<(string Id, SyncProblem Problem), Observation> observations = new();
     private readonly Dictionary<string, MetadataStatus> metadata = new();
@@ -46,6 +73,7 @@ internal sealed class SyncHealth
     private SyncState status = SyncState.Starting;
     private int? registered;
     private VerifiedChange? lastChange;
+    private AutomaticChange[] recent = [];
     private string? scope;
 
     internal static string Scope(CompanionConfiguration config) =>
@@ -64,6 +92,7 @@ internal sealed class SyncHealth
                 finished = lastFull = null;
                 registered = null;
                 lastChange = null;
+                recent = [];
                 status = SyncState.Starting;
                 scope = next;
                 decisions = [];
@@ -81,7 +110,12 @@ internal sealed class SyncHealth
             finished = now;
             status = result;
             registered = pass.Registered ?? registered;
+            foreach (var (key, title) in pass.Waiting) pass.Findings[key] = title;
             lastChange = pass.Change ?? lastChange;
+            // Only completed writes are reported. Bound the history and forget
+            // titles on a scope change. No viewer or file details leave the worker.
+            if (pass.Changes.Count != 0)
+                recent = pass.Changes.Values.OrderByDescending(c => c.At).Concat(recent).Take(12).ToArray();
             // A busy worker, an interrupted pass or a single maintenance operation
             // cannot prove an earlier hold elsewhere in the library has cleared.
             if (result == SyncState.Checked)
@@ -102,12 +136,13 @@ internal sealed class SyncHealth
                 var since = observations.GetValueOrDefault(key)?.Since ?? now;
                 bool review = key.Problem switch
                 {
-                    SyncProblem.Playback => false,
+                    SyncProblem.Playback or SyncProblem.Tracks => false,
                     SyncProblem.Mapping or SyncProblem.Special or SyncProblem.Progress or SyncProblem.Library or SyncProblem.Export
                         or SyncProblem.Metadata or SyncProblem.History => true,
                     _ => now - since >= AutomaticFranchiseUpdates.CatchUpInterval
                 };
-                observations[key] = new(title, since, review);
+                observations[key] = new(title, since, review, key.Problem == SyncProblem.Playback
+                    ? pass.PlaybackWork.GetValueOrDefault(key.Id) ?? "Library update" : null);
             }
         }
     }
@@ -180,11 +215,13 @@ internal sealed class SyncHealth
                 intervalMinutes = (int)interval.TotalMinutes,
                 registered = current ? registered : null,
                 lastChange = current ? lastChange : null,
+                recentChanges = current ? recent : [],
                 protectedMetadata = metadata.Values.Where(m => current && m.Kept.Length > 0)
                     .OrderBy(m => m.Title).Select(m => new { m.Title, fields = m.Kept }).ToArray(),
                 issues = observations.Where(_ => current).Select(pair => new
                 {
                     pair.Value.Title, kind = pair.Key.Problem.ToString(), pair.Value.Since, pair.Value.Review,
+                    pair.Value.Work,
                     fields = pair.Key.Problem == SyncProblem.Metadata ? metadata[pair.Key.Id].Conflicts : null
                 }).OrderByDescending(item => item.Review).ThenBy(item => item.Title).ToArray()
             };

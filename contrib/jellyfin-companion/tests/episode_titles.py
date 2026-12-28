@@ -100,8 +100,7 @@ def run(args, root, container, base):
     updated = folder / "S02E01.nfo"
     untouched = {file: file.read_bytes() for file in folder.glob("*.nfo") if file != updated}
 
-    # Simulate names arriving offline. Startup alone must catch up without a library rescan.
-    app.call(config, "POST", dict(app.call(config), EnableAutomaticUpdates=True), 204)
+    # Simulate names arriving offline. Start a viewer before enabling sync.
     docker("stop", container)
     for n, title in SINGLE_TITLES.items():
         sidecar(single, n, title, SINGLE_ID)
@@ -112,6 +111,12 @@ def run(args, root, container, base):
     docker("start", container)
     app.base = fixture_url(container)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
+    session = {"ItemId": target, "PlaySessionId": uuid.uuid4().hex, "PositionTicks": 0}
+    old_nfo = updated.read_bytes()
+    app.call("/Sessions/Playing", "POST", session, 204)
+    app.call(config, "POST", dict(app.call(config), EnableAutomaticUpdates=True), 204)
+    # Wake the worker even if the first startup check has already run.
+    app.run_task("RefreshLibrary")
 
     def completed(previous=None):
         report = app.call("/RyokanCompanion/Health")
@@ -126,6 +131,19 @@ def run(args, root, container, base):
         xml = ET.parse(updated)
         assert xml.findtext("title") == "Return & Reunion" and xml.findtext("season") == "2"
 
+    def report():
+        return app.call("/RyokanCompanion/Health")
+
+    wait_for(lambda: any(i["kind"] == "Playback" and i["work"] == "Episode details" and not i["review"]
+                         for i in report()["issues"]), 60)
+    assert updated.read_bytes() == old_nfo and episodes()["The Journey", 2, 1] == (target, "Episode 1")
+    # Work in other series remains independent of this viewer.
+    for n, title in SINGLE_TITLES.items():
+        assert episodes()[SINGLE_NAME, 1, n][1] == title
+    app.call("/Sessions/Playing/Stopped", "POST", dict(session, PositionTicks=650_000_000), 204)
+    wait_for(lambda: episodes() == expected and not report()["issues"], 45)
+    assert any(c["kind"] == "Title" and c["title"] == "The Journey" for c in report()["recentChanges"])
+    assert app.call(f"/UserItems/{target}/UserData?userId={admin}")["PlaybackPositionTicks"] == 650_000_000
     check = wait_for(completed, 120)
     verify()
     stamp = updated.stat().st_mtime_ns

@@ -27,6 +27,11 @@ public sealed partial class NativeFranchiseMigration
             var result = await CheckAutomatic(pass, token).ConfigureAwait(false);
             Health.Finish(pass, result);
         }
+        catch (PlaybackWait wait)
+        {
+            pass.Report(wait.Layout.FranchiseId, wait.Layout.Title, SyncProblem.Playback);
+            Health.Finish(pass, SyncState.WaitingForPlayback);
+        }
         catch (Exception) when (!token.IsCancellationRequested)
         {
             pass.Report("", "Library check", SyncProblem.Check);
@@ -64,8 +69,15 @@ public sealed partial class NativeFranchiseMigration
                 }
                 return SyncState.Recovering;
             }
+            // A different group can start activation while an optional feature
+            // waits for playback. Its rollback requires the exact registry
+            // revision. Recover it before changing feature visibility again.
+            var pending = File.Exists(NativeLibraryPlan.PlanPath) ? NativeLibraryPlan.Read() : null;
+            var activating = pending is not null && (File.Exists(NativeLibraryPlan.RollbackPath)
+                || File.Exists(NativeLibraryPlan.ApplyingPath) || pending.Id == state.Registry().Revision);
             NativeWatchChange? pendingWatch = null;
-            if (File.Exists(WatchChangePath))
+            bool watchWaitingForPlayback = false;
+            if (!activating && File.Exists(WatchChangePath))
             {
                 var working = FranchiseGuide.ReadJson<NativeWatchChange>(WatchChangePath, 16 * 1024 * 1024);
                 pendingWatch = working;
@@ -74,9 +86,16 @@ public sealed partial class NativeFranchiseMigration
                 {
                     try
                     {
-                        await FinishWatchChange(working, token).ConfigureAwait(false);
+                        await FinishWatchChange(working, pass, token).ConfigureAwait(false);
                         watchRecovery = default;
                         if (!File.Exists(WatchChangePath)) pendingWatch = null;
+                    }
+                    catch (PlaybackWait wait)
+                    {
+                        // Keep this journal, but let unrelated groups accept new releases.
+                        watchRecovery = default;
+                        watchWaitingForPlayback = true;
+                        pass.DeferPlayback(wait.Layout.FranchiseId, wait.Layout.Title, "Watch order");
                     }
                     catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
                     {
@@ -95,16 +114,15 @@ public sealed partial class NativeFranchiseMigration
                 return SyncState.Setup; // The administrator has not enrolled a library in franchise grouping yet.
             }
             var (name, id, locations) = Library();
-            if (File.Exists(NativeLibraryPlan.PlanPath))
+            if (pending is not null)
             {
-                var pending = NativeLibraryPlan.Read();
                 if (!pending.Automatic)
                 {
                     return SyncState.Preview; // A manually prepared preview belongs to its operator.
                 }
-                if (File.Exists(NativeLibraryPlan.RollbackPath) || File.Exists(NativeLibraryPlan.ApplyingPath)
-                    || pending.Id == current.Revision)
+                if (activating)
                 {
+                    if (ScanRunning()) return SyncState.Scanning;
                     await ActivateLibraryUnderLock(pending, token, pass).ConfigureAwait(false);
                     return SyncState.Recovering;
                 }
@@ -128,8 +146,6 @@ public sealed partial class NativeFranchiseMigration
             var scope = Plugin.Instance.Configuration.AutomaticFranchiseIds.ToHashSet(StringComparer.Ordinal);
             var candidates = SourceSeries(id, root);
             var indexed = candidates.ToLookup(item => item.Path, StringComparer.Ordinal);
-            var playing = sessions.Sessions.Where(session => session.NowPlayingItem is not null)
-                .Select(session => library.GetItemById(session.NowPlayingItem!.Id)?.Path).OfType<string>().ToArray();
             var ready = new List<string>();
             var needsScan = new Dictionary<string, string>(StringComparer.Ordinal);
             var held = new List<string>();
@@ -174,14 +190,14 @@ public sealed partial class NativeFranchiseMigration
                 {
                     var previous = NativeLibraryPlan.PreviousRegistration(guide, current, name);
                     if (pendingWatch is not null && previous?.Layout.SeriesPath == pendingWatch.SeriesPath) continue;
-                    var availability = CheckAvailability(guide, previous, root, indexed, playing, cursors, episodeIds, out var inventory);
+                    var availability = CheckAvailability(guide, previous, root, indexed, cursors, episodeIds, out var inventory);
                     if (availability == Availability.Current && pendingWatch is null && previous?.Guide is not null
                         && cursors.TryGetValue(previous.Layout.SeriesPath, out var cursor) && cursor.Revision == catalog.RetirementRevision)
                     {
-                        RefreshSubtitles(previous, cursor, catalog, token);
-                        RestoreTracks(previous, cursor);
+                        RefreshSubtitles(previous, cursor, catalog, pass, token);
+                        RestoreTracks(previous, cursor, pass);
                     }
-                    if (availability == Availability.Playing) pass.Report(guide, SyncProblem.Playback);
+                    if (availability == Availability.Playing) pass.DeferPlayback(guide, "Grouping releases");
                     if (availability == Availability.Indexing)
                     {
                         pass.Report(guide, SyncProblem.Indexing);
@@ -261,6 +277,7 @@ public sealed partial class NativeFranchiseMigration
             }
             RecordAutomaticHolds(held);
             pass.Registered = state.Registry().Groups.Length;
+            if (watchWaitingForPlayback) return SyncState.WaitingForPlayback;
             return File.Exists(WatchChangePath) ? SyncState.Recovering : SyncState.Checked;
         }
         finally
@@ -270,7 +287,7 @@ public sealed partial class NativeFranchiseMigration
     }
 
     private Availability CheckAvailability(FranchiseGuide guide, NativeRegistration? previous, string root,
-        ILookup<string, Series> indexed, string[] playing, Dictionary<string, SourceCursor> cursors,
+        ILookup<string, Series> indexed, Dictionary<string, SourceCursor> cursors,
         Lazy<HashSet<Guid>> episodeIds, out string inventory)
     {
         inventory = "";
@@ -347,8 +364,8 @@ public sealed partial class NativeFranchiseMigration
         {
             return Availability.Current;
         }
-        if (playing.Any(path => (previous is not null && NativeViewBuilder.IsBelow(path, previous.Layout.SeriesPath))
-            || releases.Values.Any(folder => NativeViewBuilder.IsBelow(path, folder))))
+        if ((previous is not null && PlayingSeries(previous.Layout))
+            || PlayingItems().Any(item => releases.Values.Any(folder => NativeViewBuilder.IsBelow(item.Path, folder))))
         {
             return Availability.Playing;
         }

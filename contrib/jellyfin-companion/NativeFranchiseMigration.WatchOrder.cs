@@ -37,11 +37,6 @@ public sealed partial class NativeFranchiseMigration
             IsVirtualItem = false, IncludeItemTypes = [BaseItemKind.Episode] }).OfType<Episode>()
         .ToDictionary(item => item.Path, StringComparer.Ordinal);
 
-    private bool PlayingSeries(NativeLayout layout) => sessions.Sessions.Any(session => session.NowPlayingItem is { } playing
-        && library.GetItemById(playing.Id) is { } item && (item.Path == layout.SeriesPath
-            || NativeViewBuilder.IsBelow(item.Path, layout.SeriesPath)
-            || layout.Seasons.Any(season => NativeViewBuilder.IsBelow(item.Path, season.SourceFolder))));
-
     private async Task UpdateWatchOrder(FranchiseCatalog catalog, HashSet<string> scope, List<string> held, SyncPass pass, CancellationToken token)
     {
         foreach (var group in state.Registry().Groups.Where(group => group.Guide is not null))
@@ -69,7 +64,7 @@ public sealed partial class NativeFranchiseMigration
                     held.Add(hold.Reason);
                     continue;
                 }
-                if (PlayingSeries(group.Layout)) { pass.Report(guide, SyncProblem.Playback); continue; }
+                if (PlayingSeries(group.Layout)) { pass.DeferPlayback(guide, "Watch order"); continue; }
                 CheckWatchSources(group.Layout);
                 var series = FindGroup(group.Layout) ?? throw new InvalidOperationException("The native series is unavailable.");
                 VerifyNative(group.Layout);
@@ -92,7 +87,7 @@ public sealed partial class NativeFranchiseMigration
                 NativeLayoutState.WriteJson(WatchChangePath, change);
                 try
                 {
-                    await FinishWatchChange(change, token).ConfigureAwait(false);
+                    await FinishWatchChange(change, pass, token).ConfigureAwait(false);
                 }
                 catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
                 {
@@ -213,11 +208,11 @@ public sealed partial class NativeFranchiseMigration
         return result;
     }
 
-    private async Task FinishWatchChange(NativeWatchChange change, CancellationToken token)
+    private async Task FinishWatchChange(NativeWatchChange change, SyncPass pass, CancellationToken token)
     {
         var group = state.Find(change.SeriesPath) ?? throw new InvalidOperationException("The pending watch route has no registered series.");
         var series = FindGroup(group.Layout) ?? throw new InvalidOperationException("The registered series is not indexed.");
-        if (PlayingSeries(group.Layout)) return;
+        CheckPlayback(group.Layout);
         CheckFeaturePaths(group.Layout, change);
         var added = change.After.Except(change.Before).ToArray();
         var removed = change.Before.Except(change.After).ToArray();
@@ -229,7 +224,7 @@ public sealed partial class NativeFranchiseMigration
                 SetFeatureLinks(added, true);
                 SetFeatureVisibility(change.SeriesPath, change.Before.Intersect(change.After).ToArray());
                 await ScanLibrary(token).ConfigureAwait(false);
-                if (PlayingSeries(group.Layout)) return;
+                CheckPlayback(group.Layout);
                 series = FindGroup(group.Layout) ?? throw new InvalidOperationException("The staged series is not indexed.");
                 var episodes = RegularEpisodes(series);
                 var identities = new Dictionary<Guid, BaseItem>();
@@ -248,6 +243,7 @@ public sealed partial class NativeFranchiseMigration
                     else identities.Add(extra.Id, episode);
                     CheckFeatureAccess(series, season, episode, extra);
                 }
+                CheckPlayback(group.Layout);
                 TransferSnapshot(identities, token, change.Id, PriorProgress(group.Layout, added.Concat(removed), identities));
                 CheckWatchSources(group.Layout);
                 change = change with { Phase = WatchChangePhase.Cutover, Transferred = true };
@@ -255,7 +251,7 @@ public sealed partial class NativeFranchiseMigration
             }
             if (change.Phase == WatchChangePhase.Cutover)
             {
-                if (PlayingSeries(group.Layout)) return;
+                CheckPlayback(group.Layout);
                 VerifyWatchIntent(group, change);
                 var records = FranchiseGuide.ReadJson<PlaybackRecord[]>(PlaybackPath(change.Id), 64 * 1024 * 1024);
                 foreach (var record in records)
@@ -266,9 +262,11 @@ public sealed partial class NativeFranchiseMigration
                         throw new InvalidOperationException("Original viewer data changed before the watch-order cutover.");
                 }
                 VerifyProgress(records);
+                CheckPlayback(group.Layout);
                 SetFeatureVisibility(change.SeriesPath, change.After);
                 SetFeatureLinks(removed, false);
                 await ScanLibrary(token).ConfigureAwait(false);
+                CheckPlayback(group.Layout);
                 VerifyNative(group.Layout);
                 var current = RegularEpisodes(FindGroup(group.Layout)!);
                 if (change.StableEpisodes.Any(pair => current.GetValueOrDefault(pair.Key)?.Id != pair.Value))
@@ -278,16 +276,18 @@ public sealed partial class NativeFranchiseMigration
                 foreach (var feature in added.Concat(removed)) baselines[feature.EpisodePath] = change.Id;
                 NativeLayoutState.WriteJson(BaselinesPath(group.Layout), baselines);
                 File.Delete(WatchChangePath);
+                pass.Record(group.Layout.FranchiseId, group.Layout.Title, SyncAction.WatchOrder);
                 log.LogInformation("Verified native TV watch order and saved playback for {Title}", group.Layout.Title);
                 return;
             }
         }
-        catch (Exception error) when (error is not OperationCanceledException)
+        catch (Exception error) when (error is not (OperationCanceledException or PlaybackWait))
         {
             // Keep the playable media and the receipt if a viewer starts watching during a scan.
             change = change with { Phase = WatchChangePhase.Restoring };
             NativeLayoutState.WriteJson(WatchChangePath, change);
-            if (!PlayingSeries(group.Layout)) await RestoreWatchChange(change, group.Layout).ConfigureAwait(false);
+            CheckPlayback(group.Layout);
+            await RestoreWatchChange(change, group.Layout).ConfigureAwait(false);
             throw;
         }
         await RestoreWatchChange(change, group.Layout).ConfigureAwait(false);
@@ -342,7 +342,7 @@ public sealed partial class NativeFranchiseMigration
         SetFeatureLinks(removed, true);
         SetFeatureVisibility(change.SeriesPath, change.Before.Intersect(change.After).ToArray());
         await ScanLibrary(CancellationToken.None).ConfigureAwait(false);
-        if (PlayingSeries(layout)) return;
+        CheckPlayback(layout);
         var series = FindGroup(layout) ?? throw new InvalidOperationException("The series is unavailable for recovery.");
         var normal = RegularEpisodes(series);
         var extras = series.GetExtras().ToDictionary(item => item.Path, StringComparer.Ordinal);
@@ -375,7 +375,9 @@ public sealed partial class NativeFranchiseMigration
         // Only fill an empty re-created source. Keep any newer data on a surviving source.
         var restore = records.Where(record => change.MissingOriginals.Contains(record.OriginalId) && users.GetUserById(record.UserId) is { } viewer
             && library.GetItemById(record.OriginalId) is { } item && !HasHistory(Capture(userData.GetUserData(viewer, item)))).ToArray();
+        CheckPlayback(layout);
         RestoreProgress(restore);
+        CheckPlayback(layout);
         SetFeatureVisibility(change.SeriesPath, change.Before);
         SetFeatureLinks(added, false);
         await ScanLibrary(CancellationToken.None).ConfigureAwait(false);

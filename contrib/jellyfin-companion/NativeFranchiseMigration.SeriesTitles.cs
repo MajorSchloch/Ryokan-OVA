@@ -62,7 +62,7 @@ public sealed partial class NativeFranchiseMigration
             {
                 if (TitleSource(guide, layout, root) is not { } source
                     || new DirectoryInfo(layout.SeriesPath).LinkTarget is not null
-                    || PlayingSeries(layout) || ScanRunning() || FindGroup(layout) is not { } series
+                    || ScanRunning() || FindGroup(layout) is not { } series
                     || series.IsLocked || series.LockedFields.Contains(MetadataField.Name)
                     || (series.Name != old && series.Name != group.CorrectedTitle)) continue;
                 if (guide.ReplacesMovieTitle is null && (series.GetProviderId("RyokanFranchise") != guide.FranchiseId
@@ -74,6 +74,12 @@ public sealed partial class NativeFranchiseMigration
                 var indexed = VerifyNative(layout);
                 if (!indexed.Values.OfType<Season>().Any(s => s.ParentId == series.Id && s.IndexNumber == source.Number
                     && NativeViewBuilder.HasProvider(s, source.AniListId))) continue;
+                if (PlayingSeries(layout))
+                {
+                    if (currentTitle == old || series.Name == old || indexed.Values.OfType<IHasSeries>().Any(i => i.SeriesName == old))
+                        pass.DeferPlayback(guide, "Series labels");
+                    continue;
+                }
                 if (group.CorrectedTitle is null)
                 {
                     var current = state.Registry();
@@ -87,6 +93,7 @@ public sealed partial class NativeFranchiseMigration
                     try
                     {
                         await series.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, token).ConfigureAwait(false);
+                        pass.Record(guide, SyncAction.Label);
                     }
                     catch
                     {
@@ -99,10 +106,16 @@ public sealed partial class NativeFranchiseMigration
                 {
                     if (child.IsLocked || child.LockedFields.Contains(MetadataField.Name)
                         || child is not IHasSeries item || item.SeriesId != series.Id || item.SeriesName != old) continue;
+                    if (PlayingSeries(layout))
+                    {
+                        pass.DeferPlayback(guide, "Series labels");
+                        break;
+                    }
                     item.SeriesName = guide.Title;
                     try
                     {
                         await child.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, token).ConfigureAwait(false);
+                        pass.Record(guide, SyncAction.Label);
                     }
                     catch
                     {

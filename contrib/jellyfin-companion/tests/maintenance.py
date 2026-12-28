@@ -17,8 +17,9 @@ def run(args, root, container, base):
     second = app.call("/Users/New", "POST", {"Name": "Viewer", "Password": secret})["Id"]
     endpoint = "/RyokanCompanion/Health"
     app.call(endpoint, token="", expected=401)
-    viewer = Jellyfin(base, "ViewerFixture").call("/Users/AuthenticateByName", "POST", {"Username": "Viewer", "Pw": secret})
-    app.call(endpoint, token=viewer["AccessToken"], expected=403)
+    other = Jellyfin(base, "ViewerFixture", device="viewer-player")
+    other.token = other.call("/Users/AuthenticateByName", "POST", {"Username": "Viewer", "Pw": secret})["AccessToken"]
+    app.call(endpoint, token=other.token, expected=403)
     pages = app.call("/web/ConfigurationPages")
     assert any(page["Name"] == "RyokanCompanion" and uuid.UUID(page["PluginId"]) == uuid.UUID(GUID) for page in pages)
 
@@ -32,10 +33,10 @@ def run(args, root, container, base):
         return (report["status"] == "Checked" and not report["running"] and report["lastFullCheck"]
                 and not report["issues"] and report)
 
-    def check_browser(review):
+    def check_browser(review, automatic=False):
         if args.playwright:
             subprocess.run(["node", str(ROOT / "tests/health_browser.cjs")], check=True, text=True, input=json.dumps({
-                "base": base, "username": "FixtureAdmin", "password": password, "review": review,
+                "base": base, "username": "FixtureAdmin", "password": password, "review": review, "automatic": automatic,
                 "playwright": str(args.playwright.resolve()), "output": str(args.output.resolve()) if args.output else None,
             }))
 
@@ -221,16 +222,39 @@ def run(args, root, container, base):
     os.link(episode, third)
     session = {"ItemId": ids[2, 1], "PlaySessionId": uuid.uuid4().hex, "PositionTicks": 0}
     app.call("/Sessions/Playing", "POST", session, 204)
+    paused = {"ItemId": ids[1, 1], "PlaySessionId": uuid.uuid4().hex, "PositionTicks": 450_000_000}
+    other.call("/Sessions/Playing", "POST", paused, 204)
+    other.call("/Sessions/Playing/Progress", "POST", dict(paused, IsPaused=True), 204)
     publish(2, upgrade)
     scan(lambda: [(i["kind"], i["review"]) for i in health()["issues"]] == [("Playback", False)])
+    assert health()["issues"][0]["work"] == "Source file changes"
     assert registry.read_bytes() == baseline and json.loads(review.read_text()) == []
-    print("Playback deferred the source change without a conflicting review case.", flush=True)
+    # Jellyfin may already have pruned the deliberately broken E02 link
+    # during the wrong-provider scan. Both playing slots must stay intact.
+    held_slots = slots()
+    assert held_slots[1, 1] == paused["ItemId"] and held_slots[2, 1] == session["ItemId"]
+    checked = health()["lastFullCheck"]
     app.call("/Sessions/Playing/Stopped", "POST", session, 204)
+    wait_for(lambda: health()["lastFullCheck"] != checked)
+    assert [(i["kind"], i["review"]) for i in health()["issues"]] == [("Playback", False)]
+    assert registry.read_bytes() == baseline and slots() == held_slots
+    request = Request(f"{base}/Videos/{paused['ItemId']}/stream?static=true",
+                      headers={"Authorization": f'MediaBrowser Token="{other.token}"', "Range": "bytes=4096-8191"})
+    with urlopen(request, timeout=10) as stream:
+        assert stream.status == 206 and stream.read() == episode.read_bytes()[4096:8192]
+    print("Source change deferred until both the playing and paused viewer stopped, without a review case.", flush=True)
+    other.call("/Sessions/Playing/Stopped", "POST", paused, 204)
     wait_for(lambda: (1, 3) in slots() and verified({**ids, (1, 3): slots()[1, 3]})
              and os.readlink(two) == "/media/" + new.relative_to(media).as_posix(), 120)
     ids[1, 3] = slots()[1, 3]
+    assert progress(ids[1, 1], second)["PlaybackPositionTicks"] == paused["PositionTicks"]
     changed = wait_for(complete)["lastChange"]
     assert changed["title"] == title and changed["replaced"] == 1 and changed["removed"] == 0
+    actions = health()["recentChanges"]
+    assert any(c["kind"] == "Replaced" and c["count"] == 1 for c in actions), actions
+    assert any(c["kind"] == "Added" and c["count"] == 1 for c in actions), actions
+    assert all(set(c) == {"title", "kind", "at", "count"} for c in actions)
+    check_browser(review=False, automatic=True)
     playback = [json.loads(path.read_text()) for path in (native / "playback").glob("*.json")]
     assert any(record["NativeId"].replace("-", "") == resumed and record["Data"]["PlaybackPositionTicks"] == 370000000
                for batch in playback for record in batch)

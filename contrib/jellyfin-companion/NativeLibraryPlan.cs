@@ -90,7 +90,9 @@ internal sealed record NativeLibraryPlan(
         try
         {
             foreach (var guide in catalog.Franchises.Where(guide => retryLayouts is not null
-                ? retryLayouts.ContainsKey(guide.FranchiseId) : requested.Count == 0 || requested.Contains(guide.FranchiseId) || (guide.ParentFranchiseId is { } parent && requested.Contains(parent))))
+                ? retryLayouts.ContainsKey(guide.FranchiseId) : requested.Count == 0 || requested.Contains(guide.FranchiseId)
+                    // The automatic list already filtered each child for playback and readiness.
+                    || (!automatic && guide.ParentFranchiseId is { } parent && requested.Contains(parent))))
             {
                 var stage = GroupPath(temporary, changes.Count);
                 try

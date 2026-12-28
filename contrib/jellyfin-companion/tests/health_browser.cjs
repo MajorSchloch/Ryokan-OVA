@@ -16,7 +16,8 @@ async function check(browser, mode, width, height) {
     const settings = page.locator('#RyokanSettings');
     const refresh = settings.locator('#ryokanRefresh');
     const example = fixture.metadata || 'The Journey';
-    const journey = settings.getByText(example).first();
+    const section = fixture.automatic ? '#ryokanChanges' : fixture.review ? '#ryokanReview' : '#ryokanRetry';
+    const journey = settings.locator(section).getByText(example).first();
     async function request(action, expected) {
         const [response] = await Promise.all([page.waitForResponse(health), action()]);
         assert.equal(response.request().method(), 'GET');
@@ -24,7 +25,7 @@ async function check(browser, mode, width, height) {
     }
     async function issueVisible() {
         await journey.waitFor({ state: 'attached' });
-        const collapsed = settings.locator('details:not([open])').filter({ hasText: example });
+        const collapsed = settings.locator(section).locator('details:not([open])').filter({ hasText: example });
         if (await collapsed.count()) await collapsed.first().locator('summary').first().click();
         await journey.waitFor();
         assert.ok(await settings.evaluate(el => el.scrollWidth <= el.clientWidth + 1), mode + ' overflow');
@@ -33,10 +34,14 @@ async function check(browser, mode, width, height) {
     await request(() => page.goto(fixture.base + '/web/#/configurationpage?name=RyokanCompanion'), 200);
     await settings.getByText('Ryokan Companion', { exact: true }).first().waitFor();
     await issueVisible();
-    const section = fixture.review ? '#ryokanReview' : '#ryokanRetry';
     const issues = await settings.locator(section).innerText();
     assert.ok(issues.includes(example));
-    if (fixture.metadata) {
+    if (fixture.automatic) {
+        assert.match(issues, /Verified 1 replacement/);
+        assert.match(issues, /Grouped 1 video/);
+        assert.ok(await settings.locator('#ryokanChanges time[datetime]').count() >= 2);
+        assert.equal(await settings.locator('#ryokanReview li').count(), 0);
+    } else if (fixture.metadata) {
         assert.match(issues, /Synopsis/);
         assert.doesNotMatch(issues, /Additional genres/);
         const kept = settings.locator('#ryokanKept');
@@ -45,7 +50,7 @@ async function check(browser, mode, width, height) {
         assert.match(await kept.innerText(), /Additional genres/);
     } else if (fixture.review) assert.match(issues, /Compare provider IDs/);
     if (fixture.output) {
-        const prefix = fixture.review ? 'Review-' : 'Health-';
+        const prefix = fixture.automatic ? 'Changes-' : fixture.review ? 'Review-' : 'Health-';
         await page.screenshot({ path: path.join(fixture.output, prefix + mode + '.png') });
     }
 
@@ -54,6 +59,7 @@ async function check(browser, mode, width, height) {
     await request(() => refresh.press('Enter'), 503);
     await settings.locator('#ryokanSummary').filter({ hasText: /could not|unable|unavailable|failed/i }).waitFor();
     assert.equal(await journey.count(), 0, 'Do not display stale franchise data after a failed request');
+    assert.equal(await settings.locator('#ryokanChanges li').count(), 0);
     await request(() => refresh.press('Space'), 200);
     await issueVisible();
     await page.close();

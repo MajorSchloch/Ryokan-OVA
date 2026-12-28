@@ -74,15 +74,15 @@ def run(args, root, container, base):
         registry = json.loads((native / "library-groups.json").read_text())
         return len(registry["groups"]) == 2 and not (native / "storyline-pending.json").exists()
     wait_for(settled, 125)
-    def verify(count):
+    def verify(count, parent_count=2):
         current = shows()
         assert current.keys() == {"Fate", "Fate/Grand Order"} and current["Fate"] == parent, current
         child = current["Fate/Grand Order"]
         main_slots = slots(parent)
-        assert main_slots.keys() == {(1, 1), (1, 2), (2, 1)}
+        assert main_slots.keys() == {(1, i) for i in range(1, parent_count + 1)} | {(2, 1)}
         assert all(main_slots[k] == item for k, item in old.items() if k[0] < 3)
         new = slots(child)
-        assert len(new) == count and len(app.items("Episode")) == count + 3
+        assert len(new) == count and len(app.items("Episode")) == count + parent_count + 1
         seasons = app.items("Season", ParentId=child, Fields="ProviderIds")
         assert len(seasons) == len(guide["playbackStorylines"][0]["releaseIds"])
         assert [int(s["ProviderIds"]["AniList"]) for s in sorted(seasons, key=lambda s: s["IndexNumber"])] == ids
@@ -115,20 +115,30 @@ def run(args, root, container, base):
     guide["releaseOrder"].append(extra["aniListId"])
     ids.append(extra["aniListId"])
     guide["playbackStorylines"][0]["routeIds"].append(extra["aniListId"])
+    # The scoped parent is ready. Building its plan must not re-enroll
+    # the child that the automatic check deferred for playback.
+    session = {"ItemId": existing[4, 17], "PlaySessionId": uuid.uuid4().hex, "PositionTicks": 0}
+    app.call("/Sessions/Playing", "POST", session, 204)
+    os.link(first_main, main_folder / "Main Fate story S01E03.mp4")
     publish()
     write_media(root, container, [extra])
     app.run_task("RefreshLibrary")
+    wait_for(lambda: (1, 3) in slots(parent) and not (native / "preview/plan.json").exists()
+             and any(i["kind"] == "Playback" and not i["review"] for i in app.call("/RyokanCompanion/Health")["issues"]), 125)
+    assert slots(child) == existing
+    app.call("/Sessions/Playing/Stopped", "POST", dict(session, PositionTicks=550_000_000), 204)
     # Jellyfin can show the new season during the cutover scan, while the
     # rollback journal is still active. Restart only after Companion commits
     # the addition and verifies playback records. Recovery is tested above.
     wait_for(lambda: len(slots(child)) == 26 and len(shows()) == 2
              and not (native / "preview/plan.json").exists(), 125)
-    assert verify(26)[1].items() >= existing.items()
+    assert verify(26, 3)[1].items() >= existing.items()
+    assert progress(first, existing[4, 17])["PlaybackPositionTicks"] == 550_000_000
     docker("restart", container)
     app.base = fixture_url(container)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
     app.run_task("RefreshLibrary")
-    assert verify(26)[1].items() >= existing.items()
+    assert verify(26, 3)[1].items() >= existing.items()
     print("Verified five releases, 25 distinct playable items, two viewers, a later import and restart.", flush=True)
 
 

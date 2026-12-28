@@ -97,6 +97,7 @@ def run(args, root, container, base):
     assert not result["issues"], result
     assert item(one)["IndexNumber"] == 1
     assert item(one)["Name"] == "Personal title"
+    assert [(c["title"], c["count"]) for c in result["recentChanges"] if c["kind"] == "Position"] == [("Journey", 1)]
     verify()
 
     def held():
@@ -135,6 +136,8 @@ def run(args, root, container, base):
     edit(one, IndexNumber=3)
     path.write_bytes(original_sidecar)
     wait_for(lambda: len(queue()) == 4, 90)
+    wait_for(lambda: any(c["kind"] == "Added" and c["count"] == 1
+                         for c in app.call("/RyokanCompanion/Health")["recentChanges"]))
     after = queue()
     assert after[:3] == expected and len(set(after)) == 4
     assert (item(after[3])["ParentIndexNumber"], item(after[3])["IndexNumber"]) == (2, 2)
