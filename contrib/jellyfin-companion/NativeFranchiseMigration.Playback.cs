@@ -123,23 +123,34 @@ public sealed partial class NativeFranchiseMigration
                 !baseline.TryGetValue((r.UserId, r.NativeId), out var prior) || !EqualProgress(prior, r.Data)))
                 throw new InvalidOperationException("Playback changed while indexing the replacement.");
             // Jellyfin can attach the outgoing episode's progress by its show
-            // and number while retaining separate history by ID. Authorize only
-            // those two exact snapshots and recheck each attached record on save.
+            // and number while retaining separate history by ID. Recheck
+            // every record on save. A journal match only authorizes keeping
+            // already-attached progress if both stored snapshots were empty.
             var destinations = change.ChangedTargets.Keys.Select(path => change.Stable[path]).ToHashSet();
-            var writes = plan.After.Where(r => destinations.Contains(r.NativeId)).ToArray();
-            foreach (var record in writes)
+            var writes = new List<PlaybackRecord>();
+            for (var i = 0; i < plan.After.Length; i++)
             {
+                var record = plan.After[i];
+                if (!destinations.Contains(record.NativeId)) continue;
                 var (viewer, item) = PlaybackTarget(record);
                 var actual = Capture(userData.GetUserData(viewer, item));
                 var original = change.ChangedTargets[item.Path].PreviousId;
                 var returning = baseline[(record.UserId, record.NativeId)];
-                if (!EqualProgress(actual, returning) && !EqualProgress(actual, baseline[(record.UserId, original)]))
+                var outgoing = baseline[(record.UserId, original)];
+                if (!HasHistory(returning) && !HasHistory(outgoing) && HasHistory(actual)
+                    && ConfirmAttachedProgress(change, item.Path, record.UserId, actual))
+                {
+                    plan.After[i] = record with { Data = actual };
+                    continue;
+                }
+                if (!EqualProgress(actual, returning) && !EqualProgress(actual, outgoing))
                     throw new InvalidOperationException("The indexed episode has unexpected playback progress.");
                 baseline[(record.UserId, record.NativeId)] = actual;
+                writes.Add(record);
             }
             RequireIdle(plan.Before.Select(r => r.NativeId));
             token.ThrowIfCancellationRequested();
-            SaveReceipt(writes, PendingPlayback(change));
+            SaveReceipt(writes.ToArray(), PendingPlayback(change));
             TransferProgress(writes, CancellationToken.None, baseline, requireBaseline: true);
         }
         VerifyProgress(plan.After);

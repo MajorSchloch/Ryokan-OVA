@@ -95,8 +95,9 @@ public sealed partial class NativeFranchiseMigration
 
         var staged = Path.Combine(season.SourceFolder, request.Staged);
         if (!Readable(video.SourcePath, request.PreviousBytes) || !Readable(staged, request.StagedBytes)) return false;
-        RememberTracks(layout, video, cursor.Episodes[video.TargetPath], request.SourceProviderId, staged);
-        return true;
+        // Do not acknowledge the handoff until any remembered selections
+        // are durable. Ryokan can safely retry while it still has both files.
+        return RememberTracks(layout, season, video, cursor, request.SourceProviderId, staged);
     }
 
     private bool ConfirmedEpisode(NativeLayout layout, NativeSeason season, NativeVideo video, SourceCursor cursor, int provider)

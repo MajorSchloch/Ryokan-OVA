@@ -114,7 +114,9 @@ Companion 0.18.1 uses Jellyfin's per-viewer **Remember audio selections** and **
 
 Companion matches each selection by language, track type, forced and hearing-impaired flags, and a distinct track title when necessary. If a match is missing or ambiguous, the affected choice falls back to Jellyfin's profile rules. A new viewer choice or playback change takes priority. A separate choice already on a returning item is left alone.
 
-The handoff stays in memory for up to 24 hours. An interrupted handoff, a server restart before reconciliation, a file changed outside Ryokan, or an external track that Jellyfin cannot index can leave the original track numbers in place. A player that asks for tracks during indexing can still receive the previous selection. Choose the track again in that player if needed.
+Starting with 0.18.2, Companion saves pending choices in its private data folder before confirming a replacement. A Jellyfin restart can interrupt the handoff. On startup, Companion checks the registered episode, replacement file and viewer state again before restoring any choices. It removes completed records and expires unfinished ones after 24 hours. If the track list looks unchanged, it waits for a second reading at least two minutes later to allow the index to catch up.
+
+An open player can still see the previous tracks during indexing. Changes made outside Ryokan and external tracks Jellyfin cannot index may require choosing a track in the player again.
 
 ### Playback decisions in Ryokan
 
@@ -157,6 +159,10 @@ Jellyfin Web hides the internal episode number on home cards for single-part mov
 The Web entry loader uses the bounded response capture from WatchGuard. The guide reads data with the current Jellyfin user's library access. [WatchGuard](https://github.com/MajorSchloch/jellyfin-plugin-watchguard)
 
 ### Use the same route on native TV clients
+
+With automatic updates enabled, Companion 0.18.2 checks grouped episode positions on startup, after library changes and during the periodic check. For example, a metadata refresh can send **Next Up** straight to the next season even though the missing step is still playable. Companion restores the indexed number when the saved item, release, link and both episode metadata files agree. It keeps the assigned season folders, custom titles and viewing history.
+
+Playback and scans can delay a repair. Locked metadata, overlapping numbers and conflicting source information stay in Companion Health for another check. They don't create playback decisions in Ryokan. The **Review queue** is reserved for competing viewer histories that need a choice.
 
 Companion 0.9 uses Ryokan's reviewed first-watch route when the series has a different physical season order or contains optional releases. **Next Up** on Home and the series page prefers your latest unfinished main episode, then the first unwatched one. For example, after KONOSUBA Season 2, the next item is *Legend of Crimson*, even if the film arrived after Season 3.
 
@@ -225,6 +231,7 @@ python3 tests/library.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/native_routes.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/late_releases.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/watch_audit.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/watch_gaps.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/maintenance.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/track_choices.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll

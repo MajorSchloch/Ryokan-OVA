@@ -43,6 +43,7 @@ public sealed partial class NativeFranchiseMigration
         }
         try
         {
+            LoadTrackChanges();
             if (File.Exists(MaintenanceJournal))
             {
                 if (ScanRunning()) return SyncState.Scanning;
@@ -150,14 +151,19 @@ public sealed partial class NativeFranchiseMigration
                 pass.Registered = state.Registry().Groups.Length;
                 return SyncState.Updating;
             }
-            // A scan during an outage can prune an episode without changing
-            // its restored file, symlink or guide. Compare IDs in one query.
-            var episodeIds = new Lazy<HashSet<Guid>>(() => library.GetItemIds(new InternalItemsQuery
+            // Share the inventory with the order audit. Playback stops without
+            // library changes only need the inexpensive ID query.
+            var checkOrder = pendingWatch is null && catalog.RetirementRevision is >= 0
+                && (Interlocked.Exchange(ref orderCheckRequested, 0) != 0 || DateTime.UtcNow >= nextOrderCheck);
+            var query = new InternalItemsQuery
             {
                 AncestorIds = [id], IsVirtualItem = false,
                 GroupByPresentationUniqueKey = false, CollapseBoxSetItems = false,
                 IncludeItemTypes = [BaseItemKind.Episode]
-            }).ToHashSet());
+            };
+            var episodes = new Lazy<Episode[]>(() => library.GetItemList(query).OfType<Episode>().ToArray());
+            var episodeIds = new Lazy<HashSet<Guid>>(() => checkOrder
+                ? episodes.Value.Select(item => item.Id).ToHashSet() : library.GetItemIds(query).ToHashSet());
             foreach (var guide in catalog.Franchises.Where(g => scope.Count == 0 || scope.Contains(g.FranchiseId)
                 || (g.ParentFranchiseId is { } parent && scope.Contains(parent))))
             {
@@ -206,6 +212,14 @@ public sealed partial class NativeFranchiseMigration
                 }
             }
 
+            // Activation verifies the existing slots too. Repair proven drift
+            // before a new episode can send an otherwise valid group to retry.
+            if (pendingWatch is null && catalog.RetirementRevision is >= 0 && (checkOrder || ready.Count > 0))
+            {
+                if (ScanRunning()) { RequestOrderCheck(); return SyncState.Scanning; }
+                await AuditEpisodeOrder(episodes.Value, root, catalog, cursors, scope, pass, token).ConfigureAwait(false);
+                ready.RemoveAll(id => pass.Findings.Keys.Any(key => key.Id == id));
+            }
             bool scanned = false;
             if (ready.Count > 0)
             {
@@ -237,7 +251,8 @@ public sealed partial class NativeFranchiseMigration
                     indexRequested[franchise] = (inventory, DateTime.UtcNow + delay, attempts);
                 }
             }
-            if (pendingWatch is null) await UpdateWatchOrder(catalog, held, pass, token).ConfigureAwait(false);
+            if (pendingWatch is null && !ScanRunning())
+                await UpdateWatchOrder(catalog, scope, held, pass, token).ConfigureAwait(false);
             if (pendingWatch is null && !File.Exists(WatchChangePath) && !ScanRunning())
             {
                 await RefreshSeriesTitles(catalog, root, scope, pass, token).ConfigureAwait(false);
