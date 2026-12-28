@@ -31,12 +31,14 @@ public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSyste
     }
 
     // A catalog change or a plugin upgrade does not necessarily trigger an image scan.
-    internal async Task RefreshRegistered(ILibraryManager library, CancellationToken token)
+    internal async Task RefreshRegistered(ILibraryManager library, Func<NativeLayout, bool> playing, CancellationToken token)
     {
         var registry = state.Registry();
         if (ReferenceEquals(refreshed, registry)) return;
+        var deferred = false;
         foreach (var entry in registry.Groups)
         {
+            if (playing(entry.Layout)) { deferred = true; continue; }
             foreach (var saved in entry.Layout.Seasons)
             {
                 token.ThrowIfCancellationRequested();
@@ -45,11 +47,12 @@ public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSyste
                 if (path is null || library.FindByPath(Path.GetDirectoryName(path)!, true) is not Season season) continue;
                 var image = Image(season);
                 if (image is null || image.FullName == season.GetImagePath(ImageType.Primary)) continue;
+                if (playing(entry.Layout)) { deferred = true; break; }
                 season.SetImagePath(ImageType.Primary, image);
                 await season.UpdateToRepositoryAsync(ItemUpdateType.ImageUpdate, token).ConfigureAwait(false);
             }
         }
-        refreshed = registry; // Ordinary image scans handle changes to the artwork itself.
+        if (!deferred) refreshed = registry; // A playback stop will retry deferred groups.
     }
 
     internal static string? Original(string? path)
@@ -182,10 +185,10 @@ public sealed partial class NativeFranchiseMigration
         if (!await operation.WaitAsync(0, token).ConfigureAwait(false)) return;
         try
         {
-            if (File.Exists(StorylineJournal) || File.Exists(WatchChangePath)
+            if (File.Exists(StorylineJournal) || File.Exists(WatchChangePath) || File.Exists(MaintenanceJournal)
                 || File.Exists(NativeLibraryPlan.ApplyingPath) || File.Exists(NativeLibraryPlan.RollbackPath)
                 || tasks.ScheduledTasks.Any(t => t.ScheduledTask.Key == "RefreshLibrary" && t.State != TaskState.Idle)) return;
-            await posters.RefreshRegistered(library, token).ConfigureAwait(false);
+            await posters.RefreshRegistered(library, PlayingSeries, token).ConfigureAwait(false);
         }
         finally
         {

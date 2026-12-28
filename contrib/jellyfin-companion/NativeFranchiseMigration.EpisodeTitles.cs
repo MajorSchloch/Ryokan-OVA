@@ -37,6 +37,7 @@ public sealed partial class NativeFranchiseMigration
             IncludeItemTypes = [BaseItemKind.Episode]
         }).OfType<Episode>();
         var updated = 0;
+        var deferred = false;
         foreach (var episode in indexed)
         {
             token.ThrowIfCancellationRequested();
@@ -46,6 +47,7 @@ public sealed partial class NativeFranchiseMigration
             try
             {
                 string? title;
+                string ownerId, ownerName;
                 if (NativeViewBuilder.IsBelow(episode.Path, NativeLayoutState.LibraryPath))
                 {
                     if (owners[episode.Path].ToArray() is not [var owner]) continue;
@@ -72,12 +74,21 @@ public sealed partial class NativeFranchiseMigration
                         || !NativeViewBuilder.HasProvider(parentSeason, provider)) continue;
                     // A same-path upgrade changes neither the guide nor the link.
                     // Ask Jellyfin to probe the exact grouped item on its own queue.
-                    if (changed && !ScanRunning() && !PlayingSeries(group.Layout))
-                        monitor.ReportFileSystemChanged(episode.Path);
-                    if (!placeholder || season.IsSpecials || video.SpecialAniListId.HasValue
-                        || release.Format is ReleaseFormat.Movie or ReleaseFormat.Special || release.Episodes == 1) continue;
-                    title = PublishedTitle(video.SourcePath, n, id => id == provider);
+                    title = placeholder && !season.IsSpecials && !video.SpecialAniListId.HasValue
+                        && release.Format is not (ReleaseFormat.Movie or ReleaseFormat.Special) && release.Episodes != 1
+                        ? PublishedTitle(video.SourcePath, n, id => id == provider) : null;
+                    if (!changed && title is null) continue;
+                    if (PlayingSeries(group.Layout) || ScanRunning())
+                    {
+                        deferred = true;
+                        if (ScanRunning()) pass.Report(guide, SyncProblem.Indexing);
+                        else pass.DeferPlayback(guide, "Episode details");
+                        continue;
+                    }
+                    if (changed) monitor.ReportFileSystemChanged(episode.Path);
                     if (title is null || !UpdateGeneratedTitle(episode, title)) continue;
+                    ownerId = guide.FranchiseId;
+                    ownerName = guide.Title;
                 }
                 else
                 {
@@ -89,6 +100,14 @@ public sealed partial class NativeFranchiseMigration
                         || registered.Any(g => g.Layout.Seasons.Any(s => s.SourceFolder == source.Path))) continue;
                     title = PublishedTitle(episode.Path, n, id => NativeViewBuilder.HasProvider(source, id));
                     if (title is null) continue;
+                    ownerId = source.Id.ToString("N");
+                    ownerName = source.Name;
+                    if (PlayingItems().Any(i => i.Id == episode.Id || NativeViewBuilder.IsBelow(i.Path, source.Path)))
+                    {
+                        deferred = true;
+                        pass.DeferPlayback(ownerId, ownerName, "Episode details");
+                        continue;
+                    }
                 }
 
                 // Preserve the item and all viewer data. Do not fetch other metadata or artwork.
@@ -104,6 +123,7 @@ public sealed partial class NativeFranchiseMigration
                     throw;
                 }
                 updated++;
+                pass.Record(ownerId, ownerName, SyncAction.Title);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or XmlException
                 or InvalidDataException or InvalidOperationException or ArgumentException)
@@ -111,7 +131,9 @@ public sealed partial class NativeFranchiseMigration
                 log.LogWarning(error, "Could not refresh episode details for {Episode}. Will retry.", episode.Id);
             }
         }
-        nextEpisodeCheck = DateTime.UtcNow.AddMinutes(5);
+        // Other steps can defer a group before its title lookup above.
+        nextEpisodeCheck = deferred || pass.Findings.Keys.Any(key => key.Problem == SyncProblem.Playback)
+            ? default : DateTime.UtcNow.AddMinutes(5);
         if (updated > 0) log.LogInformation("Updated {Count} placeholder episode titles", updated);
     }
 

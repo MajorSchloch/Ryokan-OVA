@@ -33,7 +33,7 @@ public sealed partial class NativeFranchiseMigration
 
             try
             {
-                if (new DirectoryInfo(layout.SeriesPath).LinkTarget is not null || PlayingSeries(layout)
+                if (new DirectoryInfo(layout.SeriesPath).LinkTarget is not null
                     || library.FindByPath(layout.SeriesPath, true) is not Series series || series.Path != layout.SeriesPath
                     || series.GetProviderId("RyokanFranchise") != layout.FranchiseId
                     || !PresentationRegistry.IndexMatches(group, series.Id, library)) continue;
@@ -84,7 +84,12 @@ public sealed partial class NativeFranchiseMigration
                 // and after receipt until Jellyfin confirms the intended merge.
                 Series? Unchanged()
                 {
-                    if (ScanRunning() || PlayingSeries(layout)
+                    if (PlayingSeries(layout))
+                    {
+                        if (indexChanged) pass.DeferPlayback(guide, "Series metadata");
+                        return null;
+                    }
+                    if (ScanRunning()
                         || library.FindByPath(layout.SeriesPath, true) is not Series fresh
                         || fresh.Id != series.Id || fresh.IsLocked || !locks.SequenceEqual(fresh.LockedFields)
                         || fresh.GetProviderId("RyokanFranchise") != layout.FranchiseId
@@ -116,7 +121,9 @@ public sealed partial class NativeFranchiseMigration
                 }
                 if (!indexChanged && series.HasImage(ImageType.Primary) && series.HasImage(ImageType.Backdrop)) continue;
                 if (Unchanged() is not { } target || ReadTitleFile(path) != text) continue;
-                await ApplyOwner(target, season, owner, next, indexChanged, token).ConfigureAwait(false);
+                var art = await ApplyOwner(target, season, owner, next, indexChanged, token).ConfigureAwait(false);
+                if (indexChanged) pass.Record(guide, SyncAction.Metadata);
+                if (art) pass.Record(guide, SyncAction.Artwork);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or XmlException
                 or JsonException or InvalidDataException or InvalidOperationException or ArgumentException)
@@ -211,11 +218,11 @@ public sealed partial class NativeFranchiseMigration
         return FranchiseReconciliation.Plan(fields, file, live, source, locks);
     }
 
-    private static async Task ApplyOwner(Series series, Season season, NativeSeason owner, FranchiseMetadata metadata,
+    private static async Task<bool> ApplyOwner(Series series, Season season, NativeSeason owner, FranchiseMetadata metadata,
         bool indexChanged, CancellationToken token)
     {
         var images = FranchiseArtwork.Supply(series.Path, owner.SourceFolder, season, series);
-        if (!indexChanged && images.Count == 0) return;
+        if (!indexChanged && images.Count == 0) return false;
         var previous = (series.OriginalTitle, series.Overview, series.Genres, series.ProductionYear, series.CommunityRating,
             series.ImageInfos, series.ProviderIds);
         var update = ItemUpdateType.MetadataImport;
@@ -234,6 +241,7 @@ public sealed partial class NativeFranchiseMigration
                 update |= ItemUpdateType.ImageUpdate;
             }
             await series.UpdateToRepositoryAsync(update, token).ConfigureAwait(false);
+            return images.Count > 0;
         }
         catch
         {

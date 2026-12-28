@@ -158,7 +158,7 @@ public sealed partial class NativeFranchiseMigration
                 {
                     // Its old links are expected to be missing until playback stops.
                     pass.DeferredMaintenance.Add(guide.FranchiseId);
-                    pass.Report(guide, SyncProblem.Playback);
+                    pass.DeferPlayback(guide, "Source file changes");
                     continue;
                 }
                 var change = PlanMaintenance(group, catalog, root, indexed, relevant, revision, cursor);
@@ -177,6 +177,8 @@ public sealed partial class NativeFranchiseMigration
                     .Count(v => change.Install.ContainsKey(v.TargetPath));
                 var removed = layout.Seasons.Sum(s => s.Videos.Length) - change.Stable.Count;
                 pass.Change = new(group.CorrectedTitle ?? layout.Title, replacements, removed, DateTimeOffset.UtcNow);
+                pass.Record(guide, SyncAction.Replaced, replacements);
+                pass.Record(guide, SyncAction.Removed, removed);
                 return true; // Re-read the catalog, index and scope after our scan.
             }
             catch (AwaitingReplacementIndex waiting)
@@ -487,7 +489,8 @@ public sealed partial class NativeFranchiseMigration
     {
         var config = Plugin.Instance.Configuration;
         var (name, _, locations) = Library();
-        if ((!linksOnly && ScanRunning()) || PlayingSeries(change.Before.Layout) || name != change.Before.Layout.LibraryName
+        CheckPlayback(change);
+        if ((!linksOnly && ScanRunning()) || name != change.Before.Layout.LibraryName
             || !config.EnableAutomaticUpdates || config.PreviewFranchiseIds.Length != 0
             || !InScope(change.Before.Guide!, config.AutomaticFranchiseIds.ToHashSet(StringComparer.Ordinal))
             || NativeLibraryPlan.FindSource(locations) != change.Root
@@ -581,9 +584,13 @@ public sealed partial class NativeFranchiseMigration
         {
             // Same-path links may already have been switched before the scan.
             // Never unlink them or roll them back to a missing source.
+            CheckPlayback(change);
             SwapRetainedLinks(change);
             foreach (var path in change.Retire.Where(p => !change.Install.ContainsKey(p)))
+            {
+                CheckPlayback(change);
                 MoveFile(path, ArchivedPath(change, path), Directory.Exists(path));
+            }
             foreach (var (target, source) in change.Install)
                 if (!change.Retire.Contains(target))
                     File.CreateSymbolicLink(target, source);
@@ -621,13 +628,17 @@ public sealed partial class NativeFranchiseMigration
             cursors[layout.SeriesPath] = new SourceCursor(change.Revision, Inventory(layout), change.Stable, reserved, playback.Departed);
             var stage = CursorPath + ".next";
             WriteCursors(cursors, stage);
+            CheckPlayback(change);
             ApplyPlayback(change, playback, token);
             File.Move(stage, CursorPath, true);
             File.Delete(MaintenanceJournal);
             log.LogInformation("Verified source changes for {Title} with {Count} retained episodes", layout.Title, items.Values.OfType<Episode>().Count());
         }
-        catch (Exception error) when (!token.IsCancellationRequested)
+        catch (Exception error) when (error is not PlaybackWait && !token.IsCancellationRequested)
         {
+            // RequireIdle can notice a late player in the middle of a
+            // progress transfer. Keep the receipt and retry on stop.
+            CheckPlayback(change);
             // The rollback scan itself signals a new check. Don't create a scan loop.
             maintenanceRetries[change.Before.Layout.SeriesPath] = (change.Revision,
                 DateTime.UtcNow + AutomaticFranchiseUpdates.CatchUpInterval, error.Message);
@@ -650,16 +661,23 @@ public sealed partial class NativeFranchiseMigration
             File.Delete(MaintenanceJournal);
             return;
         }
-        if (PlayingSeries(change.Before.Layout) || ScanRunning()) return;
+        CheckPlayback(change);
+        if (ScanRunning()) return;
         CheckDestinations(change);
+        CheckPlayback(change);
         RecoverPlayback(change);
         foreach (var (target, source) in change.Install)
             if ((!change.Retire.Contains(target) || Exists(ArchivedPath(change, target)))
-                && new FileInfo(target).LinkTarget == source) File.Delete(target);
+                && new FileInfo(target).LinkTarget == source)
+            {
+                CheckPlayback(change);
+                File.Delete(target);
+            }
         foreach (var path in change.Retire)
         {
             var archived = ArchivedPath(change, path);
             if (!Exists(archived)) continue;
+            CheckPlayback(change);
             MoveFile(archived, path, Directory.Exists(archived));
         }
         if (registry.Revision == change.Id)

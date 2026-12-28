@@ -124,17 +124,17 @@ public sealed partial class NativeFranchiseMigration
         }
     }
 
-    private void RestoreTracks(NativeRegistration group, SourceCursor cursor)
+    private void RestoreTracks(NativeRegistration group, SourceCursor cursor, SyncPass pass)
     {
         if (pendingTracks.Count == 0) return;
         var layout = group.Layout;
         foreach (var (target, change) in pendingTracks)
         {
             if (DateTime.UtcNow >= change.Until || change.Series != layout.SeriesPath || change.Franchise != layout.FranchiseId
-                || !cursor.Episodes.TryGetValue(target, out var id)
-                || File.Exists(change.Staged) || ScanRunning() || PlayingSeries(layout)) continue;
+                || !cursor.Episodes.TryGetValue(target, out var id)) continue;
             try
             {
+                if (File.Exists(change.Staged) || ScanRunning() || PlayingSeries(layout)) continue;
                 var slots = from season in layout.Seasons
                             from video in season.Videos
                             where season.AniListId == change.Release && video.TargetPath == target && video.Number == change.Number
@@ -170,6 +170,7 @@ public sealed partial class NativeFranchiseMigration
                     if (StableTrackLayout(target, change)) ForgetTracks(target);
                     continue;
                 }
+                var updated = false;
                 foreach (var choice in change.Viewers)
                 {
                     if (users.GetUserById(choice.UserId) is not { } viewer
@@ -189,12 +190,23 @@ public sealed partial class NativeFranchiseMigration
                     fresh.AudioStreamIndex = audio;
                     fresh.SubtitleStreamIndex = subs;
                     userData.SaveUserData(viewer, current, fresh, UserDataSaveReason.Import, CancellationToken.None);
+                    updated = true;
                 }
                 ForgetTracks(target);
+                if (updated) pass.Record(group.Guide!, SyncAction.Tracks);
             }
             catch (Exception error)
             {
                 log.LogWarning(error, "Could not restore a replacement track selection. Will retry after indexing.");
+            }
+            finally
+            {
+                if (pendingTracks.ContainsKey(target))
+                {
+                    var playing = PlayingSeries(layout);
+                    if (playing) pass.PlaybackWork.TryAdd(layout.FranchiseId, "Audio and subtitle settings");
+                    pass.Waiting[(layout.FranchiseId, playing ? SyncProblem.Playback : SyncProblem.Tracks)] = group.Guide!.Title;
+                }
             }
         }
     }

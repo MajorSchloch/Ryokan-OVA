@@ -56,6 +56,7 @@ public sealed partial class NativeFranchiseMigration
                     if (SwapRetainedLinks(change))
                         log.LogInformation("Protected grouped playback before replacement indexing for {Title}", layout.Title);
                 }
+                catch (PlaybackWait) { /* The normal pass reports this wait. */ }
                 catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException
                     or XmlException or InvalidDataException)
                 {
@@ -124,7 +125,7 @@ public sealed partial class NativeFranchiseMigration
         }
     }
 
-    private static bool SwapRetainedLinks(SourceChange change)
+    private bool SwapRetainedLinks(SourceChange change)
     {
         var switched = false;
         var originals = change.Before.Layout.Seasons.SelectMany(s => s.Videos)
@@ -148,6 +149,7 @@ public sealed partial class NativeFranchiseMigration
                 if (new FileInfo(target).LinkTarget != prior || Exists(video.SourcePath)
                     || new FileInfo(source).LinkTarget is not null || !File.Exists(source))
                     throw new IOException("The registered link or replacement changed during handoff.");
+                CheckPlayback(change);
                 File.Move(stage, target, overwrite: true);
                 switched = true;
             }

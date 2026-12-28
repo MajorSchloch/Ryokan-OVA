@@ -3,6 +3,7 @@ import json
 import os
 import time
 import uuid
+from urllib.request import Request, urlopen
 
 from library import ACTIVATE, PREPARE, group, release
 from verify import ASSEMBLY, GUID, Jellyfin, docker, fixture_url, main, wait_for, write_media
@@ -181,11 +182,37 @@ def run(args, root, container, base):
     add(6)
     publish()
     wait_for(lambda: (gate / "entered").exists())
+    # Playback begins *after* planning. Cancellation must not withdraw
+    # the episode from under the player, even while the viewer is paused.
+    staged = slots()[1, 6]
+    session = {"ItemId": staged, "PlaySessionId": uuid.uuid4().hex, "PositionTicks": 0}
+    app.call("/Sessions/Playing", "POST", session, 204)
+
+    def seek(offset):
+        request = Request(f"{app.base}/Videos/{staged}/stream?static=true",
+                          headers={"Authorization": f'MediaBrowser Token="{app.token}"',
+                                   "Range": f"bytes={offset}-{offset + 4095}"})
+        with urlopen(request, timeout=10) as stream:
+            assert stream.status == 206 and stream.read() == original.read_bytes()[offset:offset + 4096]
+
+    seek(0)
+    app.call("/Sessions/Playing/Progress", "POST", dict(session, IsPaused=True, PositionTicks=510_000_000), 204)
     scan = next(t for t in app.call("/ScheduledTasks") if t["Key"] == "RefreshLibrary")
     app.call(f"/ScheduledTasks/Running/{scan['Id']}", "DELETE", expected=204)
     wait_for(lambda: (gate / "finished").read_text() == "cancelled")
+    wait_for(lambda: health()["status"] == "WaitingForPlayback", 50)
+    held("Playback")
+    assert not any(i["review"] for i in health()["issues"])
+    assert (native / "preview/rollback.json").exists() and slots()[1, 6] == staged
+    seek(16384)
+    app.call("/Sessions/Playing/Stopped", "POST", dict(session, PositionTicks=510_000_000), 204)
+    wait_for(lambda: progress(staged, first)["PlaybackPositionTicks"] == 510_000_000)
+    saved[staged, first] = progress(staged, first)
     verify((1, 6))
-    print("Recovered from cancellation without a replacement scan request.")
+    assert ids[1, 6] == staged
+    seek(32768)
+    assert any(c["kind"] == "Added" and c["count"] == 1 for c in health()["recentChanges"])
+    print("Cancelled scan kept the staged episode playable, then recovered its ID and fresh resume on stop.")
 
     before = registry.read_bytes()
     session = {"ItemId": ids[1, 2], "PlaySessionId": uuid.uuid4().hex, "PositionTicks": 0}

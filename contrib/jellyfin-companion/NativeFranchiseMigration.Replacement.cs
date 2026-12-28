@@ -97,7 +97,8 @@ public sealed partial class NativeFranchiseMigration
         if (!Readable(video.SourcePath, request.PreviousBytes) || !Readable(staged, request.StagedBytes)) return false;
         // Do not acknowledge the handoff until any remembered selections
         // are durable. Ryokan can safely retry while it still has both files.
-        return RememberTracks(layout, season, video, cursor, request.SourceProviderId, staged);
+        return RememberTracks(layout, season, video, cursor, request.SourceProviderId, staged)
+            && !PlayingSeries(layout);
     }
 
     private bool ConfirmedEpisode(NativeLayout layout, NativeSeason season, NativeVideo video, SourceCursor cursor, int provider)

@@ -165,12 +165,24 @@ def run(args, root, container, base):
     wait_for(lambda: not corrupt.exists() and not receipt.with_suffix(".json.tmp").exists())
     assert receipt.exists() and state() == saved
     check(original)
+    # A different episode in this group starts after readiness was granted.
+    # Do not change any selection while this session is active.
+    sibling, = [e["Id"] for e in admin.items("Episode") if e["ParentIndexNumber"] == 1]
+    session = {"ItemId": sibling, "PlaySessionId": uuid.uuid4().hex, "PositionTicks": 0}
+    admin.call("/Sessions/Playing", "POST", session, 204)
     staged.replace(video)
     publish()
     admin.run_task("RefreshLibrary")
+    def health():
+        return admin.call("/RyokanCompanion/Health")
+
+    wait_for(lambda: any(i["kind"] == "Playback" and not i["review"] for i in health()["issues"]))
+    assert receipt.exists() and state() == saved
+    admin.call("/Sessions/Playing/Stopped", "POST", session, 204)
     reordered = [[1, 3], [2, -1], [2, 4]]
     wait_for(lambda: check(reordered))
     wait_for(consumed)
+    wait_for(lambda: any(c["kind"] == "Tracks" for c in health()["recentChanges"]))
     assert [playback(*v)[2] for v in viewers] == [("jpn", "eng"), ("eng", None), ("eng", "deu")]
     assert state() == saved
     print("Two remembered choices and one profile default survived a restart before publication.", flush=True)
@@ -285,6 +297,7 @@ def run(args, root, container, base):
     restart()
     admin.run_task("RefreshLibrary")
     assert json.loads(receipt.read_text())["change"]["unchangedSince"] == observed
+    wait_for(lambda: any(i["kind"] == "Tracks" and not i["review"] for i in health()["issues"]))
     assert external() and state() == changed
     print("An unchanged stream list stayed pending across a second scan and restart.", flush=True)
 

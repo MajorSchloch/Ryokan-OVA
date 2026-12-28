@@ -75,13 +75,19 @@ Ryokan updates its own unedited `Episode N` metadata files in libraries configur
 
 ### Check synchronization
 
-In Companion 0.12.0, open **Dashboard → Plugins → Ryokan Companion → Settings** as a Jellyfin administrator. **Refresh status** reads the latest check without starting a scan. The page shows the registered group count, the last full check of the configured scope and the last verified replacement or removal. These results start fresh after a restart or a change to the update settings.
+Open **Dashboard → Plugins → Ryokan Companion → Settings** as a Jellyfin administrator. **Refresh status** reads the latest check without starting a scan. Companion 0.18.3 shows three sections when there is activity.
 
 - **Needs attention** gives you a next step for each conflict. For example, check the provider IDs and folders if a release appears to have changed identity. An older catalog that supports additions alone also appears here.
-- **Waiting to retry** covers playback, indexing and temporary failures. Companion checks again when playback stops, after a scan or every 15 minutes. A problem that repeats after at least one full retry interval moves to **Needs attention**. Playback waits always stay automatic.
-- An incomplete check keeps previous findings visible until a full check can confirm that they cleared. A paused or unavailable library has its own status.
+- **Waiting to retry** identifies updates waiting for playback to end, track information, indexing or a temporary problem to clear. Companion checks again when playback stops, after a scan or every 15 minutes. Repeated failures can move to **Needs attention**. Playback and track waits stay automatic.
+- **Automatic changes** lists the three most recent changes, including replacements, repaired episode positions, updated titles and adjusted track settings. Expand **Earlier changes** to see up to 12 entries in total. Companion groups similar changes to the same series during one check.
 
-The report excludes viewer records, media paths and raw errors. The Jellyfin server log has technical details if you need them.
+An incomplete check keeps earlier findings visible until a full check confirms they cleared. Results start fresh after a server restart or a change to the update scope. The report excludes viewer records, media paths and raw errors. The Jellyfin server log has technical details if you need them.
+
+### Changes during playback
+
+Playing or pausing a video holds changes to its group. Other groups can still update independently. If a viewer starts watching during a scan, Companion checks again before switching links or moving viewing history. An interrupted update can keep a shared operation waiting until the last affected viewer stops. Companion then rechecks the library and resumes or safely retries the change.
+
+This protection depends on Jellyfin reporting the session and Ryokan retaining the source during replacement. It cannot keep a file playable if another tool deletes or overwrites it directly.
 
 ### Franchise display names
 

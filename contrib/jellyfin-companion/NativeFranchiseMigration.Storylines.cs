@@ -28,14 +28,18 @@ public sealed partial class NativeFranchiseMigration
             if (scope.Count > 0 && !scope.Contains(parentId)) continue;
             var before = registry.Groups.SingleOrDefault(g => g.Layout.FranchiseId == parentId);
             if (before?.Guide is null) continue;
-            if (pass.DeferredMaintenance.Contains(before.Guide.FranchiseId)) continue;
             var members = child.Releases.Select(r => r.AniListId).ToHashSet();
             var moving = before.Layout.Seasons.Where(s => members.Contains(s.AniListId)).ToArray();
             if (moving.Length == 0) continue;
             var keep = before.Layout.Seasons.Except(moving).ToArray();
             try
             {
-                if (PlayingSeries(before.Layout)) { pass.Report(child, SyncProblem.Playback); continue; }
+                if (pass.DeferredMaintenance.Contains(parentId) || PlayingSeries(before.Layout))
+                {
+                    if (pass.DeferredMaintenance.Add(parentId)) pass.DeferPlayback(before.Guide, "Storyline grouping");
+                    pass.DeferredMaintenance.Add(child.FranchiseId);
+                    continue;
+                }
                 if (storylineRetry.TryGetValue(child.FranchiseId, out var retry) && DateTime.UtcNow < retry.After)
                 {
                     pass.Report(child, SyncProblem.Storyline);
@@ -86,6 +90,7 @@ public sealed partial class NativeFranchiseMigration
                     throw;
                 }
                 storylineRetry.Remove(child.FranchiseId);
+                pass.Record(child, SyncAction.Storyline);
                 return true;
             }
             catch (Exception error) when (!File.Exists(StorylineJournal)
@@ -105,6 +110,7 @@ public sealed partial class NativeFranchiseMigration
         var before = change.Before.Layout;
         var child = change.Child.Layout;
         var stage = Path.Combine(Work(change.Id), "staging");
+        CheckPlayback(before);
         Directory.Move(stage, child.SeriesPath);
         await ScanLibrary(token).ConfigureAwait(false);
         var indexed = VerifyNative(before);
@@ -149,10 +155,17 @@ public sealed partial class NativeFranchiseMigration
         CheckWatchSources(before);
         // Include an explicitly unplayed source: an old favorite or resume on
         // a previously used destination is a conflict even when the source is empty.
+        CheckPlayback(before);
+        CheckPlayback(child);
         var records = TransferSnapshot(identities, token, change.Id, new Dictionary<(Guid, Guid), UpdateUserItemDataDto>());
         NativeLayoutState.WriteJson(StorylineJournal, change with { Transferred = true });
         RequireIdle(identities.Keys.Concat(identities.Values.Select(item => item.Id)));
-        foreach (var (live, archive) in RetiredSeasons(change)) MoveFile(live, archive, true);
+        foreach (var (live, archive) in RetiredSeasons(change))
+        {
+            CheckPlayback(before);
+            CheckPlayback(child);
+            MoveFile(live, archive, true);
+        }
         state.SaveRegistry(new NativeRegistry(change.Id, current.Groups.Where(g => g.Layout.SeriesPath != before.SeriesPath)
             .Concat([change.Remaining, change.Child]).ToArray()));
         await ScanLibrary(token).ConfigureAwait(false);
@@ -204,8 +217,8 @@ public sealed partial class NativeFranchiseMigration
             || !NativeViewBuilder.IsBelow(child.SeriesPath, NativeLayoutState.LibraryPath)
             || before.SeriesPath == child.SeriesPath || change.Child.Guide?.ParentFranchiseId != before.FranchiseId)
             throw new InvalidOperationException("The pending storyline no longer matches the registered series.");
-        if (PlayingSeries(before) || PlayingSeries(child))
-            throw new InvalidOperationException("Waiting for playback to finish before restoring the storyline.");
+        CheckPlayback(before);
+        CheckPlayback(child);
         var receipt = PlaybackPath(change.Id);
         var records = File.Exists(receipt) ? FranchiseGuide.ReadJson<PlaybackRecord[]>(receipt, 64 * 1024 * 1024) : [];
         CheckStorylineRollback(change, records);
@@ -213,6 +226,8 @@ public sealed partial class NativeFranchiseMigration
         {
             if (File.ReadAllText(Path.Combine(child.SeriesPath, ".ryokan-storyline")) != change.Id.ToString("N"))
                 throw new InvalidOperationException("The destination is no longer the staged storyline.");
+            CheckPlayback(before);
+            CheckPlayback(child);
             Directory.Move(child.SeriesPath, Path.Combine(Work(change.Id), "staging"));
         }
         foreach (var (live, archive) in RetiredSeasons(change))
@@ -224,6 +239,7 @@ public sealed partial class NativeFranchiseMigration
                 g.Layout.SeriesPath != before.SeriesPath && g.Layout.SeriesPath != child.SeriesPath).Append(change.Before).ToArray()));
         await ScanLibrary(CancellationToken.None).ConfigureAwait(false);
         VerifyNative(before);
+        CheckPlayback(before);
         RestoreProgress(records);
         File.Delete(StorylineJournal);
         NativeLibraryPlan.RemoveStage(Path.Combine(Work(change.Id), "staging"));

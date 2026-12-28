@@ -20,6 +20,12 @@
         #RyokanSettings li { padding:.9em 0; border-top:1px solid rgba(127,127,127,.35); }
         #RyokanSettings button:focus-visible, #RyokanSettings summary:focus-visible { outline:2px solid currentColor; outline-offset:3px; }
         #RyokanSettings #ryokanFacts { margin-top:1.2em; }
+        #RyokanSettings .ry-row { display:flex; flex-wrap:wrap; align-items:baseline; gap:.3em 1em; }
+        #RyokanSettings .ry-row strong { flex:1 1 14em; }
+        #RyokanSettings .ry-row time { font-size:.86em; opacity:.8; }
+        #RyokanSettings .ry-action { border-inline-start:.18em solid #e9a43c; padding-inline-start:.8em; }
+        #RyokanSettings #ryokanChanges li { padding:.65em 0; }
+        #RyokanSettings #ryokanChanges summary { margin:0; font-size:1em; min-height:1.5em; }
     </style>
     <div data-role="content"><div class="content-primary">
         <div class="ry-head">
@@ -32,6 +38,7 @@
         </div>
         <div id="ryokanReview"></div>
         <div id="ryokanRetry"></div>
+        <div id="ryokanChanges"></div>
         <div id="ryokanKept"></div>
         <div id="ryokanFacts" class="ry-muted"></div>
     </div></div>
@@ -44,7 +51,8 @@
         const time = value => new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
         const count = (n, name) => n + ' ' + name + (n === 1 ? '' : 's');
         const problems = {
-            Playback: ['Waiting for playback to finish.', ''],
+            Playback: ['Playback is active or paused. Companion will retry when the last viewer stops.', ''],
+            Tracks: ['Waiting for the replacement file and its audio and subtitle tracks to finish indexing.', ''],
             Indexing: ['Jellyfin is still indexing the release.', 'Check the episode list in Jellyfin and scan the library if files are missing.'],
             Storage: ['The source folder or a linked file is unavailable.', 'Check that Jellyfin can read the original media and subtitles, then scan the library.'],
             Source: ['A source change could not be verified.', 'Compare the files with Ryokan’s import and removal history. Check the original links before changing the group.'],
@@ -54,13 +62,27 @@
             History: ['Incoming and grouped playback histories disagree.', 'Companion kept both histories. Check the original release and grouped episode before changing progress.'],
             Metadata: ['Jellyfin and the grouped metadata disagree.', 'Compare the listed fields in Edit Metadata and the grouped tvshow.nfo. Keep the same value in both. Companion will recheck automatically.'],
             Storyline: ['Companion could not separate a storyline.', 'Check for overlapping releases or attached specials in the two storylines.'],
-            WatchOrder: ['The native watch order could not be verified.', 'Check the main route for missing episodes and confirm which bonuses are optional.'],
+            WatchOrder: ['Companion could not verify the episode order.', 'Check for locked episodes, duplicate numbers or conflicting metadata before changing the watch order.'],
             Activation: ['The group could not be updated safely.', 'Check the Jellyfin log for the affected release and verify its original episode list.'],
             Recovery: ['An interrupted update needs to finish.', 'Check the Jellyfin log for recovery errors before starting a new preview.'],
             Catalog: ['The Ryokan catalog is unavailable.', 'Check the shared library folder and Ryokan’s catalog export.'],
             Library: ['The grouped library location is missing.', 'Check the library folders in Jellyfin and restore the Companion location.'],
             Export: ['The catalog supports additions only.', 'Update Ryokan and refresh its catalog so Companion can verify replacements and removals.'],
             Check: ['Companion could not finish the check.', 'Open Jellyfin’s server log and look for the latest automatic franchise update error.']
+        };
+        const changes = {
+            Added: n => 'Grouped ' + count(n, 'video'),
+            Replaced: n => 'Verified ' + count(n, 'replacement'),
+            Removed: n => 'Updated the group after ' + count(n, 'removal'),
+            Position: n => 'Corrected ' + count(n, 'episode position'),
+            Title: n => 'Updated ' + count(n, 'episode title'),
+            Label: n => 'Updated ' + count(n, 'series label'),
+            Metadata: () => 'Updated series metadata',
+            Artwork: () => 'Filled in missing artwork',
+            Subtitles: n => 'Updated subtitle links for ' + count(n, 'episode'),
+            Tracks: n => 'Adjusted track settings for ' + count(n, 'episode'),
+            Storyline: () => 'Separated a storyline',
+            WatchOrder: () => 'Updated optional features'
         };
         function add(parent, tag, text, cls) {
             const node = document.createElement(tag);
@@ -75,13 +97,14 @@
             field('Summary').parentNode.dataset.tone = tone;
         }
         function clear() {
-            for (const id of ['Review','Retry','Kept','Facts']) field(id).replaceChildren();
+            for (const id of ['Review','Retry','Changes','Kept','Facts']) field(id).replaceChildren();
         }
         function render(data) {
             const review = data.issues.filter(row => row.review);
             const waiting = data.issues.filter(row => !row.review);
             const expanded = field('Retry').querySelector('details')?.open;
             const showKept = field('Kept').querySelector('details')?.open;
+            const showOlder = field('Changes').querySelector('details')?.open;
             clear();
             const timing = 'Checks run after library scans and every ' + data.intervalMinutes + ' minutes.';
             const states = {
@@ -92,6 +115,7 @@
                 Scanning: ['Waiting for the library scan', 'Companion checks again after the scan finishes.'],
                 Busy: ['Another library task is running', timing],
                 Recovering: ['Finishing an interrupted update', 'Companion will recheck the library automatically.'],
+                WaitingForPlayback: ['Waiting for playback to finish', 'Companion will continue the update automatically.'],
                 Updating: ['Updating library groups', 'The next check will verify the remaining groups.'],
                 Failed: ['The last check failed', 'Companion will retry automatically.'],
                 Unavailable: ['Library unavailable', 'Companion will retry automatically.']
@@ -115,6 +139,27 @@
                 add(details, 'summary', 'Waiting to retry (' + waiting.length + ')');
                 list(details, waiting);
             }
+            if (data.recentChanges?.length) {
+                const panel = field('Changes');
+                add(panel, 'h3', 'Automatic changes');
+                const renderChanges = (parent, rows) => {
+                    const ul = add(parent, 'ul', '');
+                    for (const row of rows) {
+                        const li = add(ul, 'li', '');
+                        const head = add(li, 'div', '', 'ry-row');
+                        add(head, 'strong', row.title);
+                        add(head, 'time', time(row.at)).dateTime = row.at;
+                        add(li, 'p', changes[row.kind]?.(row.count) || 'Updated the library', 'ry-muted');
+                    }
+                };
+                renderChanges(panel, data.recentChanges.slice(0, 3));
+                if (data.recentChanges.length > 3) {
+                    const older = add(panel, 'details', '');
+                    older.open = Boolean(showOlder);
+                    add(older, 'summary', 'Earlier changes (' + (data.recentChanges.length - 3) + ')');
+                    renderChanges(older, data.recentChanges.slice(3));
+                }
+            }
             if (data.protectedMetadata?.length) {
                 const details = add(field('Kept'), 'details', '');
                 details.open = Boolean(showKept);
@@ -130,12 +175,12 @@
                 for (const row of rows) {
                     const li = add(ul, 'li', '');
                     const [reason, action] = problems[row.kind] || problems.Check;
-                    add(li, 'strong', row.title);
+                    add(li, 'strong', row.work ? row.title + ' · ' + row.work : row.title);
                     add(li, 'p', reason);
                     if (row.fields?.length) add(li, 'p', row.fields.join(', '));
                     if (row.review) add(li, 'p', row.fields?.includes('Main release provider ID')
                         ? 'Check the main release’s provider ID in Ryokan and its source tvshow.nfo. The group stays unchanged until they agree.'
-                        : action);
+                        : action, 'ry-action');
                     add(li, 'p', 'First seen ' + time(row.since), 'ry-muted');
                 }
             }
@@ -145,9 +190,9 @@
             if (data.lastFullCheck) add(facts, 'p', 'Last full check · ' + time(data.lastFullCheck));
             if (data.lastAttempt && data.lastAttempt !== data.lastFullCheck) add(facts, 'p', 'Last attempt · ' + time(data.lastAttempt));
             const change = data.lastChange;
-            if (change) {
-                const changes = [change.replaced && count(change.replaced, 'replacement'), change.removed && count(change.removed, 'removal')].filter(Boolean);
-                add(facts, 'p', ['Last verified change', change.title, changes.join(', '), time(change.at)].join(' · '));
+            if (change && !data.recentChanges?.some(c => c.kind === 'Replaced' || c.kind === 'Removed')) {
+                const totals = [change.replaced && count(change.replaced, 'replacement'), change.removed && count(change.removed, 'removal')].filter(Boolean);
+                add(facts, 'p', ['Last verified change', change.title, totals.join(', '), time(change.at)].join(' · '));
             }
         }
         async function load() {

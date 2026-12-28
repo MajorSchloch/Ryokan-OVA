@@ -75,6 +75,7 @@ public sealed partial class NativeFranchiseMigration
                             || !CanRestoreSlot(root, catalog, group, season, video, fresh, indexed))
                             throw new InvalidOperationException("The episode changed during verification.");
                         await RestoreSlot(fresh, season, video, token).ConfigureAwait(false);
+                        pass.Record(guide, SyncAction.Position);
                         indexed[Array.IndexOf(indexed, item)] = fresh;
                     }
                     if (!ReadyForOrderCheck(guide, scope, pass)) continue;
@@ -101,7 +102,8 @@ public sealed partial class NativeFranchiseMigration
         var scanning = ScanRunning();
         if (!scanning && !PlayingSeries(layout)) return false;
         RequestOrderCheck();
-        pass.Report(guide, scanning ? SyncProblem.Indexing : SyncProblem.Playback);
+        if (scanning) pass.Report(guide, SyncProblem.Indexing);
+        else pass.DeferPlayback(guide, "Episode order");
         return true;
     }
 

@@ -5,7 +5,7 @@ public sealed partial class NativeFranchiseMigration
     // Same-path replacements have no retirement receipt. Once the regular
     // inventory check agrees with the current guide, diff only the subtitle
     // links. This also repairs a restart between publication and the scan.
-    private void RefreshSubtitles(NativeRegistration group, SourceCursor cursor, FranchiseCatalog catalog, CancellationToken token)
+    private void RefreshSubtitles(NativeRegistration group, SourceCursor cursor, FranchiseCatalog catalog, SyncPass pass, CancellationToken token)
     {
         static HashSet<string> Tracks(string directory) => Directory.EnumerateFiles(directory)
             .Where(file => NativeViewBuilder.SubtitleExtensions.Contains(Path.GetExtension(file))).ToHashSet(StringComparer.Ordinal);
@@ -34,6 +34,11 @@ public sealed partial class NativeFranchiseMigration
                 var stale = NativeViewBuilder.Companions(video.TargetPath, source, name, grouped)
                     .Where(link => !originals.Contains(link.Target) && new FileInfo(link.Source).LinkTarget == link.Target).ToArray();
                 if (add.Length == 0 && stale.Length == 0) continue;
+                if (PlayingSeries(layout))
+                {
+                    pass.DeferPlayback(group.Guide!, "Subtitle links");
+                    return;
+                }
 
                 // A title containing dots can itself be another video's prefix.
                 if (season.Videos.Where(other => other != video).Select(other => Path.GetFileNameWithoutExtension(other.SourcePath))
@@ -66,7 +71,11 @@ public sealed partial class NativeFranchiseMigration
                         changed = true;
                     }
                 }
-                if (changed) monitor.ReportFileSystemChanged(video.TargetPath);
+                if (changed)
+                {
+                    monitor.ReportFileSystemChanged(video.TargetPath);
+                    pass.Record(group.Guide!, SyncAction.Subtitles);
+                }
             }
         }
     }
