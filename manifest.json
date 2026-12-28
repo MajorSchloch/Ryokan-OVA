@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.0.0",
+        "changelog": "Keep grouped episodes playable during same-format upgrades. Ryokan waits for Companion to confirm the staged replacement and retries while the series is playing or verification is unavailable. Update Ryokan as well to enable this protection.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.0/Jellyfin.Plugin.RyokanCompanion-v0.18.0.zip",
+        "checksum": "c829e06cea80dfcf423f261b49e88d41",
+        "timestamp": "2026-12-28T10:28:17Z"
+      },
+      {
         "version": "0.17.0.0",
         "changelog": "Show episode gaps in Watch order and pause server-generated queues at a missing monitored episode. Skip intentionally unmonitored gaps. Update Ryokan as well to enable availability checks.",
         "targetAbi": "12.4.0.0",
