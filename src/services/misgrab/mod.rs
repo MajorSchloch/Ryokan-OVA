@@ -313,6 +313,11 @@ async fn stamp_unverifiable(
 /// "not yet": metadata is still on its way, or the client is having a
 /// moment, and the next tick tries again until the grace period ends.
 pub async fn verify_pending_grab(state: &AppState, grab: &GrabbedTorrent) -> Option<Verdict> {
+    // Private jobs have no native client entry. Their request, source proof,
+    // selected pieces and payload are verified by the receive-only importer.
+    if crate::services::receive_only::job_id(&grab.hash).is_some() {
+        return None;
+    }
     let Some(client) = state
         .resolve_grab_client(grab.download_client_id, &grab.hash)
         .await

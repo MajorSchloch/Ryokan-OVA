@@ -121,6 +121,38 @@ mod tests {
     use crate::test_support::{in_memory_pool, seed_grabbed_torrent, seed_series};
 
     #[tokio::test]
+    async fn wanted_private_transfer_distinguishes_worker_retry_from_import_poll() {
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 502, "Fixture").await;
+        let key = format!("receive-{}", "b".repeat(32));
+        let id = seed_grabbed_torrent(&db, sid, &key, "Private source", &[8]).await;
+        let reason = "Receive-only · 0.0% of selected data verified. No data after 3 attempts. Retry eligible Dec 28 at 12:00 UTC.";
+        sqlx::query(
+            "UPDATE grabbed_torrents SET verification='unverifiable',import_wait=? WHERE id=?",
+        )
+        .bind(reason)
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let lib = series::get_all(&db).await.unwrap();
+        let view = load(
+            &db,
+            &config::Config {
+                post_processing_enabled: true,
+                media_root: "/media".into(),
+                ..Default::default()
+            },
+            &lib,
+        )
+        .await;
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].reason, reason);
+        assert!(!view.rows[0].review);
+        assert!(view.cadence.contains("import check"));
+    }
+
+    #[tokio::test]
     async fn wanted_shows_the_routed_attempt_and_actual_worker_schedule() {
         let db = in_memory_pool().await;
         let parent = seed_series(&db, 501, "Parent").await;

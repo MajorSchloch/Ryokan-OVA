@@ -11,7 +11,8 @@
 .dl-client-history { border-top: 1px solid var(--border); padding-top: 16px; }
 .dl-client-history > summary { cursor: pointer; font-weight: 600; }
 .dl-job-table .dl-torrent-name { min-width: 220px; white-space: normal; overflow-wrap: anywhere; }
-.dl-job-table td:nth-child(2) { white-space: nowrap; }
+.dl-job-table td:nth-child(2):not([colspan]) { white-space: nowrap; }
+.dl-job-table td[colspan] { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 640px) {
     .dl-summary { flex-direction: column; gap: 8px; }
     .dl-sources .dl-torrent-name { max-width: 240px; }

@@ -1942,8 +1942,27 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     } else {
         Default::default()
     };
+    let private = crate::services::receive_only::Pending::load(&state.db).await?;
     let mut eligible_pending = Vec::with_capacity(pending.len());
     for candidate in pending {
+        if private.uses(&candidate.exact_hash)
+            || candidate
+                .found
+                .resolved_eps
+                .iter()
+                .any(|ep| private.owns(candidate.found.series.id, *ep))
+        {
+            skipped += 1;
+            record_availability_hold(
+                state,
+                &candidate.item,
+                &candidate.item_key,
+                &candidate.found,
+                "Receive-only transfer already pending",
+            )
+            .await;
+            continue;
+        }
         let hashes = seadex_hashes
             .get(&candidate.found.series.anilist_id)
             .unwrap_or(&no_seadex_hashes);

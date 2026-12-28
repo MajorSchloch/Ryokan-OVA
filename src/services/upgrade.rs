@@ -10,7 +10,14 @@ use crate::services::{auto_search, logger, media};
 
 pub(crate) mod nzbget_duplicates;
 pub(crate) mod outcomes;
+pub(super) mod rotation;
 use outcomes::Outcome;
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub async fn wait_for_pack_rotation() {
+    drop(rotation::SEARCH.lock().await);
+}
 
 static UPGRADE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
@@ -320,6 +327,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         }
     }
 
+    let private = crate::services::receive_only::Pending::load(&state.db).await?;
     for row in &tracked {
         if crate::services::shutdown::stopping() {
             return Err("Upgrade search interrupted by shutdown".into());
@@ -377,7 +385,11 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         // Check all on-disk episodes for upgrades. The monitoring system governs
         // what to *acquire* (missing/future), not what to *upgrade*, so we use
         // disk presence directly rather than monitor state.
-        let on_disk_eps: Vec<i32> = disk_files.iter().flat_map(|f| f.episodes()).collect();
+        let on_disk_eps: Vec<i32> = disk_files
+            .iter()
+            .flat_map(|f| f.episodes())
+            .filter(|ep| !private.owns(row.id, *ep))
+            .collect();
 
         let observed = crate::services::post_processing::content_guard::observe_for_search(
             &state.db,
@@ -526,8 +538,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 auto_search::SearchTarget::Single => target.clone(),
             };
             let skip_pack = |result: &crate::services::nyaa::SearchResult| {
-                !attempted_packs.is_empty()
-                    && attempted_packs.contains(&result.info_hash.to_ascii_lowercase())
+                private.uses(&result.info_hash)
+                    || (!attempted_packs.is_empty()
+                        && attempted_packs.contains(&result.info_hash.to_ascii_lowercase()))
             };
             let eligible = |result: &crate::services::nyaa::SearchResult,
                             incoming: &ClassificationResult| {
@@ -833,8 +846,13 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             // A repair may have no quality tag. Recheck actual ownership under the dispatch locks.
             let recheck_ownership =
                 used_batch_fallback || skipped_duplicate || observed.needs_repair(slot);
-            let dispatch_guard = if recheck_ownership {
-                let rss = crate::services::rss::RSS_SYNC_LOCK.lock().await;
+            let rss = crate::services::rss::RSS_SYNC_LOCK.lock().await;
+            let private = crate::services::receive_only::Pending::load(&state.db).await?;
+            if private.owns(row.id, slot) || private.uses(&result.info_hash) {
+                results.insert(slot, Outcome::PolicyHold);
+                continue;
+            }
+            let guards = if recheck_ownership {
                 let processing = crate::services::post_processing::POST_PROC_LOCK
                     .lock()
                     .await;
@@ -858,9 +876,11 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         &cfg,
                         &disk_files,
                         &result,
-                        result
-                            .indexer_id
-                            .is_some_and(|id| pt_indexer_ids.contains(&id)),
+                        PackClaim::New {
+                            private_tracker: result
+                                .indexer_id
+                                .is_some_and(|id| pt_indexer_ids.contains(&id)),
+                        },
                     )
                     .await?
                 {
@@ -892,10 +912,11 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     logger::info(&state.db, LogCategory::Grab, "Upgrade batch held", &reason).await;
                     continue;
                 }
-                Some((rss, processing, settings))
+                Some((processing, settings))
             } else {
                 None
             };
+            let dispatch_guard = (rss, guards);
 
             // Resolve the right client per-result so a PT indexer
             // pinned to the seedbox (and a public indexer landing on
@@ -1077,7 +1098,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             &cfg,
                             &disk_files,
                             &result,
-                            false,
+                            PackClaim::New {
+                                private_tracker: false,
+                            },
                         )
                         .await?
                         {
@@ -1374,6 +1397,12 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
 
 /// Recheck the complete upgrade selection under the existing dispatch locks.
 /// The import gate still checks the current file and every downloaded stream.
+enum PackClaim {
+    New { private_tracker: bool },
+    // The existing pending owner is rechecked and exchanged in one SQL transaction.
+    Rotate,
+}
+
 async fn pack_selection_is_current(
     db: &sqlx::SqlitePool,
     release: &series::Series,
@@ -1381,7 +1410,7 @@ async fn pack_selection_is_current(
     snapshot_cfg: &config::Config,
     snapshot_files: &[media::EpisodeFile],
     result: &crate::services::nyaa::SearchResult,
-    private_tracker: bool,
+    claim: PackClaim,
 ) -> Result<bool, String> {
     let Some(proof) = result
         .release_mapping
@@ -1396,7 +1425,13 @@ async fn pack_selection_is_current(
     else {
         return Ok(false);
     };
-    if current.folder_name != release.folder_name || (private_tracker && !current.allow_pt_upgrades)
+    if current.folder_name != release.folder_name
+        || (matches!(
+            claim,
+            PackClaim::New {
+                private_tracker: true
+            }
+        ) && !current.allow_pt_upgrades)
     {
         return Ok(false);
     }
@@ -1428,7 +1463,10 @@ async fn pack_selection_is_current(
             || tags
                 .get(&ep)
                 .is_some_and(|tag| tag.manual_override || tag.state == "grabbed")
-            || crate::services::recent_episodes::has_pending(db, release.id, ep).await?
+            || (matches!(claim, PackClaim::New { .. })
+                && crate::services::recent_episodes::has_pending(db, release.id, ep).await?)
+            || (matches!(claim, PackClaim::Rotate)
+                && files.iter().filter(|f| f.holds(ep)).count() != 1)
         {
             return Ok(false);
         }
