@@ -179,6 +179,22 @@ fn receipt_for(
     Ok((files, receipt))
 }
 
+/// Only a real, completed zero-upload request can be retried after rejection.
+/// A cancelled, unfinished or failed worker is a separate review case.
+pub(super) async fn completed_rejection(key: &str, proof: &BoundSourceProof) -> Result<(), String> {
+    let dir = receive_only::job_path(key)?;
+    let key = key.to_owned();
+    let proof = proof.clone();
+    tokio::task::spawn_blocking(move || {
+        for name in ["cancelled", "error.json", "parked-request.json"] {
+            if !matches!(fs::symlink_metadata(dir.join(name)), Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+                return Err("Receive-only termination requires review".into());
+            }
+        }
+        receipt_for(&key, &proof, &dir).map(|_| ())
+    }).await.map_err(|e|e.to_string())?
+}
+
 pub(super) struct ReceiveOnly {
     pub(super) item: DownloadItem,
     files: Vec<DownloadFile>,
@@ -284,7 +300,7 @@ impl ReceiveOnly {
                     &mut connection,
                     grab.series_id,
                     id,
-                    proof,
+                    &mapping,
                     Some(grab.id),
                 )
                 .await?
@@ -300,7 +316,22 @@ impl ReceiveOnly {
             .await
             .map_err(|e| e.to_string())?
         {
-            receive_only::publish_recorded(&grab.hash, proof).await?;
+            let parent = if mapping.paused_parent.is_some() {
+                Some(
+                    state
+                        .client_by_id(id)
+                        .await
+                        .ok_or("Stopped parent client unavailable")?,
+                )
+            } else {
+                None
+            };
+            receive_only::publish_recorded(
+                &grab.hash,
+                proof,
+                parent.as_deref().map(|c| (&state.db, c)),
+            )
+            .await?;
         }
         if tokio::fs::try_exists(dir.join("error.json"))
             .await
@@ -479,34 +510,57 @@ pub(super) async fn preflight(
         if info.identity != identity {
             return Err("Receive-only file changed during media inspection".into());
         }
-        if let Err(reason) = policy.validate_minimum(&info) {
-            if upgrade {
-                use super::upgrade::outcomes::{self, ImportRejection};
-                if !policy.minimum_failure_is_content_rejection(&info) {
-                    return Err(format!("Receive-only upgrade needs review. {reason}"));
+        use super::upgrade::outcomes::{self, ImportRejection};
+        let observed = policy.observe(&info);
+        let failure = if let Err(reason) = policy.validate_minimum(&info) {
+            if !upgrade {
+                return Err(reason);
+            }
+            if !policy.minimum_failure_is_content_rejection(&info) {
+                return Err(format!("Receive-only upgrade needs review. {reason}"));
+            }
+            let rejection = ImportRejection::from_probe_failure(&reason, true);
+            Some((reason, rejection))
+        } else if upgrade && !policy.target_met(&observed) {
+            let rejection = if observed.resolution.rank() < policy.target_resolution.rank() {
+                Some(ImportRejection::BelowTarget)
+            } else if policy.target_subtitle_check && !observed.subtitles_satisfied {
+                let mut target = policy.clone();
+                target.minimum_subtitle_check = true;
+                if !target.minimum_failure_is_content_rejection(&info) {
+                    return Err("Receive-only upgrade needs review. Target subtitles could not be verified.".into());
                 }
+                Some(ImportRejection::Subtitles)
+            } else if info.audio.iter().all(|track| track.language.is_some()) {
+                Some(ImportRejection::TargetAudio)
+            } else {
+                return Err(
+                    "Receive-only upgrade needs review. Target audio could not be verified.".into(),
+                );
+            };
+            Some(("Media requirement: the verified pack does not reach the configured upgrade target.".into(), rejection))
+        } else {
+            None
+        };
+        if let Some((reason, rejection)) = failure {
+            if let Some(rejection) = rejection {
                 let name = path
                     .strip_prefix(root)
                     .ok()
                     .and_then(Path::to_str)
                     .ok_or("Receive-only file escaped its output directory")?;
                 let ep = proof.resolve_file(name)?.first;
-                if let Some(rejection) = ImportRejection::from_probe_failure(&reason, true) {
-                    outcomes::record_import_rejection(
-                        &state.db,
-                        grab,
-                        proof.target_anilist_id,
-                        &[ep],
-                        rejection,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                }
+                outcomes::record_import_rejection(
+                    &state.db,
+                    grab,
+                    proof.target_anilist_id,
+                    &[ep],
+                    rejection,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
             }
             return Err(reason);
-        }
-        if upgrade && !policy.target_met(&policy.observe(&info)) {
-            return Err("Media requirement: the verified pack does not reach the configured upgrade target.".into());
         }
         identities.insert(index, identity);
     }

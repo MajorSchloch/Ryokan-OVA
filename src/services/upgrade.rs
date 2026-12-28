@@ -10,6 +10,7 @@ use crate::services::{auto_search, logger, media};
 
 pub(crate) mod nzbget_duplicates;
 pub(crate) mod outcomes;
+pub(crate) mod rejected;
 pub(super) mod rotation;
 use outcomes::Outcome;
 
@@ -538,7 +539,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 auto_search::SearchTarget::Single => target.clone(),
             };
             let skip_pack = |result: &crate::services::nyaa::SearchResult| {
-                private.uses(&result.info_hash)
+                private.excludes_upgrade(row.id, &result.info_hash)
                     || (!attempted_packs.is_empty()
                         && attempted_packs.contains(&result.info_hash.to_ascii_lowercase()))
             };
@@ -653,7 +654,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             )
                             .is_ok()
                     };
-                (best, diagnostics) = auto_search::find_episode_batch_fallback(
+                let (choices, notes) = auto_search::find_episode_batch_choices(
                     &state.db,
                     &detail,
                     &cfg,
@@ -669,6 +670,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     None,
                 )
                 .await;
+                best = choices.into_iter().next();
+                diagnostics = notes;
             }
 
             let skipped_duplicate = skipped_duplicate.load(Ordering::Relaxed);
@@ -848,7 +851,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 used_batch_fallback || skipped_duplicate || observed.needs_repair(slot);
             let rss = crate::services::rss::RSS_SYNC_LOCK.lock().await;
             let private = crate::services::receive_only::Pending::load(&state.db).await?;
-            if private.owns(row.id, slot) || private.uses(&result.info_hash) {
+            if private.owns(row.id, slot) || private.excludes_upgrade(row.id, &result.info_hash) {
                 results.insert(slot, Outcome::PolicyHold);
                 continue;
             }

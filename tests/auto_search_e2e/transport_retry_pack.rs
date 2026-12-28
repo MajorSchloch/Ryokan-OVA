@@ -98,11 +98,14 @@ async fn paused_episode_six(
     sqlx::query("INSERT INTO torrent_seed_reviews(client_id,hash,name,verdict,reason,control) VALUES(1,?,?,'unverified','Partial pack','Already paused; never resumed')")
         .bind(&source.hash).bind(&source.title).execute(&state.db).await.unwrap();
     let mut item = client.item.lock().unwrap().clone();
+    item.hash = source.hash.clone();
+    item.name = source.title.clone();
     item.state_kind = DownloadItemState::PausedComplete;
     item.state = "stoppedUP".into();
     item.progress = 1.0;
     let mut files = client.files.lock().unwrap().clone();
     for (i, f) in files.iter_mut().enumerate() {
+        f.name = source.files[i].clone();
         f.wanted = i == 5;
         f.progress = if f.wanted { 1.0 } else { 0.0 };
     }
@@ -352,6 +355,15 @@ async fn automatic_decision(
 #[rstest::rstest]
 #[case::singleton(&[8], "verified")]
 #[case::dry_alternate(&[8], "rotate")]
+#[case::stopped_disjoint(&[8], "parent")]
+#[case::stopped_priorities_changed(&[8], "priority")]
+#[case::parent_disappears(&[8], "gone")]
+#[case::changed_on_restart(&[8], "restart")]
+#[case::rejected_selection(&[1,2,5,7,10,12], "retry")]
+#[case::rejected_cooldown(&[1,2,5,7,10,12], "cooldown")]
+#[case::changed_result(&[1,2,5,7,10,12], "receipt")]
+#[case::rejected_before_update(&[1,2,5,7,10,12], "historic")]
+#[case::newer_outcome_wins(&[1,2,5,7,10,12], "newer")]
 #[case::download_resumed(&[8], "race")]
 #[case::rollback_republishes_original(&[8], "rollback")]
 #[case::scattered_partial(&[1,2,5,7,10,12], "partial")]
@@ -367,7 +379,15 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
 ) {
     let good = matches!(
         case,
-        "verified" | "rotate" | "partial" | "race" | "rollback"
+        "verified"
+            | "rotate"
+            | "partial"
+            | "race"
+            | "rollback"
+            | "parent"
+            | "priority"
+            | "gone"
+            | "restart"
     );
     let _gate = ENV_LOCK.lock().await;
     let id = 99_839;
@@ -471,7 +491,9 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
     let mut dir = dir;
     let mut request = request;
     let mut grab = grab.clone();
-    if matches!(case, "rotate" | "partial" | "race" | "rollback") {
+    let parent = matches!(case, "parent" | "priority" | "gone" | "restart");
+    let mut previous = None;
+    if parent || matches!(case, "rotate" | "partial" | "race" | "rollback") {
         sqlx::query("UPDATE config SET upgrade_search_enabled=1,auto_redownload_failed=1")
             .execute(&state.db)
             .await
@@ -487,7 +509,14 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
         server.reset().await;
         let (mut second, metadata) = named_torrent_fixture(id, title, "Alternate");
         second.view += 1;
-        automatic_decision(&state, &second, &server.uri()).await;
+        if parent {
+            previous = Some(paused_episode_six(&state, &client, sid, &second, &server.uri()).await);
+            if case == "priority" {
+                client.occupied.lock().unwrap().as_mut().unwrap().1[7].wanted = true;
+            }
+        } else {
+            automatic_decision(&state, &second, &server.uri()).await;
+        }
         let (mut broken, _) = named_torrent_fixture(id, title, "Broken");
         broken.view += 2;
         automatic_decision(&state, &broken, &server.uri()).await;
@@ -550,7 +579,7 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
         .unwrap();
         let pending = grabbed_torrents::get_all_pending(&state.db).await.unwrap();
         assert_eq!(pending.len(), 1);
-        if case == "rotate" {
+        if matches!(case, "rotate" | "parent" | "gone" | "restart") {
             let downloads = server
                 .received_requests()
                 .await
@@ -599,6 +628,31 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
             assert_eq!(request["info_hash"], second.hash);
             assert_eq!(request["files"].as_array().unwrap().len(), 1);
             assert_eq!(request["files"][0]["index"], 7);
+            if matches!(case, "gone" | "restart") {
+                if case == "restart" {
+                    client.occupied.lock().unwrap().as_mut().unwrap().1[7].wanted = true;
+                } else {
+                    let (id, _) = previous.unwrap();
+                    sqlx::query(
+                    "UPDATE grabbed_torrents SET client_removed_at=CURRENT_TIMESTAMP WHERE id=?",
+                )
+                .bind(id)
+                .execute(&state.db)
+                .await
+                .unwrap();
+                }
+                std::fs::remove_file(dir.join("request.json")).unwrap();
+                ryokan::services::post_processing::run_once(&state).await;
+                assert!(!dir.join("request.json").exists());
+                assert_eq!(
+                    grabbed_torrents::get_all_pending(&state.db)
+                        .await
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                return;
+            }
             source = second;
         } else {
             if case == "rollback" {
@@ -613,6 +667,8 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
                     .unwrap(),
                     request
                 );
+            } else if case == "priority" {
+                assert!(dir.join("request.json").exists());
             } else if race {
                 assert_eq!(std::fs::read(&data).unwrap(), b"late piece");
             } else {
@@ -627,7 +683,14 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
     if !good {
         let last = dir.join("output").join(&source.files[1]);
         let audio = if case == "unverified" { "und" } else { "jpn" };
-        let subtitle = if case == "subtitles" { "ita" } else { "eng" };
+        let subtitle = if matches!(
+            case,
+            "subtitles" | "retry" | "historic" | "newer" | "cooldown" | "receipt"
+        ) {
+            "ita"
+        } else {
+            "eng"
+        };
         let height = if case == "resolution" { 720 } else { 1080 };
         seed_probe(
             &state,
@@ -684,6 +747,22 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
             );
         }
     }
+    if let Some((id, old)) = previous {
+        assert_eq!(old, existing_bound_sources::old_snapshot(&state, id).await);
+        assert!(client.occupied_reads.load(Ordering::SeqCst) > 0);
+        let owned = client.occupied.lock().unwrap();
+        let (item, files) = owned.as_ref().unwrap();
+        assert_eq!(item.state_kind, DownloadItemState::PausedComplete);
+        for (i, file) in files.iter().enumerate() {
+            assert_eq!(file.wanted, i == 5 || (case == "priority" && i == 7));
+        }
+    }
+    if matches!(
+        case,
+        "retry" | "historic" | "newer" | "cooldown" | "receipt"
+    ) {
+        rejected_retry(&state, &server, sid, &grab, &source, &dir, &spool, case).await;
+    }
     assert_eq!(client.adds.load(Ordering::SeqCst), 0);
     assert_eq!(client.resumes.load(Ordering::SeqCst), 0);
     assert!(
@@ -694,4 +773,149 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
             .iter()
             .all(|f| f.wanted && f.progress == 0.0)
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rejected_retry(
+    state: &AppState,
+    server: &MockServer,
+    sid: i64,
+    grab: &grabbed_torrents::GrabbedTorrent,
+    first: &Source,
+    dir: &std::path::Path,
+    spool: &std::path::Path,
+    case: &str,
+) {
+    let old = std::fs::read(dir.join("result.json")).unwrap();
+    let outcomes: Vec<(i32,String,Option<String>)> = sqlx::query_as(
+        "SELECT episode,outcome,import_rejection FROM episode_upgrade_outcomes WHERE grab_id=? ORDER BY episode")
+        .bind(grab.id).fetch_all(&state.db).await.unwrap();
+    assert_eq!(outcomes.len(), 6);
+    for (number, status, reason) in outcomes {
+        assert_eq!(status, "pack_rejected");
+        assert_eq!(reason.as_deref(), (number == 2).then_some("subtitles"));
+    }
+    if case == "historic" {
+        sqlx::query("UPDATE episode_upgrade_outcomes SET outcome='queued' WHERE grab_id=?")
+            .bind(grab.id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    } else if case == "receipt" {
+        let mut altered: Value = serde_json::from_slice(&old).unwrap();
+        altered["uploaded_bytes"] = json!(1);
+        std::fs::write(dir.join("result.json"), altered.to_string()).unwrap();
+    } else if case == "cooldown" {
+        for prior in 1..ryokan::services::redownload::LOOP_BREAKER {
+            sqlx::query("INSERT INTO grabbed_torrents(hash,series_id,torrent_name,episode_numbers,state,failure_reason)
+                VALUES(?,?,'Prior failure','[11]','failed','receive_only_rejected')")
+                .bind(format!("receive-{prior:032x}")).bind(sid).execute(&state.db).await.unwrap();
+        }
+    } else if case == "newer" {
+        sqlx::query("UPDATE episode_upgrade_outcomes SET outcome='policy_hold',grab_id=NULL WHERE grab_id=? AND episode=5")
+            .bind(grab.id).execute(&state.db).await.unwrap();
+    }
+    sqlx::query("UPDATE config SET upgrade_search_enabled=1,auto_redownload_failed=1")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    server.reset().await;
+    let (mut second, metadata) = named_torrent_fixture(first.root, "Harbor Crossings", "Alternate");
+    second.view += 1;
+    automatic_decision(state, &second, &server.uri()).await;
+    let rows = nyaa_row(&first.hash, first.view, &first.title, "40 GiB", 80)
+        + &nyaa_row(&second.hash, second.view, &second.title, "40 GiB", 20);
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/view/{}", second.view)))
+        .respond_with(ResponseTemplate::new(200).set_body_string(published_page(
+            &second,
+            &second.hash,
+            &second.files,
+        )))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/download/{}.torrent", second.view)))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(metadata))
+        .mount(server)
+        .await;
+    ryokan::services::post_processing::run_once(state).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ryokan::services::upgrade::wait_for_pack_rotation(),
+    )
+    .await
+    .unwrap();
+    let pending = grabbed_torrents::get_all_pending(&state.db).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    if matches!(case, "newer" | "cooldown" | "receipt") {
+        assert!(
+            pending.is_empty() && requests.is_empty(),
+            "{}",
+            dump_logs(&state.db).await
+        );
+        ryokan::services::post_processing::run_once(state).await;
+        ryokan::services::upgrade::wait_for_pack_rotation().await;
+        assert!(server.received_requests().await.unwrap().is_empty());
+        return;
+    }
+    assert_eq!(
+        pending.len(),
+        1,
+        "{} {:?}",
+        dump_logs(&state.db).await,
+        requests.iter().map(|r| r.url.path()).collect::<Vec<_>>()
+    );
+    assert_eq!(pending[0].episode_numbers, grab.episode_numbers);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.url.path() != format!("/view/{}", first.view)
+                && r.url.path() != format!("/download/{}.torrent", first.view))
+    );
+    assert_eq!(std::fs::read(dir.join("result.json")).unwrap(), old);
+    assert!(dir.join("output").join(&first.files[1]).exists());
+    let job = spool
+        .join("jobs")
+        .join(pending[0].hash.strip_prefix("receive-").unwrap());
+    let request: Value =
+        serde_json::from_slice(&std::fs::read(job.join("request.json")).unwrap()).unwrap();
+    assert_eq!(request["info_hash"], second.hash);
+    assert_eq!(
+        request["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["index"].as_i64().unwrap() as i32 + 1)
+            .collect::<Vec<_>>(),
+        grab.episode_numbers
+    );
+    complete_receive_only(state, &job, &second, &request).await;
+    ryokan::services::post_processing::run_once(state).await;
+    assert_eq!(
+        grabbed_torrents::get_by_id(&state.db, pending[0].id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "imported",
+        "{}",
+        dump_logs(&state.db).await
+    );
+    let tags = episode_tags::get_for_series(&state.db, sid).await.unwrap();
+    for ep in 1..=12 {
+        assert_eq!(
+            tags[&ep].release_title,
+            if grab.episode_numbers.contains(&ep) {
+                &second.title
+            } else {
+                "Installed"
+            }
+        );
+    }
 }

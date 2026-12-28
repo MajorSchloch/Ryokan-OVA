@@ -36,16 +36,28 @@ pub(crate) struct Request {
 pub(crate) struct Pending {
     episodes: HashMap<i64, HashSet<i32>>,
     hashes: HashSet<String>,
+    failed: HashMap<i64, HashSet<String>>,
 }
 
 impl Pending {
     pub(crate) async fn load(db: &sqlx::SqlitePool) -> Result<Self, String> {
-        let rows=sqlx::query_as::<_,(i64,String,Option<String>)>(
-            "SELECT series_id,episode_numbers,json_extract(release_mapping,'$.bound_source.info_hash')
-             FROM grabbed_torrents WHERE state='pending' AND hash LIKE 'receive-%'")
+        let rows=sqlx::query_as::<_,(i64,String,Option<String>,String)>(
+            "SELECT series_id,episode_numbers,json_extract(release_mapping,'$.bound_source.info_hash'),state
+             FROM grabbed_torrents WHERE hash LIKE 'receive-%' AND (state='pending'
+             OR (state='failed' AND json_extract(release_mapping,'$.stranded_upgrade')=1))")
             .fetch_all(db).await.map_err(|e|e.to_string())?;
         let mut pending = Self::default();
-        for (sid, episodes, hash) in rows {
+        for (sid, episodes, hash, status) in rows {
+            if status == "failed" {
+                if let Some(hash) = hash {
+                    pending
+                        .failed
+                        .entry(sid)
+                        .or_default()
+                        .insert(hash.to_ascii_lowercase());
+                }
+                continue;
+            }
             let eps: Vec<i32> = serde_json::from_str(&episodes).map_err(|e| e.to_string())?;
             pending.episodes.entry(sid).or_default().extend(eps);
             if let Some(hash) = hash {
@@ -58,6 +70,13 @@ impl Pending {
         self.episodes
             .get(&sid)
             .is_some_and(|eps| eps.contains(&episode))
+    }
+    pub(crate) fn excludes_upgrade(&self, sid: i64, hash: &str) -> bool {
+        self.uses(hash)
+            || self
+                .failed
+                .get(&sid)
+                .is_some_and(|hashes| hashes.contains(&hash.to_ascii_lowercase()))
     }
     pub(crate) fn uses(&self, hash: &str) -> bool {
         !self.hashes.is_empty() && self.hashes.contains(&hash.to_ascii_lowercase())
@@ -166,8 +185,36 @@ pub(crate) async fn parent(
     proof: &BoundSourceProof,
     narrow: bool,
 ) -> Result<Option<i64>, String> {
-    let rows: Vec<(i64,i64,String,String,String)> = sqlx::query_as(
-        "SELECT g.series_id,c.id,g.release_mapping,g.imported_episode_coverage,d.proof_json
+    Ok(verified_parent(db, proof, narrow, None)
+        .await?
+        .map(|p| p.client))
+}
+
+pub(crate) struct Parent {
+    pub client: i64,
+    pub generation: (i64, String),
+}
+
+/// Only a dry private retry may preflight past its own overlapping claim.
+/// The commit and every reopen must pass again with no exception.
+pub(crate) async fn verified_parent(
+    db: &mut SqliteConnection,
+    proof: &BoundSourceProof,
+    narrow: bool,
+    replacing: Option<i64>,
+) -> Result<Option<Parent>, String> {
+    #[derive(sqlx::FromRow)]
+    struct Owner {
+        id: i64,
+        grabbed_at: String,
+        series_id: i64,
+        client_id: i64,
+        release_mapping: String,
+        imported_episode_coverage: String,
+        proof_json: String,
+    }
+    let rows: Vec<Owner> = sqlx::query_as(
+        "SELECT g.id,g.grabbed_at,g.series_id,c.id AS client_id,g.release_mapping,g.imported_episode_coverage,d.proof_json
          FROM grabbed_torrents g JOIN series s ON s.id=g.series_id JOIN download_clients c ON c.id=g.download_client_id
          JOIN source_numbering_decisions d ON d.info_hash=g.hash COLLATE NOCASE AND d.target_anilist_id=s.anilist_id
          WHERE g.hash=?1 COLLATE NOCASE AND s.anilist_id=?2 AND c.enabled=1 AND c.kind='qbittorrent'
@@ -182,23 +229,25 @@ pub(crate) async fn parent(
              AND v.control='Already paused; never resumed' AND unixepoch(v.checked_at)>=c.updated_at AND v.checked_at>=g.grabbed_at)
            AND NOT EXISTS(SELECT 1 FROM torrent_seed_reviews WHERE hash=g.hash COLLATE NOCASE AND blocked_at IS NOT NULL AND unblocked_at IS NULL)")
         .bind(&proof.info_hash).bind(proof.target_anilist_id).fetch_all(&mut *db).await.map_err(|e|e.to_string())?;
-    let [(series_id, client_id, saved, coverage, decision)] = rows.as_slice() else {
+    let [owner] = rows.as_slice() else {
         return Ok(None);
     };
-    let saved: ReleaseMapping = serde_json::from_str(saved).map_err(|e| e.to_string())?;
+    let saved: ReleaseMapping =
+        serde_json::from_str(&owner.release_mapping).map_err(|e| e.to_string())?;
     saved.validate()?;
     let Some(old) = saved.bound_source() else {
         return Ok(None);
     };
-    let original: BoundSourceProof = serde_json::from_str(decision).map_err(|e| e.to_string())?;
+    let original: BoundSourceProof =
+        serde_json::from_str(&owner.proof_json).map_err(|e| e.to_string())?;
     original.validate()?;
     let coverage: HashMap<i64, HashSet<i32>> =
-        serde_json::from_str(coverage).map_err(|e| e.to_string())?;
+        serde_json::from_str(&owner.imported_episode_coverage).map_err(|e| e.to_string())?;
     let old_slots: HashSet<_> = old.episodes().into_iter().collect();
     if !old.is_within_review(&original)
         || !proof.is_within_review(&original)
         || coverage.len() != 1
-        || coverage.get(series_id) != Some(&old_slots)
+        || coverage.get(&owner.series_id) != Some(&old_slots)
         || (narrow && proof.episodes().iter().any(|ep| old_slots.contains(ep)))
     {
         return Ok(None);
@@ -211,8 +260,8 @@ pub(crate) async fn parent(
             return Ok(None);
         }
         let other_claims: Vec<String> = sqlx::query_scalar(
-            "SELECT episode_numbers FROM grabbed_torrents WHERE series_id=? AND state='pending' AND hash!=?")
-            .bind(series_id).bind(key).fetch_all(&mut *db).await.map_err(|e| e.to_string())?;
+            "SELECT episode_numbers FROM grabbed_torrents WHERE series_id=? AND state='pending' AND hash!=? AND id IS NOT ?")
+            .bind(owner.series_id).bind(key).bind(replacing).fetch_all(&mut *db).await.map_err(|e| e.to_string())?;
         let wanted: HashSet<_> = proof.episodes().into_iter().collect();
         for encoded in other_claims {
             let claimed: Vec<i32> = serde_json::from_str(&encoded).map_err(|e| e.to_string())?;
@@ -221,7 +270,10 @@ pub(crate) async fn parent(
             }
         }
     }
-    Ok(Some(*client_id))
+    Ok(Some(Parent {
+        client: owner.client_id,
+        generation: (owner.id, owner.grabbed_at.clone()),
+    }))
 }
 
 pub(crate) async fn eligible(
@@ -310,11 +362,30 @@ pub(crate) async fn prepare(
             return Err("Paused pack ownership changed".into());
         }
     }
+    let publication = proof
+        .publication_url()
+        .ok_or("Pack has no verified public torrent listing")?;
+    super::source_numbering::loader::refresh(db, proof).await?;
+    let metainfo = nyaa::fetch_recovery_metainfo(publication, &proof.info_hash).await?;
+    let request = request_for(proof, &metainfo)?;
+    verify_paused_files(db, client, proof, &request).await?;
+    stage(proof, metainfo, request, false).await
+}
+
+pub(crate) async fn verify_paused_files(
+    db: &sqlx::SqlitePool,
+    client: &dyn DownloadClient,
+    proof: &BoundSourceProof,
+    request: &Request,
+) -> Result<(), String> {
     let native = client.list_scoped_fresh().await?;
-    let original = native
+    let mut matches = native
         .iter()
-        .find(|job| job.hash.eq_ignore_ascii_case(&proof.info_hash))
-        .ok_or("Previous pack is absent from its client")?;
+        .filter(|job| job.hash.eq_ignore_ascii_case(&proof.info_hash));
+    let original = matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .ok_or("Previous pack is absent or ambiguous in its client")?;
     if original.state_kind != DownloadItemState::PausedComplete {
         return Err("Previous pack must be stopped and complete for its original selection".into());
     }
@@ -329,12 +400,6 @@ pub(crate) async fn prepare(
     if files.iter().any(|f| f.wanted && f.progress != 1.0) {
         return Err("Original selection is incomplete".into());
     }
-    let publication = proof
-        .publication_url()
-        .ok_or("Pack has no verified public torrent listing")?;
-    super::source_numbering::loader::refresh(db, proof).await?;
-    let metainfo = nyaa::fetch_recovery_metainfo(publication, &proof.info_hash).await?;
-    let request = request_for(proof, &metainfo)?;
     let native_sizes: HashMap<_, _> = files.iter().map(|f| (f.name.as_str(), f.size)).collect();
     if request
         .files
@@ -343,7 +408,7 @@ pub(crate) async fn prepare(
     {
         return Err("Native file size differs from the torrent metainfo".into());
     }
-    stage(proof, metainfo, request, false).await
+    Ok(())
 }
 
 pub(super) async fn stage(
@@ -393,25 +458,37 @@ pub(super) async fn stage(
 
 /// A restart between committing ownership and publishing the request can
 /// recover the same transfer from the saved, content-addressed metainfo.
-pub(crate) async fn publish_recorded(key: &str, proof: &BoundSourceProof) -> Result<(), String> {
+pub(crate) async fn publish_recorded(
+    key: &str,
+    proof: &BoundSourceProof,
+    parent: Option<(&sqlx::SqlitePool, &dyn DownloadClient)>,
+) -> Result<(), String> {
     if receipt_key(proof)? != key {
         return Err("Receive-only ID differs from the stored file decision".into());
     }
     let dir = job_path(key)?;
-    let proof = proof.clone();
-    tokio::task::spawn_blocking(move || {
+    let committed = proof.clone();
+    let request = tokio::task::spawn_blocking(move || {
         let source = dir.join("source.torrent");
         let metadata = std::fs::symlink_metadata(&source).map_err(|e| e.to_string())?;
         if !metadata.is_file() || metadata.len() > torrent_file::TORRENT_BODY_CAP as u64 {
             return Err("Invalid receive-only metainfo".into());
         }
         let metainfo = std::fs::read(source).map_err(|e| e.to_string())?;
-        let request = request_for(&proof, &metainfo)?;
-        let data = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-        install(&dir.join("request.json"), &data)
+        request_for(&committed, &metainfo)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    if let Some((db, client)) = parent {
+        verify_paused_files(db, client, proof, &request).await?;
+    }
+    Prepared {
+        key: key.to_owned(),
+        request: serde_json::to_vec(&request).map_err(|e| e.to_string())?,
+        indices: request.files.iter().map(|f| f.index).collect(),
+    }
+    .publish()
+    .await
 }
 
 #[cfg(test)]

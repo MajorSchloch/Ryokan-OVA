@@ -1290,6 +1290,9 @@ async fn finish_failed_source(
 ) -> Result<bool, sqlx::Error> {
     let mut tx = db.begin().await?;
     let changed = finish_failed_in(&mut tx, grab, reason).await?;
+    if changed && reason == RECEIVE_REJECTED {
+        crate::services::upgrade::rejected::close(&mut tx, grab.id).await?;
+    }
     tx.commit().await?;
     Ok(changed)
 }

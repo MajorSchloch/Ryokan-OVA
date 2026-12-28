@@ -150,6 +150,7 @@ impl ReleaseMapping {
             bound_source: None,
             grouped_upgrade: false,
             stranded_upgrade: false,
+            paused_parent: None,
             missing_backfill: false,
             usenet_mirror: None,
         };

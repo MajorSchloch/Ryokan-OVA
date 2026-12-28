@@ -93,7 +93,7 @@ pub(super) async fn waiting(
     };
     let message = describe(&status, now());
     if mapping.stranded_upgrade() && status.can_rotate(now()) && !searched {
-        crate::services::upgrade::rotation::schedule(state, grab, status);
+        crate::services::upgrade::rotation::schedule(state, grab, Some(status));
     }
     message
 }

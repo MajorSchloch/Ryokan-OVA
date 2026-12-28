@@ -91,6 +91,45 @@ pub(super) fn backfill_priority(
     (partial || !direct, below_target, !full)
 }
 
+/// Keep the first evidence window focused on the matching season. On
+/// successive empty worker turns, move each resolver on to its next window.
+/// Restore the original score order after proving the candidates.
+pub(super) fn order_lookups(
+    detail: &AnimeDetail,
+    scored: &mut [SearchResult],
+    aliases: &[String],
+    siblings: &SiblingRejectPrecompute,
+    config: &crate::models::config::Config,
+    turn: u32,
+) {
+    scored.sort_by_cached_key(|c| backfill_priority(detail, c, aliases, siblings, config));
+    if turn == 0 {
+        return;
+    }
+    for franchise in [false, true] {
+        let positions: Vec<_> = scored
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let p = c.match_provenance.as_ref()?;
+                (p.kind == MatchKind::Fuzzy
+                    && (p.phase == super::MatchPhase::Franchise) == franchise)
+                    .then_some(i)
+            })
+            .collect();
+        let limit = source_numbering::loader::MAX_PUBLICATIONS;
+        if positions.len() > limit {
+            let shift = (turn as usize % positions.len().div_ceil(limit)) * limit;
+            // Rotate only deferred publications, leaving reviewed candidates in place.
+            let mut rows: Vec<_> = positions.iter().map(|&i| scored[i].clone()).collect();
+            rows.rotate_left(shift);
+            for (i, row) in positions.into_iter().zip(rows) {
+                scored[i] = row;
+            }
+        }
+    }
+}
+
 fn full_own_title(
     title: &str,
     aliases: &[String],
