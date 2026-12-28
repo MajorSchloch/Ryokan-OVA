@@ -1462,6 +1462,21 @@ async fn run_auto_search_targets_with_upgrades(
                 } else {
                     None
                 };
+                if let Some(sid) = series_id {
+                    let private = crate::services::receive_only::Pending::load(&state.db)
+                        .await
+                        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                    if private.uses(&result.info_hash)
+                        || private.owns(sid, target_episode)
+                        || result
+                            .release_mapping
+                            .as_ref()
+                            .is_some_and(|m| m.episodes().iter().any(|ep| private.owns(sid, *ep)))
+                    {
+                        skipped.push(format!("{label}: receive-only transfer already pending"));
+                        continue;
+                    }
+                }
                 let _post_processing = crate::services::post_processing::POST_PROC_LOCK
                     .lock()
                     .await;

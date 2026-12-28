@@ -21,7 +21,7 @@ RUN cargo build --release --locked
 # bundled CF defaults into the binary.
 COPY src/ src/
 COPY contrib/audio-language/detect.py contrib/audio-language/detect.py
-COPY contrib/receive-only/src/payload.rs contrib/receive-only/src/payload.rs
+COPY contrib/receive-only/src/payload.rs contrib/receive-only/src/progress.rs contrib/receive-only/src/
 COPY templates/ templates/
 COPY static/ static/
 RUN touch src/main.rs && cargo build --release --locked

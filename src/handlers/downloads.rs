@@ -29,7 +29,9 @@ async fn resolve_client_for_hash(state: &AppState, hash: &str) -> Option<Arc<dyn
     state.resolve_grab_client(dc_id, hash).await
 }
 
+#[derive(Default)]
 struct QueueTorrentView {
+    receiver: bool,
     key: String,
     hash: String,
     name: String,
@@ -46,6 +48,33 @@ struct QueueTorrentView {
     protocol_label: String,
     detail: String,
     pack_review_id: Option<i64>,
+}
+
+// The synthetic key must never be exposed to a native pause, delete or
+// resume action. Use the same checked status snapshot as Wanted.
+async fn private_transfers(db: &sqlx::SqlitePool) -> Result<Vec<QueueTorrentView>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (String, String, Option<String>, bool)>(
+        "SELECT hash,torrent_name,import_wait,coalesce(verification='misgrab',0)
+         FROM grabbed_torrents WHERE state='pending' AND hash LIKE 'receive-%' ORDER BY id",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(hash, ..)| crate::services::receive_only::job_id(hash).is_some())
+        .map(|(hash, name, reason, review)| QueueTorrentView {
+            receiver: true,
+            key: format!("download-job-{}", hex::encode(hash.as_bytes())),
+            hash,
+            name,
+            detail: if review {
+                "Source identity needs review. Automatic import is on hold.".into()
+            } else {
+                reason.unwrap_or_else(|| "Waiting for a receive-only worker report.".into())
+            },
+            ..Default::default()
+        })
+        .collect())
 }
 
 fn format_size(bytes: i64) -> String {
@@ -122,6 +151,7 @@ fn state_badge_class(kind: DownloadItemState) -> &'static str {
 
 fn torrent_to_view(t: &crate::services::download_client::DownloadItem) -> QueueTorrentView {
     QueueTorrentView {
+        receiver: false,
         pack_review_id: None,
         key: format!("download-job-{}", hex::encode(t.hash.as_bytes())),
         hash: t.hash.clone(),
@@ -390,7 +420,7 @@ pub async fn downloads_page(
         }
     }
     let mut any_client_ok = false;
-    let (queue, queue_error) = if tab == "queue" || tab == "seeding" {
+    let (mut queue, mut queue_error) = if tab == "queue" || tab == "seeding" {
         // Fan out across every enabled client so SAB / Usenet jobs
         // appear alongside torrent jobs in the queue. A single
         // client erroring (e.g. SAB unreachable) doesn't blank the
@@ -535,6 +565,15 @@ pub async fn downloads_page(
     } else {
         (Vec::new(), String::new())
     };
+    if tab == "queue" {
+        match private_transfers(&state.db).await {
+            Ok(jobs) => queue.extend(jobs),
+            Err(error) => {
+                tracing::warn!(%error,"Could not load receive-only transfers");
+                queue_error.push_str(" Receive-only status unavailable.");
+            }
+        }
+    }
     let queue_error = if import_known {
         queue_error
     } else {
@@ -1068,6 +1107,38 @@ mod tests {
             .0,
             JobLocation::Work
         );
+    }
+
+    #[tokio::test]
+    async fn private_transfer_shows_the_import_wait_without_native_controls() {
+        let db = crate::test_support::in_memory_pool().await;
+        let sid = crate::test_support::seed_series(&db, 601, "Example").await;
+        let key = format!("receive-{}", "a".repeat(32));
+        let id =
+            crate::test_support::seed_grabbed_torrent(&db, sid, &key, "Private source", &[8]).await;
+        sqlx::query("UPDATE grabbed_torrents SET verification='unverifiable',import_wait='Partial download kept. Retry eligible at 12:00 UTC.' WHERE id=?")
+            .bind(id).execute(&db).await.unwrap();
+        let jobs = private_transfers(&db).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        let html = QueueTemplate {
+            queue: &jobs,
+            usenet_history: &[],
+            queue_error: "",
+            source_controls: false,
+        }
+        .render()
+        .unwrap();
+        assert!(
+            html.contains("Private source")
+                && html.contains("Partial download kept. Retry eligible at 12:00 UTC.")
+        );
+        assert!(!html.contains("data-dl-action"));
+        sqlx::query("UPDATE grabbed_torrents SET state='imported' WHERE id=?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(private_transfers(&db).await.unwrap().is_empty());
     }
 
     #[test]

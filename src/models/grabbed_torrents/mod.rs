@@ -1289,6 +1289,16 @@ async fn finish_failed_source(
     reason: &str,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = db.begin().await?;
+    let changed = finish_failed_in(&mut tx, grab, reason).await?;
+    tx.commit().await?;
+    Ok(changed)
+}
+
+async fn finish_failed_in(
+    tx: &mut sqlx::SqliteConnection,
+    grab: &GrabbedTorrent,
+    reason: &str,
+) -> Result<bool, sqlx::Error> {
     let failed = sqlx::query(
         "UPDATE grabbed_torrents SET state='failed', failure_reason=?
          WHERE id=? AND hash=? AND grabbed_at=? AND state='pending'",
@@ -1338,7 +1348,6 @@ async fn finish_failed_source(
         .execute(&mut *tx)
         .await?;
     }
-    tx.commit().await?;
     Ok(true)
 }
 

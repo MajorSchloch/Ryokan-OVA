@@ -11,6 +11,9 @@ use async_trait::async_trait;
 use serde::Deserialize;
 #[path = "../../contrib/receive-only/src/payload.rs"]
 mod payload;
+#[path = "../../contrib/receive-only/src/progress.rs"]
+pub(super) mod progress;
+pub(super) mod turn;
 
 use super::{
     download_client::{
@@ -322,7 +325,7 @@ impl ReceiveOnly {
             .await
             .map_err(|e| e.to_string())?
         {
-            return Err("Waiting for receive-only transfer and torrent piece verification".into());
+            return Err(turn::waiting(state, grab, &mapping, proof, dir).await);
         }
         let key = grab.hash.clone();
         let proof = proof.clone();

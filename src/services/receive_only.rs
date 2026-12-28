@@ -30,6 +30,40 @@ pub(crate) struct Request {
     pub(crate) files: Vec<SelectedFile>,
 }
 
+/// A private upgrade keeps the installed file's completed quality tag.
+/// Other automatic paths must consult the actual pending selection.
+#[derive(Default)]
+pub(crate) struct Pending {
+    episodes: HashMap<i64, HashSet<i32>>,
+    hashes: HashSet<String>,
+}
+
+impl Pending {
+    pub(crate) async fn load(db: &sqlx::SqlitePool) -> Result<Self, String> {
+        let rows=sqlx::query_as::<_,(i64,String,Option<String>)>(
+            "SELECT series_id,episode_numbers,json_extract(release_mapping,'$.bound_source.info_hash')
+             FROM grabbed_torrents WHERE state='pending' AND hash LIKE 'receive-%'")
+            .fetch_all(db).await.map_err(|e|e.to_string())?;
+        let mut pending = Self::default();
+        for (sid, episodes, hash) in rows {
+            let eps: Vec<i32> = serde_json::from_str(&episodes).map_err(|e| e.to_string())?;
+            pending.episodes.entry(sid).or_default().extend(eps);
+            if let Some(hash) = hash {
+                pending.hashes.insert(hash.to_ascii_lowercase());
+            }
+        }
+        Ok(pending)
+    }
+    pub(crate) fn owns(&self, sid: i64, episode: i32) -> bool {
+        self.episodes
+            .get(&sid)
+            .is_some_and(|eps| eps.contains(&episode))
+    }
+    pub(crate) fn uses(&self, hash: &str) -> bool {
+        !self.hashes.is_empty() && self.hashes.contains(&hash.to_ascii_lowercase())
+    }
+}
+
 pub(crate) fn configured() -> bool {
     spool().is_some()
 }
@@ -312,7 +346,7 @@ pub(crate) async fn prepare(
     stage(proof, metainfo, request, false).await
 }
 
-async fn stage(
+pub(super) async fn stage(
     proof: &BoundSourceProof,
     metainfo: Vec<u8>,
     request: Request,

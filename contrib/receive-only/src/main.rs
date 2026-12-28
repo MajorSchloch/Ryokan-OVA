@@ -4,6 +4,8 @@ use librqbit::{
 };
 use serde::{Deserialize, Serialize};
 mod payload;
+mod progress;
+mod schedule;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
@@ -25,7 +27,7 @@ struct SelectedFile {
     size: u64,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     info_hash: String,
@@ -323,6 +325,14 @@ async fn run(job: &Path, local_peers: Vec<SocketAddr>) -> Result<()> {
         );
         return Ok(());
     }
+    let previous = schedule::previous(job, &request)?;
+    if previous
+        .as_ref()
+        .and_then(|p| p.retry_at)
+        .is_some_and(|t| t > schedule::now())
+    {
+        return Ok(());
+    }
     if output.try_exists()? {
         ensure!(
             fs::symlink_metadata(&output)?.is_dir(),
@@ -382,9 +392,54 @@ async fn run(job: &Path, local_peers: Vec<SocketAddr>) -> Result<()> {
         if cancelled(job)? {
             return Ok(None);
         }
+        let selected = |progress: &[u64]| {
+            request
+                .files
+                .iter()
+                .try_fold(0u64, |sum, f| {
+                    let bytes = *progress.get(f.index)?;
+                    (bytes <= f.size).then_some(())?;
+                    sum.checked_add(bytes)
+                })
+                .context("missing or invalid selected piece counts")
+        };
+        let mut turn =
+            schedule::Turn::new(&request, previous, selected(&handle.stats().file_progress)?);
         session.unpause(&handle).await?;
-        handle.wait_until_completed().await?;
-        Ok::<_, anyhow::Error>(Some(handle.stats()))
+        let started = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let done = handle.wait_until_completed();
+        tokio::pin!(done);
+        loop {
+            tokio::select! {
+                biased;
+                outcome = &mut done => {
+                    outcome?;
+                    return Ok::<_, anyhow::Error>(Some(handle.stats()));
+                }
+                _ = tick.tick() => {
+                    let stats = handle.stats();
+                    ensure!(stats.uploaded_bytes == 0 && stats.error.is_none(), "transfer safety check failed");
+                    if stats.finished { continue; }
+                    let received = stats.live.context("missing transfer stats")?.snapshot.fetched_bytes;
+                    let yield_turn = turn.sample(started.elapsed().as_secs(), schedule::now(),
+                        selected(&stats.file_progress)?, received);
+                    if yield_turn {
+                        session.pause(&handle).await?;
+                        let paused = handle.stats();
+                        ensure!(paused.uploaded_bytes == 0 && paused.error.is_none(), "unsafe transfer pause");
+                        turn.status.checked = selected(&paused.file_progress)?;
+                        turn.status.partial |= turn.status.checked > 0;
+                    }
+                    schedule::save(job, &turn.status)?;
+                    if yield_turn {
+                        eprintln!("Receive-only job {id} yielded checked={} idle_turns={} retry_at={:?} alternate_window={}",turn.status.checked,turn.status.idle_turns,turn.status.retry_at,turn.status.can_rotate(schedule::now()));
+                        return Ok(None);
+                    }
+                }
+            }
+        }
     };
     let completed = tokio::select! {
         biased;
@@ -488,17 +543,27 @@ fn watch(spool: &Path, once: bool) -> Result<()> {
                     if retry_at.get(&job).is_some_and(|t| *t > Instant::now()) {
                         continue;
                     }
+                    // Avoid starting children during a persisted cooldown. The child
+                    // rechecks the full binding and deadline under its directory lock.
+                    if let Ok(bytes) = read_regular(&job.join("progress.json"), 2 << 20)
+                        && let Ok(p) = serde_json::from_slice::<progress::Progress>(&bytes)
+                        && p.valid(&p.request, schedule::now())
+                        && p.retry_at.is_some_and(|t| t > schedule::now())
+                    {
+                        continue;
+                    }
                     let mut child = Command::new(&executable).arg(&job).spawn()?;
                     let started = Instant::now();
                     let success = loop {
                         if let Some(status) = child.try_wait()? {
                             break status.success();
                         }
-                        if started.elapsed() >= Duration::from_secs(1800) {
+                        // Emergency bound for a wedged initializer, transfer or verifier.
+                        if started.elapsed() >= Duration::from_secs(5400) {
                             child.kill()?;
                             child.wait()?;
                             eprintln!(
-                                "Receive time slice ended for {:?}; partial pieces stay in staging",
+                                "Receive watchdog expired for {:?}; partial pieces stay in staging",
                                 job.file_name()
                             );
                             break false;

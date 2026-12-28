@@ -211,6 +211,60 @@ pub async fn record(
     replacement: Option<i32>,
     source: SourceRef<'_>,
 ) -> Result<Option<SavedGrab>, sqlx::Error> {
+    record_inner(
+        db,
+        hash,
+        title,
+        series_id,
+        episodes,
+        is_batch,
+        mapping,
+        replacement,
+        source,
+        None,
+    )
+    .await
+}
+
+/// Atomically hand the exact same upgrade slots to an independently proved
+/// receive-only job. The caller has parked the old request under the worker lock.
+pub(crate) async fn rotate(
+    db: &SqlitePool,
+    old: &super::GrabbedTorrent,
+    hash: &str,
+    title: &str,
+    mapping: &crate::services::release_numbering::ReleaseMapping,
+    source: SourceRef<'_>,
+) -> Result<SavedGrab, sqlx::Error> {
+    record_inner(
+        db,
+        hash,
+        title,
+        old.series_id,
+        &old.episode_numbers,
+        true,
+        Some(mapping),
+        None,
+        source,
+        Some(old),
+    )
+    .await?
+    .ok_or_else(|| fail("the alternative transfer was not recorded"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_inner(
+    db: &SqlitePool,
+    hash: &str,
+    title: &str,
+    series_id: i64,
+    episodes: &[i32],
+    is_batch: bool,
+    mapping: Option<&crate::services::release_numbering::ReleaseMapping>,
+    replacement: Option<i32>,
+    source: SourceRef<'_>,
+    rotating: Option<&super::GrabbedTorrent>,
+) -> Result<Option<SavedGrab>, sqlx::Error> {
     if mapping.is_some_and(|map| map.usenet_mirror().is_some())
         && (source.client_id.is_none()
             || source.client_id != crate::services::usenet_mirror::client_id(hash))
@@ -220,6 +274,48 @@ pub async fn record(
         ));
     }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(old) = rotating {
+        let saved: Option<String> = sqlx::query_scalar(
+            "SELECT release_mapping FROM grabbed_torrents WHERE id=? AND state='pending'
+            AND completed_seen_at IS NULL AND coalesce(verification,'') IN ('','unverifiable')
+            AND NOT EXISTS(SELECT 1 FROM grabbed_torrent_series WHERE grab_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM episode_edition_reviews WHERE grab_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM reviewed_pack_plans WHERE grab_id=?1)",
+        )
+        .bind(old.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        let decision: crate::services::release_numbering::ReleaseMapping = serde_json::from_str(
+            saved
+                .as_deref()
+                .ok_or_else(|| fail("old selection changed"))?,
+        )
+        .map_err(|e| fail(&e.to_string()))?;
+        let proof = crate::services::receive_only_client::proof_for(&old.hash, &decision)
+            .map_err(|e| fail(&e))?;
+        let client_id = old
+            .download_client_id
+            .ok_or_else(|| fail("no previous client"))?;
+        if !decision.stranded_upgrade()
+            || source.client_id != Some(client_id)
+            || !hash.starts_with("receive-")
+            || mapping.is_none_or(|m| !m.stranded_upgrade() || m.episodes() != episodes)
+            || proof.episodes() != episodes
+            || !crate::services::receive_only::stranded::available(
+                &mut tx,
+                series_id,
+                client_id,
+                proof,
+                Some(old.id),
+            )
+            .await
+            .map_err(|e| fail(&e))?
+            || !super::finish_failed_in(&mut tx, old, super::stalled::REASON).await?
+        {
+            return Err(fail("old upgrade is no longer safe to rotate"));
+        }
+    }
     if hash.starts_with("receive-") {
         let decision = mapping.ok_or_else(|| fail("receive-only job has no source decision"))?;
         let proof = crate::services::receive_only_client::proof_for(hash, decision)
@@ -401,6 +497,9 @@ pub async fn record(
     if let Some(id) = id {
         sqlx::query("UPDATE grabbed_torrents SET source_url=?,source_identity=COALESCE(?,source_identity),download_client_id=?,indexer_id=? WHERE id=?")
             .bind(source.url).bind(&key).bind(source.client_id).bind(source.indexer_id).bind(id).execute(&mut *tx).await?;
+    }
+    if rotating.is_some() && (id.is_none() || replayed || canonical != episodes) {
+        return Err(fail("the alternative would change the selection"));
     }
     tx.commit().await?;
     Ok(id.map(|id| SavedGrab {

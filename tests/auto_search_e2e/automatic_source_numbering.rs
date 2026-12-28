@@ -193,6 +193,9 @@ impl DownloadClient for StrictAutomaticClient {
         self.paused.store(true, Ordering::SeqCst);
         Ok(AddOutcome::Added)
     }
+    async fn confirms_torrent_absent(&self, hash: &str) -> Result<bool, String> {
+        Ok(self.stranded.lock().unwrap().is_some() && self.hash != hash)
+    }
     async fn stranded_pack_metadata(&self, hash: &str, _: &str) -> Result<Option<Vec<u8>>, String> {
         let bytes = self.stranded.lock().unwrap().clone();
         if bytes.is_some() {
