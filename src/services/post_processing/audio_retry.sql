@@ -4,7 +4,9 @@ SELECT a.id AS hold_id, a.occurred_at AS held_at, t.episode_number AS episode,
        g.id AS grab_id, g.grabbed_at, g.series_id, g.hash, g.download_client_id AS client_id,
        g.client_content_path AS content_path, g.release_mapping AS mapping,
        g.imported_episode_coverage AS coverage, g.imported_source_paths AS paths,
-       1 AS audio, CASE WHEN first.id IS NULL THEN 1 ELSE 2 END AS attempt
+       1 AS audio, prior.id AS legacy_hold,
+       CASE WHEN prior.id IS NULL AND first.id IS NULL THEN 1
+            WHEN prior.id IS NOT NULL AND delayed.id IS NULL THEN 1 ELSE 2 END AS attempt
 FROM grabbed_torrents g
 JOIN series s ON s.id=g.series_id AND s.monitor_mode!='none'
 JOIN download_clients c ON c.id=g.download_client_id AND c.enabled=1
@@ -18,6 +20,8 @@ JOIN episode_monitor_state m ON m.series_id=g.series_id AND m.episode_number=t.e
 JOIN episode_grab_history h ON h.id=(SELECT h2.id FROM episode_grab_history h2
     WHERE h2.series_id=g.series_id AND h2.episode_number=t.episode_number ORDER BY h2.id DESC LIMIT 1)
 LEFT JOIN library_activity first ON first.operation_key='audio-retry:'||a.id||':'||bad.key||':1'
+LEFT JOIN library_activity prior ON prior.operation_key='audio-retry:'||a.id||':'||bad.key||':done'
+LEFT JOIN library_activity delayed ON delayed.operation_key='audio-retry:'||a.id||':'||bad.key||':recheck-wait'
 WHERE g.state='imported' AND g.import_mode='partial' AND g.is_batch=1 AND g.verification='verified'
   AND g.hash NOT LIKE 'receive-%' AND g.client_removed_at IS NULL AND g.client_content_path!=''
   AND g.replacement_episode IS NULL AND g.replaced_by_grab_id IS NULL AND g.library_migration_bridge IS NULL
@@ -37,6 +41,20 @@ WHERE g.state='imported' AND g.import_mode='partial' AND g.is_batch=1 AND g.veri
                  AND r.grabbed_at=g.grabbed_at AND r.series_id=g.series_id AND r.episode=t.episode_number)
   AND NOT EXISTS(SELECT 1 FROM library_activity fresh WHERE fresh.operation_key=
                  'audio-check:'||g.id||':'||g.grabbed_at||':'||g.completed_seen_at||':'||s.id||':'||bad.key)
-  AND NOT EXISTS(SELECT 1 FROM library_activity done WHERE done.operation_key='audio-retry:'||a.id||':'||bad.key||':done')
+  -- The old detector could report an execution failure as uncertain speech.
+  -- Only its exact, unversioned hold qualifies for a single confirmation.
+  AND (prior.id IS NULL OR (
+       prior.id>a.id AND prior.action='Held' AND prior.reason=?5 AND prior.provider_id=s.anilist_id
+       AND prior.grab_id=g.id AND prior.series_id=g.series_id
+       AND CASE WHEN json_valid(prior.detail) THEN
+           json_type(prior.detail,'$.audio_check_version') IS NULL
+           AND json_type(prior.detail,'$.verification')='integer' AND json_extract(prior.detail,'$.verification')=a.id
+           AND json_extract(prior.detail,'$.episodes')=json_array(t.episode_number)
+           AND json_type(prior.detail,'$.attempt')='integer'
+           AND json_extract(prior.detail,'$.attempt')=CASE WHEN first.id IS NULL THEN 1 ELSE 2 END
+       END))
+  AND NOT EXISTS(SELECT 1 FROM library_activity done WHERE done.operation_key='audio-retry:'||a.id||':'||bad.key||':recheck')
+  AND (delayed.id IS NULL OR prior.id IS NOT NULL)
+  AND (?4 OR delayed.id IS NULL OR CURRENT_TIMESTAMP>=datetime(delayed.occurred_at,'+15 minutes'))
   AND (?4 OR first.id IS NULL OR CURRENT_TIMESTAMP>=datetime(first.occurred_at,'+15 minutes'))
 ORDER BY a.id, t.episode_number LIMIT 1

@@ -617,3 +617,117 @@ async fn retained_audio_ineligible_minimum_does_not_block_replacement() {
     );
     assert_eq!(f.client.writes.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn retained_audio_transient_failure_retries_once_but_exhaustion_stays_held() {
+    if !ffmpeg_available() {
+        return;
+    }
+    use audio_language::{EXECUTION, TIMEOUT, simulate_checks};
+    let _guard = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = pack(true, true).await;
+    let db = &f.state.db;
+    let run = || post_processing::run_once(&f.state);
+    simulate_checks(&[Err(TIMEOUT), Ok("ja")], run()).await;
+    let retry: String = sqlx::query_scalar(
+        "SELECT json_extract(detail,'$.audio_verification.retried_after') FROM library_activity
+         WHERE action='Imported' AND json_extract(detail,'$.episodes[0]')=2",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(retry, "timeout");
+    let imported = receipts(db).await;
+    assert_eq!(imported.0, format!("{{\"{}\":[1,2]}}", f.sid));
+    simulate_checks(&[Err(EXECUTION), Err(TIMEOUT), Ok("ja")], run()).await;
+    audio_language::simulate(Some("ja"), run()).await;
+    assert_eq!(receipts(db).await, imported);
+    assert!(
+        verification_events(db)
+            .await
+            .iter()
+            .any(|(a, r)| a == "Held" && r == TIMEOUT)
+    );
+    let cfg = config::get_config(db).await.unwrap().unwrap();
+    assert!(
+        crate::services::recent_episodes::retry_policy(db, &cfg, f.sid, 3)
+            .await
+            .is_err()
+    );
+    assert_eq!(f.client.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn retained_audio_legacy_hold_requires_two_confirmations_and_is_never_erased() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let _guard = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = pack(true, true).await;
+    let db = &f.state.db;
+    let run = || post_processing::run_once(&f.state);
+    for _ in 0..2 {
+        audio_language::simulate(None, run()).await;
+    }
+    // Reproduce the unversioned receipts written by the previous detector.
+    let old = sqlx::query("UPDATE library_activity SET detail=json_remove(detail,'$.audio_check_version','$.prior_hold')
+        WHERE operation_key LIKE 'audio-retry:%:done' AND action='Held'").execute(db).await.unwrap();
+    assert_eq!(old.rows_affected(), 2);
+    let read = || {
+        sqlx::query_as::<_,(i64,String)>("SELECT id,detail FROM library_activity WHERE operation_key LIKE 'audio-retry:%:done' ORDER BY id").fetch_all(db)
+    };
+    let prior = read().await.unwrap();
+    let before = receipts(db).await;
+    audio_language::simulate_checks(&[Ok("ja"), Ok("zh")], run()).await;
+    assert_eq!(receipts(db).await, before);
+    // A client outage before the second episode's confirmation has its
+    // own wait marker. It must not consume the recheck or replace the hold.
+    let offline = Arc::new(BatchClient {
+        file_list_unavailable: true,
+        ..BatchClient::new(f.client.torrent.clone(), f.client.files.clone())
+    });
+    let state = build_test_app_state(db.clone(), Some(offline.clone()));
+    audio_language::simulate(Some("ja"), post_processing::run_once(&state)).await;
+    audio_language::simulate(Some("ja"), run()).await;
+    assert_eq!(offline.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(receipts(db).await, before);
+    let delayed = sqlx::query(
+        "UPDATE library_activity SET occurred_at=datetime('now','-16 minutes')
+         WHERE operation_key LIKE 'audio-retry:%:3:recheck-wait'",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    assert_eq!(delayed.rows_affected(), 1);
+    audio_language::simulate_checks(&[Ok("ja"), Ok("ja")], run()).await;
+    audio_language::simulate(Some("ja"), run()).await;
+    assert_eq!(receipts(db).await.0, format!("{{\"{}\":[1,3]}}", f.sid));
+    let confirmed:i64=sqlx::query_scalar("SELECT json_extract(detail,'$.audio_verification.confirmed_hold') FROM library_activity WHERE action='Imported' AND json_extract(detail,'$.episodes[0]')=3").fetch_one(db).await.unwrap();
+    assert_eq!(confirmed, prior[1].0);
+    assert_eq!(read().await.unwrap(), prior);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM library_activity WHERE operation_key LIKE 'audio-retry:%:recheck' AND action='Held'").fetch_one(db).await.unwrap(),1);
+    assert_eq!(f.client.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn fresh_audio_retries_execution_but_never_retries_uncertain_speech() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let _guard = POST_PROC_TEST_SERIALIZER.lock().await;
+    let f = audio_language::simulate_checks(
+        &[
+            Err(audio_language::EXECUTION),
+            Ok("ja"),
+            Err(audio_language::UNCERTAIN),
+            Ok("ja"),
+        ],
+        pack(true, true),
+    )
+    .await;
+    audio_language::simulate(Some("ja"), post_processing::run_once(&f.state)).await;
+    assert_eq!(collect_files(&f.library, "mkv").len(), 2);
+    let retry:String=sqlx::query_scalar("SELECT json_extract(detail,'$.audio_verification.retried_after') FROM library_activity WHERE action='Imported' AND json_extract(detail,'$.episodes[0]')=2").fetch_one(&f.state.db).await.unwrap();
+    assert_eq!(retry, "execution");
+    assert_eq!(f.client.writes.load(Ordering::SeqCst), 0);
+}

@@ -37,6 +37,8 @@ struct Hold {
     attempt: i32,
     #[sqlx(default)]
     audio: bool,
+    #[sqlx(default)]
+    legacy_hold: Option<i64>,
 }
 
 async fn due(db: &SqlitePool, hold_id: Option<i64>) -> Result<Option<Hold>, String> {
@@ -58,6 +60,7 @@ async fn audio_due(
         .bind(slot.map(|s| s.1))
         .bind(grabs::REQUIREMENTS_FAILURE)
         .bind(include_waiting)
+        .bind(audio_language::UNCERTAIN)
         .fetch_optional(db)
         .await
         .map_err(|e| e.to_string())
@@ -336,7 +339,7 @@ async fn attempt(
         let effective =
             crate::services::language_preferences::effective_config(db, cfg, hold.series_id)
                 .await?;
-        let evidence = audio_language::verify(&root, &source, &info, &effective)
+        let evidence = audio_language::verify(&root, &source, &info, &effective, hold.legacy_hold)
             .await?
             .ok_or(audio_language::INELIGIBLE)?;
         Inspection::Audio(Box::new(evidence))
@@ -410,6 +413,7 @@ pub(super) async fn run_due(state: &AppState, cfg: &config::Config, updates: &mu
 
 async fn run_one(state: &AppState, cfg: &config::Config, updates: &mut ImportUpdates, hold: Hold) {
     let audio = hold.audio;
+    let legacy_hold = hold.legacy_hold;
     let (id, grab, series, episode, n) = (
         hold.hold_id,
         hold.grab_id,
@@ -432,6 +436,16 @@ async fn run_one(state: &AppState, cfg: &config::Config, updates: &mut ImportUpd
                 "Held",
                 "The original client is unavailable. Retrying the retained audio check in 15 minutes.",
             ),
+            (audio_language::TIMEOUT, _) => ("done", "Held", audio_language::TIMEOUT),
+            (audio_language::EXECUTION, _) => ("done", "Held", audio_language::EXECUTION),
+            (audio_language::UNAVAILABLE, _) => ("done", "Held", audio_language::UNAVAILABLE),
+            (audio_language::INELIGIBLE | audio_language::MISMATCH, _) if legacy_hold.is_some() => {
+                (
+                    "done",
+                    "Held",
+                    "The retained audio recheck could not confirm the required language. Review the original file.",
+                )
+            }
             (audio_language::INELIGIBLE, _) => ("done", "Checked", audio_language::INELIGIBLE),
             (audio_language::MISMATCH, _) => ("done", "Checked", audio_language::MISMATCH),
             (audio_language::UNCERTAIN, _) => ("done", "Held", audio_language::UNCERTAIN),
@@ -440,6 +454,11 @@ async fn run_one(state: &AppState, cfg: &config::Config, updates: &mut ImportUpd
                 "Held",
                 "The retained file, selection or requirements could not be verified safely. Review the download.",
             ),
+        };
+        let suffix = match (legacy_hold, suffix) {
+            (Some(_), "1") => "recheck-wait",
+            (Some(_), _) => "recheck",
+            _ => suffix,
         };
         tracing::info!(grab_id=grab,episode,attempt=n,%error,"Retained audio check finished without import");
         let mut event = library_activity::Event::new(
@@ -451,7 +470,7 @@ async fn run_one(state: &AppState, cfg: &config::Config, updates: &mut ImportUpd
         );
         event.grab_id = Some(grab);
         event.detail =
-            serde_json::json!({"episodes":[episode],"attempt":n,"verification":id}).to_string();
+            serde_json::json!({"episodes":[episode],"attempt":n,"verification":id,"audio_check_version":2,"prior_hold":legacy_hold}).to_string();
         library_activity::append(&state.db, event).await;
         return;
     }

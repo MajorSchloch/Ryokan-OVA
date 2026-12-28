@@ -33,4 +33,8 @@ Run `docker compose up -d --no-deps ryokan` from your Compose directory. The Ryo
 - A match produces a separate library copy with the corrected audio tag, even in Hardlink mode. Allow space for a full copy. Ryokan copies the streams without re-encoding, compares stream hashes and checks the new file against the current requirements. The original download stays unchanged.
 - A clear mismatch allows normal recovery to try another source. Uncertain speech, conflicting results or a failed verification leave the file for review. Check the release's **Activity** for the outcome. Existing library files, upgrades, movies and multi-audio files are outside this check.
 
+Ryokan retries a detector timeout or processing error once on the same file. The retry allows up to 30 seconds per media read instead of 15, within the same 100-second total budget. Low confidence or conflicting languages stop the check immediately.
+
+Older versions recorded some technical failures as uncertain speech. Ryokan can recheck those exact retained pack holds once. Two complete checks must agree on the same speech samples and confirm the required language before import. The original hold stays in Activity.
+
 Audio stays on the server. The detector processes samples in memory, produces no transcripts and saves no clips. Import records can include track identifiers, language labels, sample times and scores.

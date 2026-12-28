@@ -19,6 +19,10 @@ INPUT = [
 ]
 
 
+class MediaReadError(ValueError):
+    """The media subprocess failed before returning complete input."""
+
+
 def capture(args, limit, timeout=15):
     """Bound even malformed media that produces excessive output or stalls."""
     deadline = time.monotonic() + timeout
@@ -40,7 +44,7 @@ def capture(args, limit, timeout=15):
                     if len(data) > limit:
                         raise ValueError("media output exceeded limit")
             if child.wait(timeout=deadline - time.monotonic()):
-                raise ValueError("media check failed")
+                raise MediaReadError("media check failed")
         finally:
             if child.poll() is None:
                 child.kill()
@@ -120,20 +124,24 @@ def voice(samples, spans):
     return speech, seconds
 
 
-def detect(root, source, audio, subtitle, duration):
+def detect(root, source, audio, subtitle, duration, retry=False):
     if (
         not root.is_absolute() or not (root / "model" / "tokenizer.json").is_file()
         or not (root / "linux" / "faster_whisper").is_dir()
         or not source.is_absolute() or not source.is_file()
-        or not 0 <= audio <= 65535 or not 0 <= subtitle <= 65535
+    ):
+        raise FileNotFoundError("missing detector or media")
+    if (
+        not 0 <= audio <= 65535 or not 0 <= subtitle <= 65535
         or audio == subtitle or not 3 * WINDOW <= duration <= 4 * 3600
     ):
         raise ValueError("invalid inputs")
+    read_timeout = 30 if retry else 15
     deadline = time.monotonic() + 60
     probe = capture([
         "ffprobe", *INPUT, "-select_streams", str(subtitle), "-show_packets",
         "-show_entries", "packet=codec_type,stream_index,pts_time", "-of", "json", source,
-    ], 2 * 1024 * 1024)
+    ], 2 * 1024 * 1024, read_timeout)
     os.environ.update(
         HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
         OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="1",
@@ -154,7 +162,7 @@ def detect(root, source, audio, subtitle, duration):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError
-        pcm = decode(source, audio, start, min(15, remaining))
+        pcm = decode(source, audio, start, min(read_timeout, remaining))
         samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
         return voice(samples, get_speech_timestamps(samples, vad))
 
@@ -167,17 +175,35 @@ def detect(root, source, audio, subtitle, duration):
     evidence = []
     for start, speech, seconds in selected:
         language, score, _ = model.detect_language(audio=np.concatenate(speech))
-        if not math.isfinite(score) or not 0 <= score <= 1:
-            raise ValueError("invalid detection score")
+        # Stop on the first inconclusive result. A later model failure must
+        # never turn a known weak or conflicting prediction into a retry.
+        if (not math.isfinite(score) or not 0.95 <= score <= 1
+                or (evidence and evidence[0]["language"] != language)):
+            raise ValueError("inconclusive speech")
         evidence.append(dict(start=start, speech=seconds, language=language, score=float(score)))
     return evidence
 
 
-if __name__ == "__main__":
+def main(argv):
+    # Private exit protocol with audio_language.rs. Never send partial scores,
+    # dialogue, paths or model exceptions to the caller.
     try:
-        root, source, audio, subtitle, duration = sys.argv[1:]
-        result = detect(Path(root), Path(source), int(audio), int(subtitle), float(duration))
+        root, source, audio, subtitle, duration = argv
+        result = detect(Path(root), Path(source), int(audio), int(subtitle), float(duration),
+                        retry=os.environ.get("RYOKAN_AUDIO_RETRY") == "1")
         print(json.dumps(result, allow_nan=False, separators=(",", ":")))
+        return 0
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return 75
+    except (FileNotFoundError, PermissionError, ImportError):
+        return 78
+    except (MediaReadError, OSError, MemoryError, RuntimeError):
+        return 74
+    except ValueError:
+        return 65
     except Exception:
-        # No partial evidence, filenames, library errors or dialogue in logs.
-        sys.exit(1)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
