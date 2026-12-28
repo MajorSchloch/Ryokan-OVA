@@ -153,3 +153,7 @@ Ryokan can use a separate receive-only worker to fetch missing episodes from a p
 Use the worker when you want to keep the original download and seed only verified media. Mount the same private spool in both containers under the same absolute path. Use the media owner's UID and GID in both. Run the worker on the same VPN network as your torrent client. Its spool needs room for the selected files and temporary piece data. See the [worker setup](https://github.com/MajorSchloch/Ryokan-OVA/tree/main/contrib/receive-only).
 
 Ryokan rechecks the saved numbering, the complete torrent file list and the monitored episodes still missing. After transfer it checks the selected files against the worker's checksums and applies the release's current video, audio and subtitle requirements before import. An interrupted or unverified transfer stays available for review.
+
+The scheduled upgrade scan can also use this worker when an older qBittorrent metadata job is stuck. Ryokan checks that the job is stopped, has transferred no payload and still has its original file priorities. It verifies the complete file list against the public source and requests only the episodes below their configured target. The original job stays stopped.
+
+Before replacing any files, Ryokan checks the entire selection for the target quality, audio and selectable subtitles. If a check is inconclusive, the current library copies stay in place. Without the worker, Ryokan skips the occupied pack and looks for another eligible source.

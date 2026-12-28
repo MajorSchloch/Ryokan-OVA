@@ -12,6 +12,40 @@ pub(in crate::services::download_client::qbittorrent) struct InterruptedAdd {
 }
 
 impl QbitClient {
+    /// Old attempts can have perfectly intact metadata but no durable add
+    /// witness. Compare two snapshots around a fresh publisher read. Never
+    /// convert this observation into a MetadataRecovery or consume a ticket.
+    pub(in crate::services::download_client::qbittorrent) async fn inspect_stranded_pack(
+        &self,
+        hash: &str,
+        publication: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let hash = verified_v1_hash(hash)?;
+        let Some(job) = self.bounded_reviewed_job(&hash).await? else {
+            return Ok(None);
+        };
+        if !job.is_stopped()
+            || job.recoverable_attempt(&self.category).is_none()
+            || job.completed != Some(0)
+            || job.force_start != Some(false)
+        {
+            return Ok(None);
+        }
+        let files = self.bounded_reviewed_files(&hash).await?;
+        if files.is_empty() || !files.iter().all(untouched_metadata) {
+            return Ok(None);
+        }
+        self.reviewed_native_capability(true).await?;
+        let metadata = crate::services::nyaa::fetch_recovery_metainfo(publication, &hash).await?;
+        if !matches_manifest(&files, &metadata, &hash)
+            || files != self.bounded_reviewed_files(&hash).await?
+            || self.bounded_reviewed_job(&hash).await?.as_ref() != Some(&job)
+        {
+            return Ok(None);
+        }
+        Ok(Some(metadata))
+    }
+
     pub(super) async fn remember_interruption(
         &self,
         hash: &str,
@@ -117,6 +151,22 @@ impl QbitClient {
 }
 
 pub(super) fn matches_publisher(files: &[QbitRawFile], metadata: &[u8], hash: &str) -> bool {
+    files.iter().all(is_unedited_file) && matches_manifest(files, metadata, hash)
+}
+
+fn untouched_metadata(file: &QbitRawFile) -> bool {
+    // qBit reports a zero-byte credit file as complete. This exception is
+    // only for read-only inspection. The native add contract stays strict.
+    file.priority == Some(1)
+        && if file.size == 0 {
+            !crate::services::post_processing::is_video_file(&file.name)
+                && matches!(file.progress, 0.0 | 1.0)
+        } else {
+            file.size > 0 && file.progress == 0.0
+        }
+}
+
+fn matches_manifest(files: &[QbitRawFile], metadata: &[u8], hash: &str) -> bool {
     let Some(manifest) = crate::services::torrent_file::recovery_files(metadata, hash) else {
         return false;
     };
@@ -126,8 +176,7 @@ pub(super) fn matches_publisher(files: &[QbitRawFile], metadata: &[u8], hash: &s
             .zip(manifest)
             .enumerate()
             .all(|(i, (f, expected))| {
-                is_unedited_file(f)
-                    && f.index == Some(i)
+                f.index == Some(i)
                     && f.name == expected.path
                     && u64::try_from(f.size) == Ok(expected.length)
             })

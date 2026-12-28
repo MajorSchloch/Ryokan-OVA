@@ -556,6 +556,13 @@ impl DownloadClient for QbitClient {
         self.prepare_reviewed_metadata(info_hash).await
     }
 
+    async fn stranded_pack_metadata(
+        &self,
+        hash: &str,
+        publication: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.inspect_stranded_pack(hash, publication).await
+    }
     async fn recover_torrent_metadata_only(
         &self,
         info_hash: &str,

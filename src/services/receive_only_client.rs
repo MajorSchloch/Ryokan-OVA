@@ -185,10 +185,14 @@ pub(crate) fn proof_for<'a>(
     key: &str,
     mapping: &'a ReleaseMapping,
 ) -> Result<&'a BoundSourceProof, String> {
+    mapping.validate()?;
     let proof = mapping
         .bound_source()
-        .filter(|_| mapping.missing_backfill() && mapping.usenet_mirror().is_none())
-        .ok_or("Receive-only import requires a missing episode source decision")?;
+        .filter(|_| {
+            (mapping.missing_backfill() || mapping.stranded_upgrade())
+                && mapping.usenet_mirror().is_none()
+        })
+        .ok_or("Receive-only import requires a private pack decision")?;
     if receive_only::receipt_key(proof)? != key {
         return Err("Receive-only source decision belongs to another job".into());
     }
@@ -272,7 +276,19 @@ impl ReceiveOnly {
         let proof = proof_for(&grab.hash, &mapping)?;
         {
             let mut connection = state.db.acquire().await.map_err(|e| e.to_string())?;
-            if receive_only::parent(&mut connection, proof, true).await? != Some(id) {
+            let owned = if mapping.stranded_upgrade() {
+                receive_only::stranded::available(
+                    &mut connection,
+                    grab.series_id,
+                    id,
+                    proof,
+                    Some(grab.id),
+                )
+                .await?
+            } else {
+                receive_only::parent(&mut connection, proof, true).await? == Some(id)
+            };
+            if !owned {
                 return Err("Receive-only source ownership changed".into());
             }
         }
@@ -405,6 +421,7 @@ pub(super) async fn preflight(
     cfg: &Config,
     grab: &GrabbedTorrent,
     proof: &BoundSourceProof,
+    upgrade: bool,
     root: &Path,
 ) -> Result<HashMap<usize, FileIdentity>, String> {
     let dir = receive_only::job_path(&grab.hash)?;
@@ -412,10 +429,10 @@ pub(super) async fn preflight(
         return Err("Receive-only output was redirected".into());
     }
     let key = grab.hash.clone();
-    let proof = proof.clone();
+    let committed = proof.clone();
     let started = std::time::Instant::now();
     let result = tokio::task::spawn_blocking(move || {
-        let (_, receipt) = receipt_for(&key, &proof, &dir)?;
+        let (_, receipt) = receipt_for(&key, &committed, &dir)?;
         let output = dir.join("output");
         let expected: HashSet<_> = receipt.files.iter().map(|f| output.join(&f.name)).collect();
         if expected != output_names(&output)? {
@@ -459,7 +476,35 @@ pub(super) async fn preflight(
         if info.identity != identity {
             return Err("Receive-only file changed during media inspection".into());
         }
-        policy.validate_minimum(&info)?;
+        if let Err(reason) = policy.validate_minimum(&info) {
+            if upgrade {
+                use super::upgrade::outcomes::{self, ImportRejection};
+                if !policy.minimum_failure_is_content_rejection(&info) {
+                    return Err(format!("Receive-only upgrade needs review. {reason}"));
+                }
+                let name = path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .ok_or("Receive-only file escaped its output directory")?;
+                let ep = proof.resolve_file(name)?.first;
+                if let Some(rejection) = ImportRejection::from_probe_failure(&reason, true) {
+                    outcomes::record_import_rejection(
+                        &state.db,
+                        grab,
+                        proof.target_anilist_id,
+                        &[ep],
+                        rejection,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            return Err(reason);
+        }
+        if upgrade && !policy.target_met(&policy.observe(&info)) {
+            return Err("Media requirement: the verified pack does not reach the configured upgrade target.".into());
+        }
         identities.insert(index, identity);
     }
     tracing::info!(

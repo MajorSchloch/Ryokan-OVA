@@ -218,6 +218,8 @@ async fn validate_release_mapping(
     if let Some(proof) = mapping.bound_source() {
         let matches_job = if hash.starts_with("receive-") {
             crate::services::receive_only_client::proof_for(hash, mapping).is_ok()
+        } else if mapping.stranded_upgrade() {
+            false
         } else if mapping.usenet_mirror().is_some() {
             crate::services::usenet_mirror::client_id(hash).is_some()
         } else {
@@ -270,11 +272,13 @@ async fn record_grab_in_connection(
         && (!is_batch
             || replacement_episode.is_some()
             || mapping.is_none_or(|m| {
-                !m.missing_backfill() || m.bound_source().is_none() || m.usenet_mirror().is_some()
+                !(m.missing_backfill() || m.stranded_upgrade())
+                    || m.bound_source().is_none()
+                    || m.usenet_mirror().is_some()
             }))
     {
         return Err(sqlx::Error::Decode(
-            "Receive-only jobs require a verified missing episode selection".into(),
+            "Receive-only jobs require a verified private pack selection".into(),
         ));
     }
     let has_pack_review: bool = sqlx::query_scalar(

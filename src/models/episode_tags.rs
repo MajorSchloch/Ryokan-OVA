@@ -249,6 +249,37 @@ pub async fn record_grab_with_match(
     is_batch: bool,
     provenance: Option<&MatchProvenance>,
 ) -> Result<i64, sqlx::Error> {
+    record_candidate(
+        db,
+        series_id,
+        episode_number,
+        classification,
+        release_title,
+        release_group,
+        size_bytes,
+        is_batch,
+        provenance,
+        false,
+    )
+    .await
+}
+
+/// A provisional private upgrade keeps the installed classification until
+/// prepare_imported_release commits its replacement. History still tracks
+/// the attempt and the pending grab protects the selected episodes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_candidate(
+    db: &SqlitePool,
+    series_id: i64,
+    episode_number: i32,
+    classification: &ClassificationResult,
+    release_title: &str,
+    release_group: &str,
+    size_bytes: i64,
+    is_batch: bool,
+    provenance: Option<&MatchProvenance>,
+    preserve_completed: bool,
+) -> Result<i64, sqlx::Error> {
     let (match_kind, match_phase, matched_alias, match_ratio) = match provenance {
         Some(p) => (
             p.kind.as_str(),
@@ -355,7 +386,7 @@ pub async fn record_grab_with_match(
              updated_at = CURRENT_TIMESTAMP
          WHERE COALESCE(episode_quality_tags.manual_override, 0) = 0
            AND NOT (episode_quality_tags.state = 'completed'
-             AND EXISTS(SELECT 1 FROM series WHERE id = excluded.series_id AND allow_upgrades = 0))",
+             AND (? OR EXISTS(SELECT 1 FROM series WHERE id = excluded.series_id AND allow_upgrades = 0)))",
     )
     .bind(series_id)
     .bind(episode_number)
@@ -370,6 +401,7 @@ pub async fn record_grab_with_match(
     .bind(confidence)
     .bind(needs_review)
     .bind(&evidence_json)
+    .bind(preserve_completed)
     .execute(&mut *tx)
     .await?;
 

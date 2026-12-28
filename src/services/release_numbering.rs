@@ -464,6 +464,8 @@ pub struct ReleaseMapping {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     grouped_upgrade: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stranded_upgrade: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     missing_backfill: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     usenet_mirror: Option<crate::services::usenet_mirror::Mirror>,
@@ -507,6 +509,7 @@ impl ReleaseMapping {
             provider_heading: Some(heading),
             bound_source: None,
             grouped_upgrade: false,
+            stranded_upgrade: false,
             missing_backfill: false,
             usenet_mirror: None,
         };
@@ -630,6 +633,15 @@ impl ReleaseMapping {
                 || self.tv_series != media::is_tv_format(&owner.format)
                 || (self.source_first, self.source_last, self.target_first) != (first, last, target)
                 || self.source_season != season
+                || (self.stranded_upgrade
+                    && (self.grouped_upgrade
+                        || self.missing_backfill
+                        || proof.origin()?
+                            != crate::services::source_numbering::ProofOrigin::AutomaticUnique
+                        || proof
+                            .selected_files
+                            .iter()
+                            .any(|file| file.target_first != file.target_last)))
                 || (self.grouped_upgrade && self.missing_backfill)
                 || ((self.grouped_upgrade || self.missing_backfill)
                     && (proof.selected_files.len() < 2
@@ -652,6 +664,7 @@ impl ReleaseMapping {
             || self.bound_source.is_some()
             || self.usenet_mirror.is_some()
             || self.grouped_upgrade
+            || self.stranded_upgrade
             || self.missing_backfill
             || self.anilist_id == 0
             || (if self.basis == NumberingBasis::MovieSpecial {
@@ -841,6 +854,7 @@ impl ReleaseMapping {
             provider_heading: None,
             bound_source: Some(proof.clone()),
             grouped_upgrade: false,
+            stranded_upgrade: false,
             missing_backfill: false,
             usenet_mirror: None,
         };
@@ -860,12 +874,24 @@ impl ReleaseMapping {
             .validate_files_with_selection(
                 info_hash,
                 files,
-                self.grouped_upgrade || self.missing_backfill,
+                self.grouped_upgrade() || self.missing_backfill,
             )
     }
 
     pub(crate) fn grouped_upgrade(&self) -> bool {
-        self.grouped_upgrade
+        self.grouped_upgrade || self.stranded_upgrade
+    }
+
+    pub(crate) fn stranded_upgrade(&self) -> bool {
+        self.stranded_upgrade
+    }
+
+    pub(crate) fn into_stranded_upgrade(mut self) -> Result<Self, String> {
+        self.validate()?;
+        self.grouped_upgrade = false;
+        self.stranded_upgrade = true;
+        self.validate()?;
+        Ok(self)
     }
 
     pub(crate) fn into_grouped_upgrade(mut self) -> Result<Self, String> {
@@ -1214,6 +1240,7 @@ impl NumberingContext {
             provider_heading: None,
             bound_source: None,
             grouped_upgrade: false,
+            stranded_upgrade: false,
             missing_backfill: false,
             usenet_mirror: None,
         };
@@ -1273,6 +1300,7 @@ impl NumberingContext {
             provider_heading: None,
             bound_source: None,
             grouped_upgrade: false,
+            stranded_upgrade: false,
             missing_backfill: false,
             usenet_mirror: None,
         };
