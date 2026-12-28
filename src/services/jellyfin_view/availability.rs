@@ -24,6 +24,33 @@ struct Snapshot {
     schema_version: u8,
     generated_at: i64,
     releases: Vec<Release>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    seasons: Vec<Season>,
+}
+
+impl Snapshot {
+    fn encode(mut self, limit: usize) -> Result<Vec<u8>, String> {
+        let mut json = serde_json::to_vec(&self).map_err(error)?;
+        // A display hint must never crowd out the playback boundaries.
+        if json.len() > limit && !self.seasons.is_empty() {
+            self.seasons.clear();
+            json = serde_json::to_vec(&self).map_err(error)?;
+        }
+        if json.len() > limit {
+            return Err("The Jellyfin episode availability exceeds its size limit".into());
+        }
+        Ok(json)
+    }
+}
+
+// Display hints only. A standalone season can have no monitored slots.
+// Neither the last monitored episode nor the last file defines its length.
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct Season {
+    source_provider_id: i64,
+    alias: String,
+    total: Option<i32>,
 }
 
 #[derive(Serialize)]
@@ -36,6 +63,7 @@ struct Release {
 
 async fn snapshot(db: &SqlitePool) -> Result<Snapshot, String> {
     let now = chrono::Utc::now().timestamp();
+    let mut tx = db.begin().await.map_err(error)?;
     // Read switches, dates and active ownership in one SQLite snapshot. A
     // routed pack replaces its parent claims completely. Ignore malformed
     // claims rather than guessing from the grab name or its episode range.
@@ -83,13 +111,30 @@ async fn snapshot(db: &SqlitePool) -> Result<Snapshot, String> {
     )))
     .bind(now)
     .bind(MAX_PLAUSIBLE_EPISODES)
-    .fetch_all(db)
+    .fetch_all(&mut *tx)
     .await
     .map_err(error)?;
 
+    let mut seasons = sqlx::query_as::<_, Season>(
+        "SELECT s.anilist_id AS source_provider_id, a.folder_name AS alias,
+                CASE WHEN s.episodes BETWEEN 1 AND ?1 THEN s.episodes END AS total
+         FROM series s JOIN series_library_aliases a ON a.series_id=s.id
+         WHERE s.anilist_id BETWEEN -2147483647 AND 2147483647 AND s.anilist_id!=0
+           AND s.format IN ('TV','TV_SHORT','ONA','OVA')
+         ORDER BY s.anilist_id",
+    )
+    .bind(MAX_PLAUSIBLE_EPISODES)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(error)?;
+    tx.commit().await.map_err(error)?;
+    let usable = |alias: &str| {
+        media::usable_folder_name(alias) && alias.trim() == alias && !alias.starts_with('.')
+    };
+    seasons.retain(|season| usable(&season.alias));
     let mut releases = BTreeMap::new();
     for (source_provider_id, alias, episode, status) in rows {
-        if !media::usable_folder_name(&alias) || alias.trim() != alias || alias.starts_with('.') {
+        if !usable(&alias) {
             continue;
         }
         let release = releases
@@ -106,6 +151,7 @@ async fn snapshot(db: &SqlitePool) -> Result<Snapshot, String> {
         schema_version: 1,
         generated_at: now,
         releases: releases.into_values().collect(),
+        seasons,
     })
 }
 
@@ -138,10 +184,7 @@ pub(super) async fn publish(db: &SqlitePool, view: PathBuf) -> Result<(), String
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             _ => return Err("The Jellyfin availability path is not a managed file".into()),
         };
-        let json = serde_json::to_vec(&data).map_err(error)?;
-        if json.len() > MAX_BYTES {
-            return Err("Jellyfin episode availability exceeds its size limit".into());
-        }
+        let json = data.encode(MAX_BYTES)?;
         let mut file = tempfile::Builder::new()
             .prefix(TEMP)
             .rand_bytes(12)
@@ -212,6 +255,44 @@ mod tests {
 
     fn read(view: &Path) -> Value {
         serde_json::from_slice(&fs::read(view.join(FILE)).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn season_lengths_are_independent_of_monitoring_and_exclude_movies() {
+        let (_temp, db, root, view, source, id) = setup().await;
+        sqlx::query("UPDATE series SET episodes=12,format='TV',monitor_mode='none'")
+            .execute(&db)
+            .await
+            .unwrap();
+        sync_with_paths(&db, root, view.clone(), source)
+            .await
+            .unwrap();
+        let data = read(&view);
+        assert_eq!(
+            data["seasons"],
+            json!([{"sourceProviderId":1,"alias":"Original release (2020)","total":12}])
+        );
+        assert_eq!(data["releases"], json!([]));
+        let bytes = snapshot(&db).await.unwrap().encode(100).unwrap();
+        let bounded: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(bounded.get("seasons").is_none());
+        assert_eq!(bounded["releases"], data["releases"]);
+        assert!(snapshot(&db).await.unwrap().encode(1).is_err());
+        monitoring::set_episode_monitored(&db, id, 3, true)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE series SET episodes=0,format='ONA'")
+            .execute(&db)
+            .await
+            .unwrap();
+        publish(&db, view.clone()).await.unwrap();
+        assert_eq!(read(&view)["seasons"][0]["total"], Value::Null);
+        sqlx::query("UPDATE series SET episodes=1,format='MOVIE'")
+            .execute(&db)
+            .await
+            .unwrap();
+        publish(&db, view.clone()).await.unwrap();
+        assert!(read(&view).get("seasons").is_none());
     }
 
     #[tokio::test]

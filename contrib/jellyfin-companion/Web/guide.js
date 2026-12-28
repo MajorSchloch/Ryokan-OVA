@@ -247,6 +247,62 @@
         collectionItems.before(panel);
     }
 
+    function renderCounter({ first, last, total, remaining, nextGap }) {
+        const node = make('span', null, 'ryokan-counter');
+        const range = first === last ? 'Episode ' + first : 'Episodes ' + first + '–' + last;
+        const text = total ? (remaining ? remaining + ' left this season' : 'Season finale')
+            : remaining ? remaining + ' more available' : '';
+        const hint = nextGap && 'Next episode ' + nextGap;
+        const caption = [text, hint].filter(Boolean).join(' · ');
+        node.title = range + (total ? ' of ' + total : '') + ' · ' + caption;
+        node.setAttribute('role', 'img');
+        node.setAttribute('aria-label', node.title);
+        if (total && total <= 26) {
+            const ticks = make('span', null, 'ryokan-counter-ticks');
+            for (let n = 1; n <= total; n++) {
+                ticks.append(make('i', null, n < first ? 'before' : n <= last ? 'current' : null));
+            }
+            node.append(ticks);
+        }
+        if (text) node.append(make('span', text));
+        if (hint) node.append(make('span', hint, 'ryokan-counter-pending'));
+        return node;
+    }
+
+    // The local video controls carry the playing item ID, including during
+    // autoplay. A hidden details page or a cast session can point elsewhere.
+    let counterKey = [];
+    let counter = null;
+    function reconcileCounter(api, viewer, token) {
+        if (!counterKey.length && !location.hash.startsWith('#/video')) return;
+        const video = document.querySelector('video.htmlvideoplayer');
+        const id = location.hash.split('?')[0] === '#/video' && video?.readyState >= 2 && !video.ended
+            ? document.querySelector('#videoOsdPage .btnUserRating[data-id]')?.dataset.id.replaceAll('-', '')
+            : null;
+        const title = document.querySelector('.videoOsd-appBar > p');
+        if (!guid.test(id || '') || !viewer || !token || !title) {
+            counter?.remove();
+            counter = null;
+            counterKey = [];
+            return;
+        }
+        const key = [api, viewer, token, id, video];
+        if (key.every((value, i) => value === counterKey[i])) {
+            if (counter && counter.previousElementSibling !== title) title.after(counter);
+            return;
+        }
+        counter?.remove();
+        counter = null;
+        counterKey = key;
+        const url = new URL(api.getUrl('RyokanCompanion/Counter/' + id), location.href);
+        if (url.origin !== location.origin) return;
+        api.ajax({ url: url.href, type: 'GET', dataType: 'json', cache: false }).then(result => {
+            if (counterKey !== key || !result) return;
+            counter = renderCounter(result);
+            schedule();
+        }).catch(() => { /* Keep stock controls if the count is unavailable. */ });
+    }
+
     function reconcile() {
         const hash = location.hash;
         const id = hash.startsWith('#/details?')
@@ -254,6 +310,7 @@
             : null;
         const api = window.ApiClient;
         const next = [api, api?.getCurrentUserId?.(), api?.accessToken?.(), id];
+        reconcileCounter(api, next[1], next[2]);
 
         if (next.some((value, index) => value !== current[index])) {
             current = next;
@@ -303,6 +360,9 @@
 
     window.addEventListener('hashchange', schedule);
     window.addEventListener('pageshow', schedule);
+    for (const event of ['loadeddata', 'emptied', 'ended', 'playing']) {
+        document.addEventListener(event, schedule, true);
+    }
     // A transfer can finish while this page stays open. Refresh only pages
     // with an episode gap. Preserve the active tab and keyboard navigation.
     setInterval(async () => {

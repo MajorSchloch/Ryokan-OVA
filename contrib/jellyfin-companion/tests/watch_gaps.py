@@ -78,6 +78,9 @@ def run(args, root, container, base):
     def watch(sid, client=viewer):
         return client.call(f"/RyokanCompanion/Guide/{sid}")
 
+    def counter(item, client=viewer, expected=200):
+        return client.call(f"/RyokanCompanion/Counter/{item}", expected=expected)
+
     def played(item):
         viewer.call(f"/UserPlayedItems/{item}?userId={user}", "POST")
 
@@ -186,9 +189,14 @@ def run(args, root, container, base):
     gaps = watch(sid, restricted)["route"][0]["gaps"]
     assert len(gaps) == 1 and gaps[0]["episode"] == 3 and "unavailable" in gaps[0]["hold"], gaps
     assert not watch(sid)["route"][0]["gaps"]
+    assert counter(three, restricted, 204) is None
+    assert not counter(one, restricted)["nextGap"]
+    assert not counter(one)["nextGap"]
     assert [r["Id"] for r in restricted.call(f"/Shows/{sid}/Episodes?startItemId={one}")["Items"]] == [one]
     publish("pending")
     wait_for(lambda: queue(sid) == [one], 10)
+    assert counter(one) == {"first": 1, "last": 1, "total": 7, "remaining": 6, "nextGap": "pending"}
+    assert not counter(three)["nextGap"]
     assert watch(sid)["playback"]["next"]["itemId"].replace("-", "") == one
     assert queue(sid, f"startItemId={one}&isMissing=false") == [one]
     assert queue(sid, f"adjacentTo={one}") == [one]
@@ -198,6 +206,7 @@ def run(args, root, container, base):
     assert queue(sid, f"startItemId={three}&isMissing=false") == original[1:]
     played(one)
     watched = f"/UserItems/{one}/UserData?userId={user}"
+    assert counter(one)["remaining"] == 6  # Same season position on replay.
     progress = f"/UserItems/{three}/UserData?userId={admin}"
     app.call(progress, "POST", {"PlaybackPositionTicks": 370000000, "IsFavorite": True})
     before = viewer.call(watched), app.call(progress)
@@ -239,6 +248,7 @@ def run(args, root, container, base):
     # Expired progress labels disappear without allowing a skip.
     publish("pending", age=3600)
     wait_for(lambda: not held("pending", "download"), 10)
+    assert counter(one)["nextGap"] == "unavailable"
     assert queue(sid) == [one]
     check_next(sid, None)
     # Changing either identity field must invalidate the previous decision.

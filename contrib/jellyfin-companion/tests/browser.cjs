@@ -104,7 +104,11 @@ async function check(browser, width, height) {
     assert.equal(await guide.getByRole('tab').count(), 3);
     assert.match(await order.innerText(), /Start with Bakemonogatari/);
     assert.equal(await order.locator('ol > li').count(), 14);
-    assert.match(await order.locator('ol > li').first().innerText(), /Watched/);
+    // The pilot has only E1 of 15. Watching that one file does not
+    // complete the season, even though its Jellyfin played flag is true.
+    const first = await order.locator('ol > li').first().innerText();
+    assert.match(first, /Episodes 2–15 · This episode is unavailable/);
+    assert.doesNotMatch(first, /Watched/);
     assert.match(await order.locator('ol > li').nth(1).innerText(), /Movie\s+Prequel to Bakemonogatari/);
     assert.match(await order.locator('ol > li').nth(12).innerText(), /OVA/);
 
@@ -169,6 +173,7 @@ async function check(browser, width, height) {
         await page.waitForFunction(playing, fixture.resumeEpisodeId, { polling: 500 });
         await page.locator('video').first().evaluate(video => { video.currentTime = video.duration - 1; });
         await page.waitForFunction(playing, fixture.nextFilmId, { polling: 500, timeout: 30000 });
+        assert.equal(await page.locator('.ryokan-counter').count(), 0, 'Films have no season counter');
     } else {
         await orderTab.click();
         await order.getByRole('link', { name: 'Kizumonogatari Part 1: Tekketsu', exact: true }).click();

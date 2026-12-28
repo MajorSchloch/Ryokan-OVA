@@ -286,6 +286,10 @@ def verify(args, root, container, base):
     assert guide["route"][1]["format"] == "Movie" and guide["route"][1]["relation"] == "Prequel to Bakemonogatari"
     assert guide["route"][12]["format"] == "OVA"
     assert guide["route"][0]["watched"] is True
+    counter = f"/RyokanCompanion/Counter/{watched_native_id}"
+    assert app.call(counter)["remaining"] == 14
+    assert app.call(f"/RyokanCompanion/Counter/{combined['Id']}")["remaining"] == 2
+    app.call(f"/RyokanCompanion/Counter/{resume_native_id}", expected=204)
     next_step = guide["playback"]["next"]
     assert uuid.UUID(next_step["itemId"]) == uuid.UUID(resume_native_id) and next_step["positionTicks"] == 370000000
     assert guide["optionalBranches"][0]["releases"][0]["itemId"] is None
@@ -296,6 +300,7 @@ def verify(args, root, container, base):
     app.call(f"/Users/{denied['Id']}/Policy", "POST", policy, 204)
     denied_sign_in = app.call("/Users/AuthenticateByName", "POST", {"Username": denied_name, "Pw": denied_password}, token="")
     app.call(details, expected=404, token=denied_sign_in["AccessToken"])
+    app.call(counter, expected=204, token=denied_sign_in["AccessToken"])
     app.call(details + "/Play", "POST", expected=404, token=denied_sign_in["AccessToken"])
     app.call(details + "/Play", "POST", expected=401, token="")
     print("Native watch guide, format labels, optional branch and viewer permissions verified.", flush=True)

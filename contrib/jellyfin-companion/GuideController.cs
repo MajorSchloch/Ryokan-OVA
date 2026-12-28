@@ -57,6 +57,27 @@ public sealed class GuideController(
         return status is null ? Conflict() : new JsonResult(new { request.Nonce, status }, GuideJson);
     }
 
+    [Authorize, HttpGet("Counter/{itemId:guid}")]
+    public async Task<IActionResult> Counter(Guid itemId)
+    {
+        var identity = await auth.GetAuthorizationInfo(HttpContext).ConfigureAwait(false);
+        if (!identity.IsAuthenticated || identity.IsApiKey || identity.UserId == Guid.Empty) return Unauthorized();
+        var user = users.GetUserById(identity.UserId);
+        if (user is null || user.HasPermission(PermissionKind.IsDisabled)
+            || !user.HasPermission(PermissionKind.EnableMediaPlayback)) return Forbid();
+        try
+        {
+            var count = library.GetCounter(itemId, user);
+            return count is null ? NoContent() : new JsonResult(count, GuideJson);
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException
+            or JsonException or InvalidOperationException or ArgumentException)
+        {
+            log.LogDebug(error, "Unable to verify the current season for the episode counter");
+            return NoContent();
+        }
+    }
+
     [Authorize, HttpGet("Guide/{itemId:guid}")]
     public Task<IActionResult> Guide(Guid itemId) => OpenGuide(itemId, play: false);
 
