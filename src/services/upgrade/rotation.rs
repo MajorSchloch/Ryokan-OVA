@@ -24,7 +24,7 @@ pub(in crate::services) fn schedule(
     tokio::spawn(async move {
         let _guard = guard;
         let rejected = status.is_none();
-        if let Err(error) = retry(&state, &grab, status).await {
+        if let Err(error) = retry(&state, &grab, status, rejected::Check::Immediate).await {
             tracing::warn!(grab_id=grab.id,%error,"Receive-only alternate check interrupted");
         }
         // A newer attempt has different receipts. A crash before this write
@@ -48,11 +48,41 @@ pub(super) fn enabled(cfg: &config::Config) -> bool {
         && !cfg.media_root.trim().is_empty()
 }
 
+pub(super) async fn scheduled(state: &AppState, grab: &GrabbedTorrent) -> Option<bool> {
+    if !receive_only::configured() {
+        return None;
+    }
+    let Ok(_guard) = SEARCH.try_lock() else {
+        logger::info(
+            &state.db,
+            LogCategory::AutoSearch,
+            "Receive-only pack check busy. Selection kept for the next scan.",
+            &format!("grab={}", grab.id),
+        )
+        .await;
+        return None;
+    };
+    match retry(state, grab, None, rejected::Check::Scheduled).await {
+        Ok(submitted) => submitted,
+        Err(reason) => {
+            logger::warn(
+                &state.db,
+                LogCategory::AutoSearch,
+                "Receive-only pack retry held",
+                &format!("grab={}, {reason}", grab.id),
+            )
+            .await;
+            None
+        }
+    }
+}
+
 async fn retry(
     state: &AppState,
     grab: &GrabbedTorrent,
     status: Option<Progress>,
-) -> Result<(), String> {
+    check: rejected::Check,
+) -> Result<Option<bool>, String> {
     let db = &state.db;
     let sid = grab.series_id;
     let settings = config::get_config(db)
@@ -61,7 +91,7 @@ async fn retry(
         .ok_or("Missing settings")?;
     let cfg = language_preferences::effective_config(db, &settings, sid).await?;
     if !enabled(&cfg) || crate::services::shutdown::stopping() {
-        return Ok(());
+        return Ok(None);
     }
     let old = grabbed_torrents::get_release_mapping(db, grab.id)
         .await?
@@ -69,7 +99,7 @@ async fn retry(
         .ok_or("Missing private upgrade decision")?;
     let proof = receive_only_client::proof_for(&grab.hash, &old)?.clone();
     if proof.episodes() != grab.episode_numbers {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(window) = status.clone() {
         let key = grab.hash.clone();
@@ -77,7 +107,7 @@ async fn retry(
             .await
             .map_err(|e| e.to_string())??
         {
-            return Ok(());
+            return Ok(None);
         }
     } else {
         receive_only_client::completed_rejection(&grab.hash, &proof).await?;
@@ -92,14 +122,14 @@ async fn retry(
                 &format!("series={sid}, grab={}", grab.id),
             )
             .await;
-            return Ok(());
+            return Ok(None);
         }
         let mut connection = db.acquire().await.map_err(|e| e.to_string())?;
-        if !rejected::current(&mut connection, grab)
+        if !rejected::current(&mut connection, grab, check)
             .await
             .map_err(|e| e.to_string())?
         {
-            return Ok(());
+            return Ok(None);
         }
     }
     let row = series::get_by_id(db, sid)
@@ -126,7 +156,7 @@ async fn retry(
         .map_err(|e| e.to_string())?;
     let wanted = &grab.episode_numbers;
     let Some(&first) = wanted.first() else {
-        return Ok(());
+        return Ok(None);
     };
     let targets = auto_search::build_requirements_upgrade_targets(
         &files,
@@ -141,7 +171,7 @@ async fn retry(
             .iter()
             .any(|ep| files.iter().filter(|f| f.holds(*ep)).count() != 1)
     {
-        return Ok(());
+        return Ok(None);
     }
     // The client IDs for worker jobs are synthetic. Exclude the real hashes,
     // including prior attempts even when they were published under other URLs.
@@ -160,20 +190,27 @@ async fn retry(
     let cfs = state.custom_formats.read().await.clone();
     let availability = Policy::load(&cfg, &state.indexers).await;
     let replacing = status.as_ref().map(|_| grab.id);
-    let lookups = auto_search::BatchLookups::private_retry(auto_search::PrivateRetry {
+    let mut lookups = auto_search::BatchLookups::private_retry(auto_search::PrivateRetry {
         turn: status
             .as_ref()
-            .map_or(0, |report| report.idle_turns.saturating_sub(3)),
+            .map_or(u32::from(check == rejected::Check::Scheduled), |report| {
+                report.idle_turns.saturating_sub(3)
+            }),
         wanted: wanted.clone(),
         excluded: skipped,
         replacing,
     });
+    if status.is_none() {
+        lookups
+            .resume_discovery(db, sid, detail.id, grab.id)
+            .await?;
+    }
     let (client, client_id) = state
         .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
         .await
         .ok_or("Missing receive-only owner")?;
     if Some(client_id) != grab.download_client_id || client.protocol() != "torrent" {
-        return Ok(());
+        return Ok(None);
     }
     let eligible = |ep: i32, result: &nyaa::SearchResult, incoming: &ClassificationResult| {
         let Some((_, existing)) = targets
@@ -320,7 +357,7 @@ async fn retry(
             )
             .await
         {
-            return Ok(());
+            return Ok(None);
         }
         if decision.paused_parent.is_some() {
             receive_only::verify_paused_files(db, current_client.as_ref(), proof, &request).await?;
@@ -329,7 +366,7 @@ async fn retry(
                 .confirms_torrent_absent(&proof.info_hash)
                 .await?
             {
-                return Ok(());
+                return Ok(None);
             }
             grabbed_torrents::ensure_automatic_compatibility(
                 db,
@@ -359,6 +396,7 @@ async fn retry(
         let saved = source_replay::rotate(
             db,
             grab,
+            check,
             &worker.key,
             &result.title,
             &decision,
@@ -401,7 +439,16 @@ async fn retry(
             ),
         )
         .await;
-        return Ok(());
+        return Ok(Some(true));
+    }
+    if status.is_none() {
+        lookups.finish_discovery(db).await?;
+        if check == rejected::Check::Scheduled {
+            sqlx::query("UPDATE episode_upgrade_outcomes SET checked_at=unixepoch()
+                WHERE series_id=? AND provider_id=? AND grab_id=? AND grabbed_at=? AND outcome='pack_retry_checked'")
+                .bind(sid).bind(row.anilist_id).bind(grab.id).bind(&grab.grabbed_at)
+                .execute(db).await.map_err(|e|e.to_string())?;
+        }
     }
     logger::info(
         db,
@@ -411,5 +458,5 @@ async fn retry(
         &format!("series={sid}, grab={}", grab.id),
     )
     .await;
-    Ok(())
+    Ok(Some(false))
 }

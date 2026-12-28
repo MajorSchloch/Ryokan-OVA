@@ -399,7 +399,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             &disk_files,
         )
         .await;
-        let upgrade_targets = if requirements.enabled {
+        let mut upgrade_targets = if requirements.enabled {
             auto_search::build_requirements_upgrade_targets(
                 &disk_files,
                 &on_disk_eps,
@@ -425,6 +425,12 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         // such a file, so sweeping it would burn a search per day that
         // can never succeed.
         if upgrade_targets.is_empty() {
+            continue;
+        }
+
+        let reserved =
+            rejected::reserve(&state.db, row.id, row.anilist_id, &mut upgrade_targets).await?;
+        if reserved.is_empty() && upgrade_targets.is_empty() {
             continue;
         }
 
@@ -460,6 +466,20 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             }
         };
 
+        let mut checked = !upgrade_targets.is_empty();
+        for grab in reserved {
+            if let Some(submitted) = Box::pin(rotation::scheduled(state, &grab)).await {
+                checked = true;
+                total_episodes_checked += grab.episode_numbers.len();
+                upgrades_submitted += usize::from(submitted);
+                total_upgrades_grabbed += usize::from(submitted);
+            }
+        }
+        total_series_checked += usize::from(checked);
+        if upgrade_targets.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            continue;
+        }
         let wanted: HashSet<_> = upgrade_targets
             .iter()
             .filter_map(|(target, _)| match target {
@@ -476,7 +496,6 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             )
             .await;
         }
-        total_series_checked += 1;
         let title = if !detail.title_english.is_empty() {
             &detail.title_english
         } else {
@@ -502,7 +521,13 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         )
         .await;
 
-        let batch_lookups = auto_search::BatchLookups::default();
+        let mut batch_lookups = auto_search::BatchLookups::default();
+        if let Err(reason) = batch_lookups
+            .resume_discovery(&state.db, row.id, row.anilist_id, 0)
+            .await
+        {
+            tracing::warn!(series=row.id,%reason,"Could not restore pack lookup order. Using the first window");
+        }
         let mut results = HashMap::new();
         // A pack can cover many upgrade slots. Remember its hash only for
         // this release and sweep, so removing a job allows a later retry.
@@ -1369,6 +1394,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         let finished: Vec<_> = results.into_iter().collect();
         record_outcomes(&state.db, row, &finished).await;
         outcomes::record_history(&state.db, row, &finished).await;
+        if let Err(reason) = batch_lookups.finish_discovery(&state.db).await {
+            tracing::warn!(series=row.id,%reason,"Could not save pack lookup order for the next scan");
+        }
         if crate::services::shutdown::stopping() {
             return Err("Upgrade search interrupted by shutdown".into());
         }

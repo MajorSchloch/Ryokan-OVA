@@ -191,6 +191,73 @@ pub(crate) struct PageContext {
     pub genres: Vec<String>,
     pub franchise: Option<FranchiseLink>,
     has_exact_detail: bool,
+    english_label: Option<String>,
+}
+
+/// A label for browsing only. Never feed an inferred name back into metadata,
+/// aliases, setup, source matching or file names.
+pub(crate) fn premiere_title<'a>(
+    item: &'a Premiere,
+    lang: &str,
+    context: Option<&'a PageContext>,
+) -> &'a str {
+    let entry = &item.entry;
+    let english = if entry.title_english.trim().is_empty() && lang == "english" {
+        context
+            .and_then(|c| c.english_label.as_deref())
+            .unwrap_or_default()
+    } else {
+        &entry.title_english
+    };
+    pick_title(lang, english, &entry.title_romaji, &entry.title_native)
+}
+
+fn sequel_label(id: i64, format: &str, romaji: &str, relations: &[RelatedEntry]) -> Option<String> {
+    if format != "TV" || id <= 0 {
+        return None;
+    }
+    let mut parents = relations.iter().filter(|r| {
+        r.media_type == "ANIME"
+            && matches!(
+                r.relation_type.as_str(),
+                "PREQUEL" | "PARENT" | "PARENT_STORY" | "FULL_STORY"
+            )
+    });
+    let previous = parents.next()?;
+    let english = previous.title_english.trim();
+    let original = previous.title_romaji.trim();
+    if parents.next().is_some()
+        || previous.relation_type != "PREQUEL"
+        || previous.id <= 0
+        || previous.id == id
+        || previous.format != "TV"
+        || english.is_empty()
+        || original.is_empty()
+    {
+        return None;
+    }
+    // Require a literal shared title and a season marker on the release.
+    // The position in a relation graph does not imply a season number.
+    if let Some(suffix) = romaji
+        .strip_prefix(original)
+        .and_then(|s| s.strip_prefix(' '))
+    {
+        let n = match suffix {
+            "2nd Season" | "Season 2" => 2,
+            "3rd Season" | "Season 3" => 3,
+            s => (4..=20).find(|n| s == format!("{n}th Season") || s == format!("Season {n}"))?,
+        };
+        return Some(format!("{english} · Season {n}"));
+    }
+    // Keep an explicit edition mark verbatim only when the predecessor
+    // uses the same mark in both languages and both Romaji stems agree.
+    let (base, old) = original.rsplit_once(' ')?;
+    let (translated, mark) = english.rsplit_once(' ')?;
+    let (stem, new) = romaji.rsplit_once(' ')?;
+    let edition =
+        |s: &str| (1..=4).contains(&s.chars().count()) && s.chars().all(char::is_uppercase);
+    (base == stem && old == mark && old != new && edition(old) && edition(new))
+        .then(|| format!("{translated} · {new}"))
 }
 
 #[derive(Clone)]
@@ -249,6 +316,11 @@ async fn contexts(
     for (id, detail) in metadata_cache::exact_cached_details(db, ids).await? {
         let rating = detail_rating(&detail);
         let franchise = reference_link(id, &detail.relations, lang);
+        let english_label = if detail.title_english.trim().is_empty() {
+            sequel_label(id, &detail.format, &detail.title_romaji, &detail.relations)
+        } else {
+            Some(detail.title_english.clone())
+        };
         let aliases = [
             detail.title_english,
             detail.title_romaji,
@@ -266,6 +338,7 @@ async fn contexts(
                 genres: detail.genres,
                 franchise,
                 has_exact_detail: true,
+                english_label,
             },
         );
     }
@@ -322,6 +395,14 @@ pub(crate) async fn premiere_contexts(
         context.rating = context.rating.or(valid_rating(item.entry.average_score));
         if context.genres.is_empty() {
             context.genres.clone_from(&item.genres);
+        }
+        if !context.has_exact_detail && item.entry.title_english.trim().is_empty() {
+            context.english_label = sequel_label(
+                id,
+                &item.entry.format,
+                &item.entry.title_romaji,
+                item.relations.as_deref().unwrap_or_default(),
+            );
         }
         if context.franchise.is_none() && !context.has_exact_detail {
             context.franchise = item

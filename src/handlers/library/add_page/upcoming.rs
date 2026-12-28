@@ -12,7 +12,7 @@ use crate::{
     },
 };
 
-use super::{AddPage, ResultRow, poster_genres, title};
+use super::{AddPage, ResultRow, poster_genres};
 
 const POSTER_LIMIT: usize = 8;
 
@@ -81,13 +81,9 @@ pub(super) async fn load(state: &AppState, view: &AddPage) -> Vec<ResultRow> {
         .into_iter()
         .zip(items)
         .map(|(date, item)| {
+            let info = context.get(&item.entry.id);
+            let title = discovery::premiere_title(&item, &view.title_language, info).to_owned();
             let entry = item.entry;
-            let title = title(
-                &view.title_language,
-                &entry.title_english,
-                &entry.title_romaji,
-                &entry.title_native,
-            );
             let subtitle = [
                 &entry.title_english,
                 &entry.title_romaji,
@@ -103,7 +99,6 @@ pub(super) async fn load(state: &AppState, view: &AddPage) -> Vec<ResultRow> {
             } else {
                 format!("{} · {date}", entry.format.replace('_', " "))
             };
-            let info = context.get(&entry.id);
             let franchise = info
                 .and_then(|item| item.franchise.as_ref())
                 .filter(|link| !link.title.eq_ignore_ascii_case(&title))
@@ -190,6 +185,46 @@ mod tests {
             [99, 1, 2, 3, 4, 5, 6, 7]
         );
         assert_eq!(dated[2].0, today + Days::new(2));
+    }
+
+    #[tokio::test]
+    async fn upcoming_label_keeps_original_and_setup_identity() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let mut item = premiere(
+            102,
+            Some((Utc::now().date_naive() + Days::new(1)).to_string()),
+        );
+        item.entry.format = "TV".into();
+        item.entry.title_english.clear();
+        item.entry.title_romaji = "Umi no Tabi 2nd Season".into();
+        let mut exact=crate::services::anilist::parse_media_node(&serde_json::json!({
+            "id":102,"title":{"english":"The Second Voyage"},
+            "relations":{"edges":[{"relationType":"PREQUEL","node":{
+                "id":101,"type":"ANIME","format":"TV","title":{"english":"Sea Voyage","romaji":"Umi no Tabi"}
+            }}]}
+        })).unwrap();
+        item.relations = Some(exact.relations.clone());
+        sqlx::query("INSERT INTO premiere_discovery(id,entries,refreshed_at,failed) VALUES(1,?,unixepoch(),0)")
+            .bind(serde_json::json!([item]).to_string()).execute(&db).await.unwrap();
+        let view = AddPage::new(&config::Config::default(), String::new(), "al", None);
+        let rows = load(&state, &view).await;
+        assert_eq!(rows[0].title, "Sea Voyage · Season 2");
+        assert_eq!(rows[0].subtitle, "Umi no Tabi 2nd Season");
+        assert_eq!(rows[0].href, view.franchise_path(102));
+        assert!(
+            saved_hit(&db, 102)
+                .await
+                .unwrap()
+                .entry
+                .title_english
+                .is_empty()
+        );
+        exact.relations.clear();
+        crate::models::metadata_cache::upsert_provider(&db, 102, None, &exact)
+            .await
+            .unwrap();
+        assert_eq!(load(&state, &view).await[0].title, "The Second Voyage");
     }
 
     #[tokio::test]

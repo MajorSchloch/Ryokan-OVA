@@ -25,6 +25,7 @@ mod episode_pack_fallback;
 pub(crate) mod evidence;
 mod numeric_title;
 mod pack_detection;
+mod pack_discovery;
 mod provenance;
 mod published_packs;
 mod related_identity;
@@ -996,6 +997,7 @@ async fn collect_scored_batches_for_target_filtered(
         crate::services::indexers::search_categories(&detail.format, detail.is_adult);
     let automatic_sources = crate::services::source_numbering::loader::Resolver::default();
     let direct_pack_aliases = collect_aliases(detail);
+    let window = lookups.and_then(|scope| scope.discovery.as_deref());
     let holds = std::sync::Mutex::new(holds);
     let ctx = AutoQueryCtx {
         holds: &holds,
@@ -1005,7 +1007,8 @@ async fn collect_scored_batches_for_target_filtered(
         direct_pack_aliases: verify_packs.then_some(direct_pack_aliases.as_slice()),
         provider_numbering: None,
         allow_single_episode_pack,
-        automatic_sources: &automatic_sources,
+        window,
+        automatic_sources: window.map_or(&automatic_sources, |w| &w.early),
         source_checks,
         numbering_target: target,
         availability: require_verbatim.then_some(&availability),
@@ -1152,6 +1155,7 @@ async fn collect_scored_batches_for_target_filtered(
         &mut candidates,
         ctx.eligible,
         require_verbatim,
+        window,
     )
     .await;
 
@@ -1325,8 +1329,11 @@ async fn collect_scored_batches_for_target_filtered(
             &aliases,
             &sibling_precompute,
             config,
-            lookups.and_then(|l| l.retry.as_ref()).map_or(0, |r| r.turn),
+            lookups.map_or(0, BatchLookups::lookup_turn),
         );
+        if let Some(window) = window {
+            window.prioritize_unseen(&mut scored);
+        }
     }
     if require_verbatim {
         scored =
@@ -1576,6 +1583,7 @@ async fn collect_scored_for_target_filtered(
         receive_only_backfill: false,
         provider_numbering: provider_numbering.as_ref(),
         allow_single_episode_pack: false,
+        window: None,
         automatic_sources: &automatic_sources,
         source_checks: Some(source_checks),
         numbering_target: target,
@@ -2090,6 +2098,7 @@ struct AutoQueryCtx<'a> {
     direct_pack_aliases: Option<&'a [String]>,
     provider_numbering: Option<&'a crate::services::release_numbering::ProviderNumbering>,
     allow_single_episode_pack: bool,
+    window: Option<&'a pack_discovery::Window>,
     automatic_sources: &'a crate::services::source_numbering::loader::Resolver,
     source_checks: Option<SourceIdentityChecks>,
     numbering_target: &'a SearchTarget,
@@ -2351,11 +2360,21 @@ async fn run_queries_with_indexer_probes(
     // re-classifying it (an anitomy parse plus the alias loop) each
     // time is pure waste.
     let mut rejected_here: HashSet<String> = HashSet::new();
-    for resp in responses {
-        let results = match resp {
-            Ok(results) => results,
-            Err(_) => continue,
-        };
+    // Curated sources can consume a publication lookup before ranking.
+    // Order this phase together so a fast response full of previous holds
+    // cannot exhaust the window before a later alias gets a chance.
+    let responses = if let Some(window) = ctx.window {
+        let mut results: Vec<_> = responses.into_iter().flatten().flatten().collect();
+        window.rotate_ties(
+            &mut results,
+            crate::services::source_numbering::loader::MAX_PUBLICATIONS,
+        );
+        window.prioritize_unseen(&mut results);
+        vec![Ok(results)]
+    } else {
+        responses
+    };
+    for results in responses.into_iter().flatten() {
         for mut result in results {
             if ctx
                 .availability
@@ -4855,6 +4874,68 @@ mod episode_set_tests {
         assert!(full < priority("S01", "720"));
         assert!(priority("S01", "1080") < priority("Season 2", "1080"));
         assert!(priority("S01", "1080") < priority("(01-06)", "1080"));
+    }
+
+    #[tokio::test]
+    async fn scheduled_lookups_progress_past_evicted_hashes_and_ranking_changes() {
+        let db = crate::test_support::in_memory_pool().await;
+        let sid = crate::test_support::seed_series(&db, 701, "Quiet Horizon").await;
+        let detail = super::tests::detail(701, "Quiet Horizon", "", "");
+        let aliases = collect_aliases(&detail);
+        let siblings = SiblingRejectPrecompute::build(&aliases, &[]);
+        let mut visited = HashSet::new();
+        for turn in 0..36 {
+            let mut rows: Vec<_> = (0..100)
+                .map(|n| {
+                    let mut row = hit("Quiet Horizon (01-12)", 100 - n, true);
+                    row.info_hash = format!("{n:040x}");
+                    row.match_provenance = Some(MatchProvenance {
+                        kind: MatchKind::Verbatim,
+                        phase: MatchPhase::Primary,
+                        alias: String::new(),
+                        ratio: 1.0,
+                    });
+                    row
+                })
+                .collect();
+            let mut scope = BatchLookups::default();
+            scope.resume_discovery(&db, sid, 701, 0).await.unwrap();
+            if turn == 1 {
+                rows.swap(1, 3);
+            }
+            published_packs::order_lookups(
+                &detail,
+                &mut rows,
+                &aliases,
+                &siblings,
+                &Config::default(),
+                scope.lookup_turn(),
+            );
+            let window = scope.discovery.as_ref().unwrap();
+            window.prioritize_unseen(&mut rows);
+            for row in &rows[..3] {
+                if turn == 1 {
+                    assert!(!visited.contains(&row.info_hash));
+                }
+                window.note_unmarked(&row.info_hash);
+                visited.insert(row.info_hash.clone());
+            }
+            scope.finish_discovery(&db).await.unwrap();
+        }
+        assert_eq!(visited.len(), 100);
+        for (provider, grab) in [(702, 0), (701, 1)] {
+            let mut other = BatchLookups::default();
+            other
+                .resume_discovery(&db, sid, provider, grab)
+                .await
+                .unwrap();
+            assert_eq!(other.lookup_turn(), 0);
+            let mut probe = hit("Quiet Horizon", 1, true);
+            for hash in &visited {
+                probe.info_hash.clone_from(hash);
+                assert_eq!(other.discovery.as_ref().unwrap().last_seen(&probe), None);
+            }
+        }
     }
 
     #[test]

@@ -232,6 +232,7 @@ pub async fn record(
 pub(crate) async fn rotate(
     db: &SqlitePool,
     old: &super::GrabbedTorrent,
+    check: crate::services::upgrade::rejected::Check,
     hash: &str,
     title: &str,
     mapping: &crate::services::release_numbering::ReleaseMapping,
@@ -247,7 +248,7 @@ pub(crate) async fn rotate(
         Some(mapping),
         None,
         source,
-        Some(old),
+        Some((old, check)),
     )
     .await?
     .ok_or_else(|| fail("the alternative transfer was not recorded"))
@@ -264,7 +265,10 @@ async fn record_inner(
     mapping: Option<&crate::services::release_numbering::ReleaseMapping>,
     replacement: Option<i32>,
     source: SourceRef<'_>,
-    rotating: Option<&super::GrabbedTorrent>,
+    rotating: Option<(
+        &super::GrabbedTorrent,
+        crate::services::upgrade::rejected::Check,
+    )>,
 ) -> Result<Option<SavedGrab>, sqlx::Error> {
     if mapping.is_some_and(|map| map.usenet_mirror().is_some())
         && (source.client_id.is_none()
@@ -275,7 +279,7 @@ async fn record_inner(
         ));
     }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(old) = rotating {
+    if let Some((old, check)) = rotating {
         let saved: Option<String> = sqlx::query_scalar(
             "SELECT release_mapping FROM grabbed_torrents WHERE id=?1 AND hash=?2 AND grabbed_at=?3
             AND state=?4 AND (state='failed' OR completed_seen_at IS NULL) AND coalesce(verification,'') IN ('','unverifiable')
@@ -307,7 +311,7 @@ async fn record_inner(
             return Err(fail("old upgrade selection changed"));
         }
         let released = if old.state == "failed" {
-            crate::services::upgrade::rejected::current(&mut tx, old).await?
+            crate::services::upgrade::rejected::current(&mut tx, old, check).await?
         } else {
             old.state == "pending"
                 && crate::services::receive_only::stranded::available(

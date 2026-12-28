@@ -19,6 +19,7 @@ pub(crate) struct Resolver {
     catalogue: OnceCell<Result<BTreeMap<i64, AnimeDetail>, String>>,
     evidence: Mutex<InterpretationCache>,
     publications: Mutex<PublicationCache>,
+    deferred: std::sync::atomic::AtomicBool,
 }
 
 async fn catalogue(db: &SqlitePool) -> Result<BTreeMap<i64, AnimeDetail>, String> {
@@ -373,6 +374,24 @@ impl Resolver {
         ))
     }
 
+    // Only real publication attempts can move a candidate behind its peers.
+    // Repeated visits to the same manifest and budget holds never count.
+    pub(crate) async fn spent_window(&self) -> Vec<String> {
+        if !self.deferred.load(std::sync::atomic::Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let mut hashes: Vec<_> = self
+            .publications
+            .lock()
+            .await
+            .keys()
+            .map(|(h, _)| h.clone())
+            .collect();
+        hashes.sort();
+        hashes.dedup();
+        hashes
+    }
+
     async fn publication(&self, hash: &str, url: &str) -> Result<nyaa::PublishedFiles, String> {
         let key = (hash.to_owned(), url.to_owned());
         let mut publications = self.publications.lock().await;
@@ -380,6 +399,8 @@ impl Resolver {
             return result.clone();
         }
         if publications.len() >= MAX_PUBLICATIONS {
+            self.deferred
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(fail(
                 "automatic source evidence budget reached; source remains on hold",
             ));
