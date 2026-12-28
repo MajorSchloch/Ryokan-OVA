@@ -11,7 +11,7 @@ use sqlx::SqlitePool;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio::sync::{Mutex, OnceCell};
 
-const MAX_PUBLICATIONS: usize = 3;
+pub(crate) const MAX_PUBLICATIONS: usize = 3;
 type InterpretationCache = HashMap<String, Result<AutomaticInterpretation, String>>;
 type PublicationCache = HashMap<(String, String), Result<nyaa::PublishedFiles, String>>;
 #[derive(Default)]

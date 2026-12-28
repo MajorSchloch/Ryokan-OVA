@@ -465,6 +465,10 @@ pub struct ReleaseMapping {
     grouped_upgrade: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stranded_upgrade: bool,
+    /// Exact imported grab generation. Never reinterpret a disappeared
+    /// paused parent as a fresh source after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) paused_parent: Option<(i64, String)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     missing_backfill: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -510,6 +514,7 @@ impl ReleaseMapping {
             bound_source: None,
             grouped_upgrade: false,
             stranded_upgrade: false,
+            paused_parent: None,
             missing_backfill: false,
             usenet_mirror: None,
         };
@@ -585,6 +590,11 @@ impl ReleaseMapping {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if let Some((id, at)) = &self.paused_parent
+            && (!self.stranded_upgrade || *id <= 0 || at.is_empty())
+        {
+            return Err("Episode mapping: invalid stopped parent".into());
+        }
         if matches!(
             self.basis,
             NumberingBasis::ProviderSeason | NumberingBasis::MovieSpecial
@@ -855,6 +865,7 @@ impl ReleaseMapping {
             bound_source: Some(proof.clone()),
             grouped_upgrade: false,
             stranded_upgrade: false,
+            paused_parent: None,
             missing_backfill: false,
             usenet_mirror: None,
         };
@@ -1241,6 +1252,7 @@ impl NumberingContext {
             bound_source: None,
             grouped_upgrade: false,
             stranded_upgrade: false,
+            paused_parent: None,
             missing_backfill: false,
             usenet_mirror: None,
         };
@@ -1301,6 +1313,7 @@ impl NumberingContext {
             bound_source: None,
             grouped_upgrade: false,
             stranded_upgrade: false,
+            paused_parent: None,
             missing_backfill: false,
             usenet_mirror: None,
         };
@@ -1616,8 +1629,11 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 && upgrade_proofs
                     .as_ref()
                     .is_some_and(|(scope, _)| scope.receive_only_backfill)
-                && let Ok(Some(mapping)) =
-                    bound_mapping_for_source(db, &candidate.info_hash, detail.id).await
+                // Only check existing ownership here. apply_reviewed_source below
+                // refreshes the publication before accepting its current mapping.
+                && let Ok(Some(saved)) =
+                    crate::models::source_numbering::lookup_exact(db, &candidate.info_hash, detail.id).await
+                && let Ok(mapping) = ReleaseMapping::from_bound_source(&saved.proof)
             {
                 crate::services::receive_only::eligible(db, Some(&mapping), false).await
             } else {

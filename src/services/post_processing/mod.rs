@@ -4889,6 +4889,10 @@ pub async fn run_once(state: &AppState) {
         return;
     }
 
+    if let Err(error) = super::upgrade::rejected::poll(state, &cfg).await {
+        tracing::warn!(%error, "Could not check rejected private upgrades");
+    }
+
     let pending = match grabbed_torrents::get_all_pending(&state.db).await {
         Ok(p) => p,
         Err(e) => {

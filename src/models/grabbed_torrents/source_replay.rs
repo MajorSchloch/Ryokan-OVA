@@ -227,7 +227,8 @@ pub async fn record(
 }
 
 /// Atomically hand the exact same upgrade slots to an independently proved
-/// receive-only job. The caller has parked the old request under the worker lock.
+/// receive-only job. A dry request must be parked under the worker lock.
+/// A rejected transfer is already terminal and its files stay untouched.
 pub(crate) async fn rotate(
     db: &SqlitePool,
     old: &super::GrabbedTorrent,
@@ -276,13 +277,13 @@ async fn record_inner(
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(old) = rotating {
         let saved: Option<String> = sqlx::query_scalar(
-            "SELECT release_mapping FROM grabbed_torrents WHERE id=? AND state='pending'
-            AND completed_seen_at IS NULL AND coalesce(verification,'') IN ('','unverifiable')
+            "SELECT release_mapping FROM grabbed_torrents WHERE id=?1 AND hash=?2 AND grabbed_at=?3
+            AND state=?4 AND (state='failed' OR completed_seen_at IS NULL) AND coalesce(verification,'') IN ('','unverifiable')
             AND NOT EXISTS(SELECT 1 FROM grabbed_torrent_series WHERE grab_id=?1)
             AND NOT EXISTS(SELECT 1 FROM episode_edition_reviews WHERE grab_id=?1)
             AND NOT EXISTS(SELECT 1 FROM reviewed_pack_plans WHERE grab_id=?1)",
         )
-        .bind(old.id)
+        .bind(old.id).bind(&old.hash).bind(&old.grabbed_at).bind(&old.state)
         .fetch_optional(&mut *tx)
         .await?
         .flatten();
@@ -302,17 +303,25 @@ async fn record_inner(
             || !hash.starts_with("receive-")
             || mapping.is_none_or(|m| !m.stranded_upgrade() || m.episodes() != episodes)
             || proof.episodes() != episodes
-            || !crate::services::receive_only::stranded::available(
-                &mut tx,
-                series_id,
-                client_id,
-                proof,
-                Some(old.id),
-            )
-            .await
-            .map_err(|e| fail(&e))?
-            || !super::finish_failed_in(&mut tx, old, super::stalled::REASON).await?
         {
+            return Err(fail("old upgrade selection changed"));
+        }
+        let released = if old.state == "failed" {
+            crate::services::upgrade::rejected::current(&mut tx, old).await?
+        } else {
+            old.state == "pending"
+                && crate::services::receive_only::stranded::available(
+                    &mut tx,
+                    series_id,
+                    client_id,
+                    &decision,
+                    Some(old.id),
+                )
+                .await
+                .map_err(|e| fail(&e))?
+                && super::finish_failed_in(&mut tx, old, super::stalled::REASON).await?
+        };
+        if !released {
             return Err(fail("old upgrade is no longer safe to rotate"));
         }
     }
@@ -326,7 +335,7 @@ async fn record_inner(
         if decision.stranded_upgrade() {
             if episodes != proof.episodes()
                 || !crate::services::receive_only::stranded::available(
-                    &mut tx, series_id, client_id, proof, None,
+                    &mut tx, series_id, client_id, decision, None,
                 )
                 .await
                 .map_err(|e| fail(&e))?

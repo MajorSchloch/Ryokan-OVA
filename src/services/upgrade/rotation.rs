@@ -1,5 +1,5 @@
-//! A dry private upgrade can change source, never transport. Keep the current
-//! claim until an exact, public alternative for every slot is ready to publish.
+//! A dry or definitively rejected private upgrade can change source, never
+//! transport. Exchange the exact selection only when its proof is current.
 use super::*;
 use crate::models::grabbed_torrents::{self, GrabbedTorrent, source_replay};
 use crate::services::{
@@ -11,7 +11,11 @@ use crate::services::{
 
 pub(super) static SEARCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub(in crate::services) fn schedule(state: &AppState, grab: &GrabbedTorrent, status: Progress) {
+pub(in crate::services) fn schedule(
+    state: &AppState,
+    grab: &GrabbedTorrent,
+    status: Option<Progress>,
+) {
     // open() runs inside the import lock. Indexer and publisher requests
     // must not delay imports or take the dispatch locks in reverse order.
     let Ok(guard) = SEARCH.try_lock() else { return };
@@ -19,13 +23,23 @@ pub(in crate::services) fn schedule(state: &AppState, grab: &GrabbedTorrent, sta
     let grab = grab.clone();
     tokio::spawn(async move {
         let _guard = guard;
+        let rejected = status.is_none();
         if let Err(error) = retry(&state, &grab, status).await {
             tracing::warn!(grab_id=grab.id,%error,"Receive-only alternate check interrupted");
+        }
+        // A newer attempt has different receipts. A crash before this write
+        // leaves the old check due, with pending ownership still protected.
+        if rejected
+            && !crate::services::shutdown::stopping()
+            && let Ok(mut db) = state.db.acquire().await
+            && let Err(error) = rejected::checked(&mut db, &grab).await
+        {
+            tracing::warn!(grab_id=grab.id,%error,"Could not finish alternate check");
         }
     });
 }
 
-fn enabled(cfg: &config::Config) -> bool {
+pub(super) fn enabled(cfg: &config::Config) -> bool {
     cfg.upgrade_search_enabled
         && cfg.auto_redownload_failed
         && cfg.nyaa_enabled
@@ -34,7 +48,11 @@ fn enabled(cfg: &config::Config) -> bool {
         && !cfg.media_root.trim().is_empty()
 }
 
-async fn retry(state: &AppState, grab: &GrabbedTorrent, status: Progress) -> Result<(), String> {
+async fn retry(
+    state: &AppState,
+    grab: &GrabbedTorrent,
+    status: Option<Progress>,
+) -> Result<(), String> {
     let db = &state.db;
     let sid = grab.series_id;
     let settings = config::get_config(db)
@@ -50,13 +68,39 @@ async fn retry(state: &AppState, grab: &GrabbedTorrent, status: Progress) -> Res
         .filter(|m| m.stranded_upgrade())
         .ok_or("Missing private upgrade decision")?;
     let proof = receive_only_client::proof_for(&grab.hash, &old)?.clone();
-    let key = grab.hash.clone();
-    let window = status.clone();
-    if !tokio::task::spawn_blocking(move || turn::claim_search(&key, &proof, &window))
-        .await
-        .map_err(|e| e.to_string())??
-    {
+    if proof.episodes() != grab.episode_numbers {
         return Ok(());
+    }
+    if let Some(window) = status.clone() {
+        let key = grab.hash.clone();
+        if !tokio::task::spawn_blocking(move || turn::claim_search(&key, &proof, &window))
+            .await
+            .map_err(|e| e.to_string())??
+        {
+            return Ok(());
+        }
+    } else {
+        receive_only_client::completed_rejection(&grab.hash, &proof).await?;
+        if crate::services::recent_episodes::release_on_hold(db, sid)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            logger::info(
+                db,
+                LogCategory::AutoSearch,
+                "Rejected pack retry paused at the release failure limit",
+                &format!("series={sid}, grab={}", grab.id),
+            )
+            .await;
+            return Ok(());
+        }
+        let mut connection = db.acquire().await.map_err(|e| e.to_string())?;
+        if !rejected::current(&mut connection, grab)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
     }
     let row = series::get_by_id(db, sid)
         .await
@@ -101,10 +145,13 @@ async fn retry(state: &AppState, grab: &GrabbedTorrent, status: Progress) -> Res
     }
     // The client IDs for worker jobs are synthetic. Exclude the real hashes,
     // including prior attempts even when they were published under other URLs.
-    let mut skipped: HashSet<String> = sqlx::query_scalar::<_, String>(
+    let skipped: HashSet<String> = sqlx::query_scalar::<_, String>(
         "SELECT lower(json_extract(release_mapping,'$.bound_source.info_hash')) FROM grabbed_torrents
-         WHERE series_id=? AND hash LIKE 'receive-%' AND json_extract(release_mapping,'$.bound_source.info_hash') IS NOT NULL")
-        .bind(sid)
+         WHERE series_id=?1 AND hash LIKE 'receive-%' AND json_extract(release_mapping,'$.bound_source.info_hash') IS NOT NULL
+         UNION SELECT lower(hash) FROM grabbed_torrents
+         WHERE series_id=?1 AND state='imported' AND EXISTS (
+           SELECT 1 FROM json_each(episode_numbers) WHERE value IN (SELECT value FROM json_each(?2)))")
+        .bind(sid).bind(serde_json::json!(wanted).to_string())
         .fetch_all(db)
         .await
         .map_err(|e| e.to_string())?
@@ -112,7 +159,15 @@ async fn retry(state: &AppState, grab: &GrabbedTorrent, status: Progress) -> Res
         .collect();
     let cfs = state.custom_formats.read().await.clone();
     let availability = Policy::load(&cfg, &state.indexers).await;
-    let lookups = auto_search::BatchLookups::default();
+    let replacing = status.as_ref().map(|_| grab.id);
+    let lookups = auto_search::BatchLookups::private_retry(auto_search::PrivateRetry {
+        turn: status
+            .as_ref()
+            .map_or(0, |report| report.idle_turns.saturating_sub(3)),
+        wanted: wanted.clone(),
+        excluded: skipped,
+        replacing,
+    });
     let (client, client_id) = state
         .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
         .await
@@ -120,50 +175,43 @@ async fn retry(state: &AppState, grab: &GrabbedTorrent, status: Progress) -> Res
     if Some(client_id) != grab.download_client_id || client.protocol() != "torrent" {
         return Ok(());
     }
-    for _ in 0..3 {
-        let eligible = |ep: i32, result: &nyaa::SearchResult, incoming: &ClassificationResult| {
-            let Some((_, existing)) = targets
-                .iter()
-                .find(|(t, _)| matches!(t,auto_search::SearchTarget::Episode(n) if *n==ep))
-            else {
-                return false;
-            };
-            result.indexer_id.is_none()
-                && result.replay_episodes.is_none()
-                && !skipped.contains(&result.info_hash.to_ascii_lowercase())
-                && availability.allows_result(result)
-                && !observed.is_installed_special(ep, result)
-                && judge_replacement_file(
-                    &requirements,
-                    observed.files.get(&ep),
-                    existing,
-                    tags.get(&ep),
-                    files.iter().find(|f| f.holds(ep)),
-                    incoming,
-                    result,
-                )
-                .is_ok()
+    let eligible = |ep: i32, result: &nyaa::SearchResult, incoming: &ClassificationResult| {
+        let Some((_, existing)) = targets
+            .iter()
+            .find(|(t, _)| matches!(t,auto_search::SearchTarget::Episode(n) if *n==ep))
+        else {
+            return false;
         };
-        let (candidate, _) = auto_search::find_episode_batch_fallback(
-            db,
-            &detail,
-            &cfg,
-            &auto_search::SearchTarget::Episode(first),
-            &cfs,
-            &state.indexers,
-            Some(&|r, c| eligible(first, r, c)),
-            Some(&lookups),
-            Some(&eligible),
-            &[],
-            None,
-        )
-        .await;
-        let Some(result) = candidate else {
-            break;
-        };
-        if !skipped.insert(result.info_hash.to_ascii_lowercase()) {
-            break;
-        }
+        result.indexer_id.is_none()
+            && result.replay_episodes.is_none()
+            && availability.allows_result(result)
+            && !observed.is_installed_special(ep, result)
+            && judge_replacement_file(
+                &requirements,
+                observed.files.get(&ep),
+                existing,
+                tags.get(&ep),
+                files.iter().find(|f| f.holds(ep)),
+                incoming,
+                result,
+            )
+            .is_ok()
+    };
+    let (choices, _) = auto_search::find_episode_batch_choices(
+        db,
+        &detail,
+        &cfg,
+        &auto_search::SearchTarget::Episode(first),
+        &cfs,
+        &state.indexers,
+        Some(&|r, c| eligible(first, r, c)),
+        Some(&lookups),
+        Some(&eligible),
+        &[],
+        None,
+    )
+    .await;
+    for result in choices {
         let Some(mapping) = result
             .release_mapping
             .as_ref()
@@ -182,16 +230,35 @@ async fn retry(state: &AppState, grab: &GrabbedTorrent, status: Progress) -> Res
             continue;
         };
         let url = auto_search::verified_source::grab_url(&result, false);
-        if url.is_empty() || !client.confirms_torrent_absent(&proof.info_hash).await? {
+        if url.is_empty() {
             continue;
         }
         // A bad listing must not exhaust the entire window. Nothing has
         // been written or submitted, so another distinct candidate is safe.
         let inspect = async {
+            let mut decision = mapping.clone().into_stranded_upgrade()?;
+            if !client.confirms_torrent_absent(&proof.info_hash).await? {
+                let mut connection = db.acquire().await.map_err(|e| e.to_string())?;
+                let parent = receive_only::verified_parent(&mut connection, proof, true, replacing)
+                    .await?
+                    .filter(|p| p.client == client_id)
+                    .ok_or("Existing torrent is not a disjoint stopped import")?;
+                decision.paused_parent = Some(parent.generation);
+            } else {
+                grabbed_torrents::ensure_automatic_compatibility(
+                    db,
+                    &proof.info_hash,
+                    detail.id,
+                    Some(mapping),
+                )
+                .await?;
+            }
             let metadata = nyaa::fetch_recovery_metainfo(publication, &proof.info_hash).await?;
             source_numbering::loader::refresh(db, proof).await?;
             let request = receive_only::request_for(proof, &metadata)?;
-            let decision = mapping.clone().into_stranded_upgrade()?;
+            if decision.paused_parent.is_some() {
+                receive_only::verify_paused_files(db, client.as_ref(), proof, &request).await?;
+            }
             Ok::<_, String>((metadata, request, decision))
         };
         let (metadata, request, decision) = match inspect.await {
@@ -252,25 +319,43 @@ async fn retry(state: &AppState, grab: &GrabbedTorrent, status: Progress) -> Res
                 Protocol::Torrent,
             )
             .await
-            || !current_client
-                .confirms_torrent_absent(&proof.info_hash)
-                .await?
         {
             return Ok(());
         }
-        grabbed_torrents::ensure_automatic_compatibility(
-            db,
-            &proof.info_hash,
-            detail.id,
-            Some(mapping),
-        )
-        .await?;
+        if decision.paused_parent.is_some() {
+            receive_only::verify_paused_files(db, current_client.as_ref(), proof, &request).await?;
+        } else {
+            if !current_client
+                .confirms_torrent_absent(&proof.info_hash)
+                .await?
+            {
+                return Ok(());
+            }
+            grabbed_torrents::ensure_automatic_compatibility(
+                db,
+                &proof.info_hash,
+                detail.id,
+                Some(mapping),
+            )
+            .await?;
+        }
         let worker = receive_only::stage(proof, metadata, request, true).await?;
-        let old_proof = receive_only_client::proof_for(&grab.hash, &old)?.clone();
-        let old_key = grab.hash.clone();
-        let _lock = tokio::task::spawn_blocking(move || turn::park(&old_key, &old_proof, &status))
-            .await
-            .map_err(|e| e.to_string())??;
+        let _lock = if let Some(status) = status.clone() {
+            let old_proof = receive_only_client::proof_for(&grab.hash, &old)?.clone();
+            let old_key = grab.hash.clone();
+            Some(
+                tokio::task::spawn_blocking(move || turn::park(&old_key, &old_proof, &status))
+                    .await
+                    .map_err(|e| e.to_string())??,
+            )
+        } else {
+            receive_only_client::completed_rejection(
+                &grab.hash,
+                receive_only_client::proof_for(&grab.hash, &old)?,
+            )
+            .await?;
+            None
+        };
         let saved = source_replay::rotate(
             db,
             grab,
@@ -309,7 +394,7 @@ async fn retry(state: &AppState, grab: &GrabbedTorrent, status: Progress) -> Res
         logger::info(
             db,
             LogCategory::Grab,
-            "Switched idle receive-only upgrade to another verified pack",
+            "Switched receive-only upgrade to another verified pack",
             &format!(
                 "series={sid}, old={}, new={}, episodes={wanted:?}",
                 grab.id, saved.id
@@ -321,7 +406,8 @@ async fn retry(state: &AppState, grab: &GrabbedTorrent, status: Progress) -> Res
     logger::info(
         db,
         LogCategory::AutoSearch,
-        "No eligible alternative pack. Keeping receive-only retry.",
+        if status.is_some() { "No eligible alternative pack. Keeping receive-only retry." }
+        else { "No eligible alternative for rejected pack. Installed files kept for the next upgrade scan." },
         &format!("series={sid}, grab={}", grab.id),
     )
     .await;

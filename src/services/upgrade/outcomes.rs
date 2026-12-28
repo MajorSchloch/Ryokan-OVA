@@ -58,6 +58,7 @@ pub(crate) enum ImportRejection {
     DialogueAudio,
     Resolution,
     TargetAudio,
+    BelowTarget,
     MediaRequirements,
     Edition,
 }
@@ -95,6 +96,7 @@ impl ImportRejection {
             Self::DialogueAudio => "dialogue_audio",
             Self::Resolution => "resolution",
             Self::TargetAudio => "target_audio",
+            Self::BelowTarget => "below_target",
             Self::MediaRequirements => "media_requirements",
             Self::Edition => "edition",
         }
@@ -124,6 +126,9 @@ impl Recorded {
                 Some("subtitles") => return "The replacement failed the selectable subtitle check.",
                 Some("dialogue_audio") => return "The replacement failed the dialogue audio check.",
                 Some("resolution") => return "The replacement was below the minimum resolution.",
+                Some("below_target") => {
+                    return "The replacement did not reach the configured upgrade target.";
+                }
                 Some("target_audio") => {
                     return "The replacement failed the good enough audio check.";
                 }
@@ -151,6 +156,13 @@ impl Recorded {
             "no_client" => "No download client is available for this source.",
             "client_error" => "The download client could not start the upgrade.",
             "metadata_unavailable" => "Could not verify release metadata for the upgrade.",
+            "pack_rejected" => {
+                "Another file failed verification. Ryokan kept the installed files and will check for another pack."
+            }
+            "pack_retry_checked" => {
+                "Another file failed verification. No replacement was queued. The next upgrade scan can try again."
+            }
+            "pack_failed" => "The receive-only transfer failed. The installed files were kept.",
             "queued" => match (self.grab_state.as_deref(), self.failure_reason.as_deref()) {
                 (_, Some("requirements_rejected")) => {
                     "The replacement failed the file requirements."
@@ -315,6 +327,44 @@ mod tests {
     use super::*;
     use crate::models::{grabbed_torrents, series};
     use crate::test_support::{in_memory_pool, seed_grabbed_torrent, seed_series};
+
+    #[tokio::test]
+    async fn rejected_pack_does_not_blame_uninspected_episodes_or_reopen_worker_errors() {
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 701, "Example").await;
+        let release = series::get_by_id(&db, sid).await.unwrap().unwrap();
+        for (hash, file_rejection) in [
+            ("receive-00000000000000000000000000000001", true),
+            ("receive-00000000000000000000000000000002", false),
+        ] {
+            let id = seed_grabbed_torrent(&db, sid, hash, "Pack", &[1, 2]).await;
+            sqlx::query(r#"UPDATE grabbed_torrents SET release_mapping='{"stranded_upgrade":true}' WHERE id=?"#)
+                .bind(id).execute(&db).await.unwrap();
+            let grab = grabbed_torrents::get_by_id(&db, id).await.unwrap().unwrap();
+            record(
+                &db,
+                &release,
+                &[(1, Outcome::Queued(id)), (2, Outcome::Queued(id))],
+            )
+            .await
+            .unwrap();
+            if file_rejection {
+                record_import_rejection(&db, &grab, 701, &[2], ImportRejection::Subtitles)
+                    .await
+                    .unwrap();
+            }
+            grabbed_torrents::reject_receive_only(&db, &grab, "Rejected")
+                .await
+                .unwrap();
+            let rows = latest(&db, &[sid]).await.unwrap();
+            if file_rejection {
+                assert!(rows[&(sid, 1)].reason.contains("Another file"));
+                assert!(rows[&(sid, 2)].reason.contains("subtitle"));
+            } else {
+                assert!(rows.values().all(|r| r.reason.contains("transfer failed")));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn history_groups_final_outcomes_without_counting_checkpoints() {

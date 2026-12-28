@@ -52,9 +52,9 @@ pub use aliases::{
     matches_target, names_more_than_the_series, normalize_title, sequel_variant_aliases,
     token_overlap_ratio, token_set, with_alternate_titles,
 };
-pub(crate) use batch_lookups::{BatchLookups, ProviderResponses};
+pub(crate) use batch_lookups::{BatchLookups, PrivateRetry, ProviderResponses};
 pub(crate) use episode_pack_fallback::{
-    AdditionalPackEpisodes, find_episode_batch_fallback, find_finished_backfill_packs,
+    AdditionalPackEpisodes, find_episode_batch_choices, find_finished_backfill_packs,
     find_single_episode_batch_fallback, finished_backfill_selection,
 };
 pub(crate) use numeric_title::TitleNumberEvidence;
@@ -945,6 +945,12 @@ async fn collect_scored_batches_for_target_filtered(
     // the target's alias tokens.
     let mut holds = CandidateHolds::default();
     for mut result in seadex_payload.candidates {
+        if lookups
+            .and_then(|l| l.retry.as_ref())
+            .is_some_and(|r| r.excluded.contains(&result.info_hash.to_ascii_lowercase()))
+        {
+            continue;
+        }
         if require_verbatim && !availability.allows_result(&result) {
             continue;
         }
@@ -977,7 +983,13 @@ async fn collect_scored_batches_for_target_filtered(
 
     let categories = nyaa_search_categories(config, &detail.format);
     let indexers_arc = indexers_cache.read().await.clone();
-    let indexers: &[std::sync::Arc<dyn crate::services::indexers::Indexer>] = &indexers_arc[..];
+    // A receive-only retry can only dispatch a direct publication.
+    let indexers: &[std::sync::Arc<dyn crate::services::indexers::Indexer>] =
+        if lookups.is_some_and(|l| l.retry.is_some()) {
+            &[]
+        } else {
+            &indexers_arc[..]
+        };
 
     let fuzzy_rejected = std::sync::Mutex::new(Vec::new());
     let indexer_categories =
@@ -988,6 +1000,7 @@ async fn collect_scored_batches_for_target_filtered(
     let ctx = AutoQueryCtx {
         holds: &holds,
         responses: lookups.map(|l| l.responses.as_ref()),
+        excluded_packs: lookups.and_then(|l| l.retry.as_ref()).map(|r| &r.excluded),
         receive_only_backfill: lookups.is_some_and(|l| l.receive_only_backfill),
         direct_pack_aliases: verify_packs.then_some(direct_pack_aliases.as_slice()),
         provider_numbering: None,
@@ -1301,19 +1314,19 @@ async fn collect_scored_batches_for_target_filtered(
         });
     }
     let mut diagnostics = fuzzy_rejected.into_inner().unwrap_or_default();
-    if mode == BatchSearchMode::FinishedBackfill {
-        // The resolver can inspect only a few publications. Spend those
-        // lookups on plausible whole seasons before partial or sibling packs.
-        // Ties retain the existing resolution, score and seeder order.
-        scored.sort_by_cached_key(|candidate| {
-            published_packs::backfill_priority(
-                detail,
-                candidate,
-                &aliases,
-                &sibling_precompute,
-                config,
-            )
-        });
+    if matches!(
+        mode,
+        BatchSearchMode::FinishedBackfill | BatchSearchMode::UpgradeFallback
+    ) {
+        // Only prioritize lookup order. Proof and final ranking are unchanged.
+        published_packs::order_lookups(
+            detail,
+            &mut scored,
+            &aliases,
+            &sibling_precompute,
+            config,
+            lookups.and_then(|l| l.retry.as_ref()).map_or(0, |r| r.turn),
+        );
     }
     if require_verbatim {
         scored =
@@ -1330,7 +1343,10 @@ async fn collect_scored_batches_for_target_filtered(
             )
             .await;
     }
-    if mode == BatchSearchMode::FinishedBackfill {
+    if matches!(
+        mode,
+        BatchSearchMode::FinishedBackfill | BatchSearchMode::UpgradeFallback
+    ) {
         // Listing hints affect inspection only, never the winning proof.
         sort_automatic_candidates(&mut scored, config);
     }
@@ -1556,6 +1572,7 @@ async fn collect_scored_for_target_filtered(
         holds: &holds,
         direct_pack_aliases: None,
         responses: discovery.responses,
+        excluded_packs: None,
         receive_only_backfill: false,
         provider_numbering: provider_numbering.as_ref(),
         allow_single_episode_pack: false,
@@ -2068,6 +2085,7 @@ impl AutoQueryCtx<'_> {
 struct AutoQueryCtx<'a> {
     holds: &'a std::sync::Mutex<CandidateHolds>,
     responses: Option<&'a ProviderResponses>,
+    excluded_packs: Option<&'a HashSet<String>>,
     receive_only_backfill: bool,
     direct_pack_aliases: Option<&'a [String]>,
     provider_numbering: Option<&'a crate::services::release_numbering::ProviderNumbering>,
@@ -2351,6 +2369,12 @@ async fn run_queries_with_indexer_probes(
                 result.title.to_lowercase()
             };
             if seen.contains(&dedupe_key) || rejected_here.contains(&dedupe_key) {
+                continue;
+            }
+            if ctx
+                .excluded_packs
+                .is_some_and(|packs| packs.contains(&result.info_hash.to_ascii_lowercase()))
+            {
                 continue;
             }
             // SeaDex trusts its AniList-ID-based curation over any
@@ -4831,6 +4855,58 @@ mod episode_set_tests {
         assert!(full < priority("S01", "720"));
         assert!(priority("S01", "1080") < priority("Season 2", "1080"));
         assert!(priority("S01", "1080") < priority("(01-06)", "1080"));
+    }
+
+    #[test]
+    fn upgrade_lookups_start_with_matching_season_then_advance_each_budget() {
+        let detail = super::tests::detail(1, "Quiet Horizon Season 3 Part 2", "", "");
+        let aliases = collect_aliases(&detail);
+        let siblings = SiblingRejectPrecompute::build(&aliases, &[]);
+        let mut hits = vec![];
+        for phase in [MatchPhase::Franchise, MatchPhase::BatchProbe] {
+            for n in 0..6 {
+                let title = if n < 3 {
+                    "Quiet Horizon Season 2"
+                } else {
+                    "Quiet Horizon Season 3 Part 2"
+                };
+                let mut candidate = hit(title, 100 - n, true);
+                candidate.match_provenance = Some(MatchProvenance {
+                    kind: MatchKind::Fuzzy,
+                    phase,
+                    alias: String::new(),
+                    ratio: 1.0,
+                });
+                hits.push(candidate);
+            }
+        }
+        for turn in 0..3 {
+            let mut rows = hits.clone();
+            published_packs::order_lookups(
+                &detail,
+                &mut rows,
+                &aliases,
+                &siblings,
+                &Config::default(),
+                turn,
+            );
+            for phase in [MatchPhase::Franchise, MatchPhase::BatchProbe] {
+                let first: Vec<_> = rows
+                    .iter()
+                    .filter(|c| c.match_provenance.as_ref().unwrap().phase == phase)
+                    .take(3)
+                    .map(|c| c.score)
+                    .collect();
+                assert_eq!(
+                    first,
+                    if turn == 1 {
+                        vec![100, 99, 98]
+                    } else {
+                        vec![97, 96, 95]
+                    }
+                );
+            }
+        }
     }
 
     #[test]

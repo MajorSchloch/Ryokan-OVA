@@ -164,7 +164,7 @@ pub(crate) async fn find_single_episode_batch_fallback(
     missing: &[i32],
     range_checks: Option<&mut Vec<SearchResult>>,
 ) -> (Option<SearchResult>, Vec<String>) {
-    find_episode_batch_fallback(
+    let (choices, diagnostics) = find_episode_batch_choices(
         db,
         detail,
         config,
@@ -177,13 +177,14 @@ pub(crate) async fn find_single_episode_batch_fallback(
         missing,
         range_checks,
     )
-    .await
+    .await;
+    (choices.into_iter().next(), diagnostics)
 }
 
 /// A scheduled upgrade can narrow a full proof to several requested files.
 /// Missing episode recovery uses the same search with a single selection.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn find_episode_batch_fallback(
+pub(crate) async fn find_episode_batch_choices(
     db: &SqlitePool,
     detail: &AnimeDetail,
     config: &Config,
@@ -195,12 +196,12 @@ pub(crate) async fn find_episode_batch_fallback(
     additional: Option<AdditionalPackEpisodes<'_>>,
     missing: &[i32],
     range_checks: Option<&mut Vec<SearchResult>>,
-) -> (Option<SearchResult>, Vec<String>) {
+) -> (Vec<SearchResult>, Vec<String>) {
     let SearchTarget::Episode(episode) = *target else {
-        return (None, Vec::new());
+        return (Vec::new(), Vec::new());
     };
     if episode <= 0 || !published_packs::supports(detail) {
-        return (None, Vec::new());
+        return (Vec::new(), Vec::new());
     }
     let eligible_group = |candidate: &SearchResult, classified: &source::ClassificationResult| {
         additional.is_none_or(|allows| allows(episode, candidate, classified))
@@ -226,6 +227,8 @@ pub(crate) async fn find_episode_batch_fallback(
 
     let mut candidates = candidates;
     prefer_target_packs(&mut candidates, config);
+    let mut choices = Vec::new();
+    let retry = lookups.and_then(|l| l.retry.as_ref());
     let mut fetched = 0;
     for mut candidate in candidates {
         let existing = candidate
@@ -334,16 +337,47 @@ pub(crate) async fn find_episode_batch_fallback(
                 }
             }
         }
+        let mapping = candidate.release_mapping.as_ref();
+        if let Some(retry) = retry {
+            // A private rotation can never claim only part of its current selection.
+            let Some(proof) = mapping.and_then(ReleaseMapping::bound_source) else {
+                continue;
+            };
+            if proof.origin() != Ok(crate::services::source_numbering::ProofOrigin::AutomaticUnique)
+                || proof.episodes() != retry.wanted
+            {
+                continue;
+            }
+        }
         if let Err(reason) = grabbed_torrents::ensure_automatic_compatibility(
             db,
             &candidate.info_hash,
             detail.id,
-            candidate.release_mapping.as_ref(),
+            mapping,
         )
         .await
         {
-            diagnostics.push(reason);
-            continue;
+            let retained = if let Some(retry) = retry
+                && let Some(proof) = mapping.and_then(ReleaseMapping::bound_source)
+                && let Ok(mut connection) = db.acquire().await
+            {
+                matches!(
+                    crate::services::receive_only::verified_parent(
+                        &mut connection,
+                        proof,
+                        true,
+                        retry.replacing,
+                    )
+                    .await,
+                    Ok(Some(_))
+                )
+            } else {
+                false
+            };
+            if !retained {
+                diagnostics.push(reason);
+                continue;
+            }
         }
         let phase = candidate
             .match_provenance
@@ -356,9 +390,27 @@ pub(crate) async fn find_episode_batch_fallback(
                 MatchProvenance::reviewed_source(phase)
             },
         );
-        return (Some(candidate), super::dedupe_strings(diagnostics));
+        choices.push(candidate);
+        if retry.is_none()
+            || retry.is_some_and(|r| r.turn == 0 && choices.len() == PUBLICATION_LIMIT)
+        {
+            break;
+        }
     }
-    (None, super::dedupe_strings(diagnostics))
+    if let Some(retry) = retry {
+        // Cached proofs can outnumber this turn's native checks. Cycle
+        // through them too, so stale client entries cannot starve the rest.
+        next_inspection_window(&mut choices, retry.turn);
+    }
+    (choices, super::dedupe_strings(diagnostics))
+}
+
+fn next_inspection_window<T>(choices: &mut Vec<T>, turn: u32) {
+    if choices.len() > PUBLICATION_LIMIT {
+        let start = (turn as usize % choices.len().div_ceil(PUBLICATION_LIMIT)) * PUBLICATION_LIMIT;
+        choices.rotate_left(start);
+        choices.truncate(PUBLICATION_LIMIT);
+    }
 }
 
 fn select_upgrade_files(
@@ -399,6 +451,13 @@ fn prefer_target_packs(candidates: &mut [SearchResult], cfg: &Config) {
 mod tests {
     use super::*;
     use crate::services::source_numbering::tests::lagoon_proof;
+
+    #[test]
+    fn cached_proofs_cannot_hide_a_later_pack_when_native_checks_fail() {
+        let mut choices = vec![1, 2, 3, 4, 5];
+        next_inspection_window(&mut choices, 1);
+        assert_eq!(choices, vec![4, 5, 1]);
+    }
 
     #[test]
     fn finished_backfill_keeps_the_full_manifest_and_only_wanted_owner_files() {

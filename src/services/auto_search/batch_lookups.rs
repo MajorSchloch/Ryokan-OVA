@@ -54,15 +54,31 @@ impl PackCheck<'_> {
 const MAX_QUERIES: usize = 1024;
 const MAX_ROWS: usize = 12_288;
 
+pub(crate) struct PrivateRetry {
+    pub turn: u32,
+    pub wanted: Vec<i32>,
+    pub excluded: HashSet<String>,
+    pub replacing: Option<i64>,
+}
+
 #[derive(Default)]
 pub(crate) struct BatchLookups {
     pub(crate) receive_only_backfill: bool,
+    pub(crate) retry: Option<PrivateRetry>,
     pub(crate) responses: Arc<ProviderResponses>,
     upgrade_entry_proofs: crate::services::source_numbering::loader::Resolver,
     upgrade_franchise_proofs: crate::services::source_numbering::loader::Resolver,
 }
 
 impl BatchLookups {
+    pub(crate) fn private_retry(retry: PrivateRetry) -> Self {
+        Self {
+            retry: Some(retry),
+            receive_only_backfill: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn for_missing_pack(shared: Option<Arc<ProviderResponses>>) -> Self {
         Self {
             receive_only_backfill: crate::services::receive_only::configured(),
