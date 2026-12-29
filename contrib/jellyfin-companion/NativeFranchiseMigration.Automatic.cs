@@ -25,6 +25,7 @@ public sealed partial class NativeFranchiseMigration
         try
         {
             var result = await CheckAutomatic(pass, token).ConfigureAwait(false);
+            retryFolderCheck = result == SyncState.Busy && changedFolders.Count > 0;
             Health.Finish(pass, result);
         }
         catch (PlaybackWait wait)

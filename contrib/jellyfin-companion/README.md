@@ -47,6 +47,10 @@ Starting with 0.16.4, Companion checks an enrolled library when Jellyfin indexes
 
 Companion waits while someone plays the affected franchise and checks again when playback stops. Adding episodes keeps the item IDs of previously grouped episodes. If storage drops out, Jellyfin may temporarily hide an unavailable episode. Companion keeps the registration unless Ryokan confirms a removal. Once files and links are back, Companion checks the saved episode IDs and requests a scan for missing items. Repeated scans for the same incomplete inventory back off from 15 minutes to eight hours. A canceled scan with no successor allows automatic rollback and retry.
 
+Starting in 0.18.5, Companion also checks the modification times of up to 256 registered video folders every 12 seconds while idle. When a file is replaced at the same path, Companion verifies its grouped link and episode identity before asking Jellyfin to refresh that item. Playback, scans and Jellyfin’s indexing queue can delay the refresh. In-place writes and filesystems with unreliable timestamps still rely on the regular inventory check.
+
+If you use Tdarr, the [optional Linux publishing step](tdarr/README.md) keeps the original path readable while a verified encode is copied from the cache. Install it separately in the transcoding flow. Companion alone cannot keep a path available if another program removes the old file before publishing its replacement.
+
 For replacements at the same path, Companion checks the size and modification time against the indexed episode during its periodic episode checks. It asks Jellyfin to refresh the verified grouped path if the size differs or the file is newer by more than one second. A replacement that preserves both values can escape detection. Jellyfin handles the refresh asynchronously.
 
 Uncertain mappings appear in the Jellyfin log and in the plugin’s `native-franchise/automatic-review.json`. If incoming and grouped items already have different playback histories, Companion keeps both records and reports the affected group in **Needs attention**. A rollback does not immediately retry that conflict. Other groups can continue.

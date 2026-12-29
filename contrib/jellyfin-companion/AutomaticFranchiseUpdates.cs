@@ -146,15 +146,22 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
                     log.LogWarning(error, "Cannot watch the catalog. Scan and periodic checks remain enabled.");
                 }
 
-                using var next = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                next.CancelAfter(CatchUpInterval);
-                try
+                // Atomic replacements by external tools do not publish a catalog.
+                // Keep one reader and an independent deadline for missed notifications.
+                var until = Environment.TickCount64 + (long)CatchUpInterval.TotalMilliseconds;
+                while (Environment.TickCount64 < until)
                 {
-                    await changes.Reader.ReadAsync(next.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
-                {
-                    // The periodic inventory check is due.
+                    using var next = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    next.CancelAfter(TimeSpan.FromSeconds(12));
+                    try
+                    {
+                        await changes.Reader.ReadAsync(next.Token).ConfigureAwait(false);
+                        break;
+                    }
+                    catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+                    {
+                        if (migration.SourceFoldersChanged(stoppingToken)) break;
+                    }
                 }
             }
         }
