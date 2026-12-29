@@ -6,9 +6,49 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 // Jellyfin returned for this viewer, against the same manifest as the Web guide.
 internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slot[][] optional, int continuationIndex)
 {
+    // A late import takes a free storage slot. For an uncurated series require
+    // independent agreement from the guide, numbered links and registered
+    // sources. Never infer an order for a mixture of seasons and extras.
+    internal static bool HasOrder(NativeRegistration group)
+    {
+        if (group.Guide is not { ReleaseOrder: not null, Route: not null } guide) return false;
+        if (guide.CuratedReleaseOrder) return true;
+        var seasons = group.Layout.Seasons;
+        if (seasons.Length < 2 || seasons.Length > guide.Route.Count || group.Features is { Length: > 0 }) return false;
+
+        var byRelease = new Dictionary<int, NativeSeason>();
+        var slots = new HashSet<int>();
+        var sources = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var season in seasons)
+            if (season.IsSpecials || season.Number <= 0 || season.Videos.Length == 0
+                || !slots.Add(season.Number) || !sources.Add(season.SourceFolder)
+                || !byRelease.TryAdd(season.AniListId, season)) return false;
+
+        // A newly announced sequel may have no files yet. Match the entire
+        // local prefix without skipping over a release to connect two others.
+        var previous = 0;
+        var late = false;
+        foreach (var release in guide.Route.Take(seasons.Length))
+        {
+            if (release is null || !byRelease.Remove(release.AniListId, out var season)
+                || release.SourceProviderId != release.AniListId || release.Alias is null
+                || release.Alias != Path.GetFileName(season.SourceFolder)
+                || (byRelease.Count > 0 && release.Episodes is null)
+                || season.Videos.Any(v => (v.End ?? v.Number) > release.Episodes)) return false;
+            late |= season.Number < previous;
+            previous = season.Number;
+        }
+        if (!late) return false;
+        // Next Up evaluates many groups in one call. Invalid evidence belongs
+        // to this series alone and cannot disable routing for the others.
+        try { guide.Validate(); }
+        catch (InvalidDataException) { return false; }
+        return new DisplaySeasons(guide).ConfirmsRoute;
+    }
+
     internal static bool Eligible(NativeRegistration group)
     {
-        if (group.Guide is not { CuratedReleaseOrder: true, Route.Count: > 0, ReleaseOrder: not null } guide
+        if (group.Guide is not { Route.Count: > 0 } guide || !HasOrder(group)
             || guide.Route.Any(release => release.Optional))
             return false;
 
