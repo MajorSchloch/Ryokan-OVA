@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.10.0",
+        "changelog": "Check the watch guide, season order, Next Up and Play All after library changes. Automatically repair confirmed season positions and see pending checks and conflicts in Companion settings.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.10/Jellyfin.Plugin.RyokanCompanion-v0.18.10.zip",
+        "checksum": "8814cb24d38e347b2752ab550d6cc17c",
+        "timestamp": "2026-12-29T21:27:25Z"
+      },
+      {
         "version": "0.18.9.0",
         "changelog": "Keep the season shelf, Next Up and Play All in order when earlier seasons arrive late. The correction uses confirmed sequel links and keeps episode IDs and saved progress intact.",
         "targetAbi": "12.4.0.0",
