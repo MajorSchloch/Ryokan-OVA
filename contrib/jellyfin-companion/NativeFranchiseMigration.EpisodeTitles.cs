@@ -22,27 +22,34 @@ public sealed partial class NativeFranchiseMigration
     {
         // Playback stops and scan completions can arrive in bursts. The
         // ordinary 15-minute inventory pass also checks for late titles.
-        if (DateTime.UtcNow < nextEpisodeCheck) return;
         var registered = state.Registry().Groups;
+        TrackSourceFolders(registered, root, scope, token);
+        var due = DateTime.UtcNow >= nextEpisodeCheck;
+        if (!due && changedFolders.Count == 0) return;
         var owners = registered.SelectMany(group => group.Layout.Seasons
             .SelectMany(season => season.Videos.Select(video => (group, season, video))))
             .ToLookup(item => item.video.TargetPath, StringComparer.Ordinal);
         var originals = sources.ToLookup(series => series.Id);
-        var indexed = library.GetItemList(new InternalItemsQuery
+        var indexed = due ? library.GetItemList(new InternalItemsQuery
         {
             ParentId = libraryId,
             Recursive = true,
             CollapseBoxSetItems = false,
             GroupByPresentationUniqueKey = false,
             IncludeItemTypes = [BaseItemKind.Episode]
-        }).OfType<Episode>();
+        }).OfType<Episode>() : owners.Where(items => items.Count() == 1)
+            .Select(items => items.First())
+            .Where(item => changedFolders.Contains(Path.GetDirectoryName(item.video.SourcePath)!))
+            .Select(item => cursors.GetValueOrDefault(item.group.Layout.SeriesPath)?.Episodes.GetValueOrDefault(item.video.TargetPath))
+            .OfType<Guid>().Where(id => id != Guid.Empty).Distinct()
+            .Select(id => library.GetItemById(id)).OfType<Episode>();
         var updated = 0;
         var deferred = false;
         foreach (var episode in indexed)
         {
             token.ThrowIfCancellationRequested();
             if (episode.IndexNumber is not int n || n <= 0 || episode.IsLocked || string.IsNullOrEmpty(episode.Path)) continue;
-            var placeholder = (episode.IndexNumberEnd ?? n) == n && episode.Name == $"Episode {n}"
+            var placeholder = due && (episode.IndexNumberEnd ?? n) == n && episode.Name == $"Episode {n}"
                 && !episode.LockedFields.Contains(MetadataField.Name);
             try
             {
@@ -132,8 +139,9 @@ public sealed partial class NativeFranchiseMigration
             }
         }
         // Other steps can defer a group before its title lookup above.
-        nextEpisodeCheck = deferred || pass.Findings.Keys.Any(key => key.Problem == SyncProblem.Playback)
-            ? default : DateTime.UtcNow.AddMinutes(5);
+        changedFolders.Clear();
+        if (deferred || pass.Findings.Keys.Any(key => key.Problem == SyncProblem.Playback)) nextEpisodeCheck = default;
+        else if (due) nextEpisodeCheck = DateTime.UtcNow.AddMinutes(5);
         if (updated > 0) log.LogInformation("Updated {Count} placeholder episode titles", updated);
     }
 

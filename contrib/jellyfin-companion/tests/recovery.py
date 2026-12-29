@@ -266,6 +266,50 @@ def run(args, root, container, base):
     verify()
     print("Jellyfin refreshed changed video data at the same path without a manual scan.")
 
+    # A transcoder works behind an export alias. No catalog, library
+    # notification, restart or user action accompanies the atomic rename.
+    alias = media / sequel["alias"]
+    physical = root / "cache" / "physical"
+    alias.rename(physical)
+    alias.symlink_to("../cache/physical", target_is_directory=True)
+    time.sleep(8)  # Drain the previous targeted refresh during the title cooldown.
+    verify()
+    before = registry.read_bytes()
+    (gate / "trace-enabled").touch()
+    staged_video = physical / "Season 01" / ".publish.part"
+    docker("exec", container, "/usr/lib/jellyfin-ffmpeg/ffmpeg", "-hide_banner", "-loglevel", "error",
+           "-f", "lavfi", "-i", "color=c=teal:s=512x288:r=8:d=520",
+           "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-f", "mp4",
+           "/cache/physical/Season 01/.publish.part")
+
+    def sample():
+        request = Request(f"{app.base}/Videos/{ids[2, 1]}/stream?static=true",
+                          headers={"Authorization": f'MediaBrowser Token="{app.token}"', "Range": "bytes=0-4095"})
+        with urlopen(request, timeout=10) as stream:
+            assert stream.status == 206
+            return stream.read()
+
+    old, new = prior.read_bytes()[:4096], staged_video.read_bytes()[:4096]
+    assert old != new and sample() == old
+    session = {"ItemId": ids[1, 3], "PlaySessionId": uuid.uuid4().hex, "PositionTicks": 0}
+    app.call("/Sessions/Playing", "POST", session, 204)
+    app.call("/Sessions/Playing/Progress", "POST", dict(session, IsPaused=True), 204)
+    staged_video.replace(prior)
+    assert sample() == new
+    held("Playback")
+    assert dimensions(2) == (4_200_000_000, 480) and sample() == new
+    start = time.monotonic()
+    app.call("/Sessions/Playing/Stopped", "POST", session, 204)
+    while dimensions(2) != (5_200_000_000, 512):
+        assert time.monotonic() - start < 100
+        assert sample() == new
+        time.sleep(1)
+    assert sample() == new
+    verify()
+    assert registry.read_bytes() == before and not (gate / "trace").exists()
+    (gate / "trace-enabled").unlink()
+    print(f"Live replacement refreshed {time.monotonic() - start:.1f}s after playback stopped. Both profiles intact.")
+
     # Conflicting histories on the incoming original and the staged group
     # must not overwrite each other or cause an endless series of full scans.
     arm("automatic-staging")
