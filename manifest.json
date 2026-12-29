@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.5.0",
+        "changelog": "Refresh grouped episode details sooner after a same-path replacement. Companion waits for playback to stop. An optional Linux Tdarr step keeps the path readable during publication.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.5/Jellyfin.Plugin.RyokanCompanion-v0.18.5.zip",
+        "checksum": "c2558c319c5aa9409febd25975262f1b",
+        "timestamp": "2026-12-29T10:07:38Z"
+      },
+      {
         "version": "0.18.4.0",
         "changelog": "Open playback controls in Jellyfin Web to see how many episodes are left this season. Grouped shows can flag gaps. Update Ryokan as well to include standalone series.",
         "targetAbi": "12.4.0.0",
