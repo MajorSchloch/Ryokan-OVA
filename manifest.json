@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.8.0",
+        "changelog": "See available episodes and next airings on series and season pages in Jellyfin Web. Confirmed season numbers follow the series even when earlier seasons are missing. Playback order and saved progress stay intact.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.8/Jellyfin.Plugin.RyokanCompanion-v0.18.8.zip",
+        "checksum": "800abcbceff11b7ba41c39df48269775",
+        "timestamp": "2026-12-29T18:01:12Z"
+      },
+      {
         "version": "0.18.7.0",
         "changelog": "Tap the player counter to see available episodes, the next airing and watch order. Episode numbers stay visible on small screens. Update Ryokan for airing dates.",
         "targetAbi": "12.4.0.0",
