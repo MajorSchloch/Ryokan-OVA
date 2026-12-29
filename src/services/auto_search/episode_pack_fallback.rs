@@ -366,6 +366,17 @@ pub(crate) async fn find_episode_batch_choices(
             }
         }
         let mapping = candidate.release_mapping.as_ref();
+        // Check before truncating the private inspection window. A higher
+        // ranked, incompatible pack must not crowd out a usable source.
+        if (retry.is_some()
+            || (additional.is_some() && crate::services::receive_only::configured()))
+            && let Some(bound) = mapping.and_then(ReleaseMapping::bound_source)
+            && bound.origin() == Ok(crate::services::source_numbering::ProofOrigin::AutomaticUnique)
+            && !crate::services::receive_only::compatible_paths(&bound.published_files)
+        {
+            note(&candidate, PackReason::UnsafePath);
+            continue;
+        }
         if let Some(retry) = retry {
             // A private rotation can never claim only part of its current selection.
             let Some(proof) = mapping.and_then(ReleaseMapping::bound_source).filter(|p| {

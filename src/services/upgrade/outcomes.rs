@@ -124,6 +124,9 @@ pub(crate) fn import_reason(code: &str) -> Option<&'static str> {
         "subtitles" => "The replacement failed the selectable subtitle check.",
         "dialogue_audio" => "The replacement failed the dialogue audio check.",
         "resolution" => "The replacement was below the minimum resolution.",
+        "unsafe_path" => {
+            "The receiver rejected a folder or filename before transfer. Installed files kept."
+        }
         "header_resolution" => {
             "A verified video header was below the upgrade target. Partial files kept."
         }

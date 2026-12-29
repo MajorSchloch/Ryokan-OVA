@@ -14,6 +14,7 @@ pub(super) mod header;
 mod payload;
 #[path = "../../contrib/receive-only/src/progress.rs"]
 pub(super) mod progress;
+pub(super) mod rejected_path;
 pub(super) mod turn;
 
 use super::{
@@ -57,7 +58,7 @@ struct Receipt {
     uploaded_bytes: u64,
 }
 
-fn permanent_hold(bytes: &[u8], expected_hash: &str) -> Result<String, String> {
+fn hold_reason(bytes: &[u8], expected_hash: &str) -> Result<String, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Hold {
@@ -75,9 +76,14 @@ fn permanent_hold(bytes: &[u8], expected_hash: &str) -> Result<String, String> {
     {
         return Err("Receive-only worker returned an inconsistent hold record".into());
     }
+    Ok(hold.reason)
+}
+
+fn permanent_hold(bytes: &[u8], expected_hash: &str) -> Result<String, String> {
+    let reason = hold_reason(bytes, expected_hash)?;
     Ok(format!(
         "Receive-only transfer rejected: {}",
-        hold.reason.chars().take(256).collect::<String>()
+        reason.chars().take(256).collect::<String>()
     ))
 }
 
@@ -145,7 +151,7 @@ fn bound_request(
         return Err("Receive-only job belongs to another source selection".into());
     }
     let source = read_metadata_file(&dir.join("source.torrent"), torrent_file::TORRENT_BODY_CAP)?;
-    let request = receive_only::request_for(proof, &source)?;
+    let request = receive_only::recorded_request(proof, &source)?;
     let saved: Request =
         serde_json::from_slice(&read_metadata_file(&dir.join(name), RECEIPT_LIMIT)?)
             .map_err(|e| e.to_string())?;

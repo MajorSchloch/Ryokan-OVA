@@ -40,6 +40,7 @@ pub(crate) enum Reason {
     Inspection,
     Recheck,
     FileQuality,
+    UnsafePath,
     Selected,
     Queued,
     Measuring,
@@ -77,6 +78,9 @@ impl Reason {
             Self::Recheck => "Final settings, ownership or worker checks did not confirm dispatch.",
             Self::FileQuality => {
                 "A selected filename indicates lower quality or an incompatible disc source."
+            }
+            Self::UnsafePath => {
+                "The receiver cannot safely use a folder or filename in this pack. Skipped before transfer."
             }
             Self::Selected => "Selected for final dispatch checks. See the upgrade result.",
             Self::Queued => {
@@ -240,7 +244,11 @@ impl BatchLookups {
             && let Some(pack) = audit.0.lock().unwrap().get_mut(&hash.to_ascii_lowercase())
             && pack.reason == Reason::Previous
         {
-            pack.prior = Some((ep, code));
+            if code == "unsafe_path" {
+                pack.reason = Reason::UnsafePath;
+            } else {
+                pack.prior = Some((ep, code));
+            }
         }
     }
 

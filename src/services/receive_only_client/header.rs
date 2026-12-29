@@ -297,14 +297,17 @@ pub(in crate::services) async fn retry_guard(
     proof: &BoundSourceProof,
     cfg: &Config,
 ) -> Result<Option<File>, String> {
-    let ep: Option<i32> = sqlx::query_scalar("SELECT o.episode FROM episode_upgrade_outcomes o JOIN grabbed_torrents g
+    let failure: Option<(i32, String)> = sqlx::query_as("SELECT o.episode,o.import_rejection FROM episode_upgrade_outcomes o JOIN grabbed_torrents g
         ON o.grab_id=g.id AND o.grabbed_at=g.grabbed_at AND o.series_id=g.series_id
-        WHERE g.id=? AND g.grabbed_at=? AND g.completed_seen_at IS NULL AND o.import_rejection='header_resolution'")
+        WHERE g.id=? AND g.grabbed_at=? AND g.completed_seen_at IS NULL AND o.import_rejection IN ('header_resolution','unsafe_path')")
         .bind(grab.id).bind(&grab.grabbed_at).fetch_optional(db).await.map_err(|e|e.to_string())?;
-    let Some(ep) = ep else {
+    let Some((ep, code)) = failure else {
         completed_rejection(&grab.hash, proof).await?;
         return Ok(None);
     };
+    if code == "unsafe_path" {
+        return rejected_path::guard(&grab.hash, proof).await.map(Some);
+    }
     let result = inspect(&grab.hash, proof, cfg, Some(ep)).await?;
     if result.failure.is_none() || result.lock.is_none() {
         return Err("The parked header rejection could not be verified".into());

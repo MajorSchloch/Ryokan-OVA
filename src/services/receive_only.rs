@@ -13,6 +13,8 @@ use super::release_numbering::ReleaseMapping;
 use super::source_numbering::BoundSourceProof;
 use super::{nyaa, paths, torrent_file};
 
+#[path = "../../contrib/receive-only/src/filename.rs"]
+pub(super) mod filename;
 pub(crate) mod stranded;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,7 +157,37 @@ pub(crate) fn receipt_key(proof: &BoundSourceProof) -> Result<String, String> {
     ))
 }
 
+/// The receiver constructs the entire tree before it applies file priorities.
+/// A bad root or even one skipped extra therefore rules out this source.
+pub(crate) fn compatible_paths(names: &[String]) -> bool {
+    let files: HashSet<_> = names.iter().map(String::as_str).collect();
+    !files.is_empty()
+        && files.len() == names.len()
+        && names.iter().all(|path| {
+            let depth = path.matches('/').count();
+            (1..=filename::MAX_DEPTH).contains(&depth)
+                && path.split('/').all(filename::valid)
+                && !path
+                    .match_indices('/')
+                    .any(|(end, _)| files.contains(&path[..end]))
+        })
+}
+
 pub(crate) fn request_for(proof: &BoundSourceProof, metainfo: &[u8]) -> Result<Request, String> {
+    let request = recorded_request(proof, metainfo)?;
+    // selected_indices checked exact equality of every native and published path.
+    if !compatible_paths(&proof.published_files) {
+        return Err(filename::UNSAFE.into());
+    }
+    Ok(request)
+}
+
+/// Older receivers may already have rejected this exact manifest. Rebuild
+/// their original request for evidence checks only, never for submission.
+pub(crate) fn recorded_request(
+    proof: &BoundSourceProof,
+    metainfo: &[u8],
+) -> Result<Request, String> {
     let pack = torrent_file::v1_pack(metainfo, &proof.info_hash)
         .ok_or("Torrent identity or file layout changed")?;
     let names = pack
@@ -287,6 +319,9 @@ pub(crate) async fn eligible(
     let Some(proof) = mapping.and_then(ReleaseMapping::bound_source) else {
         return false;
     };
+    if !compatible_paths(&proof.published_files) {
+        return false;
+    }
     let Ok(mut connection) = db.acquire().await else {
         return false;
     };
@@ -495,6 +530,33 @@ pub(crate) async fn publish_recorded(
 mod tests {
     use super::*;
     use crate::services::source_numbering::tests::{lagoon_files, lagoon_proof};
+    #[test]
+    fn receive_only_checks_the_complete_path_tree_including_skipped_extras() {
+        let valid = |paths: &[&str]| {
+            compatible_paths(&paths.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        let episode = "Series/本編/01.mkv";
+        assert!(valid(&[episode, "Series/Extras/Opening 1.mkv"]));
+        for other in [
+            "Series: Part 2/02.mkv",
+            "Series/Extras/Intro: 1.mkv",
+            "Series/Extras/",
+            "Series//Extras",
+            "Series/./extra",
+            "Series/../extra",
+            "Series/a\\b",
+            "Series/a\nb",
+            "Series/本編",
+            "Series/本編/01.mkv/extra",
+            episode,
+        ] {
+            assert!(!valid(&[episode, other]), "{other:?}");
+        }
+        let deepest = format!("{}extra", "dir/".repeat(filename::MAX_DEPTH));
+        assert!(valid(&[&deepest]));
+        assert!(!valid(&[&format!("root/{deepest}")]));
+    }
+
     #[test]
     fn receive_only_job_ids_are_bound_to_the_exact_selection() {
         let full = lagoon_proof();
