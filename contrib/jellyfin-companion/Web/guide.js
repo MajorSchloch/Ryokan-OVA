@@ -247,9 +247,26 @@
         collectionItems.before(panel);
     }
 
-    function renderCounter({ first, last, total, remaining, available, upcoming, nextGap }) {
-        const node = make('span', null, 'ryokan-counter');
+    function episodeRange({ first, last, total }) {
         const range = first === last ? 'Episode ' + first : 'Episodes ' + first + '–' + last;
+        return range + (total ? ' of ' + total : '');
+    }
+
+    function airingLabel(airing) {
+        if (!airing) return null;
+        const { episode, at, date } = airing;
+        const when = new Date(at ? at * 1000 : date + 'T00:00:00Z');
+        if (!Number.isFinite(when.getTime()) || (at ? when <= Date.now() : date < new Date().toISOString().slice(0, 10))) return null;
+        // A provider calendar day has no time zone. Only localise an instant.
+        const format = at ? { dateStyle: 'medium', timeStyle: 'short' } : { dateStyle: 'medium', timeZone: 'UTC' };
+        return 'Episode ' + episode + ' · ' + when.toLocaleString(undefined, format);
+    }
+
+    function renderCounter(data) {
+        const { first, last, total, remaining, available, upcoming, nextGap } = data;
+        const node = make('button', null, 'ryokan-counter');
+        node.type = 'button';
+        node.setAttribute('aria-expanded', 'false');
         const parts = [];
         if (total) parts.push(remaining ? remaining + ' left' : 'Season finale');
         if (remaining || upcoming) {
@@ -259,10 +276,8 @@
         const hint = nextGap && !(nextGap === 'upcoming' && upcoming && !available)
             ? 'Next episode ' + nextGap : '';
         const caption = [...parts, hint].filter(Boolean).join(' · ');
-        if (!caption) return null; // Only the shorter title is known.
-        node.title = range + (total ? ' of ' + total : '') + ' · ' + caption;
-        node.setAttribute('role', 'img');
-        node.setAttribute('aria-label', node.title);
+        if (!caption && !data.afterSeason) return null;
+        node.setAttribute('aria-label', [episodeRange(data), caption || 'Watch order'].join(' · '));
         if (total && total <= 26) {
             const ticks = make('span', null, 'ryokan-counter-ticks');
             for (let n = 1; n <= total; n++) {
@@ -270,10 +285,99 @@
             }
             node.append(ticks);
         }
-        if (parts.length) node.append(make('span', parts.join(' · '), 'ryokan-counter-counts'));
+        if (parts.length) {
+            const counts = make('span', parts[0], 'ryokan-counter-counts');
+            if (parts.length > 1) counts.append(make('span', ' · ' + parts.slice(1).join(' · '), 'ryokan-counter-more'));
+            node.append(counts);
+        }
         if (hint) node.append(make('span', hint, 'ryokan-counter-pending'));
+        if (!caption) node.append(make('span', 'Watch order'));
+        node.addEventListener('click', event => {
+            event.stopPropagation();
+            if (counterInfo) closeCounterInfo();
+            else openCounterInfo();
+        });
         return node;
     }
+
+    // One read-only disclosure, outside the fading player controls. Never
+    // initiate playback, fetch a second guide or change the native queue.
+    let counterInfo = null;
+    function closeCounterInfo() {
+        counterInfo?.remove();
+        counterInfo = null;
+        counter?.removeAttribute('aria-controls');
+        counter?.setAttribute('aria-expanded', 'false');
+    }
+
+    function openCounterInfo(focus = true) {
+        const data = counterData;
+        const { total, remaining, available, upcoming, nextGap, nextPlayable, afterSeason } = data;
+        const panel = make('section', null, 'ryokan-counter-info');
+        panel.id = 'ryokan-counter-info';
+        panel.setAttribute('aria-label', 'Episode details');
+        const close = make('button', '×', 'ryokan-counter-close');
+        close.type = 'button';
+        close.setAttribute('aria-label', 'Close episode details');
+        close.addEventListener('click', () => {
+            closeCounterInfo();
+            counter?.focus({ preventScroll: true });
+        });
+        panel.addEventListener('click', event => event.stopPropagation());
+        panel.append(close, make('strong', episodeRange(data)));
+        const line = [total && remaining === available ? 'All available' : available + ' available'];
+        if (upcoming) line.push(upcoming + ' upcoming');
+        const other = remaining - available - upcoming;
+        if (total && other > 0) line.push(other + ' unavailable');
+        if (total || available || upcoming) {
+            panel.append(make('div', total && !remaining ? 'Season finale' :
+                (total ? remaining + ' left · ' : '') + line.join(' · '), 'ryokan-counter-summary'));
+        }
+        function row(label, value) {
+            const row = make('div', null, 'ryokan-counter-row');
+            row.append(make('span', label), make('div', value));
+            panel.append(row);
+        }
+        if (nextPlayable) row('Up next', 'Episode ' + nextPlayable + ' · Available');
+        else if (nextGap && nextGap !== 'upcoming') row('Next episode', nextGap === 'pending' ? 'Pending verification or download' : 'Unavailable');
+        const airing = airingLabel(data.nextAiring);
+        if (airing || upcoming) row('Next airing', airing || 'Date not confirmed');
+        if (afterSeason) {
+            const order = make('div', null, 'ryokan-counter-row');
+            order.append(make('span', 'After this season'));
+            for (const extra of afterSeason.optionalBefore) order.append(make('div', extra, 'ryokan-counter-extra'));
+            order.append(make('div', afterSeason.title));
+            panel.append(order);
+        }
+
+        counterInfo = panel;
+        counter.setAttribute('aria-expanded', 'true');
+        counter.setAttribute('aria-controls', panel.id);
+        (document.fullscreenElement || document.body).append(panel);
+        const bounds = counter.getBoundingClientRect();
+        panel.style.left = Math.max(10, Math.min(bounds.left, innerWidth - panel.offsetWidth - 10)) + 'px';
+        panel.style.top = Math.max(10, Math.min(bounds.bottom + 6, innerHeight - panel.offsetHeight - 10)) + 'px';
+        if (focus) close.focus({ preventScroll: true });
+    }
+
+    function dismissCounter(event) {
+        if (!counterInfo) return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeCounterInfo();
+        counter?.focus({ preventScroll: true });
+    }
+    document.addEventListener('keydown', event => {
+        if (['Escape', 'BrowserBack', 'GoBack'].includes(event.key) || event.keyCode === 461) dismissCounter(event);
+    }, true);
+    document.addEventListener('command', event => {
+        if (['back', 'cancel'].includes(event.detail?.command)) dismissCounter(event);
+    }, true);
+    document.addEventListener('pointerdown', event => {
+        if (counterInfo && !counterInfo.contains(event.target) && !counter.contains(event.target)) closeCounterInfo();
+    }, true);
+    window.addEventListener('resize', closeCounterInfo);
+    document.addEventListener('fullscreenchange', closeCounterInfo);
 
     // The local video controls carry the playing item ID, including during
     // autoplay. A hidden details page or a cast session can point elsewhere.
@@ -282,8 +386,12 @@
     let counterData = null;
     let refreshAt = 0;
     let compactTitle = null;
+    let mobileTitle = null;
 
     function clearCounter() {
+        closeCounterInfo();
+        mobileTitle?.remove();
+        mobileTitle = null;
         compactTitle?.remove();
         compactTitle = null;
         counter?.remove();
@@ -309,13 +417,35 @@
             compactTitle = null;
         }
         const anchor = compactTitle || title;
-        if (counter && counter.previousElementSibling !== anchor) anchor.after(counter);
+        // Keep the number visible ahead of the ellipsis on a phone. Match
+        // only Jellyfin's playback prefix, including the exact file span.
+        const match = /^(.+?) - (S(\d+):E(\d+)(?:-(\d+))?)(?= - | \(|$)/.exec(text);
+        if (match && Number(match[4]) === first && Number(match[5] ?? match[4]) === last) {
+            const code = compactTitle ? 'E' + String(first).padStart(2, '0') +
+                (first === last ? '' : '–' + String(last).padStart(2, '0')) : match[2];
+            const rest = text.slice(match[0].length);
+            const name = rest.startsWith(' - ') ? rest.slice(3).trim() : '';
+            const placeholder = match[1] + ' S' + match[3].padStart(2, '0') + 'E' + match[4].padStart(2, '0');
+            const label = name && name !== placeholder ? name : match[1];
+            mobileTitle ??= make('span', null, title.className + ' ryokan-mobile-title');
+            if (mobileTitle.textContent !== code + label) {
+                mobileTitle.replaceChildren(make('b', code), make('span', label));
+            }
+            mobileTitle.title = compactTitle?.textContent || text;
+            mobileTitle.setAttribute('aria-label', mobileTitle.title);
+            if (mobileTitle.previousElementSibling !== anchor) anchor.after(mobileTitle);
+        } else {
+            mobileTitle?.remove();
+            mobileTitle = null;
+        }
+        const preceding = mobileTitle || anchor;
+        if (counter && counter.previousElementSibling !== preceding) preceding.after(counter);
     }
 
     function reconcileCounter(api, viewer, token) {
         if (!counterKey.length && !location.hash.startsWith('#/video')) return;
         const video = document.querySelector('video.htmlvideoplayer');
-        const id = location.hash.split('?')[0] === '#/video' && video?.readyState >= 2 && !video.ended
+        const id = location.hash.split('?')[0] === '#/video' && video && !video.ended
             ? document.querySelector('#videoOsdPage .btnUserRating[data-id]')?.dataset.id.replaceAll('-', '')
             : null;
         const title = document.querySelector('.videoOsd-appBar > p');
@@ -326,6 +456,14 @@
         }
         const key = [api, viewer, token, id, video];
         const sameItem = key.every((value, i) => value === counterKey[i]);
+        // A seek can temporarily drop readyState to HAVE_METADATA without
+        // changing either the episode or the open disclosure.
+        if (video.readyState < 2) {
+            if (sameItem && video.readyState === 1) return;
+            clearCounter();
+            counterKey = [];
+            return;
+        }
         if (sameItem) {
             if (counterData) mountCounter(title);
             if (document.hidden || Date.now() < refreshAt) return;
@@ -338,10 +476,17 @@
         if (url.origin !== location.origin) return;
         api.ajax({ url: url.href, type: 'GET', dataType: 'json', cache: false }).then(result => {
             if (counterKey !== key) return;
+            if (sameItem && counterData && JSON.stringify(result) === JSON.stringify(counterData)) return;
+            const reopen = !!counterInfo;
+            const focused = counterInfo?.contains(document.activeElement);
             clearCounter();
             if (!result) return;
             counterData = result;
             counter = renderCounter(result);
+            if (reopen && counter && title.isConnected) {
+                mountCounter(title);
+                openCounterInfo(focused);
+            }
             schedule();
         }).catch(() => {
             if (counterKey === key) clearCounter();

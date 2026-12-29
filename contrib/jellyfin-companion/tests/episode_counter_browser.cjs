@@ -5,7 +5,9 @@ const f = JSON.parse(fs.readFileSync(0, 'utf8'));
 const { chromium } = require(f.playwright);
 
 async function check(browser) {
-    const page = await browser.newPage({ viewport: { width: 1152, height: 648 } });
+    const page = await browser.newPage({ viewport: { width: 1152, height: 648 }, hasTouch: true,
+        isMobile: !!process.env.COUNTER_MOBILE,
+        locale: 'en-US', timezoneId: 'America/Los_Angeles' });
     page.setDefaultTimeout(12000);
     const requests = [];
     page.on('request', request => {
@@ -19,6 +21,17 @@ async function check(browser) {
     const counter = page.locator('.ryokan-counter');
     const nativeTitle = page.locator('.videoOsd-appBar > p');
     const compact = page.locator('.ryokan-compact-title');
+    const mobile = page.locator('.ryokan-mobile-title');
+    const panel = page.getByRole('region', { name: 'Episode details' });
+    async function checkPanel() {
+        await panel.waitFor({ state: 'visible' });
+        assert.equal(await counter.getAttribute('aria-expanded'), 'true');
+        assert.ok(await panel.evaluate(el => {
+            const r = el.getBoundingClientRect();
+            return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight &&
+                el.scrollWidth === el.clientWidth && !document.querySelector('video').paused;
+        }));
+    }
     const visible = () => counter.evaluate(el => {
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.bottom > 0 && r.right <= innerWidth && r.left >= 0 &&
@@ -45,17 +58,55 @@ async function check(browser) {
     await page.waitForTimeout(420);
     assert.ok(await visible());
     assert.deepEqual(requests, ['GET']);
+    await counter.focus();
+    await page.keyboard.press('Enter');
+    await checkPanel();
+    assert.match(await panel.innerText(), /Episode 6 · Available/);
+    assert.match(await panel.innerText(), /After this season[\s\S]*Interlude · Optional OVA[\s\S]*Voyage · ONA/);
+    if (f.output) await page.screenshot({ path: path.join(f.output, 'Order.png') });
+    await page.keyboard.press('Escape');
+    assert.equal(await panel.count(), 0);
+    assert.equal(await counter.getAttribute('aria-expanded'), 'false');
+    assert.ok(await counter.evaluate(el => document.activeElement === el));
     await page.setViewportSize({ width: 390, height: 740 });
     await page.mouse.move(225, 325, { steps: 6 });
     await page.waitForTimeout(420);
     if (f.output) await page.screenshot({ path: path.join(f.output, 'Player-narrow.png') });
     assert.ok(await visible());
+    assert.equal(await mobile.locator('b').innerText(), 'S1:E5');
+    await counter.tap();
+    await checkPanel();
+    await panel.getByRole('button').tap();
+    assert.equal(await panel.count(), 0);
+    // A long title can only truncate the name. Never show a year or
+    // Jellyfin's generated season/episode filename as the label.
+    const originalTitle = await nativeTitle.textContent();
+    const longName = 'A Very Long Title That Would Otherwise Push The Episode Off Screen';
+    for (const suffix of [' (2026)', ' - ' + longName + ' S02E05']) {
+        await nativeTitle.evaluate((el, text) => { el.firstChild.nodeValue = text; },
+            longName + ' - S2:E5' + suffix);
+        await page.waitForFunction(() => document.querySelector('.ryokan-mobile-title b')?.textContent === 'S2:E5');
+        assert.equal(await mobile.locator('span').innerText(), longName);
+        assert.ok(await mobile.locator('b').evaluate(el => el.scrollWidth <= el.clientWidth));
+    }
+    await nativeTitle.evaluate((el, text) => { el.firstChild.nodeValue = text; }, originalTitle);
+    await page.setViewportSize({ width: 640, height: 320 });
+    await counter.tap();
+    await checkPanel();
+    assert.ok(await panel.evaluate(el => el.getBoundingClientRect().bottom < innerHeight - 80));
+    if (f.output) await page.screenshot({ path: path.join(f.output, 'Landscape.png') });
+    await page.touchscreen.tap(22, 185);
+    assert.equal(await panel.count(), 0);
     await page.setViewportSize({ width: 1152, height: 648 });
+    await counter.click();
+    await checkPanel();
+    assert.deepEqual(requests, ['GET']);
     // Let Jellyfin itself advance the existing player and replace the item.
     await page.locator('video').evaluate(video => { video.currentTime = video.duration - 1; });
     await page.locator('.ryokan-counter[aria-label="Episode 6 of 12 · 6 left · All available"]').waitFor({ state: 'attached' });
     await page.mouse.move(575, 300, { steps: 10 });
     assert.equal(await counter.innerText(), '6 left · All available');
+    assert.equal(await panel.count(), 0);
     assert.equal(await counter.locator('i.current').count(), 1);
     assert.deepEqual(requests, ['GET', 'GET']);
     // Let the response for E7 arrive only after another show has started.
@@ -93,8 +144,18 @@ async function check(browser) {
         await page.mouse.move(180, 325, { steps: 6 });
         await page.waitForTimeout(420);
         assert.ok(await visible());
-        assert.ok(await compact.isVisible());
+        assert.ok(!await compact.isVisible());
+        assert.equal(await mobile.locator('b').innerText(), 'E05');
+        assert.ok(await mobile.locator('b').evaluate(el => el.scrollWidth <= el.clientWidth));
         if (f.output) await page.screenshot({ path: path.join(f.output, 'Airing-' + width + '.png') });
+        await counter.tap();
+        await checkPanel();
+        const time = JSON.parse(fs.readFileSync(f.status, 'utf8')).seasons[0].nextAiring.at;
+        const local = await page.evaluate(at => new Date(at * 1000).toLocaleString(undefined,
+            { dateStyle: 'medium', timeStyle: 'short' }), time);
+        assert.ok((await panel.innerText()).includes('Episode 8 · ' + local));
+        if (f.output) await page.screenshot({ path: path.join(f.output, 'Details-' + width + '.png') });
+        if (width === 390) await counter.tap();
     }
 
     // Simulate the next Ryokan snapshot with a newly tracked sequel. Advance
@@ -104,6 +165,7 @@ async function check(browser) {
     const snapshot = JSON.parse(fs.readFileSync(f.status, 'utf8'));
     delete snapshot.seasons[0].singleMainSeason;
     snapshot.seasons[0].upcoming = [9, 10, 11, 12];
+    snapshot.seasons[0].nextAiring = { episode: 9, date: '2099-07-12' };
     fs.writeFileSync(f.status + '.tmp', JSON.stringify(snapshot));
     fs.renameSync(f.status + '.tmp', f.status);
     // Wait for the bind mount from the server's perspective before moving
@@ -130,10 +192,13 @@ async function check(browser) {
     await advance();
     await page.mouse.move(210, 330, { steps: 6 });
     await compact.waitFor({ state: 'detached' });
-    assert.ok(await nativeTitle.isVisible());
+    await checkPanel();
+    assert.match(await panel.innerText(), /Episode 9 · Jul 12, 2099$/);
+    assert.equal(await mobile.locator('b').innerText(), 'S1:E5');
     assert.equal(await nativeTitle.textContent(), original);
     assert.match(original, /S1:E5/);
-    assert.equal(await counter.innerText(), '7 left · 2 available · 4 upcoming');
+    assert.equal(await counter.innerText(), '7 left');
+    assert.equal(await counter.textContent(), '7 left · 2 available · 4 upcoming');
     assert.ok(await video.evaluate(v => v === document.querySelector('video') && !v.paused));
     if (f.output) await page.screenshot({ path: path.join(f.output, 'Sequel-added.png') });
 
@@ -142,6 +207,9 @@ async function check(browser) {
     await page.route('**/RyokanCompanion/Counter/*', route => route.fulfill({ status: 204 }), { times: 1 });
     await advance();
     await counter.waitFor({ state: 'detached' });
+    assert.equal(await panel.count(), 0);
+    assert.equal(await mobile.count(), 0);
+    assert.ok(await nativeTitle.isVisible());
     assert.equal(await nativeTitle.textContent(), original);
     await advance();
     await counter.waitFor({ state: 'attached' });

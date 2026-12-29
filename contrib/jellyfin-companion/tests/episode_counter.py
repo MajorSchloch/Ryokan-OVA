@@ -19,13 +19,19 @@ def run(args, root, container, base):
     combined = release(20918, "Voyage", "ona", "sequel", 981001)
     film = release(981002, "Afterglow", "movie", "sequel", 20918)
     show["episodes"], combined["episodes"], film["episodes"] = 12, 4, 1
-    parts = [show, combined, film]
+    extra = release(981006, "Interlude", "ova", "side-story", 981001)
+    extra["episodes"], extra["optional"] = 1, True
+    parts = [show, extra, combined, film]
     standalone = release(981003, "Harbor")
     solo = release(981004, "Sea Glass")
     bonus = release(981005, "Shore", "movie", "side-story", 981004)
     solo["episodes"], bonus["episodes"], bonus["optional"] = 6, 1, True
     media = root / "media"
     write_media(root, container, parts + [standalone, solo, bonus])
+    interlude, = (media / extra["alias"] / "Season 01").glob("*.mp4")
+    interlude.with_suffix(".nfo").write_text(
+        "<episodedetails><title>Side story</title><season>1</season><episode>1</episode>"
+        "<tag>restricted</tag></episodedetails>")
     for part, count in [(show, 12), (standalone, 7)]:
         video, = (media / part["alias"] / "Season 01").glob("*.mp4")
         for n in range(2, count + 1):
@@ -38,7 +44,8 @@ def run(args, root, container, base):
                 file.with_suffix(".nfo").write_text(
                     "<episodedetails><title>Secluded scene</title><season>1</season><episode>2</episode>"
                     "<tag>restricted</tag></episodedetails>")
-    guide = group(981001, show["title"], [{"title": "Main", "releases": parts}], parts)
+    guide = group(981001, show["title"], [{"title": "Main", "releases": parts}], [show, combined, film])
+    guide["curatedReleaseOrder"] = True
     with_bonus = group(981004, solo["title"], [{"title": "Main", "releases": [solo, bonus]}], [solo])
     (media / ".ryokan-franchises.json").write_text(json.dumps({
         "schemaVersion": 1, "retirementRevision": 0, "retirements": [], "franchises": [guide, with_bonus]}))
@@ -54,12 +61,25 @@ def run(args, root, container, base):
     def counter(item, expected=200):
         return app.call(f"/RyokanCompanion/Counter/{item}", expected=expected)
 
-    assert counter(files[1, 5]) == dict(first=5, last=5, total=12, remaining=7, nextGap=None,
-                                       available=7, upcoming=0, compactSeriesName=None)
+    info = counter(files[1, 5])
+    assert info == dict(first=5, last=5, total=12, remaining=7, nextGap=None, nextPlayable=6,
+                        available=7, upcoming=0, compactSeriesName=None,
+                        afterSeason=dict(title="Voyage · ONA", optionalBefore=["Interlude · Optional OVA"])), info
+    # A missing target must stop the suggestion, even with a visible season.
+    source, = (media / combined["alias"] / "Season 01").glob("*.mp4")
+    moved = root / "held.mp4"
+    source.rename(moved)
+    try:
+        wait_for(lambda: "afterSeason" not in counter(files[1, 5]))
+    finally:
+        moved.rename(source)
+    wait_for(lambda: counter(files[1, 5]).get("afterSeason"))
     assert counter(files[1, 12])["remaining"] == 0
-    assert counter(files[2, 1]) == dict(first=1, last=2, total=4, remaining=2, nextGap=None,
-                                       available=0, upcoming=0, compactSeriesName=None)
-    counter(files[3, 1], 204)
+    counter(files[2, 1], 204)
+    assert counter(files[3, 1]) == dict(first=1, last=2, total=4, remaining=2, nextGap=None,
+                                        available=0, upcoming=0, compactSeriesName=None,
+                                        afterSeason=dict(title="Afterglow · Movie", optionalBefore=[]))
+    counter(files[4, 1], 204)
     app.call(f"/RyokanCompanion/Counter/{files[1, 5]}", token="", expected=401)
     counter(series["Northern Lights"], 204)
     counter(uuid.uuid4().hex, 204)
@@ -98,10 +118,13 @@ def run(args, root, container, base):
                                        {"Username": "Restricted", "Pw": secret})["AccessToken"]
     first = f"/RyokanCompanion/Counter/{harbor[1]}"
     assert restricted.call(first)["nextGap"] is None and restricted.call(first)["available"] == 5
+    assert "nextPlayable" not in restricted.call(first)
+    restricted_order = restricted.call(f"/RyokanCompanion/Counter/{files[1, 5]}")["afterSeason"]
+    assert restricted_order == dict(title="Voyage · ONA", optionalBefore=[]), restricted_order
     publish()
     restricted.call(first, expected=204)
     assert counter(harbor[1]) == dict(first=1, last=1, total=None, remaining=6, nextGap=None,
-                                      available=6, upcoming=0, compactSeriesName=None)
+                                      available=6, upcoming=0, compactSeriesName=None, nextPlayable=2)
     counter(harbor[7], 204)
     publish(singleMainSeason=True)
     assert counter(harbor[7])["compactSeriesName"] == "Harbor"
@@ -111,11 +134,21 @@ def run(args, root, container, base):
     # wins over its calendar row and a combined file consumes both slots.
     publish(12, singleMainSeason=True, upcoming=[7, 9, 10, 11, 12])
     assert counter(harbor[5]) == dict(first=5, last=5, total=12, remaining=7, nextGap=None,
-                                      available=2, upcoming=4, compactSeriesName="Harbor"), counter(harbor[5])
+                                      available=2, upcoming=4, compactSeriesName="Harbor", nextPlayable=6), counter(harbor[5])
     assert counter(harbor[7])["nextGap"] is None
     publish(12, upcoming=[8, 9, 10, 11, 12])
     assert counter(harbor[5])["compactSeriesName"] is None  # Sequel added.
-    publish(12, singleMainSeason=True, upcoming=[8, 9, 10, 11, 12])
+    future = int(time.time()) + 86400
+    for bad in [None, "invalid", dict(episode=8, at=future - 90000), dict(episode=8, date="2099-02-29"),
+                dict(episode=8, at=future, date="2099-07-12"), dict(episode=7, at=future),
+                dict(episode=10, at=future), dict(episode=8, at="soon")]:
+        publish(12, upcoming=[7, 8], nextAiring=bad)
+        info = counter(harbor[5])
+        assert info["upcoming"] == 1 and "nextAiring" not in info, info
+    publish(12, upcoming=[8], nextAiring=dict(episode=8, date="2099-07-12"))
+    assert counter(harbor[5])["nextAiring"] == dict(episode=8, at=None, date="2099-07-12")
+    publish(12, singleMainSeason=True, upcoming=[8, 9, 10, 11, 12], nextAiring=dict(episode=8, at=future))
+    assert counter(harbor[5])["nextAiring"] == dict(episode=8, at=future, date=None)
     assert counter(harbor[7])["nextGap"] == "upcoming"
     print("Verified season counts, combined episodes, unknown totals, movies and inconsistent metadata.", flush=True)
 

@@ -107,16 +107,8 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
         // or a declared parent, slot and indexed title. Both sides must be unique.
         var attached = new Dictionary<int, WatchFile>();
         var identified = new HashSet<Guid>();
-        var matches = (from release in releases.Values
-                       from special in specials
-                       where MatchesSpecial(release, special.Parent, special.File)
-                       select (release.AniListId, special.File)).ToArray();
-        var byRelease = matches.ToLookup(match => match.AniListId);
-        foreach (var group in matches.GroupBy(match => match.File.Id))
+        foreach (var match in UniqueSpecials(releases.Values, specials))
         {
-            if (group.Count() != 1) continue;
-            var match = group.Single();
-            if (byRelease[match.AniListId].Count() != 1) continue;
             identified.Add(match.File.Id);
             if (assignments.ContainsKey(match.AniListId)) continue;
             attached.Add(match.AniListId, match.File);
@@ -146,14 +138,7 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             new ReleaseView(s.File.Name, "Special", titles[s.Parent], "Watch position unknown.",
                 s.File.Id, s.File.Played, null)).ToArray();
         if (unplaced.Length > 0) branches.Add(new BranchView("Additional specials", unplaced));
-        IReadOnlyList<GuideRelease> route = guide.Route.Count > 0 ? guide.Route : [releases[guide.Owner]];
-        var routeLabel = guide.Route.Count > 0 ? guide.RouteLabel : "Release order";
-        if ((assignments.Count == 1 || !route.Any(r => assignments.ContainsKey(r.AniListId)))
-            && guide.LocalSeasons(assignments.Keys.Select(id => releases[id])) is { Length: > 0 } local)
-        {
-            route = local;
-            routeLabel = "In this library";
-        }
+        var (route, routeLabel) = DisplayRoute(guide, assignments, releases);
         string? nativeTvNote = null;
         if (NativeWatchOrder.Enrolled(guide.FranchiseId))
         {
@@ -205,6 +190,16 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             playback, nativeTvNote, nextRelease, OptionalChoices(index, playback.Next).ToArray(), availableStart);
     }
 
+    private static (IReadOnlyList<GuideRelease> Route, string? Label) DisplayRoute(FranchiseGuide guide,
+        IReadOnlyDictionary<int, int> assignments, IReadOnlyDictionary<int, GuideRelease> releases)
+    {
+        IReadOnlyList<GuideRelease> route = guide.Route.Count > 0 ? guide.Route : [releases[guide.Owner]];
+        if ((assignments.Count == 1 || !route.Any(r => assignments.ContainsKey(r.AniListId)))
+            && guide.LocalSeasons(assignments.Keys.Select(id => releases[id])) is { Length: > 0 } local)
+            return (local, "In this library");
+        return (route, guide.Route.Count > 0 ? guide.RouteLabel : "Release order");
+    }
+
     // Branch membership and premiere dates alone never establish placement.
     private static IEnumerable<GuideRelease> Between(FranchiseGuide guide, GuideRelease previous, GuideRelease next)
     {
@@ -215,6 +210,22 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
         if (first < 0 || last <= first + 1) return [];
         var between = order[(first + 1)..last];
         return between.All(release => release.Optional && !guide.Route.Contains(release)) ? between : [];
+    }
+
+    private static IEnumerable<(int AniListId, WatchFile File)> UniqueSpecials(IEnumerable<GuideRelease> releases,
+        IReadOnlyList<(int Parent, WatchFile File)> specials)
+    {
+        var matches = (from release in releases
+                       from special in specials
+                       where MatchesSpecial(release, special.Parent, special.File)
+                       select (release.AniListId, special.File)).ToArray();
+        var byRelease = matches.ToLookup(match => match.AniListId);
+        foreach (var group in matches.GroupBy(match => match.File.Id))
+        {
+            if (group.Count() != 1) continue;
+            var match = group.Single();
+            if (byRelease[match.AniListId].Count() == 1) yield return match;
+        }
     }
 
     internal static bool MatchesSpecial(GuideRelease release, int parent, WatchFile file)

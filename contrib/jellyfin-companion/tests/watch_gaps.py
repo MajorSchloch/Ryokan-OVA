@@ -193,8 +193,10 @@ def run(args, root, container, base):
     assert [r["Id"] for r in restricted.call(f"/Shows/{sid}/Episodes?startItemId={one}")["Items"]] == [one]
     publish("pending")
     wait_for(lambda: queue(sid) == [one], 10)
-    assert counter(one) == {"first": 1, "last": 1, "total": 7, "remaining": 6, "nextGap": "pending",
-                            "available": 3, "upcoming": 0, "compactSeriesName": None}
+    info = counter(one)
+    assert info == {"first": 1, "last": 1, "total": 7, "remaining": 6, "nextGap": "pending",
+                    "available": 3, "upcoming": 0, "compactSeriesName": None,
+                    "afterSeason": {"title": "Departure", "optionalBefore": []}}, info
     assert counter(one, restricted)["available"] == 2
     publish("upcoming")
     assert counter(one)["upcoming"] == 1
