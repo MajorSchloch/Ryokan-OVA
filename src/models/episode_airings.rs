@@ -30,6 +30,9 @@ pub(crate) struct Schedule {
     pub(crate) aired: BTreeSet<i32>,
     pub(crate) upcoming: BTreeSet<i32>,
     pub(crate) next_known: Option<(i64, i32, bool)>,
+    // Keep the provider's day for a non-exact next_known. Its timestamp
+    // may represent either the end of that day or a cached timestamp.
+    pub(crate) next_date: Option<chrono::NaiveDate>,
     pub(crate) future_frontier: Option<i32>,
 }
 
@@ -41,31 +44,33 @@ pub(crate) async fn schedules<'e>(
 ) -> Result<HashMap<i64, Schedule>, sqlx::Error> {
     // Prefer the calendar's exact timestamp over a date for the same slot.
     // A date without a time establishes that it aired once that UTC day ends.
-    let dates = sqlx::query_as::<_, (i64, i32, i64, bool, bool)>(
+    let dates = sqlx::query_as::<_, (i64, i32, i64, Option<String>, bool)>(
         "WITH detail AS (
              SELECT series_id, json_extract(detail_json,'$.next_airing_episode') AS episode,
                     json_extract(detail_json,'$.next_airing_at') AS stamp
              FROM series_metadata_cache WHERE json_valid(detail_json)
-         ), facts(series_id,episode,stamp,exact,frontier) AS (
-             SELECT series_id, episode, airing_at, 1, 0 FROM episode_airings
+         ), facts(series_id,episode,stamp,source_date,frontier) AS (
+             SELECT series_id, episode, airing_at, NULL, 0 FROM episode_airings
              UNION ALL
-             SELECT d.series_id,d.episode,coalesce(a.airing_at,d.stamp),1,1
+             SELECT d.series_id,d.episode,coalesce(a.airing_at,d.stamp),NULL,1
              FROM detail d LEFT JOIN episode_airings a USING(series_id,episode)
              UNION ALL
              SELECT e.series_id, e.episode_number,
                     CASE WHEN length(e.aired)=10 THEN unixepoch(e.aired,'+1 day')
-                         ELSE unixepoch(e.aired) END, 0, 0
+                         ELSE unixepoch(e.aired) END, substr(e.aired,1,10), 0
              FROM series_episode_metadata e WHERE length(e.aired)>=10
              AND NOT EXISTS (SELECT 1 FROM episode_airings a
                  WHERE a.series_id=e.series_id AND a.episode=e.episode_number)
              AND NOT EXISTS (SELECT 1 FROM detail d
                  WHERE d.series_id=e.series_id AND d.episode=e.episode_number AND d.stamp>0)
-         ) SELECT * FROM facts WHERE stamp>0 AND episode>0",
+         ) SELECT series_id,episode,stamp,CASE WHEN stamp>?1 THEN source_date END,frontier
+           FROM facts WHERE stamp>0 AND episode>0",
     )
+    .bind(now)
     .fetch_all(db)
     .await?;
     let mut schedules = HashMap::<i64, Schedule>::new();
-    for (id, ep, at, exact, frontier) in dates {
+    for (id, ep, at, source_date, frontier) in dates {
         if plausible_episode_count(ep.into()).is_none() {
             continue;
         }
@@ -79,12 +84,12 @@ pub(crate) async fn schedules<'e>(
             schedule.aired.insert(ep);
         } else {
             schedule.upcoming.insert(ep);
-            let candidate = (at, ep, exact);
-            schedule.next_known = Some(
-                schedule
-                    .next_known
-                    .map_or(candidate, |next| next.min(candidate)),
-            );
+            let candidate = (at, ep, source_date.is_none());
+            if schedule.next_known.is_none_or(|next| candidate < next) {
+                schedule.next_known = Some(candidate);
+                schedule.next_date = source_date
+                    .and_then(|date| chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok());
+            }
             if frontier {
                 schedule.future_frontier = Some(ep);
             }

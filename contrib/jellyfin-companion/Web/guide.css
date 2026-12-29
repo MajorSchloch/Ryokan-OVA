@@ -3,7 +3,8 @@
     .videoOsd-appBar > .ryokan-compact-title { display: none; }
 }
 
-.videoOsd-appBar > p:has(+ .ryokan-counter),
+.videoOsd-appBar > .ryokan-mobile-title { display: none; }
+.videoOsd-appBar > p:has(~ .ryokan-counter),
 .videoOsd-appBar > .ryokan-compact-title {
     min-width: 0;
     overflow: hidden;
@@ -17,13 +18,87 @@
     align-items: center;
     gap: .75em;
     margin-inline-start: 1.1em;
-    padding-inline-start: 1.1em;
+    background: transparent;
+    border: 0;
+    padding: .5em .7em;
+    min-height: 2.75rem;
+    font: inherit;
+    cursor: pointer;
     border-inline-start: 1px solid #ffffff50;
     font-weight: 500;
     line-height: 1.3;
     font-size: .95rem;
     white-space: nowrap;
     color: #fff;
+}
+
+.ryokan-counter::after {
+    content: "";
+    width: .45em;
+    height: .45em;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: translateY(-20%) rotate(45deg);
+}
+.ryokan-counter[aria-expanded=true]::after { transform: translateY(20%) rotate(225deg); }
+.ryokan-counter:hover, .ryokan-counter[aria-expanded=true], .ryokan-counter-close:hover {
+    background: #ffffff1a;
+}
+.ryokan-counter:focus-visible, .ryokan-counter-close:focus-visible {
+    outline: 2px solid #38c8ef;
+    outline-offset: -2px;
+}
+.ryokan-counter-info {
+    position: fixed;
+    z-index: 100000;
+    box-sizing: border-box;
+    width: min(21rem, calc(100vw - 20px));
+    max-height: calc(100vh - 20px);
+    max-height: calc(100dvh - 20px);
+    overflow: auto;
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
+    padding: 1rem;
+    background: #12171bfa;
+    color: #fff;
+    border: 1px solid #ffffff30;
+    border-radius: .75rem;
+    box-shadow: 0 .4rem 1.4rem #0008;
+    font-size: .95rem;
+    line-height: 1.45;
+}
+.ryokan-counter-close {
+    float: inline-end;
+    background: transparent;
+    color: inherit;
+    border: 0;
+    border-radius: 50%;
+    font-size: 1.45rem;
+    width: 2.75rem;
+    height: 2.75rem;
+    margin: -.65rem;
+    margin-inline-start: 0;
+    cursor: pointer;
+}
+.ryokan-counter-summary { color: #d3dae0; font-size: .9em; margin-top: .2em; }
+.ryokan-counter-row { margin-top: .65em; }
+.ryokan-counter-summary + .ryokan-counter-row {
+    border-top: 1px solid #ffffff27;
+    padding-top: .65em;
+}
+.ryokan-counter-row > span { color: #60d4f7; font-size: .85em; }
+.ryokan-counter-extra { color: #c4ccd1; font-size: .92em; }
+
+@media (orientation: landscape) and (max-height: 28rem) {
+    .ryokan-counter-info {
+        padding: .8rem 1rem;
+        max-height: max(8rem, calc(100dvh - 10.5rem));
+        line-height: 1.3;
+    }
+    .ryokan-counter-summary + .ryokan-counter-row { padding-top: .4em; }
+    .ryokan-counter-row { margin-top: .4em; }
+    .ryokan-counter-row > span { display: inline-block; margin-inline-end: .6em; }
+    .ryokan-counter-row > span + div:only-of-type { display: inline; }
 }
 
 .ryokan-counter-ticks {
@@ -44,33 +119,46 @@
 .ryokan-counter-pending { color: #ffda92; }
 .ryokan-counter-counts { font-variant-numeric: tabular-nums; }
 
+@media (max-width: 52rem) {
+    .ryokan-counter-ticks, .ryokan-counter-more { display: none; }
+    .ryokan-counter {
+        font-size: .85rem;
+        margin-inline-start: .5em;
+        gap: .55em;
+    }
+    @supports selector(:has(*)) {
+        .videoOsd-appBar > p:has(~ .ryokan-mobile-title),
+        .videoOsd-appBar > .ryokan-compact-title:has(+ .ryokan-mobile-title) { display: none; }
+        .videoOsd-appBar > .ryokan-mobile-title {
+            display: flex;
+            align-items: baseline;
+            gap: .55em;
+            white-space: nowrap;
+            min-width: 0;
+        }
+        .ryokan-mobile-title > b { font-variant-numeric: tabular-nums; color: #60d4f7; }
+        .ryokan-mobile-title > span { overflow: hidden; text-overflow: ellipsis; }
+    }
+}
+
 @media (max-width: 36rem) {
-    .videoOsd-appBar > p:has(+ .ryokan-counter),
-    .videoOsd-appBar > .ryokan-compact-title {
+    .videoOsd-appBar > p:has(~ .ryokan-counter),
+    .videoOsd-appBar > .ryokan-compact-title,
+    .videoOsd-appBar > .ryokan-mobile-title {
         max-width: calc(100% - 10rem);
     }
 
     .videoOsd-appBar .ryokan-counter {
         order: 10;
-        flex-basis: 100%;
-        margin-inline-start: 0;
-        padding-inline-start: 3rem;
+        margin-inline-start: 2.45rem;
+        max-width: calc(100% - 2.45rem);
+        margin-top: -.5rem;
+        text-align: start;
+        flex-wrap: wrap;
         box-sizing: border-box;
         white-space: normal;
         overflow-wrap: anywhere;
         border: 0;
-    }
-}
-
-@media (max-width: 52rem) {
-    .ryokan-counter-ticks { display: none; }
-    .ryokan-counter {
-        flex-direction: column;
-        align-items: flex-start;
-        font-size: .8rem;
-        margin-inline-start: .5em;
-        padding-inline-start: .6em;
-        gap: 0;
     }
 }
 

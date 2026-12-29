@@ -146,7 +146,11 @@ For a library without the shared catalog, put a guide at `Jellyfin.Plugin.Ryokan
 
 ## See how many episodes are left
 
-Bring up the video controls in the server-hosted Jellyfin Web player. With Companion 0.18.6 and the matching Ryokan update, episode 5 of a 12-episode season might show **7 left · 2 available · 5 upcoming**. A file containing episodes 5 and 6 leaves six. The marks show your position within this release, including on a rewatch.
+Bring up the video controls in the server-hosted Jellyfin Web player. Tap **7 left** to see how many episodes you can play, when the next episode airs and what follows this season in the watch order. On narrow screens the episode number stays ahead of long titles. Tap again, click outside or press Escape to close the panel. Playback continues.
+
+Companion 0.18.7 uses the matching Ryokan update for air dates. Times appear in your device’s time zone. If the schedule only lists a day, the panel shows that date without a time. The watch order follows the current release even during a rewatch. It lists accessible optional releases with a known place before the next main release. These suggestions never add anything to your queue.
+
+Episode 5 of a 12-episode season might show **7 left · 2 available · 5 upcoming**. A file containing episodes 5 and 6 leaves six. The marks show your position within this release, including on a rewatch.
 
 - **Left** counts every episode after the current file in this season. Other seasons, films and extras never increase the count.
 - **Available** counts later playable episodes visible to your profile. If the season length is unknown, the player counts consecutive playable episodes and omits the total.

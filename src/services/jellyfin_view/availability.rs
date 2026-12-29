@@ -67,10 +67,54 @@ struct Season {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     upcoming: Vec<i32>,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_airing: Option<NextAiring>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum NextAiring {
+    Exact {
+        episode: i32,
+        at: i64,
+    },
+    Day {
+        episode: i32,
+        date: chrono::NaiveDate,
+    },
+}
+
+impl NextAiring {
+    fn from_schedule(
+        schedule: &episode_airings::Schedule,
+        total: Option<i32>,
+        now: i64,
+    ) -> Option<Self> {
+        let (at, episode, exact) = schedule.next_known?;
+        // The earliest timestamp must agree with episode order and the
+        // season bounds. Never attach a date to a slot inferred below.
+        if at <= now
+            || total.is_some_and(|n| episode > n)
+            || schedule.upcoming.first() != Some(&episode)
+            || schedule.aired.range(episode..).next().is_some()
+        {
+            return None;
+        }
+        if exact {
+            // Companion uses DateTimeOffset, whose last year is 9999.
+            (at <= 253_402_300_799).then_some(Self::Exact { episode, at })
+        } else {
+            let date = schedule.next_date?;
+            (date >= chrono::DateTime::from_timestamp(now, 0)?.date_naive())
+                .then_some(Self::Day { episode, date })
+        }
+    }
 }
 
 impl Season {
-    fn apply_schedule(&mut self, mut schedule: episode_airings::Schedule) {
+    fn apply_schedule(&mut self, mut schedule: episode_airings::Schedule, now: i64) {
+        self.next_airing = NextAiring::from_schedule(&schedule, self.total, now);
         // A sparse calendar does not establish a future tail. Only the
         // provider's next episode can do so, up to a known season length.
         if let (Some(first), Some(total)) = (schedule.future_frontier, self.total)
@@ -216,7 +260,7 @@ async fn snapshot(db: &SqlitePool) -> Result<Snapshot, String> {
                     });
         }
         if let Some(schedule) = schedules.remove(&season.series_id) {
-            season.apply_schedule(schedule);
+            season.apply_schedule(schedule, now);
         }
     }
     let mut releases = BTreeMap::new();
@@ -462,10 +506,22 @@ mod tests {
         .unwrap();
         let current = || async { snapshot(&db).await.unwrap().seasons.remove(0).upcoming };
         assert_eq!(current().await, vec![10]);
-        sqlx::query("INSERT INTO series_metadata_cache(series_id,provider_id,detail_json)
-                     VALUES(?,1,json_object('next_airing_episode',8,'next_airing_at',unixepoch()+1000))")
-            .bind(id).execute(&db).await.unwrap();
+        let next = chrono::Utc::now().timestamp() + 1000;
+        sqlx::query(
+            "INSERT INTO series_metadata_cache(series_id,provider_id,detail_json)
+                     VALUES(?,1,json_object('next_airing_episode',8,'next_airing_at',?))",
+        )
+        .bind(id)
+        .bind(next)
+        .execute(&db)
+        .await
+        .unwrap();
         assert_eq!(current().await, vec![8, 9, 10, 11, 12]);
+        publish(&db, view.clone()).await.unwrap();
+        assert_eq!(
+            read(&view)["seasons"][0]["nextAiring"],
+            json!({"episode":8,"at":next})
+        );
         assert!(snapshot(&db).await.unwrap().releases.is_empty());
         sqlx::query("UPDATE series SET episodes=NULL")
             .execute(&db)
@@ -480,6 +536,109 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(current().await, vec![10, 13]);
+    }
+
+    #[tokio::test]
+    async fn next_airing_preserves_the_provider_day_until_an_exact_airing_is_known() {
+        let (_temp, db, root, view, source, id) = setup().await;
+        sqlx::query("UPDATE series SET format='TV',episodes=NULL,monitor_mode='none'")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO series_episode_metadata(series_id,episode_number,aired)
+                     VALUES(?,3,'2099-12-31')",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        sync_with_paths(&db, root, view.clone(), source)
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&view)["seasons"][0]["nextAiring"],
+            json!({"episode":3,"date":"2099-12-31"})
+        );
+
+        // A midnight timestamp and an end-of-day boundary can have the
+        // same Unix value but refer to different provider dates.
+        sqlx::query("UPDATE series_episode_metadata SET aired='2100-01-01T00:00:00Z'")
+            .execute(&db)
+            .await
+            .unwrap();
+        publish(&db, view.clone()).await.unwrap();
+        assert_eq!(
+            read(&view)["seasons"][0]["nextAiring"],
+            json!({"episode":3,"date":"2100-01-01"})
+        );
+
+        let at = chrono::Utc::now().timestamp() + 3600;
+        sqlx::query("INSERT INTO episode_airings(series_id,episode,airing_at) VALUES(?,3,?)")
+            .bind(id)
+            .bind(at)
+            .execute(&db)
+            .await
+            .unwrap();
+        publish(&db, view.clone()).await.unwrap();
+        assert_eq!(
+            read(&view)["seasons"][0]["nextAiring"],
+            json!({"episode":3,"at":at})
+        );
+        sqlx::query("UPDATE episode_airings SET airing_at=unixepoch()-1")
+            .execute(&db)
+            .await
+            .unwrap();
+        publish(&db, view.clone()).await.unwrap();
+        assert!(read(&view)["seasons"][0].get("nextAiring").is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_or_conflicting_airings_do_not_publish_a_hint() {
+        let (_temp, db, root, view, source, id) = setup().await;
+        sqlx::query("UPDATE series SET format='TV',episodes=12")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO series_episode_metadata(series_id,episode_number,aired)
+                     VALUES(?,9,'2099-02-30')",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        sync_with_paths(&db, root, view.clone(), source)
+            .await
+            .unwrap();
+        assert!(read(&view)["seasons"][0].get("nextAiring").is_none());
+        sqlx::query("DELETE FROM series_episode_metadata")
+            .execute(&db)
+            .await
+            .unwrap();
+        for rows in [
+            "(?1,13,unixepoch()+3600)",
+            "(?1,9,9223372036854775807)",
+            "(?1,9,unixepoch()+3600),(?1,10,unixepoch()-1)",
+            "(?1,9,unixepoch()+3600),(?1,8,unixepoch()+7200)",
+        ] {
+            sqlx::query("DELETE FROM episode_airings")
+                .execute(&db)
+                .await
+                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO episode_airings(series_id,episode,airing_at) VALUES{rows}"
+            )))
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+            publish(&db, view.clone()).await.unwrap();
+            assert!(
+                read(&view)["seasons"][0].get("nextAiring").is_none(),
+                "{rows}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ internal sealed class EpisodeAvailabilityCache
     private sealed record Snapshot(int SchemaVersion, long GeneratedAt, Entry[] Releases, string? Kind,
         JsonElement Seasons = default);
     internal sealed record SeasonHint(int SourceProviderId, string Alias, int? Total,
-        bool SingleMainSeason = false, int[]? Upcoming = null);
+        bool SingleMainSeason = false, int[]? Upcoming = null, JsonElement NextAiring = default);
     private sealed record Entry(int SourceProviderId, string Alias, Dictionary<int, string> Episodes);
     private static readonly JsonSerializerOptions Options = new(FranchiseGuide.JsonOptions) { AllowDuplicateProperties = false };
 

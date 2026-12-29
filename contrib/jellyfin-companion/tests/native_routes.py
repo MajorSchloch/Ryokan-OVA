@@ -163,6 +163,9 @@ def run(args, root, container, base):
     assert registered["layout"]["franchiseId"] == original_key
     assert registered["guide"]["franchiseId"] == guide["franchiseId"]
     files, shelf = episodes(), seasons()
+    order = viewer.call(f"/RyokanCompanion/Counter/{files[1, 2]}")
+    assert order.get("afterSeason") == dict(title="Bridge film · Movie",
+                                            optionalBefore=["Alternate ending · Optional special"]), order
 
     def bonus_poster():
         images = app.call(f"/Items/{shelf[2]}/Images")
