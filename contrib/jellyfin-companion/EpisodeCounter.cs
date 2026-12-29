@@ -6,7 +6,8 @@ using MediaBrowser.Controller.Library;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-internal sealed record EpisodeCounter(int First, int Last, int? Total, int Remaining, string? NextGap);
+internal sealed record EpisodeCounter(int First, int Last, int? Total, int Remaining, string? NextGap,
+    int Available, int Upcoming, string? CompactSeriesName);
 
 public sealed partial class FranchiseLibrary
 {
@@ -30,6 +31,8 @@ public sealed partial class FranchiseLibrary
         int releaseId;
         int? total;
         EpisodeAvailability availability;
+        EpisodeAvailabilityCache.SeasonHint? hint = null;
+        string? compact = null;
         NativeSeason? saved = null;
         if (group is not null)
         {
@@ -46,6 +49,25 @@ public sealed partial class FranchiseLibrary
             releaseId = release.AniListId;
             total = release.Episodes;
             availability = state.Availability.Read(group);
+            if (Path.GetDirectoryName(saved.SourceFolder) is { } parent && release.Alias is { } alias
+                && Path.GetFileName(saved.SourceFolder) == alias
+                && state.Availability.CounterHint(parent, alias) is { } currentHint
+                && currentHint.SourceProviderId == release.SourceProviderId
+                && (total is null || currentHint.Total == total))
+            {
+                hint = currentHint;
+                total ??= hint.Total;
+                // A movie or a bonus does not turn a single series into two
+                // seasons. A later season alone can still occupy native slot 1.
+                if (hint.SingleMainSeason && season.IndexNumber == 1
+                    && release.Format is ReleaseFormat.Tv or ReleaseFormat.Ona
+                    && release.Relation is ReleaseRelation.Main or ReleaseRelation.Prequel
+                    && ReleaseNames.ExplicitSeason(guide.Title, release)?.Number is not > 1
+                    && !guide.Releases.Any(r => r.AniListId != releaseId && r.SourceProviderId.HasValue
+                        && !r.Optional && r.Format is ReleaseFormat.Tv or ReleaseFormat.Ona
+                        && r.Relation is ReleaseRelation.Main or ReleaseRelation.Prequel or ReleaseRelation.Sequel))
+                    compact = series.Name;
+            }
         }
         else
         {
@@ -54,8 +76,10 @@ public sealed partial class FranchiseLibrary
             if (season.IndexNumber != 1 || Path.GetDirectoryName(series.Path) is not { } root
                 || !folder.Locations.Contains(root, StringComparer.Ordinal)
                 || state.Registry().Groups.Any(g => g.Layout.Seasons.Any(s => s.SourceFolder == series.Path))
-                || state.Availability.Standalone(root, Path.GetFileName(series.Path)) is not { } source
+                || state.Availability.CounterHint(root, Path.GetFileName(series.Path)) is not { } source
                 || !NativeViewBuilder.HasProvider(series, source.SourceProviderId)) return null;
+            hint = source;
+            if (source.SingleMainSeason) compact = series.Name;
             releaseId = source.SourceProviderId;
             total = source.Total;
             // No registered file map to distinguish a gap from a hidden item.
@@ -94,30 +118,40 @@ public sealed partial class FranchiseLibrary
             return null;
         var last = current.End;
         var available = 0;
+        var upcoming = 0;
+        var scheduled = hint?.Upcoming?.ToHashSet();
+        var through = total ?? Math.Max(Math.Max(previous, scheduled?.DefaultIfEmpty().Max() ?? 0),
+            availability.Monitored(releaseId).DefaultIfEmpty().Max());
         string? gap = null;
-        // A known length needs just the next boundary. With an unknown length
-        // count only contiguous, visible, playable spans after the current file.
-        for (var n = last + 1; n <= (total ?? EpisodeAvailability.MaxEpisode); n++)
+        // Files past a gap still count as available, but never clear the
+        // warning at the next required episode or change the playback queue.
+        var next = true;
+        var contiguous = true;
+        for (var n = last + 1; n <= through; n++)
         {
             if (spans.TryGetValue(n, out var following) && Playable(following.File))
             {
-                if (total.HasValue) break;
-                available += following.End - n + 1;
+                if (total.HasValue || contiguous) available += following.End - n + 1;
+                next = false;
                 n = following.End;
                 continue;
             }
             var status = availability.Status(releaseId, n);
+            var future = status == "upcoming" || scheduled?.Contains(n) == true;
+            if (future) upcoming++;
             if (status == "unmonitored") continue;
-            if (available == 0) gap = status switch
+            contiguous = false;
+            if (!next) continue;
+            next = false;
+            gap = status switch
             {
                 "pending" or "validating" => "pending",
-                "upcoming" => "upcoming",
+                _ when future => "upcoming",
                 "required" or "held" => "unavailable",
                 _ => null
             };
-            break;
         }
-        if (!total.HasValue && available == 0 && gap is null) return null;
-        return new EpisodeCounter(first, last, total, total - last ?? available, gap);
+        if (!total.HasValue && available == 0 && upcoming == 0 && gap is null && compact is null) return null;
+        return new EpisodeCounter(first, last, total, total - last ?? available, gap, available, upcoming, compact);
     }
 }

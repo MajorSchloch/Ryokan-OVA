@@ -20,9 +20,79 @@
 //! airingSchedules budget is 30/min, easy for a popping-off iCal
 //! poller fleet to drain.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
+use crate::services::anilist::plausible_episode_count;
 use sqlx::{QueryBuilder, SqlitePool};
+
+#[derive(Default)]
+pub(crate) struct Schedule {
+    pub(crate) aired: BTreeSet<i32>,
+    pub(crate) upcoming: BTreeSet<i32>,
+    pub(crate) next_known: Option<(i64, i32, bool)>,
+    pub(crate) future_frontier: Option<i32>,
+}
+
+/// Shared by the library and Companion so sparse calendar rows and the
+/// provider's next episode have the same meaning on both screens.
+pub(crate) async fn schedules<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    now: i64,
+) -> Result<HashMap<i64, Schedule>, sqlx::Error> {
+    // Prefer the calendar's exact timestamp over a date for the same slot.
+    // A date without a time establishes that it aired once that UTC day ends.
+    let dates = sqlx::query_as::<_, (i64, i32, i64, bool, bool)>(
+        "WITH detail AS (
+             SELECT series_id, json_extract(detail_json,'$.next_airing_episode') AS episode,
+                    json_extract(detail_json,'$.next_airing_at') AS stamp
+             FROM series_metadata_cache WHERE json_valid(detail_json)
+         ), facts(series_id,episode,stamp,exact,frontier) AS (
+             SELECT series_id, episode, airing_at, 1, 0 FROM episode_airings
+             UNION ALL
+             SELECT d.series_id,d.episode,coalesce(a.airing_at,d.stamp),1,1
+             FROM detail d LEFT JOIN episode_airings a USING(series_id,episode)
+             UNION ALL
+             SELECT e.series_id, e.episode_number,
+                    CASE WHEN length(e.aired)=10 THEN unixepoch(e.aired,'+1 day')
+                         ELSE unixepoch(e.aired) END, 0, 0
+             FROM series_episode_metadata e WHERE length(e.aired)>=10
+             AND NOT EXISTS (SELECT 1 FROM episode_airings a
+                 WHERE a.series_id=e.series_id AND a.episode=e.episode_number)
+             AND NOT EXISTS (SELECT 1 FROM detail d
+                 WHERE d.series_id=e.series_id AND d.episode=e.episode_number AND d.stamp>0)
+         ) SELECT * FROM facts WHERE stamp>0 AND episode>0",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut schedules = HashMap::<i64, Schedule>::new();
+    for (id, ep, at, exact, frontier) in dates {
+        if plausible_episode_count(ep.into()).is_none() {
+            continue;
+        }
+        let schedule = schedules.entry(id).or_default();
+        // Only AniList's designated next episode establishes a frontier.
+        // Calendar results can contain an arbitrary subset of future slots.
+        if frontier {
+            schedule.aired.extend(1..ep);
+        }
+        if at <= now {
+            schedule.aired.insert(ep);
+        } else {
+            schedule.upcoming.insert(ep);
+            let candidate = (at, ep, exact);
+            schedule.next_known = Some(
+                schedule
+                    .next_known
+                    .map_or(candidate, |next| next.min(candidate)),
+            );
+            if frontier {
+                schedule.future_frontier = Some(ep);
+            }
+        }
+    }
+
+    Ok(schedules)
+}
 
 /// One upserted row. Mirrors the columns 1:1.
 #[derive(Debug, Clone)]

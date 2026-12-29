@@ -29,6 +29,18 @@ def fixture_url(container):
     return "http://127.0.0.1:" + docker("port", container, "8096/tcp").rsplit(":", 1)[-1]
 
 
+def publish_availability(container, media, snapshot):
+    # Match the producer's atomic rename. Docker Desktop can serve the previous
+    # bind-mounted file briefly after the host has published the new one.
+    data = json.dumps(snapshot)
+    tmp = media / "counter.tmp"
+    tmp.write_text(data)
+    tmp.replace(media / ".ryokan-availability.json")
+    if os.uname().sysname == "Darwin":
+        wait_for(lambda: docker("exec", container, "sh", "-c",
+                                "cat /media/.ryokan-availability.json 2>/dev/null || true") == data, 5)
+
+
 def wait_for(check, seconds=60):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:

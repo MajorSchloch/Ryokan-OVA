@@ -9,7 +9,8 @@ internal sealed class EpisodeAvailabilityCache
 {
     private sealed record Snapshot(int SchemaVersion, long GeneratedAt, Entry[] Releases, string? Kind,
         JsonElement Seasons = default);
-    internal sealed record SeasonHint(int SourceProviderId, string Alias, int? Total);
+    internal sealed record SeasonHint(int SourceProviderId, string Alias, int? Total,
+        bool SingleMainSeason = false, int[]? Upcoming = null);
     private sealed record Entry(int SourceProviderId, string Alias, Dictionary<int, string> Episodes);
     private static readonly JsonSerializerOptions Options = new(FranchiseGuide.JsonOptions) { AllowDuplicateProperties = false };
 
@@ -31,6 +32,9 @@ internal sealed class EpisodeAvailabilityCache
             {
                 if (row.Deserialize<SeasonHint>(Options) is not { } season
                     || season.SourceProviderId == 0 || !FranchiseGuide.IsPlainName(season.Alias)
+                    || season.Upcoming is { } dates && (dates.Length > EpisodeAvailability.MaxEpisode
+                        || dates.Any(n => n < 1 || n > (season.Total ?? EpisodeAvailability.MaxEpisode))
+                        || dates.Distinct().Count() != dates.Length)
                     || !ids.Add(season.SourceProviderId) || !hints.TryAdd(season.Alias, season)) return [];
             }
             return hints;
@@ -69,7 +73,7 @@ internal sealed class EpisodeAvailabilityCache
         return generated > 0 && generated <= now + 60;
     }
 
-    internal SeasonHint? Standalone(string root, string alias)
+    internal SeasonHint? CounterHint(string root, string alias)
     {
         lock (gate)
         {

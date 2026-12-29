@@ -146,11 +146,15 @@ For a library without the shared catalog, put a guide at `Jellyfin.Plugin.Ryokan
 
 ## See how many episodes are left
 
-In Companion 0.18.4, bring up the video controls in the server-hosted Jellyfin Web player. Episode 5 of a 12-episode season shows **7 left this season**. A file containing episodes 5 and 6 leaves six. The marks show your position within this release, including on a rewatch. Other seasons, films and extras never increase the count.
+Bring up the video controls in the server-hosted Jellyfin Web player. With Companion 0.18.6 and the matching Ryokan update, episode 5 of a 12-episode season might show **7 left · 2 available · 5 upcoming**. A file containing episodes 5 and 6 leaves six. The marks show your position within this release, including on a rewatch.
 
-The season total includes episodes that have yet to air or arrive. If the total is unknown, **3 more available** means three consecutive episodes are playable for your profile. For grouped seasons, a separate hint can tell you the next episode is pending, upcoming or unavailable. The player reads the count when an episode opens. Native apps keep their own controls. The counter leaves playback order, titles and viewing history alone.
+- **Left** counts every episode after the current file in this season. Other seasons, films and extras never increase the count.
+- **Available** counts later playable episodes visible to your profile. If the season length is unknown, the player counts consecutive playable episodes and omits the total.
+- **Upcoming** counts episodes with evidence that they have yet to air. A missing download alone never counts as upcoming. The numbers can differ when a file is missing, awaiting verification or has no confirmed air date. A gap can still stop autoplay even when later episodes are available.
 
-Update Ryokan as well for standalone shows. Companion uses the exact release folder and provider ID in the current availability file. It hides the counter for unmatched releases, single-part titles and movies.
+For a confirmed single first season, the Web player shows **E05**. Adding another main season restores Jellyfin’s usual **S1:E5** label automatically, even before the sequel downloads. Adding a bonus movie leaves the short label in place. If the release identity or season is uncertain, Jellyfin keeps its usual title.
+
+The player checks when an episode opens and refreshes during playback. Standalone shows require a current Ryokan availability file with the exact release folder and provider ID. Movies and single-part titles have no episode count. Native apps keep their own controls. These display changes leave metadata, playback order and viewing history intact.
 
 ## Follow the watch order
 

@@ -247,13 +247,19 @@
         collectionItems.before(panel);
     }
 
-    function renderCounter({ first, last, total, remaining, nextGap }) {
+    function renderCounter({ first, last, total, remaining, available, upcoming, nextGap }) {
         const node = make('span', null, 'ryokan-counter');
         const range = first === last ? 'Episode ' + first : 'Episodes ' + first + '–' + last;
-        const text = total ? (remaining ? remaining + ' left this season' : 'Season finale')
-            : remaining ? remaining + ' more available' : '';
-        const hint = nextGap && 'Next episode ' + nextGap;
-        const caption = [text, hint].filter(Boolean).join(' · ');
+        const parts = [];
+        if (total) parts.push(remaining ? remaining + ' left' : 'Season finale');
+        if (remaining || upcoming) {
+            parts.push(total && available === remaining ? 'All available' : available + ' available');
+        }
+        if (upcoming) parts.push(upcoming + ' upcoming');
+        const hint = nextGap && !(nextGap === 'upcoming' && upcoming && !available)
+            ? 'Next episode ' + nextGap : '';
+        const caption = [...parts, hint].filter(Boolean).join(' · ');
+        if (!caption) return null; // Only the shorter title is known.
         node.title = range + (total ? ' of ' + total : '') + ' · ' + caption;
         node.setAttribute('role', 'img');
         node.setAttribute('aria-label', node.title);
@@ -264,7 +270,7 @@
             }
             node.append(ticks);
         }
-        if (text) node.append(make('span', text));
+        if (parts.length) node.append(make('span', parts.join(' · '), 'ryokan-counter-counts'));
         if (hint) node.append(make('span', hint, 'ryokan-counter-pending'));
         return node;
     }
@@ -273,6 +279,39 @@
     // autoplay. A hidden details page or a cast session can point elsewhere.
     let counterKey = [];
     let counter = null;
+    let counterData = null;
+    let refreshAt = 0;
+    let compactTitle = null;
+
+    function clearCounter() {
+        compactTitle?.remove();
+        compactTitle = null;
+        counter?.remove();
+        counter = counterData = null;
+    }
+
+    // Keep React's original title intact. Only substitute the exact playback
+    // prefix for this series and episode. Never edit a title containing "S1".
+    function mountCounter(title) {
+        const { compactSeriesName: series, first, last } = counterData;
+        const prefix = series + ' - S1:E' + first + (first === last ? '' : '-' + last);
+        const text = title.textContent;
+        const suffix = text.slice(prefix.length);
+        if (series && text.startsWith(prefix) && (!suffix || suffix.startsWith(' - ') || suffix.startsWith(' ('))) {
+            const number = n => String(n).padStart(2, '0');
+            const label = series + ' - E' + number(first) + (first === last ? '' : '–' + number(last));
+            const shown = suffix === ' - ' + series + ' S01E' + number(first) ? label : label + suffix;
+            compactTitle ??= make('span', null, title.className + ' ryokan-compact-title');
+            if (compactTitle.textContent !== shown) compactTitle.textContent = shown;
+            if (compactTitle.previousElementSibling !== title) title.after(compactTitle);
+        } else {
+            compactTitle?.remove();
+            compactTitle = null;
+        }
+        const anchor = compactTitle || title;
+        if (counter && counter.previousElementSibling !== anchor) anchor.after(counter);
+    }
+
     function reconcileCounter(api, viewer, token) {
         if (!counterKey.length && !location.hash.startsWith('#/video')) return;
         const video = document.querySelector('video.htmlvideoplayer');
@@ -281,26 +320,36 @@
             : null;
         const title = document.querySelector('.videoOsd-appBar > p');
         if (!guid.test(id || '') || !viewer || !token || !title) {
-            counter?.remove();
-            counter = null;
+            clearCounter();
             counterKey = [];
             return;
         }
         const key = [api, viewer, token, id, video];
-        if (key.every((value, i) => value === counterKey[i])) {
-            if (counter && counter.previousElementSibling !== title) title.after(counter);
-            return;
+        const sameItem = key.every((value, i) => value === counterKey[i]);
+        if (sameItem) {
+            if (counterData) mountCounter(title);
+            if (document.hidden || Date.now() < refreshAt) return;
+        } else {
+            clearCounter();
         }
-        counter?.remove();
-        counter = null;
+        refreshAt = Infinity;
         counterKey = key;
         const url = new URL(api.getUrl('RyokanCompanion/Counter/' + id), location.href);
         if (url.origin !== location.origin) return;
         api.ajax({ url: url.href, type: 'GET', dataType: 'json', cache: false }).then(result => {
-            if (counterKey !== key || !result) return;
+            if (counterKey !== key) return;
+            clearCounter();
+            if (!result) return;
+            counterData = result;
             counter = renderCounter(result);
             schedule();
-        }).catch(() => { /* Keep stock controls if the count is unavailable. */ });
+        }).catch(() => {
+            if (counterKey === key) clearCounter();
+        }).finally(() => {
+            // Retry a transient miss on a known show without polling films
+            // or unrelated libraries. Ignore responses after navigation.
+            if (counterKey === key && (counterData || sameItem)) refreshAt = Date.now() + 60000;
+        });
     }
 
     function reconcile() {
@@ -366,6 +415,7 @@
     // A transfer can finish while this page stays open. Refresh only pages
     // with an episode gap. Preserve the active tab and keyboard navigation.
     setInterval(async () => {
+        if (counterKey.length && !document.hidden && Date.now() >= refreshAt) schedule();
         const panel = document.querySelector('.' + panelClass);
         if (document.hidden || !panel || !guide ||
             !(guide.playback.next?.hold || guide.route.some(release => release.gaps?.length))) return;
@@ -402,7 +452,7 @@
         schedule();
     }, true);
     new MutationObserver(schedule).observe(document.body, {
-        childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'data-id']
+        childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'data-id']
     });
     schedule();
 })();
