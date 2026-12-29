@@ -1096,7 +1096,7 @@ pub async fn mark_failed_recorded(
     Ok(())
 }
 
-async fn record_failure(db: &SqlitePool, id: i64, reason: &str) {
+pub(crate) async fn record_failure(db: &SqlitePool, id: i64, reason: &str) {
     if let Ok(Some((series_id, name, stamp))) = sqlx::query_as::<_, (i64, String, String)>(
         "SELECT series_id,torrent_name,grabbed_at FROM grabbed_torrents WHERE id=?",
     )
@@ -1297,7 +1297,7 @@ async fn finish_failed_source(
     Ok(changed)
 }
 
-async fn finish_failed_in(
+pub(crate) async fn finish_failed_in(
     tx: &mut sqlx::SqliteConnection,
     grab: &GrabbedTorrent,
     reason: &str,

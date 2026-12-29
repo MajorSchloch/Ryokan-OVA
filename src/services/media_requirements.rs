@@ -159,7 +159,7 @@ impl Policy {
         observed.present_target_audio.count_ones() as usize == self.target_audio_languages.len()
     }
 
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         self.minimum_resolution != Resolution::Unknown
             && self.target_resolution != Resolution::Unknown
             && self.target_resolution.rank() >= self.minimum_resolution.rank()

@@ -35,6 +35,17 @@ struct Request {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeaderPause {
+    request: Request,
+    uploaded_bytes: u64,
+}
+
+fn header_pause_requested(job: &Path, input: &[u8]) -> bool {
+    read_regular(&job.join("header-pause.json"), 1024 * 1024).is_ok_and(|bytes| bytes == input)
+}
+
+#[derive(Serialize, Deserialize)]
 struct VerifiedFile {
     #[serde(flatten)]
     file: SelectedFile,
@@ -237,13 +248,17 @@ fn hold(path: &Path, hash: Option<&str>, error: anyhow::Error) -> anyhow::Error 
     error
 }
 
-fn cancelled(job: &Path) -> io::Result<bool> {
+fn marker_exists(path: &Path) -> io::Result<bool> {
     // Only the presence of this entry matters. Never follow a link in the marker.
-    match fs::symlink_metadata(job.join("cancelled")) {
+    match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+fn cancelled(job: &Path) -> io::Result<bool> {
+    marker_exists(&job.join("cancelled"))
 }
 
 async fn wait_for_cancel(job: &Path) -> io::Result<()> {
@@ -325,12 +340,21 @@ async fn run(job: &Path, local_peers: Vec<SocketAddr>) -> Result<()> {
         );
         return Ok(());
     }
+    let ack = job.join("header-paused.json");
+    if marker_exists(&ack)? {
+        let saved: HeaderPause = serde_json::from_slice(&read_regular(&ack, 2 << 20)?)?;
+        ensure!(
+            saved.request == request && saved.uploaded_bytes == 0,
+            "inconsistent header pause"
+        );
+        return Ok(());
+    }
     let previous = schedule::previous(job, &request)?;
-    if previous
+    let cooling_down = previous
         .as_ref()
         .and_then(|p| p.retry_at)
-        .is_some_and(|t| t > schedule::now())
-    {
+        .is_some_and(|t| t > schedule::now());
+    if cooling_down && !header_pause_requested(job, &input_bytes) {
         return Ok(());
     }
     if output.try_exists()? {
@@ -387,6 +411,8 @@ async fn run(job: &Path, local_peers: Vec<SocketAddr>) -> Result<()> {
         handle.info_hash().as_string() == request.info_hash && handle.only_files() == Some(indices),
         "native torrent identity or selection changed"
     );
+    let mut header_paused = false;
+    let mut live_meter = None;
     let transfer = async {
         handle.wait_until_initialized().await?;
         if cancelled(job)? {
@@ -403,8 +429,18 @@ async fn run(job: &Path, local_peers: Vec<SocketAddr>) -> Result<()> {
                 })
                 .context("missing or invalid selected piece counts")
         };
-        let mut turn =
-            schedule::Turn::new(&request, previous, selected(&handle.stats().file_progress)?);
+        let initial = handle.stats();
+        let checked = selected(&initial.file_progress)?;
+        // A restart rechecks the partial pieces while still paused. Never
+        // contact a peer to acknowledge a pending request, even on cooldown.
+        if !initial.finished && checked > 0 && header_pause_requested(job, &input_bytes) {
+            header_paused = true;
+            return Ok(None);
+        }
+        if cooling_down {
+            return Ok(None);
+        }
+        let mut turn = schedule::Turn::new(&request, previous, checked);
         session.unpause(&handle).await?;
         let started = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(10));
@@ -425,7 +461,13 @@ async fn run(job: &Path, local_peers: Vec<SocketAddr>) -> Result<()> {
                     let received = stats.live.context("missing transfer stats")?.snapshot.fetched_bytes;
                     let yield_turn = turn.sample(started.elapsed().as_secs(), schedule::now(),
                         selected(&stats.file_progress)?, received);
-                    if yield_turn {
+                    if turn.status.checked > 0 && header_pause_requested(job, &input_bytes) {
+                        // Paused stats omit the live upload counter. Keep it
+                        // through session shutdown for the final safety check.
+                        live_meter = Some(handle.live().context("missing live upload meter")?);
+                        header_paused = true;
+                    }
+                    if yield_turn || header_paused {
                         session.pause(&handle).await?;
                         let paused = handle.stats();
                         ensure!(paused.uploaded_bytes == 0 && paused.error.is_none(), "unsafe transfer pause");
@@ -433,6 +475,9 @@ async fn run(job: &Path, local_peers: Vec<SocketAddr>) -> Result<()> {
                         turn.status.partial |= turn.status.checked > 0;
                     }
                     schedule::save(job, &turn.status)?;
+                    if header_paused {
+                        return Ok(None);
+                    }
                     if yield_turn {
                         eprintln!("Receive-only job {id} yielded checked={} idle_turns={} retry_at={:?} alternate_window={}",turn.status.checked,turn.status.idle_turns,turn.status.retry_at,turn.status.can_rotate(schedule::now()));
                         return Ok(None);
@@ -450,6 +495,35 @@ async fn run(job: &Path, local_peers: Vec<SocketAddr>) -> Result<()> {
         outcome = transfer => outcome?,
     };
     session.stop().await;
+    if header_paused && !cancelled(job)? {
+        let paused = handle.stats();
+        let uploaded_bytes =
+            live_meter.map_or(paused.uploaded_bytes, |live| live.get_uploaded_bytes());
+        ensure!(
+            uploaded_bytes == 0
+                && paused.uploaded_bytes == 0
+                && paused.error.is_none()
+                && matches!(paused.state, librqbit::TorrentStatsState::Paused),
+            "unsafe header pause"
+        );
+        ensure!(
+            read_regular(&input, 1024 * 1024)? == input_bytes
+                && read_regular(&torrent, 8 * 1024 * 1024)? == source_bytes
+                && serde_json::from_slice::<Request>(&read_regular(&binding, 1024 * 1024)?)?
+                    == request,
+            "header pause binding changed"
+        );
+        if !cancelled(job)? && header_pause_requested(job, &input_bytes) {
+            publish(
+                &ack,
+                &serde_json::to_vec(&HeaderPause {
+                    request,
+                    uploaded_bytes,
+                })?,
+            )?;
+        }
+        return Ok(());
+    }
     let Some(stats) = completed else {
         return Ok(());
     };
@@ -532,6 +606,7 @@ fn watch(spool: &Path, once: bool) -> Result<()> {
                         || cancelled(&path)?
                         || path.join("result.json").exists()
                         || path.join("error.json").exists()
+                        || marker_exists(&path.join("header-paused.json"))?
                     {
                         continue;
                     }
@@ -549,6 +624,8 @@ fn watch(spool: &Path, once: bool) -> Result<()> {
                         && let Ok(p) = serde_json::from_slice::<progress::Progress>(&bytes)
                         && p.valid(&p.request, schedule::now())
                         && p.retry_at.is_some_and(|t| t > schedule::now())
+                        && !fs::symlink_metadata(job.join("header-pause.json"))
+                            .is_ok_and(|m| m.is_file() && m.nlink() == 1)
                     {
                         continue;
                     }

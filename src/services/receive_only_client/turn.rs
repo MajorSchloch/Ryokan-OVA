@@ -49,6 +49,10 @@ fn describe(p: &Progress, time: u64) -> String {
 fn read(key: &str, proof: &BoundSourceProof, dir: &Path) -> Result<Progress, String> {
     checked_path(dir)?;
     let (_, request) = saved_request(key, proof, dir)?;
+    validated_progress(dir, &request)
+}
+
+pub(super) fn validated_progress(dir: &Path, request: &Request) -> Result<Progress, String> {
     let selection: Request = serde_json::from_slice(&read_metadata_file(
         &dir.join("selection.json"),
         RECEIPT_LIMIT,
@@ -59,7 +63,7 @@ fn read(key: &str, proof: &BoundSourceProof, dir: &Path) -> Result<Progress, Str
         2 * RECEIPT_LIMIT,
     )?)
     .map_err(|e| e.to_string())?;
-    if request != selection || !status.valid(&request, now()) {
+    if request != &selection || !status.valid(request, now()) {
         return Err("Receive-only progress does not match the saved request".into());
     }
     Ok(status)
@@ -135,13 +139,19 @@ fn idle_lock(
     checked_path(dir)?;
     let lock = File::open(dir).map_err(|e| e.to_string())?;
     lock.try_lock().map_err(|_| "Receiver is busy")?;
-    if ["result.json", "cancelled", "error.json", "output"]
-        .iter()
-        .any(|name| {
-            !fs::symlink_metadata(dir.join(name))
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        })
-        || read(key, proof, dir)? != *expected
+    if [
+        "result.json",
+        "cancelled",
+        "error.json",
+        "output",
+        "header-pause.json",
+        "header-paused.json",
+    ]
+    .iter()
+    .any(|name| {
+        !fs::symlink_metadata(dir.join(name))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }) || read(key, proof, dir)? != *expected
         || !expected.can_rotate(now())
         || !fs::symlink_metadata(dir.join("staging")).is_ok_and(|m| m.is_dir())
         || !empty_tree(&dir.join("staging"), 0)

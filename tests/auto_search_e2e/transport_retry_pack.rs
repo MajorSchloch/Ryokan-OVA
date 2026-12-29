@@ -46,22 +46,46 @@ fn pack_fixture(
     count: u8,
     quality: Option<&str>,
 ) -> (Source, Vec<u8>) {
+    pack_with_data(id, title, group, count, quality, None)
+}
+
+fn pack_with_data(
+    id: i64,
+    title: &str,
+    group: &str,
+    count: u8,
+    quality: Option<&str>,
+    header: Option<&[u8]>,
+) -> (Source, Vec<u8>) {
     let names: Vec<_> = (1..=count)
         .map(|n| match quality {
             Some(label) => format!("[{group}] {title} - {n:02} [{label}].mkv"),
             None => format!("[{group}]_{title}_Ep{n:02}_(1A2B3C4D).mkv"),
         })
         .collect();
+    let length = header.map_or(100, |bytes| bytes.len() * 2);
+    let piece = header.map_or(length, <[u8]>::len);
     let mut info = b"d5:filesl".to_vec();
     for name in &names {
-        info.extend(format!("d6:lengthi100e4:pathl{}:{name}ee", name.len()).bytes());
+        info.extend(format!("d6:lengthi{length}e4:pathl{}:{name}ee", name.len()).bytes());
     }
     let pieces: Vec<_> = (1..=count)
-        .flat_map(|ep| sha1_smol::Sha1::from(&[ep; 100][..]).digest().bytes())
+        .flat_map(|ep| {
+            let mut payload = vec![ep; length];
+            if ep == 1
+                && let Some(prefix) = header
+            {
+                payload[..prefix.len()].copy_from_slice(prefix);
+            }
+            payload
+                .chunks_exact(piece)
+                .flat_map(|b| sha1_smol::Sha1::from(b).digest().bytes())
+                .collect::<Vec<_>>()
+        })
         .collect();
     info.extend(
         format!(
-            "e4:name{}:{title}12:piece lengthi100e6:pieces{}:",
+            "e4:name{}:{title}12:piece lengthi{piece}e6:pieces{}:",
             title.len(),
             pieces.len()
         )
@@ -393,6 +417,7 @@ async fn automatic_decision(
 #[case::missing_dialogue(&[1,2], "subtitles")]
 #[case::unknown_audio(&[1,2], "unverified")]
 #[case::below_target(&[1,2], "resolution")]
+#[case::early_resolution(&[1,2,8,10,12,20], "measure_header")]
 #[case::unlabelled_verified(&[1,2,8,10,12,20], "measure")]
 #[case::unlabelled_below_target(&[1,2,8,10,12,20], "measure_low")]
 #[case::unlabelled_missing_dialogue(&[1,2,8,10,12,20], "measure_subs")]
@@ -880,12 +905,16 @@ async fn rejected_retry(
         .await
         .unwrap();
     }
-    let (mut second, metadata) = pack_fixture(
+    let mut header = b"\x1a\x45\xdf\xa3\x80\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x8f\xae\x8d\x83\x81\x01\xe0\x88\xb0\x82\x02\xd0\xba\x82\x01\xe0".to_vec();
+    header.resize(16384, 0);
+    let early = cfg!(unix) && case == "measure_header";
+    let (mut second, metadata) = pack_with_data(
         first.root,
         "Harbor Crossings",
         "Alternate",
         count,
         (!measure).then_some("1080p"),
+        early.then_some(&header),
     );
     second.view += 1;
     let mut rows = nyaa_row(&first.hash, first.view, &first.title, "40 GiB", 80);
@@ -1068,6 +1097,10 @@ async fn rejected_retry(
                 && !report.contains("http")
         );
     }
+    #[cfg(unix)]
+    if early {
+        return early_retry(state, server, &pending[0], &job, &second, &request, &header).await;
+    }
     complete_receive_only(state, &job, &second, &request).await;
     if matches!(case, "measure_low" | "measure_subs") {
         // Fail the last selected video. No earlier file may leak into the library.
@@ -1110,6 +1143,200 @@ async fn rejected_retry(
             tags[&ep].release_title,
             if grab.episode_numbers.contains(&ep) {
                 &second.title
+            } else {
+                "Installed"
+            }
+        );
+    }
+}
+
+#[cfg(unix)]
+async fn early_retry(
+    state: &AppState,
+    server: &MockServer,
+    grab: &grabbed_torrents::GrabbedTorrent,
+    job: &std::path::Path,
+    second: &Source,
+    request: &Value,
+    header: &[u8],
+) {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    // ENV_LOCK is held by the fixture. The real container parser and piece
+    // verifier run here. Only the independent external tool is stubbed.
+    struct RestorePath(std::ffi::OsString);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::set_var("PATH", &self.0);
+            }
+        }
+    }
+    let old = RestorePath(std::env::var_os("PATH").unwrap());
+    let probe = job.join("ffprobe");
+    fs::write(
+        &probe,
+        r#"#!/bin/sh
+echo '{"streams":[{"width":720,"height":480,"disposition":{"attached_pic":0}}]}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o700)).unwrap();
+    unsafe {
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(job.to_owned()).chain(std::env::split_paths(&old.0)),
+            )
+            .unwrap(),
+        );
+    }
+    let staged = job.join("staging").join(&second.files[0]);
+    fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    let raw = fs::read(job.join("request.json")).unwrap();
+    fs::write(job.join("selection.json"), &raw).unwrap();
+    fs::write(
+        job.join("progress.json"),
+        json!({"request":request,"checked":header.len(),
+        "partial":true,"sampled_at":chrono::Utc::now().timestamp(),"idle_turns":0,"retry_at":null})
+        .to_string(),
+    )
+    .unwrap();
+    server.reset().await;
+    let hint = job.join("header-pause.json");
+    let ack = job.join("header-paused.json");
+    let poll = || async {
+        Box::pin(ryokan::services::post_processing::run_once(state)).await;
+        ryokan::services::upgrade::wait_for_pack_rotation().await;
+    };
+    let mut broken = header.to_vec();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(&staged, broken).unwrap();
+    poll().await;
+    assert!(!hint.exists());
+    fs::write(&staged, header).unwrap();
+    poll().await;
+    assert_eq!(
+        fs::read(&hint).ok().as_ref(),
+        Some(&raw),
+        "{}",
+        dump_logs(&state.db).await
+    );
+    for receipt in [
+        json!({"request":request,"uploaded_bytes":1}),
+        json!({"request":{"info_hash":second.hash,"files":[]},"uploaded_bytes":0}),
+    ] {
+        fs::write(&ack, receipt.to_string()).unwrap();
+        poll().await;
+        assert!(job.join("request.json").exists());
+    }
+    let receipt = json!({"request":request,"uploaded_bytes":0}).to_string();
+    fs::write(&ack, &receipt).unwrap();
+    sqlx::query("UPDATE config SET auto_redownload_failed=0")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    poll().await;
+    assert!(!ack.exists() && !hint.exists() && job.join("request.json").exists());
+    sqlx::query("UPDATE config SET auto_redownload_failed=1")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    poll().await;
+    fs::write(&ack, &receipt).unwrap();
+    poll().await;
+    assert!(!job.join("result.json").exists());
+    assert_eq!(
+        fs::read(job.join("parked-request.json")).ok(),
+        Some(raw),
+        "{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(fs::read(&staged).unwrap(), header);
+    let rejected: Vec<i32> = sqlx::query_scalar("SELECT episode FROM episode_upgrade_outcomes o JOIN grabbed_torrents g ON g.id=o.grab_id WHERE g.id=? AND g.completed_seen_at IS NULL AND o.import_rejection='header_resolution' AND o.outcome='pack_rejected'")
+        .bind(grab.id).fetch_all(&state.db).await.unwrap();
+    assert_eq!(rejected, [1]);
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let (mut third, metadata) =
+        sized_torrent_fixture(second.root, "Harbor Crossings", "Replacement", 25);
+    third.view += 8;
+    automatic_decision(state, &third, &server.uri()).await;
+    let rows = nyaa_row(&second.hash, second.view, &second.title, "40 GiB", 70)
+        + &nyaa_row(&third.hash, third.view, &third.title, "40 GiB", 20);
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/view/{}", third.view)))
+        .respond_with(ResponseTemplate::new(200).set_body_string(published_page(
+            &third,
+            &third.hash,
+            &third.files,
+        )))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/download/{}.torrent", third.view)))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(metadata))
+        .mount(server)
+        .await;
+    poll().await;
+    let pending = grabbed_torrents::get_all_pending(&state.db).await.unwrap();
+    assert_eq!(pending.len(), 1, "{}", dump_logs(&state.db).await);
+    assert_eq!(pending[0].episode_numbers, grab.episode_numbers);
+    let next = job
+        .parent()
+        .unwrap()
+        .join(pending[0].hash.strip_prefix("receive-").unwrap());
+    let selected: Value =
+        serde_json::from_slice(&fs::read(next.join("request.json")).unwrap()).unwrap();
+    let report: String = sqlx::query_scalar(
+        "SELECT detail FROM library_activity WHERE series_id=? AND action='Upgrade packs checked' ORDER BY id DESC LIMIT 1"
+    ).bind(grab.series_id).fetch_one(&state.db).await.unwrap();
+    assert!(
+        report.contains(r#""prior":[1,"header_resolution"]"#),
+        "{report}"
+    );
+    assert_eq!(selected["info_hash"], third.hash);
+    assert_eq!(
+        selected["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["index"].as_i64().unwrap() as i32 + 1)
+            .collect::<Vec<_>>(),
+        grab.episode_numbers
+    );
+    assert!(
+        episode_tags::get_for_series(&state.db, grab.series_id)
+            .await
+            .unwrap()
+            .values()
+            .all(|tag| tag.release_title == "Installed")
+    );
+    drop(old);
+    complete_receive_only(state, &next, &third, &selected).await;
+    poll().await;
+    assert_eq!(
+        grabbed_torrents::get_by_id(&state.db, pending[0].id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "imported",
+        "{}",
+        dump_logs(&state.db).await
+    );
+    let tags = episode_tags::get_for_series(&state.db, grab.series_id)
+        .await
+        .unwrap();
+    for ep in 1..=25 {
+        assert_eq!(
+            tags[&ep].release_title,
+            if grab.episode_numbers.contains(&ep) {
+                &third.title
             } else {
                 "Installed"
             }
