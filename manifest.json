@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.9.0",
+        "changelog": "Keep the season shelf, Next Up and Play All in order when earlier seasons arrive late. The correction uses confirmed sequel links and keeps episode IDs and saved progress intact.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.9/Jellyfin.Plugin.RyokanCompanion-v0.18.9.zip",
+        "checksum": "354b505c66b9186cc0178644aeb6a137",
+        "timestamp": "2026-12-29T20:00:51Z"
+      },
+      {
         "version": "0.18.8.0",
         "changelog": "See available episodes and next airings on series and season pages in Jellyfin Web. Confirmed season numbers follow the series even when earlier seasons are missing. Playback order and saved progress stay intact.",
         "targetAbi": "12.4.0.0",
