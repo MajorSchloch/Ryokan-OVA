@@ -185,6 +185,44 @@ pub async fn seed_grabbed_torrent(
     .last_insert_rowid()
 }
 
+/// Recreate a preflight-era selection without passing it through today's
+/// dispatch rules. The receiver error and post-processing run in the test.
+pub async fn seed_private_upgrade(
+    db: &SqlitePool,
+    series_id: i64,
+    title: &str,
+    proof: &crate::services::source_numbering::BoundSourceProof,
+    metadata: &[u8],
+) -> (i64, String, Vec<u8>) {
+    use crate::services::{receive_only, release_numbering::ReleaseMapping, upgrade::outcomes};
+    let key = receive_only::receipt_key(proof).unwrap();
+    let request = receive_only::recorded_request(proof, metadata).unwrap();
+    let mapping = ReleaseMapping::from_bound_source(proof)
+        .unwrap()
+        .into_stranded_upgrade()
+        .unwrap();
+    let id = seed_grabbed_torrent(db, series_id, &key, title, &proof.episodes()).await;
+    sqlx::query(
+        "UPDATE grabbed_torrents SET is_batch=1,download_client_id=1,release_mapping=? WHERE id=?",
+    )
+    .bind(serde_json::to_string(&mapping).unwrap())
+    .bind(id)
+    .execute(db)
+    .await
+    .unwrap();
+    let series = crate::models::series::get_by_id(db, series_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let slots: Vec<_> = proof
+        .episodes()
+        .into_iter()
+        .map(|ep| (ep, outcomes::Outcome::Queued(id)))
+        .collect();
+    outcomes::record(db, &series, &slots).await.unwrap();
+    (id, key, serde_json::to_vec(&request).unwrap())
+}
+
 /// Count `grabbed_torrents` rows for a given series — quick helper
 /// for post-op assertions like "D1: after series remove, zero grab
 /// rows remain."

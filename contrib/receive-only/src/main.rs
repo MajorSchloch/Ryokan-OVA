@@ -3,6 +3,7 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, ByteBuf, Session, SessionOptions, torrent_from_bytes_ext,
 };
 use serde::{Deserialize, Serialize};
+mod filename;
 mod payload;
 mod progress;
 mod schedule;
@@ -87,13 +88,7 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn segment(raw: &[u8]) -> Result<&str> {
     let value = std::str::from_utf8(raw)?;
-    ensure!(
-        !value.is_empty()
-            && !matches!(value, "." | "..")
-            && !value.contains(['/', '\\', ':'])
-            && !value.chars().any(char::is_control),
-        "unsafe native filename"
-    );
+    ensure!(filename::valid(value), filename::UNSAFE);
     Ok(value)
 }
 
@@ -135,7 +130,10 @@ fn validate(bytes: &[u8], request: &Request) -> Result<Manifest> {
     let mut total = 0u64;
     for f in files {
         ensure!(
-            f.attr.is_none() && f.symlink_path.is_none() && !f.path.is_empty() && f.path.len() < 64,
+            f.attr.is_none()
+                && f.symlink_path.is_none()
+                && !f.path.is_empty()
+                && f.path.len() <= filename::MAX_DEPTH,
             "padding, links or unsafe file paths in manifest"
         );
         let mut path = PathBuf::from(&root);

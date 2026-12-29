@@ -46,7 +46,7 @@ fn pack_fixture(
     count: u8,
     quality: Option<&str>,
 ) -> (Source, Vec<u8>) {
-    pack_with_data(id, title, group, count, quality, None)
+    pack_with_data(id, title, group, count, quality, None, title)
 }
 
 fn pack_with_data(
@@ -56,6 +56,7 @@ fn pack_with_data(
     count: u8,
     quality: Option<&str>,
     header: Option<&[u8]>,
+    folder: &str,
 ) -> (Source, Vec<u8>) {
     let names: Vec<_> = (1..=count)
         .map(|n| match quality {
@@ -85,8 +86,8 @@ fn pack_with_data(
         .collect();
     info.extend(
         format!(
-            "e4:name{}:{title}12:piece lengthi{piece}e6:pieces{}:",
-            title.len(),
+            "e4:name{}:{folder}12:piece lengthi{piece}e6:pieces{}:",
+            folder.len(),
             pieces.len()
         )
         .bytes(),
@@ -105,7 +106,7 @@ fn pack_with_data(
                 Some(label) => format!("[{group}] {title} (01-{count:02}) [BD {label}] [Batch]"),
                 None => format!("[{group}] {title} [Dual Audio]"),
             },
-            files: names.into_iter().map(|n| format!("{title}/{n}")).collect(),
+            files: names.into_iter().map(|n| format!("{folder}/{n}")).collect(),
             entries: vec![(id, title.into(), i32::from(count), 0)],
             root: id,
             description: "Blu-ray with Japanese audio and English subtitles",
@@ -422,6 +423,8 @@ async fn automatic_decision(
 #[case::unlabelled_below_target(&[1,2,8,10,12,20], "measure_low")]
 #[case::unlabelled_missing_dialogue(&[1,2,8,10,12,20], "measure_subs")]
 #[case::prior_claim(&[1,2], "occupied")]
+#[case::legacy_filename(&[1,2,8,10,12,20], "unsafe_path")]
+#[case::filename_receipt_changes(&[1,2,8,10,12,20], "unsafe_path_race")]
 #[tokio::test]
 async fn stranded_pack_upgrade_only_receives_verified_slots(
     #[case] wanted: &[i32],
@@ -442,12 +445,19 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
     let _gate = ENV_LOCK.lock().await;
     let id = 99_839;
     let title = "Harbor Crossings";
-    let count = if case.starts_with("measure") || matches!(case, "next" | "legacy") {
+    let count = if case.starts_with("measure")
+        || case.starts_with("unsafe_path")
+        || matches!(case, "next" | "legacy")
+    {
         25
     } else {
         12
     };
-    let (source, metainfo) = sized_torrent_fixture(id, title, "Fixture", count);
+    let (source, metainfo) = if case.starts_with("unsafe_path") {
+        pack_with_data(id, title, "Fixture", count, None, None, "Harbor: Crossings")
+    } else {
+        sized_torrent_fixture(id, title, "Fixture", count)
+    };
     let server = MockServer::start().await;
     serve(
         &server,
@@ -457,7 +467,7 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
     .await;
     let raw: Vec<_> = wanted.iter().map(|n| *n as usize).collect();
     let (temp, state, sid, client) = fixture(&source, id, wanted, &raw).await;
-    automatic_decision(&state, &source, &server.uri()).await;
+    let full = automatic_decision(&state, &source, &server.uri()).await;
     let spool = temp.path().canonicalize().unwrap().join("receive");
     let _worker_setting = SpoolSetting::set(&spool);
     std::fs::create_dir(&spool).unwrap();
@@ -491,6 +501,67 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
         client.item.lock().unwrap().clone(),
         client.files.lock().unwrap().clone(),
     ));
+    if case.starts_with("unsafe_path") {
+        use std::fs;
+        let names: Vec<_> = wanted
+            .iter()
+            .map(|ep| source.files[*ep as usize - 1].clone())
+            .collect();
+        let proof = full.narrow_to(&names).unwrap();
+        let (id, key, request) = ryokan::test_support::seed_private_upgrade(
+            &state.db,
+            sid,
+            &source.title,
+            &proof,
+            &metainfo,
+        )
+        .await;
+        let job = spool
+            .join("jobs")
+            .join(key.strip_prefix("receive-").unwrap());
+        fs::create_dir_all(&job).unwrap();
+        fs::write(job.join("request.json"), &request).unwrap();
+        fs::write(job.join("source.torrent"), &metainfo).unwrap();
+        let error = job.join("error.json");
+        let hold =
+            json!({"reason":"unsafe native filename","info_hash":source.hash,"retryable":false})
+                .to_string();
+        fs::write(&error, &hold).unwrap();
+        sqlx::query("UPDATE config SET upgrade_search_enabled=1,auto_redownload_failed=1")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        server.reset().await;
+        let poll = || async {
+            Box::pin(ryokan::services::post_processing::run_once(&state)).await;
+            ryokan::services::upgrade::wait_for_pack_rotation().await;
+        };
+        poll().await;
+        let grab = grabbed_torrents::get_by_id(&state.db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grab.state, "failed", "{}", dump_logs(&state.db).await);
+        // A stale event, changed receipt, or any sign of a transfer cannot authorize a search.
+        fs::write(&error, hold.replace(&source.hash, &"a".repeat(40))).unwrap();
+        poll().await;
+        fs::write(&error, &hold).unwrap();
+        fs::write(job.join("selection.json"), &request).unwrap();
+        poll().await;
+        // An overlapping scheduled sweep cannot reclaim a held private selection.
+        let scan = Box::pin(ryokan::services::upgrade::run_once(&state))
+            .await
+            .unwrap();
+        assert_eq!(scan.upgrades_submitted, 0);
+        fs::remove_file(job.join("selection.json")).unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM episode_upgrade_outcomes WHERE grab_id=? AND outcome='pack_failed' AND import_rejection IS NULL").bind(id).fetch_one(&state.db).await.unwrap(),6);
+        *client.stranded.lock().unwrap() = Some(metainfo);
+        next_after_rejection(&state, &server, &grab, &job, &source, case).await;
+        assert_eq!(client.adds.load(Ordering::SeqCst), 0);
+        assert_eq!(client.resumes.load(Ordering::SeqCst), 0);
+        return;
+    }
     *client.stranded.lock().unwrap() = Some(metainfo);
     if case == "occupied" {
         sqlx::query("INSERT INTO interrupted_pack_adds(client_id,info_hash,marker,isolated,attempts) VALUES(1,?,'spent',0,1)")
@@ -915,6 +986,7 @@ async fn rejected_retry(
         count,
         (!measure).then_some("1080p"),
         early.then_some(&header),
+        "Harbor Crossings",
     );
     second.view += 1;
     let mut rows = nyaa_row(&first.hash, first.view, &first.title, "40 GiB", 80);
@@ -1257,12 +1329,54 @@ echo '{"streams":[{"width":720,"height":480,"disposition":{"attached_pic":0}}]}'
     assert_eq!(rejected, [1]);
     assert!(server.received_requests().await.unwrap().is_empty());
 
+    next_after_rejection(state, server, grab, job, second, "header").await;
+    drop(old);
+}
+
+async fn next_after_rejection(
+    state: &AppState,
+    server: &MockServer,
+    grab: &grabbed_torrents::GrabbedTorrent,
+    job: &std::path::Path,
+    second: &Source,
+    case: &str,
+) {
+    use std::fs;
+    let poll = || async {
+        Box::pin(ryokan::services::post_processing::run_once(state)).await;
+        ryokan::services::upgrade::wait_for_pack_rotation().await;
+    };
     let (mut third, metadata) =
         sized_torrent_fixture(second.root, "Harbor Crossings", "Replacement", 25);
     third.view += 8;
     automatic_decision(state, &third, &server.uri()).await;
-    let rows = nyaa_row(&second.hash, second.view, &second.title, "40 GiB", 70)
-        + &nyaa_row(&third.hash, third.view, &third.title, "40 GiB", 20);
+    let mut rows = nyaa_row(&second.hash, second.view, &second.title, "40 GiB", 70);
+    // Higher-ranked, previously mapped sources must not consume the native
+    // inspection window. Their release titles have no unsafe characters.
+    for n in 1..=3 {
+        let (mut invalid, _) = pack_with_data(
+            second.root,
+            "Harbor Crossings",
+            &format!("Trial{n}"),
+            25,
+            Some("1080p"),
+            None,
+            "Harbor: Crossings",
+        );
+        invalid.view += n + 10;
+        automatic_decision(state, &invalid, &server.uri()).await;
+        rows += &nyaa_row(&invalid.hash, invalid.view, &invalid.title, "40 GiB", 60);
+        Mock::given(method("GET"))
+            .and(path(format!("/view/{}", invalid.view)))
+            .respond_with(ResponseTemplate::new(200).set_body_string(published_page(
+                &invalid,
+                &invalid.hash,
+                &invalid.files,
+            )))
+            .mount(server)
+            .await;
+    }
+    rows += &nyaa_row(&third.hash, third.view, &third.title, "40 GiB", 20);
     Mock::given(method("GET"))
         .and(path("/"))
         .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
@@ -1277,13 +1391,37 @@ echo '{"streams":[{"width":720,"height":480,"disposition":{"attached_pic":0}}]}'
         )))
         .mount(server)
         .await;
+    let changed = (case == "unsafe_path_race").then(|| job.join("cancelled"));
     Mock::given(method("GET"))
         .and(path(format!("/download/{}.torrent", third.view)))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(metadata))
+        .respond_with(move |_: &wiremock::Request| {
+            if let Some(marker) = &changed {
+                fs::write(marker, b"cancelled").unwrap();
+            }
+            ResponseTemplate::new(200).set_body_bytes(metadata.clone())
+        })
         .mount(server)
         .await;
     poll().await;
     let pending = grabbed_torrents::get_all_pending(&state.db).await.unwrap();
+    let fetched: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .filter(|p| p.starts_with("/download/"))
+        .collect();
+    assert_eq!(
+        fetched,
+        [format!("/download/{}.torrent", third.view)],
+        "{}",
+        dump_logs(&state.db).await
+    );
+    if case == "unsafe_path_race" {
+        assert!(pending.is_empty() && job.join("cancelled").exists());
+        return;
+    }
     assert_eq!(pending.len(), 1, "{}", dump_logs(&state.db).await);
     assert_eq!(pending[0].episode_numbers, grab.episode_numbers);
     let next = job
@@ -1295,8 +1433,15 @@ echo '{"streams":[{"width":720,"height":480,"disposition":{"attached_pic":0}}]}'
     let report: String = sqlx::query_scalar(
         "SELECT detail FROM library_activity WHERE series_id=? AND action='Upgrade packs checked' ORDER BY id DESC LIMIT 1"
     ).bind(grab.series_id).fetch_one(&state.db).await.unwrap();
-    assert!(
-        report.contains(r#""prior":[1,"header_resolution"]"#),
+    if case == "header" {
+        assert!(
+            report.contains(r#""prior":[1,"header_resolution"]"#),
+            "{report}"
+        );
+    }
+    assert_eq!(
+        report.matches(r#""reason":"unsafe_path""#).count(),
+        if case == "header" { 3 } else { 4 },
         "{report}"
     );
     assert_eq!(selected["info_hash"], third.hash);
@@ -1316,7 +1461,6 @@ echo '{"streams":[{"width":720,"height":480,"disposition":{"attached_pic":0}}]}'
             .values()
             .all(|tag| tag.release_title == "Installed")
     );
-    drop(old);
     complete_receive_only(state, &next, &third, &selected).await;
     poll().await;
     assert_eq!(
