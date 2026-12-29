@@ -119,7 +119,7 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
                     {
                         var info = data.GetValueOrDefault(item.Id);
                         return (info?.Played == true, info?.PlaybackPositionTicks ?? 0, info?.LastPlayedDate);
-                    }, checkFiles: false);
+                    }, RouteCheck.NextUp);
                 }
                 catch (Exception error) when (error is InvalidDataException or ArgumentException or KeyNotFoundException)
                 {

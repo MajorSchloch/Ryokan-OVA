@@ -16,7 +16,7 @@ internal sealed class MappingConflict(string message, SyncProblem problem = Sync
 
 internal enum SyncState { Starting, Busy, Scanning, Recovering, Disabled, Setup, Preview, Unavailable, Updating, Checked, Failed, WaitingForPlayback }
 
-internal enum SyncAction { Added, Replaced, Removed, Position, Title, Label, Metadata, Artwork, Subtitles, Tracks, Storyline, WatchOrder }
+internal enum SyncAction { Added, Replaced, Removed, Position, SeasonPosition, Title, Label, Metadata, Artwork, Subtitles, Tracks, Storyline, WatchOrder }
 internal sealed record AutomaticChange(string Title, string Kind, int Count, DateTimeOffset At);
 
 internal sealed record VerifiedChange(string Title, int Replaced, int Removed, DateTimeOffset At);
@@ -24,6 +24,8 @@ internal sealed record MetadataStatus(string Title, string[] Kept, string[] Conf
 
 internal sealed class SyncPass
 {
+    internal Dictionary<string, OrderStatus>? Order { get; set; }
+    internal bool LayoutChanged { get; set; }
     internal int? Registered { get; set; }
     internal VerifiedChange? Change { get; set; }
     internal readonly Dictionary<(string Id, SyncAction Action), AutomaticChange> Changes = new();
@@ -70,6 +72,7 @@ internal sealed class SyncHealth
     private readonly Dictionary<(string Id, SyncProblem Problem), Observation> observations = new();
     private readonly Dictionary<string, MetadataStatus> metadata = new();
     private DateTimeOffset? started, finished, lastFull;
+    private (int Verified, int Waiting, int Conflicts, DateTimeOffset At)? order;
     private SyncState status = SyncState.Starting;
     private int? registered;
     private VerifiedChange? lastChange;
@@ -90,6 +93,7 @@ internal sealed class SyncHealth
                 observations.Clear();
                 metadata.Clear();
                 finished = lastFull = null;
+                order = null;
                 registered = null;
                 lastChange = null;
                 recent = [];
@@ -110,6 +114,12 @@ internal sealed class SyncHealth
             finished = now;
             status = result;
             registered = pass.Registered ?? registered;
+            if (pass.LayoutChanged)
+            {
+                order = null;
+                foreach (var key in pass.Waiting.Keys.Where(key => key.Problem == SyncProblem.WatchOrder).ToArray())
+                    pass.Waiting.Remove(key);
+            }
             foreach (var (key, title) in pass.Waiting) pass.Findings[key] = title;
             lastChange = pass.Change ?? lastChange;
             // Only completed writes are reported. Bound the history and forget
@@ -128,6 +138,14 @@ internal sealed class SyncHealth
                 foreach (var (id, info) in metadata)
                     if (info.Conflicts.Length != 0) pass.Report(id, info.Title, SyncProblem.Metadata);
                 decisions = pass.Decisions.ToArray();
+                if (pass.Order is { } audit)
+                {
+                    foreach (var (id, problem) in pass.Findings.Keys)
+                        if (problem == SyncProblem.WatchOrder && audit.ContainsKey(id)) audit[id] = OrderStatus.Conflict;
+                    order = (audit.Values.Count(v => v == OrderStatus.Verified),
+                        audit.Values.Count(v => v == OrderStatus.Waiting),
+                        audit.Values.Count(v => v == OrderStatus.Conflict), now);
+                }
                 lastFull = now;
                 foreach (var key in observations.Keys.Except(pass.Findings.Keys).ToArray()) observations.Remove(key);
             }
@@ -214,6 +232,10 @@ internal sealed class SyncHealth
                 lastFullCheck = current ? lastFull : null,
                 intervalMinutes = (int)interval.TotalMinutes,
                 registered = current ? registered : null,
+                playbackOrder = current && order is { } check ? new
+                {
+                    check.Verified, check.Waiting, check.Conflicts, check.At
+                } : null,
                 lastChange = current ? lastChange : null,
                 recentChanges = current ? recent : [],
                 protectedMetadata = metadata.Values.Where(m => current && m.Kept.Length > 0)

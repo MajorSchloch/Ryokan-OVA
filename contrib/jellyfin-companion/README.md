@@ -190,6 +190,12 @@ The Web entry loader uses the bounded response capture from WatchGuard. The guid
 
 ### Use the same route on native TV clients
 
+With automatic updates enabled, Companion 0.18.10 checks the watch guide, season shelf, **Next Up** and **Play All** after library changes. Open the Companion settings in Jellyfin to see how many groups passed the last check, are waiting or have conflicting metadata. The check uses the Jellyfin index and simulated viewing progress. Each viewer’s permissions, saved position and playable files are checked when they request playback.
+
+Companion can restore a misplaced season number when the saved group, provider, metadata files and indexed episodes confirm one free slot. It respects locks and waits for playback and scans to finish. If Jellyfin still returns an old queue after a repair, Companion puts the visible episodes in their verified order. It leaves explicit sorts, item IDs, files and viewing history alone.
+
+On an uncurated route, a movie outside the library can appear in the guide while Jellyfin offers the next local episode. Optional branches and unmonitored recaps can also differ. These cases need no action. A missing monitored episode inside a local season still stops automatic playback.
+
 Companion 0.18.9 also recognizes numbered TV and online seasons that arrived out of order. When season 4 arrives before seasons 2 and 3, the season shelf and **Play All** can still show seasons 1, 2, 3 and 4 in order. **Next Up** offers season 2 after you finish season 1. If you already started season 4, your resume point stays there.
 
 This works without a curated guide when Ryokan's route, release order, season numbers, direct sequel links and registered sources agree. Mixed releases and ambiguous links keep their existing behavior. A reviewed watch order still takes priority. Companion leaves the stored season numbers and item IDs alone, so clients that sort locally by number can still show the original order.

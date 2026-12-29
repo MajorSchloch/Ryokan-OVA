@@ -1,4 +1,5 @@
 using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Model.Tasks;
@@ -47,6 +48,7 @@ public sealed partial class NativeFranchiseMigration
         {
             return SyncState.Busy;
         }
+        Guid? before = null;
         try
         {
             LoadTrackChanges();
@@ -108,6 +110,7 @@ public sealed partial class NativeFranchiseMigration
             }
             if (!Plugin.Instance.Configuration.EnableAutomaticUpdates) return SyncState.Disabled;
             var current = state.Registry();
+            before = current.Revision;
             pass.Registered = current.Groups.Length;
             if (!current.Groups.Any(group => group.Guide is not null)
                 && !(current.Groups.Length == 0 && File.Exists(CursorPath)))
@@ -178,7 +181,13 @@ public sealed partial class NativeFranchiseMigration
                 GroupByPresentationUniqueKey = false, CollapseBoxSetItems = false,
                 IncludeItemTypes = [BaseItemKind.Episode]
             };
-            var episodes = new Lazy<Episode[]>(() => library.GetItemList(query).OfType<Episode>().ToArray());
+            var episodes = new Lazy<Episode[]>(() =>
+            {
+                // Use Jellyfin's Play All sort for the stock queue. The ID-only
+                // check on unrelated wake-ups doesn't need to sort anything.
+                query.OrderBy = [(ItemSortBy.SortName, SortOrder.Ascending)];
+                return library.GetItemList(query).OfType<Episode>().ToArray();
+            });
             var episodeIds = new Lazy<HashSet<Guid>>(() => checkOrder
                 ? episodes.Value.Select(item => item.Id).ToHashSet() : library.GetItemIds(query).ToHashSet());
             foreach (var guide in catalog.Franchises.Where(g => scope.Count == 0 || scope.Contains(g.FranchiseId)
@@ -234,7 +243,12 @@ public sealed partial class NativeFranchiseMigration
             if (pendingWatch is null && catalog.RetirementRevision is >= 0 && (checkOrder || ready.Count > 0))
             {
                 if (ScanRunning()) { RequestOrderCheck(); return SyncState.Scanning; }
-                await AuditEpisodeOrder(episodes.Value, root, catalog, cursors, scope, pass, token).ConfigureAwait(false);
+                var parents = library.GetItemList(new InternalItemsQuery
+                {
+                    AncestorIds = [id], IsVirtualItem = false, GroupByPresentationUniqueKey = false,
+                    CollapseBoxSetItems = false, IncludeItemTypes = [BaseItemKind.Season]
+                }).OfType<Season>();
+                await AuditEpisodeOrder(episodes.Value, parents, root, catalog, cursors, scope, pass, token).ConfigureAwait(false);
                 ready.RemoveAll(id => pass.Findings.Keys.Any(key => key.Id == id));
             }
             bool scanned = false;
@@ -284,6 +298,14 @@ public sealed partial class NativeFranchiseMigration
         finally
         {
             operation.Release();
+            // Catalog-only activations can change the guide without emitting
+            // a single Jellyfin item event. Never publish a pre-change verdict.
+            if (before.HasValue && state.Registry().Revision != before.Value)
+            {
+                pass.Order = null;
+                pass.LayoutChanged = true;
+                RecheckAfterWrite();
+            }
         }
     }
 
