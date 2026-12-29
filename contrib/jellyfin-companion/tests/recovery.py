@@ -294,7 +294,11 @@ def run(args, root, container, base):
     session = {"ItemId": ids[1, 3], "PlaySessionId": uuid.uuid4().hex, "PositionTicks": 0}
     app.call("/Sessions/Playing", "POST", session, 204)
     app.call("/Sessions/Playing/Progress", "POST", dict(session, IsPaused=True), 204)
-    staged_video.replace(prior)
+    # Publish on the worker side of the mount. A host-side rename through
+    # Docker Desktop file sharing can expose a transient negative lookup.
+    assert sample() == old
+    docker("exec", container, "mv", "-T", "/cache/physical/Season 01/.publish.part",
+           "/cache/physical/Season 01/" + prior.name)
     assert sample() == new
     held("Playback")
     assert dimensions(2) == (4_200_000_000, 480) and sample() == new
