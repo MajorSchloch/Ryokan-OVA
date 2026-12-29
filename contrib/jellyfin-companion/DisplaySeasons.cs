@@ -2,11 +2,14 @@ using System.Text.RegularExpressions;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-// Display evidence only. A season slot, the position in a watch route and
-// the number of releases on disk are all independent of the aired season.
+// A storage slot or a position in a route never proves an aired season number.
 internal sealed class DisplaySeasons
 {
     private readonly Dictionary<int, int> numbers = [];
+
+    // Individual labels may be explicit even when the chain is ambiguous.
+    // Only the complete, linked chain can corroborate an uncurated route.
+    internal bool ConfirmsRoute { get; }
 
     internal int? Number(GuideRelease release) =>
         numbers.TryGetValue(release.AniListId, out var number) ? number : null;
@@ -51,6 +54,7 @@ internal sealed class DisplaySeasons
         // Follow only unbranched links from the matching title, including
         // unsaved prequels. A translated title also needs a matching alias.
         if (!family.TryGetValue(1, out var prior)) return;
+        var linked = 1;
         for (var n = 2; family.TryGetValue(n, out var next); n++)
         {
             if (!Linked(prior, next) || Linked(next, prior) || main.Any(other =>
@@ -58,7 +62,23 @@ internal sealed class DisplaySeasons
             numbers[prior.AniListId] = n - 1;
             numbers[next.AniListId] = n;
             prior = next;
+            linked = n;
         }
+
+        // main follows the published release order. Agreement must hold in
+        // both directions, including links out of the first and last seasons.
+        if (linked < 2 || linked != main.Length || !main.SequenceEqual(guide.Route)) return;
+        for (var i = 0; i < main.Length; i++)
+        {
+            var release = main[i];
+            if (family[i + 1] != release) return;
+            if (release.Relation == ReleaseRelation.Prequel
+                && (i + 1 == main.Length || release.RelatedTo != main[i + 1].AniListId)) return;
+            if (release.Relation == ReleaseRelation.Sequel
+                && (i == 0 || release.RelatedTo != main[i - 1].AniListId)) return;
+            if (release.Relation == ReleaseRelation.Main && release.RelatedTo is not null) return;
+        }
+        ConfirmsRoute = true;
     }
 
     private static bool Linked(GuideRelease first, GuideRelease second) =>

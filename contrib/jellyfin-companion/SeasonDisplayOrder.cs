@@ -52,7 +52,7 @@ public sealed class SeasonDisplayOrder(NativeLayoutState state, ILibraryManager 
         try
         {
             if (state.Presentation().GetValueOrDefault(series.Path) is not
-                { Guide: { CuratedReleaseOrder: true, ReleaseOrder: { } order } } group
+                { Guide.ReleaseOrder: { } order } group || !NativePlaybackRoute.HasOrder(group)
                 || !PresentationRegistry.IndexMatches(group, id, library)) return;
             var positions = order.Select((releaseId, index) => (releaseId, index)).ToDictionary(pair => pair.releaseId, pair => pair.index);
             var bySlot = group.Layout.Seasons.ToDictionary(season => season.Number);

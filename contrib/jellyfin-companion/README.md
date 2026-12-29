@@ -190,6 +190,10 @@ The Web entry loader uses the bounded response capture from WatchGuard. The guid
 
 ### Use the same route on native TV clients
 
+Companion 0.18.9 also recognizes numbered TV and online seasons that arrived out of order. When season 4 arrives before seasons 2 and 3, the season shelf and **Play All** can still show seasons 1, 2, 3 and 4 in order. **Next Up** offers season 2 after you finish season 1. If you already started season 4, your resume point stays there.
+
+This works without a curated guide when Ryokan's route, release order, season numbers, direct sequel links and registered sources agree. Mixed releases and ambiguous links keep their existing behavior. A reviewed watch order still takes priority. Companion leaves the stored season numbers and item IDs alone, so clients that sort locally by number can still show the original order.
+
 With automatic updates enabled, Companion 0.18.2 checks grouped episode positions on startup, after library changes and during the periodic check. For example, a metadata refresh can send **Next Up** straight to the next season even though the missing step is still playable. Companion restores the indexed number when the saved item, release, link and both episode metadata files agree. It keeps the assigned season folders, custom titles and viewing history.
 
 Playback and scans can delay a repair. Locked metadata, overlapping numbers and conflicting source information stay in Companion Health for another check. They don't create playback decisions in Ryokan. The **Review queue** is reserved for competing viewer histories that need a choice.
@@ -260,6 +264,7 @@ python3 tests/verify.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/library.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll --legacy /path/to/0.2.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/native_routes.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/sequel_order.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/late_releases.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/watch_audit.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/watch_gaps.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
