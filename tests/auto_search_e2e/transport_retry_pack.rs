@@ -991,25 +991,10 @@ async fn rejected_retry(
     second.view += 1;
     let mut rows = nyaa_row(&first.hash, first.view, &first.title, "40 GiB", 80);
     let scheduled = matches!(case, "next" | "legacy");
-    if scheduled {
-        // The three highest-ranked publications have no verifiable mapping.
-        // Leave the fourth unseen, without a saved proof or any manual input.
-        for n in 2..=4 {
-            let (mut bad, _) =
-                sized_torrent_fixture(first.root, "Harbor Crossings", &format!("Trial{n}"), count);
-            bad.view += n;
-            rows += &nyaa_row(&bad.hash, bad.view, &bad.title, "40 GiB", 70);
-            Mock::given(method("GET"))
-                .and(path(format!("/view/{}", bad.view)))
-                .respond_with(ResponseTemplate::new(200).set_body_string(published_page(
-                    &bad,
-                    &bad.hash,
-                    &["Unidentified.mkv".into()],
-                )))
-                .mount(server)
-                .await;
-        }
-    } else {
+    if scheduled || early {
+        rows += &unmapped_packs(server, first.root, count).await;
+    }
+    if !scheduled {
         automatic_decision(state, &second, &server.uri()).await;
     }
     if measure {
@@ -1222,6 +1207,28 @@ async fn rejected_retry(
     }
 }
 
+// The three highest-ranked publications exhaust a lookup window. A subsequent
+// attempt must reach the fourth without a saved proof or any manual input.
+async fn unmapped_packs(server: &MockServer, root: i64, count: u8) -> String {
+    let mut rows = String::new();
+    for n in 2..=4 {
+        let (mut bad, _) =
+            sized_torrent_fixture(root, "Harbor Crossings", &format!("Trial{n}"), count);
+        bad.view += n;
+        rows += &nyaa_row(&bad.hash, bad.view, &bad.title, "40 GiB", 70);
+        Mock::given(method("GET"))
+            .and(path(format!("/view/{}", bad.view)))
+            .respond_with(ResponseTemplate::new(200).set_body_string(published_page(
+                &bad,
+                &bad.hash,
+                &["Unidentified.mkv".into()],
+            )))
+            .mount(server)
+            .await;
+    }
+    rows
+}
+
 #[cfg(unix)]
 async fn early_retry(
     state: &AppState,
@@ -1349,8 +1356,14 @@ async fn next_after_rejection(
     let (mut third, metadata) =
         sized_torrent_fixture(second.root, "Harbor Crossings", "Replacement", 25);
     third.view += 8;
-    automatic_decision(state, &third, &server.uri()).await;
     let mut rows = nyaa_row(&second.hash, second.view, &second.title, "40 GiB", 70);
+    if case == "header" {
+        // The previous job looked these up before handing off to the
+        // unlabelled pack. Its 480p rejection starts a new job's search.
+        rows += &unmapped_packs(server, second.root, 25).await;
+    } else {
+        automatic_decision(state, &third, &server.uri()).await;
+    }
     // Higher-ranked, previously mapped sources must not consume the native
     // inspection window. Their release titles have no unsafe characters.
     for n in 1..=3 {

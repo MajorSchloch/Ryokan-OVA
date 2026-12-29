@@ -250,7 +250,10 @@ pub(crate) async fn find_episode_batch_choices(
         let proof = match existing {
             Some(proof) => narrow_for_target(proof, target),
             None => {
-                if candidate.indexer_id.is_some()
+                // A fresh single-file entry proof can never satisfy a private
+                // retry's AutomaticUnique requirement, even for one episode.
+                if retry.is_some()
+                    || candidate.indexer_id.is_some()
                     || candidate.replay_episodes.is_some()
                     || !candidate.is_batch
                     || fetched == PUBLICATION_LIMIT

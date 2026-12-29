@@ -408,7 +408,9 @@ pub(super) async fn promote(
     }
     for index in eligible.into_iter().take(VIEW_FETCH_CAP) {
         let candidate = &mut candidates[index];
-        if capped && let Some(window) = window {
+        if (capped || lookups.is_some_and(|scope| scope.retry.is_some()))
+            && let Some(window) = window
+        {
             window.note_unmarked(&candidate.info_hash);
         }
         let Ok(published) =
