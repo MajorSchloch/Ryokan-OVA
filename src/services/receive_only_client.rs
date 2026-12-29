@@ -9,6 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use serde::Deserialize;
+pub(super) mod header;
 #[path = "../../contrib/receive-only/src/payload.rs"]
 mod payload;
 #[path = "../../contrib/receive-only/src/progress.rs"]
@@ -131,16 +132,23 @@ fn saved_request(
     proof: &BoundSourceProof,
     dir: &Path,
 ) -> Result<(Vec<u8>, Request), String> {
+    bound_request(key, proof, dir, "request.json")
+}
+
+fn bound_request(
+    key: &str,
+    proof: &BoundSourceProof,
+    dir: &Path,
+    name: &str,
+) -> Result<(Vec<u8>, Request), String> {
     if receive_only::receipt_key(proof)? != key {
         return Err("Receive-only job belongs to another source selection".into());
     }
     let source = read_metadata_file(&dir.join("source.torrent"), torrent_file::TORRENT_BODY_CAP)?;
     let request = receive_only::request_for(proof, &source)?;
-    let saved: Request = serde_json::from_slice(&read_metadata_file(
-        &dir.join("request.json"),
-        RECEIPT_LIMIT,
-    )?)
-    .map_err(|e| e.to_string())?;
+    let saved: Request =
+        serde_json::from_slice(&read_metadata_file(&dir.join(name), RECEIPT_LIMIT)?)
+            .map_err(|e| e.to_string())?;
     if saved != request {
         return Err("Receive-only request differs from the saved episode map".into());
     }
@@ -356,6 +364,12 @@ impl ReceiveOnly {
             .await
             .map_err(|e| e.to_string())?
         {
+            if mapping.stranded_upgrade()
+                && proof.origin()?.is_automatic()
+                && let Some(message) = header::check(state, grab, &mapping, proof, &dir).await?
+            {
+                return Err(message);
+            }
             return Err(turn::waiting(state, grab, &mapping, proof, dir).await);
         }
         let key = grab.hash.clone();

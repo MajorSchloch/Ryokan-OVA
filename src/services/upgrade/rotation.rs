@@ -40,7 +40,7 @@ pub(in crate::services) fn schedule(
     });
 }
 
-pub(super) fn enabled(cfg: &config::Config) -> bool {
+pub(in crate::services) fn enabled(cfg: &config::Config) -> bool {
     cfg.upgrade_search_enabled
         && cfg.auto_redownload_failed
         && cfg.nyaa_enabled
@@ -145,7 +145,7 @@ async fn retry_candidates(
             return Ok(None);
         }
     } else {
-        receive_only_client::completed_rejection(&grab.hash, &proof).await?;
+        receive_only_client::header::retry_guard(db, grab, &proof, &cfg).await?;
         if crate::services::recent_episodes::release_on_hold(db, sid)
             .await
             .map_err(|e| e.to_string())?
@@ -274,8 +274,8 @@ async fn retry_candidates(
             incoming,
             result,
         );
-        // Only a completed rejection can justify measuring an unknown alternative.
-        // Never displace a partial transfer. All other vetoes in the shared judge
+        // Only a verified rejection can justify measuring an unknown alternative.
+        // Never displace an inconclusive transfer. All other vetoes in the shared judge
         // still apply, and the worker preflight requires the actual target for
         // every selected file before any replacement is imported.
         if incoming.resolution == Resolution::Unknown
@@ -458,12 +458,13 @@ async fn retry_candidates(
                     .map_err(|e| e.to_string())??,
             )
         } else {
-            receive_only_client::completed_rejection(
-                &grab.hash,
+            receive_only_client::header::retry_guard(
+                db,
+                grab,
                 receive_only_client::proof_for(&grab.hash, &old)?,
+                &cfg,
             )
-            .await?;
-            None
+            .await?
         };
         let saved = source_replay::rotate(
             db,

@@ -312,7 +312,7 @@ fn create_directory(path: &Path) -> Result<(), String> {
     }
 }
 
-fn install(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(super) fn install(path: &Path, data: &[u8]) -> Result<(), String> {
     let dir = path.parent().ok_or("Invalid receive-only job path")?;
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     file.write_all(data)

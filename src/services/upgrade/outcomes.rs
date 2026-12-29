@@ -124,6 +124,9 @@ pub(crate) fn import_reason(code: &str) -> Option<&'static str> {
         "subtitles" => "The replacement failed the selectable subtitle check.",
         "dialogue_audio" => "The replacement failed the dialogue audio check.",
         "resolution" => "The replacement was below the minimum resolution.",
+        "header_resolution" => {
+            "A verified video header was below the upgrade target. Partial files kept."
+        }
         "below_target" => "The replacement did not reach the configured upgrade target.",
         "target_audio" => "The replacement failed the good enough audio check.",
         "media_requirements" => "The replacement failed the file requirements.",

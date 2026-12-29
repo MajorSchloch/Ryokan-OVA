@@ -87,7 +87,55 @@ class Peer:
             self.errors.append(exc)
 
 
-def test(directory):
+def check_header_pause(job):
+    hint = job / "header-pause.json"
+    ack = job / "header-paused.json"
+    expected = {"request": request, "uploaded_bytes": 0}
+    assert json.loads(ack.read_bytes()) == expected
+    assert (job / "staging").is_dir()
+    assert not any((job / path).exists() for path in ["output", "result.json", "error.json"])
+    assert json.loads((job / "selection.json").read_bytes()) == request
+    progress = job / "progress.json"
+    saved = json.loads(progress.read_bytes())
+    assert saved["partial"] and saved["checked"] > 0 and saved["request"] == request
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(0.2)
+        command = [PROGRAM, job, "127.0.0.1:%d" % listener.getsockname()[1]]
+        stamp = ack.stat().st_mtime_ns
+        subprocess.run(command, check=True, timeout=5)
+        subprocess.run([PROGRAM, "--scan-once", job.parent.parent], check=True, timeout=5)
+        assert ack.stat().st_mtime_ns == stamp
+        ack.write_text(json.dumps(dict(expected, uploaded_bytes=1)))
+        assert subprocess.run(command, timeout=5, capture_output=True).returncode != 0
+
+        # A crash before publishing the receipt, even during idle backoff.
+        ack.unlink()
+        now = int(time.time())
+        progress.write_text(json.dumps(dict(saved, sampled_at=now, idle_turns=1, retry_at=now + 300)))
+        hint.write_text(json.dumps(dict(request, files=selected[::-1])))
+        subprocess.run(command, check=True, timeout=5)
+        assert not ack.exists()
+        hint.write_bytes((job / "request.json").read_bytes())
+        subprocess.run(command, check=True, timeout=8)
+        assert json.loads(ack.read_bytes()) == expected
+        try:
+            listener.accept()
+        except socket.timeout:
+            pass
+        else:
+            raise AssertionError("worker contacted a peer while acknowledging a partial job")
+
+    # Policy changed. Resume the same pieces, ignoring a non-private hint.
+    ack.unlink()
+    progress.write_text(json.dumps(saved))
+    hint.unlink()
+    hint.symlink_to("request.json")
+
+
+def test(directory, header_pause=False):
     job = directory / "jobs" / ("e" * 32)
     job.mkdir(parents=True)
     subprocess.run([PROGRAM, job], check=True)
@@ -110,6 +158,9 @@ def test(directory):
     subprocess.run([PROGRAM, "--scan-once", directory], check=True)
     assert (invalid / "error.json").stat().st_mtime_ns == held
     (job / "request.json").write_text(json.dumps(request))
+    if header_pause:
+        # A different selection must not pause this transfer.
+        (job / "header-pause.json").write_text(json.dumps(bad))
 
     first_piece = []
     interrupted = threading.Event()
@@ -126,7 +177,7 @@ def test(directory):
             offset = index * PIECE + start
             send(sock, 7, data[:8] + ALL_BYTES[offset:offset + size])
             first_piece.append(index)
-            assert interrupted.wait(10)
+            assert interrupted.wait(20)
             return
 
     first = Peer(serve_until_interrupted)
@@ -141,8 +192,12 @@ def test(directory):
             time.sleep(0.05)
         else:
             raise AssertionError("worker did not stage a complete piece")
-        child.kill()
-        child.wait(timeout=3)
+        if header_pause:
+            (job / "header-pause.json").write_bytes((job / "request.json").read_bytes())
+            assert child.wait(timeout=16) == 0
+        else:
+            child.kill()
+            child.wait(timeout=3)
     finally:
         interrupted.set()
         if child.poll() is None:
@@ -150,6 +205,8 @@ def test(directory):
             child.wait()
     first.thread.join(3)
     assert not first.errors
+    if header_pause:
+        check_header_pause(job)
     assert not (job / "result.json").exists() and not (job / "output").exists()
     supplied = set()
     requested_upload = threading.Event()
@@ -269,6 +326,9 @@ def test_cancel(directory):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         test(Path(directory).resolve())
+    with tempfile.TemporaryDirectory() as directory:
+        test(Path(directory).resolve(), header_pause=True)
+    print("Verified exact header pause, idle restart without peer contact, and private piece reuse.")
     with tempfile.TemporaryDirectory() as directory:
         test_cancel(Path(directory).resolve())
     print("Verified cancellation before and during transfer, closed peers, and retained staged files.")

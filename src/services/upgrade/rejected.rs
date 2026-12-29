@@ -12,7 +12,7 @@ pub(crate) async fn close(db: &mut SqliteConnection, id: i64) -> Result<(), sqlx
            SELECT 1 FROM episode_upgrade_outcomes r
            WHERE r.grab_id=o.grab_id AND r.grabbed_at=o.grabbed_at
              AND r.series_id=o.series_id AND r.provider_id=o.provider_id
-             AND r.import_rejection IN ('subtitles','dialogue_audio','resolution','target_audio','below_target'))
+             AND r.import_rejection IN ('subtitles','dialogue_audio','resolution','target_audio','below_target','header_resolution'))
            THEN 'pack_rejected' ELSE 'pack_failed' END
          WHERE o.grab_id=? AND o.outcome='queued' AND EXISTS(
            SELECT 1 FROM grabbed_torrents g JOIN series s ON s.id=g.series_id
@@ -41,7 +41,7 @@ pub(crate) async fn current(
         "SELECT EXISTS(SELECT 1 FROM grabbed_torrents g JOIN series s ON s.id=g.series_id
          WHERE g.id=?1 AND g.series_id=?2 AND g.hash=?3 AND g.grabbed_at=?4 AND g.download_client_id=?5
            AND g.episode_numbers=?6 AND g.state='failed' AND g.failure_reason=?7
-           AND g.completed_seen_at IS NOT NULL AND g.imported_at IS NULL AND g.imported_episode_coverage IS NULL
+           AND g.imported_at IS NULL AND g.imported_episode_coverage IS NULL
            AND g.client_removed_at IS NULL AND g.is_batch=1 AND g.replacement_episode IS NULL
            AND g.library_migration_bridge IS NULL AND g.misgrab_action IS NULL
            AND coalesce(g.verification,'') IN ('','unverifiable')
@@ -54,7 +54,9 @@ pub(crate) async fn current(
            AND EXISTS(SELECT 1 FROM episode_upgrade_outcomes o
              WHERE o.series_id=g.series_id AND o.provider_id=s.anilist_id AND o.grab_id=g.id
                AND o.grabbed_at=g.grabbed_at AND o.episode IN (SELECT value FROM json_each(g.episode_numbers))
-               AND o.import_rejection IN ('subtitles','dialogue_audio','resolution','target_audio','below_target'))
+               AND ((g.completed_seen_at IS NOT NULL AND o.import_rejection IN
+                     ('subtitles','dialogue_audio','resolution','target_audio','below_target'))
+                 OR (g.completed_seen_at IS NULL AND o.import_rejection='header_resolution')))
            AND NOT EXISTS(SELECT 1 FROM grabbed_torrents later
              WHERE later.series_id=g.series_id AND later.id>g.id AND (json_array_length(later.episode_numbers)=0
                OR EXISTS(SELECT 1 FROM json_each(later.episode_numbers) WHERE value IN
