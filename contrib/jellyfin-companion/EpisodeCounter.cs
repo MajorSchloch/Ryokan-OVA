@@ -31,11 +31,13 @@ internal sealed record CounterAiring(int Episode, long? At, string? Date)
 }
 
 internal sealed record CounterRoute(string Title, string[] OptionalBefore);
+internal sealed record SeasonLabel(string Series, int Slot, int Number);
 internal sealed record EpisodeCounter(int First, int Last, int? Total, int Remaining, string? NextGap,
     int Available, int Upcoming, string? CompactSeriesName,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? NextPlayable,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CounterAiring? NextAiring,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CounterRoute? AfterSeason);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CounterRoute? AfterSeason,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SeasonLabel? SeasonLabel);
 
 public sealed partial class FranchiseLibrary
 {
@@ -93,16 +95,16 @@ public sealed partial class FranchiseLibrary
         return new(names.Label(next), Between(guide, current, next).Where(Visible).Select(names.Label).ToArray());
     }
 
-    // Count from the playing file, even on a rewatch. Do not query user history,
-    // follow a queue into another release or treat the last download as a finale.
-    internal EpisodeCounter? GetCounter(Guid itemId, User user)
+    // Both the player and the detail pages verify the viewer, folder and
+    // episode spans before counting anything.
+    private sealed record SeasonData(int ReleaseId, int? Total, EpisodeAvailability Availability,
+        EpisodeAvailabilityCache.SeasonHint? Hint, string? Compact, CounterRoute? AfterSeason, SeasonLabel? Label,
+        Dictionary<int, (int End, Episode File)> Spans, Func<Episode, bool> Playable);
+
+    private SeasonData? ReadSeason(Series series, Season season, User user, bool playback)
     {
-        if (library.GetItemById<Episode>(itemId, user) is not { IndexNumber: > 0, ParentIndexNumber: > 0 } item
-            || library.GetItemById<Season>(item.ParentId, user) is not { } season
-            || library.GetItemById<Series>(item.SeriesId, user) is not { } series
-            || season.ParentId != series.Id || season.IndexNumber != item.ParentIndexNumber
-            || !NativeViewBuilder.IsBelow(item.Path, season.Path) || !NativeViewBuilder.IsBelow(season.Path, series.Path))
-            return null;
+        if (season.ParentId != series.Id || season.IndexNumber is not > 0
+            || !NativeViewBuilder.IsBelow(season.Path, series.Path)) return null;
 
         var group = state.Presentation().GetValueOrDefault(series.Path);
         var name = group?.Layout.LibraryName ?? Plugin.Instance.Configuration.LibraryName;
@@ -117,6 +119,7 @@ public sealed partial class FranchiseLibrary
         string? compact = null;
         NativeSeason? saved = null;
         CounterRoute? afterSeason = null;
+        SeasonLabel? label = null;
         if (group is not null)
         {
             var guide = group.Guide ?? ReadGuide();
@@ -132,18 +135,16 @@ public sealed partial class FranchiseLibrary
             releaseId = release.AniListId;
             total = release.Episodes;
             availability = state.Availability.Read(group);
-            afterSeason = AfterSeason(guide, group, release, availability, series, user);
-            if (Path.GetDirectoryName(saved.SourceFolder) is { } parent && release.Alias is { } alias
-                && Path.GetFileName(saved.SourceFolder) == alias
-                && state.Availability.CounterHint(parent, alias) is { } currentHint
-                && currentHint.SourceProviderId == release.SourceProviderId
-                && (total is null || currentHint.Total == total))
+            if (playback) afterSeason = AfterSeason(guide, group, release, availability, series, user);
+            if (season.Name == saved.Title && new DisplaySeasons(guide).Number(release) is int number && number != saved.Number)
+                label = new SeasonLabel(series.Name, saved.Number, number);
+            if (Hint(saved, release) is { } currentHint)
             {
                 hint = currentHint;
                 total ??= hint.Total;
                 // A movie or a bonus does not turn a single series into two
                 // seasons. A later season alone can still occupy native slot 1.
-                if (hint.SingleMainSeason && season.IndexNumber == 1
+                if (label is null && hint.SingleMainSeason && season.IndexNumber == 1
                     && release.Format is ReleaseFormat.Tv or ReleaseFormat.Ona
                     && release.Relation is ReleaseRelation.Main or ReleaseRelation.Prequel
                     && ReleaseNames.ExplicitSeason(guide.Title, release)?.Number is not > 1
@@ -197,8 +198,21 @@ public sealed partial class FranchiseLibrary
             ? new FileInfo(file.Path) is { Exists: true, Length: > 0 }
             : EpisodeAvailability.Playable(videos[file.Path]);
 
+        return new SeasonData(releaseId, total, availability, hint, compact, afterSeason, label, spans, Playable);
+    }
+
+    // Count from the playing file, even on a rewatch. Do not query user history,
+    // follow a queue into another release or treat the last download as a finale.
+    internal EpisodeCounter? GetCounter(Guid itemId, User user)
+    {
+        if (library.GetItemById<Episode>(itemId, user) is not { IndexNumber: > 0, ParentIndexNumber: > 0 } item
+            || library.GetItemById<Season>(item.ParentId, user) is not { } season
+            || library.GetItemById<Series>(item.SeriesId, user) is not { } series
+            || season.IndexNumber != item.ParentIndexNumber || !NativeViewBuilder.IsBelow(item.Path, season.Path)
+            || ReadSeason(series, season, user, playback: true) is not { } data) return null;
+        var (releaseId, total, availability, hint, compact, afterSeason, label, spans, playable) = data;
         var first = item.IndexNumber.Value;
-        if (!spans.TryGetValue(first, out var current) || current.File.Id != itemId || !Playable(current.File))
+        if (!spans.TryGetValue(first, out var current) || current.File.Id != itemId || !playable(current.File))
             return null;
         var last = current.End;
         var available = 0;
@@ -207,7 +221,7 @@ public sealed partial class FranchiseLibrary
         var airing = CounterAiring.Read(hint?.NextAiring ?? default);
         CounterAiring? nextAiring = null;
         int? nextPlayable = null;
-        var through = total ?? Math.Max(Math.Max(previous, scheduled?.DefaultIfEmpty().Max() ?? 0),
+        var through = total ?? Math.Max(Math.Max(spans.Values.Max(v => v.End), scheduled?.DefaultIfEmpty().Max() ?? 0),
             availability.Monitored(releaseId).DefaultIfEmpty().Max());
         string? gap = null;
         // Files past a gap still count as available, but never clear the
@@ -216,7 +230,7 @@ public sealed partial class FranchiseLibrary
         var contiguous = true;
         for (var n = last + 1; n <= through; n++)
         {
-            if (spans.TryGetValue(n, out var following) && Playable(following.File))
+            if (spans.TryGetValue(n, out var following) && playable(following.File))
             {
                 if (total.HasValue || contiguous) available += following.End - n + 1;
                 if (next) nextPlayable = n;
@@ -243,9 +257,10 @@ public sealed partial class FranchiseLibrary
                 _ => null
             };
         }
-        if (!total.HasValue && available == 0 && upcoming == 0 && gap is null && compact is null && afterSeason is null)
+        if (!total.HasValue && available == 0 && upcoming == 0 && gap is null && compact is null
+            && afterSeason is null && label is null)
             return null;
         return new EpisodeCounter(first, last, total, total - last ?? available, gap, available, upcoming, compact,
-            nextPlayable, nextAiring, afterSeason);
+            nextPlayable, nextAiring, afterSeason, label);
     }
 }

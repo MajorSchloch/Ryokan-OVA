@@ -58,22 +58,28 @@ public sealed class GuideController(
     }
 
     [Authorize, HttpGet("Counter/{itemId:guid}")]
-    public async Task<IActionResult> Counter(Guid itemId)
+    public Task<IActionResult> Counter(Guid itemId) => ReadDetails(itemId, overview: false);
+
+    [Authorize, HttpGet("Overview/{itemId:guid}")]
+    public Task<IActionResult> Overview(Guid itemId) => ReadDetails(itemId, overview: true);
+
+    private async Task<IActionResult> ReadDetails(Guid itemId, bool overview)
     {
         var identity = await auth.GetAuthorizationInfo(HttpContext).ConfigureAwait(false);
         if (!identity.IsAuthenticated || identity.IsApiKey || identity.UserId == Guid.Empty) return Unauthorized();
         var user = users.GetUserById(identity.UserId);
-        if (user is null || user.HasPermission(PermissionKind.IsDisabled)
-            || !user.HasPermission(PermissionKind.EnableMediaPlayback)) return Forbid();
+        if (user is null || user.HasPermission(PermissionKind.IsDisabled)) return Forbid();
+        var playback = user.HasPermission(PermissionKind.EnableMediaPlayback);
+        if (!overview && !playback) return Forbid();
         try
         {
-            var count = library.GetCounter(itemId, user);
-            return count is null ? NoContent() : new JsonResult(count, GuideJson);
+            object? result = overview ? library.GetOverview(itemId, user, playback) : library.GetCounter(itemId, user);
+            return result is null ? NoContent() : new JsonResult(result, GuideJson);
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException
             or JsonException or InvalidOperationException or ArgumentException)
         {
-            log.LogDebug(error, "Unable to verify the current season for the episode counter");
+            log.LogDebug(error, "Unable to verify episode availability");
             return NoContent();
         }
     }

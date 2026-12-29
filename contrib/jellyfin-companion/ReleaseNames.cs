@@ -7,30 +7,40 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 internal sealed class ReleaseNames
 {
     private readonly Dictionary<int, string> titles;
+    internal DisplaySeasons Seasons { get; }
 
     internal ReleaseNames(FranchiseGuide guide)
     {
+        Seasons = new DisplaySeasons(guide);
         var releases = guide.Releases.ToArray();
         var owner = releases.First(r => r.AniListId == guide.Owner);
         var series = guide.Title.Trim();
         var main = owner.Title.Trim();
         // Two separate numbered arcs both have a "Season 2". Preserve the
         // arc names even if one of them also happens to own the franchise.
-        var seasons = releases.Where(r => r.Format is ReleaseFormat.Tv or ReleaseFormat.Ona)
+        var branches = guide.OptionalBranches.SelectMany(b => b.Releases).Select(r => r.AniListId).ToHashSet();
+        bool MainTitle(GuideRelease r) => r.Format is ReleaseFormat.Tv or ReleaseFormat.Ona
+            && !r.Optional && !branches.Contains(r.AniListId) && r.SpecialSource is null
+            && (r.Relation is ReleaseRelation.Main or ReleaseRelation.Prequel or ReleaseRelation.Sequel || r == owner);
+        var seasons = releases.Where(MainTitle)
             .ToDictionary(r => r.AniListId, r => SeasonNumber(r.Title.Trim()));
-        var roots = releases.Where(r => !r.Optional && seasons.GetValueOrDefault(r.AniListId).Number == "2")
+        var roots = releases.Where(r => seasons.GetValueOrDefault(r.AniListId).Number == "2")
             .Select(r => seasons[r.AniListId].Root).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var longFamily = Subtitle(main, series) is not null;
         var numbered = seasons.ContainsKey(guide.Owner) && roots.Count == 1 && roots.Contains(main)
-            && (main.Equals(series, StringComparison.OrdinalIgnoreCase) || Subtitle(main, series) is not null);
+            && (main.Equals(series, StringComparison.OrdinalIgnoreCase) || longFamily);
         titles = new Dictionary<int, string>();
         foreach (var release in releases)
         {
             var title = release.Title.Trim();
-            if (ExplicitSeason(series, release) is { } explicitSeason)
+            if (MainTitle(release) && ExplicitSeason(series, release) is { } explicitSeason)
                 title = explicitSeason.Label;
+            else if (Seasons.Number(release) is int display)
+                title = $"Season {display}";
             else if (numbered && release == owner)
                 title = "Season 1";
-            else if (numbered && seasons.TryGetValue(release.AniListId, out var season)
+            else if (numbered && (guide.CuratedReleaseOrder || longFamily) && guide.Route.Contains(release)
+                && seasons.TryGetValue(release.AniListId, out var season)
                 && main.Equals(season.Root, StringComparison.OrdinalIgnoreCase))
                 title = $"Season {season.Number}";
             else if (release.SpecialSource is { } source)
