@@ -21,8 +21,11 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
     internal static FranchiseGuide? ReadGuide() =>
         FranchiseGuide.Read(Path.Combine(Plugin.Instance.DataFolderPath, "franchise.json"));
 
-    public GuideView? GetGuide(Guid itemId, User user)
+    public GuideView? GetGuide(Guid itemId, User user) => BuildGuide(itemId, user, false, out _);
+
+    private GuideView? BuildGuide(Guid itemId, User user, bool summarize, out EpisodeSummary? summary)
     {
+        summary = null;
         if (library.GetItemById(itemId) is not Series series
             || !NativeViewBuilder.IsBelow(series.Path, NativeLayoutState.LibraryPath) || !series.IsVisible(user))
         {
@@ -185,6 +188,8 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
         if (playback.LaterStartId is Guid later
             && route.Where(r => Files(r).Any(file => file.Id == later)).ToArray() is [{ Optional: false } laterRelease])
             availableStart = Choice(laterRelease, later);
+        if (summarize)
+            summary = SeriesSummary(entry, route, byNumber, files, names, episodes, availability);
         return new GuideView(routeLabel, guide.RouteNote,
             route.Select(View).ToArray(), branches, (guide.Storylines ?? []).Select(Section).ToArray(),
             playback, nativeTvNote, nextRelease, OptionalChoices(index, playback.Next).ToArray(), availableStart);

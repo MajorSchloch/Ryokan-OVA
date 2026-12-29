@@ -18,6 +18,28 @@ async function check(browser) {
     await page.locator('#txtManualPassword').fill(f.password);
     await page.getByRole('button', { name: 'Sign In', exact: true }).click();
     await page.waitForURL('**/home');
+    const row = page.locator('#itemDetailPage:not(.hide) .ryokan-availability');
+    async function details(id, text, file) {
+        await page.goto(f.base + '/web/#/details?id=' + id);
+        const view = page.locator('#itemDetailPage:not(.hide):has(.btnPlaystate[data-id="' + id + '"])');
+        await view.waitFor();
+        await view.locator('.ryokan-availability').filter({ hasText: text }).waitFor();
+        assert.equal(await row.count(), 1);
+        assert.ok(await row.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
+        if (f.output) await row.screenshot({ path: path.join(f.output, file + '.png') });
+    }
+    await details(f.series, '14 of 16 episodes available', 'Grouped');
+    assert.equal(await page.locator('.ryokan-franchise-guide').count(), 1);
+    await details(f.season, '2 of 4 episodes available', 'Season');
+    assert.equal(await page.locator('.ryokan-franchise-guide').count(), 0);
+    await page.setViewportSize({ width: 320, height: 640 });
+    await details(f.harbor, '7 of 12 episodes available · 5 upcoming', 'Standalone');
+    assert.match(await row.innerText(), /Next airing · Episode 8/);
+    await details(f.standalone, 'Next airing · Episode 8', 'Standalone-season');
+    await page.goto(f.base + '/web/#/details?id=' + f.film);
+    await page.locator('#itemDetailPage:not(.hide) .btnPlaystate[data-id="' + f.film + '"]').waitFor({ state: 'attached' });
+    assert.equal(await row.count(), 0);
+    await page.setViewportSize({ width: 1152, height: 648 });
     const counter = page.locator('.ryokan-counter');
     const nativeTitle = page.locator('.videoOsd-appBar > p');
     const compact = page.locator('.ryokan-compact-title');

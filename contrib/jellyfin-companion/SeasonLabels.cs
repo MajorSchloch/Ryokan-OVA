@@ -87,6 +87,8 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
                     && s.Title == season.Name && s.Videos.Length > 0
                     && Path.GetDirectoryName(s.Videos[0].TargetPath) == season.Path);
                 if (saved is null || Identify(guide, group.Layout, saved, season, library) is not { } release) continue;
+                if (!saved.IsSpecials && !NativeViewBuilder.HasProvider(season, release.SourceProviderId ?? release.AniListId))
+                    continue;
                 if (!labels.TryGetValue(path, out var names)) labels.Add(path, names = new ReleaseNames(guide));
                 var label = names.Label(release);
                 foreach (var item in candidates[season.Id])
@@ -135,6 +137,11 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
 
     private static void LabelCard(BaseItemDto item, NativeSeason saved, GuideRelease release, ReleaseNames names, bool web)
     {
+        // Only the read-only Web home cards use this display number. Never
+        // renumber GetEpisodes, editor input, native clients or playback.
+        if (web && names.Seasons.Number(release) is int number)
+            item.ParentIndexNumber = number;
+
         // A single file on disk could just be the first part of a longer release.
         // Require independent confirmation from the guide and preserve distinct episode titles.
         if (release is not { Episodes: 1, Format: ReleaseFormat.Movie or ReleaseFormat.Ova or ReleaseFormat.Special or ReleaseFormat.Ona }

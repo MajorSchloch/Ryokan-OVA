@@ -4,6 +4,8 @@
     const guid = /^[0-9a-f]{32}$/i;
     let current = [];
     let guide = null;
+    let availability = null;
+    let refreshing = false;
     let requested = false;
     let scheduled = false;
     let panelNumber = 0;
@@ -262,6 +264,25 @@
         return 'Episode ' + episode + ' · ' + when.toLocaleString(undefined, format);
     }
 
+    function renderAvailability(view, items) {
+        if (!availability || view.querySelector('.ryokan-availability')) return;
+        const { available, total, upcoming, nextAiring, label, releases } = availability;
+        const row = make('div', null, 'ryokan-availability');
+        const count = total ? available + ' of ' + total : String(available);
+        const episodes = (total ?? available) === 1 ? ' episode available' : ' episodes available';
+        const status = [releases === 1 && label, count + episodes, upcoming && upcoming + ' upcoming'];
+        row.append(make('span', status.filter(Boolean).join(' · ')));
+        const airing = airingLabel(nextAiring);
+        if (airing) {
+            const when = make('span', null, 'ryokan-availability-airing');
+            const icon = make('span', 'event', 'material-icons');
+            icon.setAttribute('aria-hidden', 'true');
+            when.append(icon, make('span', ['Next airing', releases > 1 && label, airing].filter(Boolean).join(' · ')));
+            row.append(when);
+        }
+        (view.querySelector('.' + panelClass) || items).before(row);
+    }
+
     function renderCounter(data) {
         const { first, last, total, remaining, available, upcoming, nextGap } = data;
         const node = make('button', null, 'ryokan-counter');
@@ -401,14 +422,19 @@
     // Keep React's original title intact. Only substitute the exact playback
     // prefix for this series and episode. Never edit a title containing "S1".
     function mountCounter(title) {
-        const { compactSeriesName: series, first, last } = counterData;
-        const prefix = series + ' - S1:E' + first + (first === last ? '' : '-' + last);
+        const { compactSeriesName, seasonLabel, first, last } = counterData;
+        const series = compactSeriesName || seasonLabel?.series;
+        const slot = seasonLabel?.slot ?? 1;
+        const span = first + (first === last ? '' : '-' + last);
+        const prefix = series + ' - S' + slot + ':E' + span;
         const text = title.textContent;
         const suffix = text.slice(prefix.length);
+        const number = n => String(n).padStart(2, '0');
+        const display = seasonLabel ? 'S' + seasonLabel.number + ':E' + span
+            : 'E' + number(first) + (first === last ? '' : '–' + number(last));
         if (series && text.startsWith(prefix) && (!suffix || suffix.startsWith(' - ') || suffix.startsWith(' ('))) {
-            const number = n => String(n).padStart(2, '0');
-            const label = series + ' - E' + number(first) + (first === last ? '' : '–' + number(last));
-            const shown = suffix === ' - ' + series + ' S01E' + number(first) ? label : label + suffix;
+            const label = series + ' - ' + display;
+            const shown = suffix === ' - ' + series + ' S' + number(slot) + 'E' + number(first) ? label : label + suffix;
             compactTitle ??= make('span', null, title.className + ' ryokan-compact-title');
             if (compactTitle.textContent !== shown) compactTitle.textContent = shown;
             if (compactTitle.previousElementSibling !== title) title.after(compactTitle);
@@ -421,8 +447,7 @@
         // only Jellyfin's playback prefix, including the exact file span.
         const match = /^(.+?) - (S(\d+):E(\d+)(?:-(\d+))?)(?= - | \(|$)/.exec(text);
         if (match && Number(match[4]) === first && Number(match[5] ?? match[4]) === last) {
-            const code = compactTitle ? 'E' + String(first).padStart(2, '0') +
-                (first === last ? '' : '–' + String(last).padStart(2, '0')) : match[2];
+            const code = compactTitle ? display : match[2];
             const rest = text.slice(match[0].length);
             const name = rest.startsWith(' - ') ? rest.slice(3).trim() : '';
             const placeholder = match[1] + ' S' + match[3].padStart(2, '0') + 'E' + match[4].padStart(2, '0');
@@ -508,21 +533,23 @@
 
         if (next.some((value, index) => value !== current[index])) {
             current = next;
-            guide = null;
+            guide = availability = null;
             requested = false;
-            document.querySelectorAll('.' + panelClass).forEach(panel => panel.remove());
+            document.querySelectorAll('.' + panelClass + ', .ryokan-availability').forEach(panel => panel.remove());
         }
 
         if (!guid.test(id || '') || !next[1] || !next[2]) return;
 
         const view = Array.from(document.querySelectorAll('#itemDetailPage:not(.hide)')).find(page => {
             const button = page.querySelector('.mainDetailButtons .btnPlaystate[data-id]');
-            return button?.getAttribute('data-id').replaceAll('-', '').toLowerCase() === id;
+            return ['Series', 'Season'].includes(button?.dataset.type)
+                && button.dataset.id.replaceAll('-', '').toLowerCase() === id;
         });
         const collectionItems = view?.querySelector('.detailPagePrimaryContent .collectionItems');
         if (!collectionItems) return;
 
-        if (guide) {
+        if (guide || availability) {
+            renderAvailability(view, collectionItems);
             render(view, collectionItems);
             return;
         }
@@ -531,12 +558,13 @@
 
         const identity = current;
         requested = true;
-        const url = new URL(api.getUrl('RyokanCompanion/Guide/' + id), location.href);
+        const url = new URL(api.getUrl('RyokanCompanion/Overview/' + id), location.href);
         if (url.origin !== location.origin) return;
 
         api.ajax({ url: url.href, type: 'GET', dataType: 'json', cache: false }).then(result => {
             if (current !== identity) return;
-            guide = result;
+            guide = result?.guide;
+            availability = result?.summary;
             schedule();
         }).catch(() => {
             // Regular Jellyfin items have no franchise panel.
@@ -557,26 +585,39 @@
     for (const event of ['loadeddata', 'emptied', 'ended', 'playing']) {
         document.addEventListener(event, schedule, true);
     }
-    // A transfer can finish while this page stays open. Refresh only pages
-    // with an episode gap. Preserve the active tab and keyboard navigation.
+    // A transfer can finish while this page stays open. Refresh only incomplete
+    // pages. Preserve the active tab and keyboard navigation.
     setInterval(async () => {
         if (counterKey.length && !document.hidden && Date.now() >= refreshAt) schedule();
         const panel = document.querySelector('.' + panelClass);
-        if (document.hidden || !panel || !guide ||
-            !(guide.playback.next?.hold || guide.route.some(release => release.gaps?.length))) return;
+        const row = document.querySelector('.ryokan-availability');
+        const incomplete = availability && availability.available !== availability.total;
+        if (refreshing || document.hidden || !(incomplete || guide?.playback.next?.hold || guide?.route.some(r => r.gaps?.length))) return;
+        const view = (panel || row)?.closest('#itemDetailPage:not(.hide)');
+        const items = view?.querySelector('.detailPagePrimaryContent .collectionItems');
+        if (!items) return;
         const identity = current;
+        refreshing = true;
         try {
-            const url = new URL(identity[0].getUrl('RyokanCompanion/Guide/' + identity[3]), location.href);
+            const url = new URL(identity[0].getUrl('RyokanCompanion/Overview/' + identity[3]), location.href);
             if (url.origin !== location.origin) return;
             const result = await identity[0].ajax({ url: url.href, type: 'GET', dataType: 'json', cache: false });
-            if (!result || current !== identity || !panel.isConnected || JSON.stringify(result) === JSON.stringify(guide)) return;
+            if (current !== identity || !items.isConnected || view.classList.contains('hide')) return;
+            if (JSON.stringify(result?.summary) !== JSON.stringify(availability)) {
+                availability = result?.summary;
+                row?.remove();
+                renderAvailability(view, items);
+            }
+            if (JSON.stringify(result?.guide) === JSON.stringify(guide)) return;
+            guide = result?.guide;
+            if (!panel || !guide) {
+                panel?.remove();
+                render(view, items);
+                return;
+            }
             const details = panel.querySelector('details');
             const active = panel.querySelector('[aria-selected="true"]')?.textContent;
             const focused = panel.contains(document.activeElement);
-            const view = panel.closest('#itemDetailPage');
-            const items = view?.querySelector('.detailPagePrimaryContent .collectionItems');
-            if (!items) return;
-            guide = result;
             panel.remove();
             render(view, items);
             const replacement = view.querySelector('.' + panelClass + ' details');
@@ -589,15 +630,16 @@
                 }, { once: true });
             } else if (focused) replacement.querySelector('summary').focus({ preventScroll: true });
         } catch { /* Retry on the next interval. */ }
+        finally { refreshing = false; }
     }, 60000);
     document.addEventListener('viewshow', event => {
-        if (event.target?.id === 'itemDetailPage' && guide) {
+        if (event.target?.id === 'itemDetailPage' && (guide || availability)) {
             current = [];
         }
         schedule();
     }, true);
     new MutationObserver(schedule).observe(document.body, {
-        childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'data-id']
+        childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'data-id', 'data-type']
     });
     schedule();
 })();

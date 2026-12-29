@@ -61,6 +61,20 @@ def run(args, root, container, base):
     def counter(item, expected=200):
         return app.call(f"/RyokanCompanion/Counter/{item}", expected=expected)
 
+    def overview(item, expected=200, viewer=app):
+        return viewer.call(f"/RyokanCompanion/Overview/{item}", expected=expected)
+
+    north = series["Northern Lights"]
+    seasons = {s["IndexNumber"]: s["Id"] for s in app.items("Season", ParentId=north)}
+    details = overview(north)
+    assert details["guide"] == app.call(f"/RyokanCompanion/Guide/{north}")
+    assert details["summary"] == dict(available=14, total=16, upcoming=0, nextAiring=None, label=None, releases=2), details["summary"]
+    assert overview(seasons[3]) == dict(guide=None, summary=dict(available=2, total=4, upcoming=0,
+                                                               nextAiring=None, label=None, releases=1))
+    for item in (files[1, 5], seasons[2], seasons[4], series["Harbor"], uuid.uuid4().hex):
+        overview(item, 204)
+    app.call(f"/RyokanCompanion/Overview/{north}", token="", expected=401)
+
     info = counter(files[1, 5])
     assert info == dict(first=5, last=5, total=12, remaining=7, nextGap=None, nextPlayable=6,
                         available=7, upcoming=0, compactSeriesName=None,
@@ -71,6 +85,8 @@ def run(args, root, container, base):
     source.rename(moved)
     try:
         wait_for(lambda: "afterSeason" not in counter(files[1, 5]))
+        assert overview(seasons[3])["summary"]["available"] == 0
+        assert overview(north)["summary"]["available"] == 12 and overview(north)["summary"]["total"] == 16
     finally:
         moved.rename(source)
     wait_for(lambda: counter(files[1, 5]).get("afterSeason"))
@@ -86,6 +102,15 @@ def run(args, root, container, base):
     harbor = {e["IndexNumber"]: e["Id"] for e in app.items("Episode", ParentId=series["Harbor"])}
     counter(harbor[1], 204)
 
+    publish_availability(container, media, {
+        "schemaVersion": 1, "kind": "ryokan-availability", "generatedAt": int(time.time()), "releases": [],
+        "seasons": [dict(sourceProviderId=20918, alias=combined["alias"], total=4, upcoming=[2, 3, 4],
+                         nextAiring=dict(episode=3, date="2099-07-12"))]})
+    airing = dict(episode=3, at=None, date="2099-07-12")
+    assert overview(north)["summary"] == dict(available=14, total=16, upcoming=2, label="Voyage",
+                                               releases=2, nextAiring=airing)
+    assert overview(seasons[3])["summary"]["nextAiring"] == airing == counter(files[3, 1])["nextAiring"]
+
     def publish(total=None, provider=981003, age=0, duplicate=False, **fields):
         hint = dict(sourceProviderId=provider, alias="Harbor", total=total, **fields)
         # A stale single-season claim must never override the grouped sequel.
@@ -93,22 +118,26 @@ def run(args, root, container, base):
         main = dict(sourceProviderId=981004, alias=solo["alias"], total=6, singleMainSeason=True, upcoming=[5, 6])
         publish_availability(container, media, {
             "schemaVersion": 1, "kind": "ryokan-availability", "generatedAt": int(time.time()) - age,
-            "releases": [dict(sourceProviderId=981003, alias="Harbor", episodes={"2": "pending"})],
+            "releases": [dict(sourceProviderId=981003, alias="Harbor", episodes={"2": "pending"}),
+                         dict(sourceProviderId=981004, alias=solo["alias"], episodes={"4": "upcoming", "5": "upcoming"})],
             "seasons": [hint, hint] if duplicate else [hint, grouped, main]})
 
     for bad in [dict(total=3), dict(provider=981001), dict(age=600), dict(duplicate=True),
                 dict(total=12, upcoming=[13]), dict(total=12, upcoming=[8, 8])]:
         publish(**bad)
         counter(harbor[1], 204)
+        overview(series["Harbor"], 204)
     publish(12)
     assert counter(harbor[1])["remaining"] == 11 and counter(harbor[1])["compactSeriesName"] is None
     assert counter(files[1, 5])["compactSeriesName"] is None
     with_movie = {e["ParentIndexNumber"]: e["Id"] for e in app.items("Episode", ParentId=series["Sea Glass"])}
     assert counter(with_movie[1]) == dict(first=1, last=1, total=6, remaining=5, nextGap=None,
-                                           available=0, upcoming=2, compactSeriesName="Sea Glass")
+                                           available=0, upcoming=3, compactSeriesName="Sea Glass")
+    assert overview(series["Sea Glass"])["summary"]["upcoming"] == 3
     counter(with_movie[2], 204)
     publish(12, age=600)
     assert counter(with_movie[1])["compactSeriesName"] is None and counter(with_movie[1])["upcoming"] == 0
+    assert overview(series["Sea Glass"])["summary"]["upcoming"] == 0
     publish(12)
     secret = uuid.uuid4().hex
     denied = app.call("/Users/New", "POST", {"Name": "Restricted", "Password": secret})
@@ -119,9 +148,12 @@ def run(args, root, container, base):
     first = f"/RyokanCompanion/Counter/{harbor[1]}"
     assert restricted.call(first)["nextGap"] is None and restricted.call(first)["available"] == 5
     assert "nextPlayable" not in restricted.call(first)
+    assert overview(series["Harbor"], viewer=restricted)["summary"]["available"] == 6
+    assert overview(series["Harbor"])["summary"]["available"] == 7
     restricted_order = restricted.call(f"/RyokanCompanion/Counter/{files[1, 5]}")["afterSeason"]
     assert restricted_order == dict(title="Voyage · ONA", optionalBefore=[]), restricted_order
     publish()
+    assert overview(series["Harbor"])["summary"]["total"] is None
     restricted.call(first, expected=204)
     assert counter(harbor[1]) == dict(first=1, last=1, total=None, remaining=6, nextGap=None,
                                       available=6, upcoming=0, compactSeriesName=None, nextPlayable=2)
@@ -145,16 +177,28 @@ def run(args, root, container, base):
         publish(12, upcoming=[7, 8], nextAiring=bad)
         info = counter(harbor[5])
         assert info["upcoming"] == 1 and "nextAiring" not in info, info
+        assert overview(series["Harbor"])["summary"]["nextAiring"] is None
     publish(12, upcoming=[8], nextAiring=dict(episode=8, date="2099-07-12"))
     assert counter(harbor[5])["nextAiring"] == dict(episode=8, at=None, date="2099-07-12")
+    assert overview(series["Harbor"])["summary"]["nextAiring"]["date"] == "2099-07-12"
     publish(12, singleMainSeason=True, upcoming=[8, 9, 10, 11, 12], nextAiring=dict(episode=8, at=future))
     assert counter(harbor[5])["nextAiring"] == dict(episode=8, at=future, date=None)
     assert counter(harbor[7])["nextGap"] == "upcoming"
+    standalone_season, = app.items("Season", ParentId=series["Harbor"])
+    standalone_summary = overview(series["Harbor"])["summary"]
+    assert standalone_summary == overview(standalone_season["Id"])["summary"]
+    assert standalone_summary == dict(available=7, total=12, upcoming=5, label=None, releases=1,
+                                      nextAiring=dict(episode=8, at=future, date=None))
+    app.call(f"/Users/{denied['Id']}/Policy", "POST", dict(denied["Policy"], EnableMediaPlayback=False), 204)
+    overview(series["Harbor"], 204, restricted)
+    assert overview(north, viewer=restricted)["summary"] is None
     print("Verified season counts, combined episodes, unknown totals, movies and inconsistent metadata.", flush=True)
 
     if args.playwright:
         subprocess.run(["node", str(Path(__file__).with_name("episode_counter_browser.cjs"))], check=True, text=True,
                        input=json.dumps(dict(base=base, password=password, item=files[1, 5], partial=harbor[5],
+                                             series=north, season=seasons[3], harbor=series["Harbor"],
+                                             standalone=standalone_season["Id"], film=seasons[4],
                                              status=str(media / ".ryokan-availability.json"),
                                              playwright=str(args.playwright.resolve()),
                                              output=str(args.output.resolve()) if args.output else None)))

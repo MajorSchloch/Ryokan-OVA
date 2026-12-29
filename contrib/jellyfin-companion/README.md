@@ -146,6 +146,10 @@ For a library without the shared catalog, put a guide at `Jellyfin.Plugin.Ryokan
 
 ## See how many episodes are left
 
+Companion 0.18.8 shows episode availability on series and season pages in Jellyfin Web. The series count covers episodes on the main watch route in your library. Movies, optional stories and seasons outside your library stay out of the total. Open a season to see just its episodes. Both views include playable episodes you’ve already watched and show the next airing when Ryokan knows the date.
+
+Jellyfin can store seasons 2 and 3 in slots 1 and 2 when you start a series partway through. Companion uses explicit season titles or a confirmed chain of numbered sequels for the season shelf, Web home cards and Web player. If the numbering is unclear, the player keeps Jellyfin’s numbering. Native apps may show the original slot numbers. The queue, files, item IDs and viewing history stay in place.
+
 Bring up the video controls in the server-hosted Jellyfin Web player. Tap **7 left** to see how many episodes you can play, when the next episode airs and what follows this season in the watch order. On narrow screens the episode number stays ahead of long titles. Tap again, click outside or press Escape to close the panel. Playback continues.
 
 Companion 0.18.7 uses the matching Ryokan update for air dates. Times appear in your device’s time zone. If the schedule only lists a day, the panel shows that date without a time. The watch order follows the current release even during a rewatch. It lists accessible optional releases with a known place before the next main release. These suggestions never add anything to your queue.

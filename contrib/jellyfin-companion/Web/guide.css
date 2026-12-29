@@ -162,6 +162,28 @@
     }
 }
 
+.ryokan-availability {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: .35rem 1.25rem;
+    margin: .25rem 0 1rem;
+    font-size: .95em;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+.ryokan-availability-airing {
+    display: inline-flex;
+    align-items: flex-start;
+    gap: .4em;
+    color: var(--jf-palette-text-secondary, inherit);
+}
+.ryokan-availability-airing .material-icons {
+    color: var(--jf-palette-primary-main, #00a4dc);
+    font-size: 1.15em;
+    line-height: 1.3;
+}
+
 .ryokan-franchise-guide {
     --ryokan-guide-line: #ffffff24;
     --ryokan-guide-accent: var(--jf-palette-primary-main, #00a4dc);
