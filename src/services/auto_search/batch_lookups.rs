@@ -63,6 +63,7 @@ pub(crate) struct PrivateRetry {
 
 #[derive(Default)]
 pub(crate) struct BatchLookups {
+    pub(super) audit: Option<super::pack_decisions::Audit>,
     pub(crate) receive_only_backfill: bool,
     pub(crate) retry: Option<PrivateRetry>,
     pub(super) discovery: Option<Box<super::pack_discovery::Window>>,
@@ -72,12 +73,10 @@ pub(crate) struct BatchLookups {
 }
 
 impl BatchLookups {
-    pub(crate) fn private_retry(retry: PrivateRetry) -> Self {
-        Self {
-            retry: Some(retry),
-            receive_only_backfill: true,
-            ..Self::default()
-        }
+    pub(crate) fn set_private_retry(&mut self, retry: PrivateRetry) {
+        self.retry = Some(retry);
+        self.audit = Some(Default::default());
+        self.receive_only_backfill = true;
     }
 
     pub(crate) fn for_missing_pack(shared: Option<Arc<ProviderResponses>>) -> Self {

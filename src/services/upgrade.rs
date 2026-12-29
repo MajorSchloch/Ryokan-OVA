@@ -664,20 +664,34 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         let Some(existing) = upgrade_classifications.get(&ep) else {
                             return false;
                         };
-                        !skip_pack(result)
-                            && !observed.is_installed_special(ep, result)
-                            && !dispatched_slots.contains(&ep)
-                            && !matches!(results.get(&ep), Some(Outcome::Queued(_)))
-                            && judge_replacement_file(
-                                &requirements,
-                                observed.files.get(&ep),
-                                existing,
-                                quality_tags.get(&ep),
-                                disk_files.iter().find(|file| file.holds(ep)),
-                                incoming,
+                        if skip_pack(result)
+                            || observed.is_installed_special(ep, result)
+                            || dispatched_slots.contains(&ep)
+                            || matches!(results.get(&ep), Some(Outcome::Queued(_)))
+                        {
+                            if ep == slot {
+                                batch_lookups.note(result, auto_search::PackReason::Policy);
+                            }
+                            return false;
+                        }
+                        let decision = judge_replacement_file(
+                            &requirements,
+                            observed.files.get(&ep),
+                            existing,
+                            quality_tags.get(&ep),
+                            disk_files.iter().find(|file| file.holds(ep)),
+                            incoming,
+                            result,
+                        );
+                        if ep == slot
+                            && let Err(reason) = decision
+                        {
+                            batch_lookups.note(
                                 result,
-                            )
-                            .is_ok()
+                                auto_search::PackReason::policy(reason, incoming.resolution),
+                            );
+                        }
+                        decision.is_ok()
                     };
                 let (choices, notes) = auto_search::find_episode_batch_choices(
                     &state.db,
@@ -1393,6 +1407,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
 
         let finished: Vec<_> = results.into_iter().collect();
         record_outcomes(&state.db, row, &finished).await;
+        let checked: Vec<_> = finished.iter().map(|(ep, _)| *ep).collect();
+        batch_lookups.save_checks(&state.db, row, &checked).await;
         outcomes::record_history(&state.db, row, &finished).await;
         if let Err(reason) = batch_lookups.finish_discovery(&state.db).await {
             tracing::warn!(series=row.id,%reason,"Could not save pack lookup order for the next scan");

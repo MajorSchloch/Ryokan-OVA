@@ -225,10 +225,19 @@ pub(crate) async fn find_episode_batch_choices(
     )
     .await;
 
+    use super::PackReason;
+    let note = |row: &SearchResult, reason| {
+        if let Some(scope) = lookups {
+            scope.note(row, reason);
+        }
+    };
     let mut candidates = candidates;
     prefer_target_packs(&mut candidates, config);
     let mut choices = Vec::new();
     let retry = lookups.and_then(|l| l.retry.as_ref());
+    for row in &candidates {
+        note(row, PackReason::Waiting);
+    }
     let mut fetched = 0;
     for mut candidate in candidates {
         let existing = candidate
@@ -246,9 +255,18 @@ pub(crate) async fn find_episode_batch_choices(
                     || !candidate.is_batch
                     || fetched == PUBLICATION_LIMIT
                 {
+                    note(
+                        &candidate,
+                        if fetched == PUBLICATION_LIMIT {
+                            PackReason::Budget
+                        } else {
+                            PackReason::PrivateProof
+                        },
+                    );
                     continue;
                 }
                 let Some(url) = nyaa::view_page_url(&candidate.link) else {
+                    note(&candidate, PackReason::Unavailable);
                     continue;
                 };
                 fetched += 1;
@@ -257,8 +275,12 @@ pub(crate) async fn find_episode_batch_choices(
         };
         let proof = match proof {
             Ok(proof) if exact_wanted_file(&proof, detail.id, episode) => proof,
-            Ok(_) => continue,
+            Ok(_) => {
+                note(&candidate, PackReason::Coverage);
+                continue;
+            }
             Err(reason) => {
+                note(&candidate, PackReason::mapping(&reason));
                 diagnostics.push(reason);
                 continue;
             }
@@ -266,6 +288,7 @@ pub(crate) async fn find_episode_batch_choices(
         let mapping = match ReleaseMapping::from_bound_source(&proof) {
             Ok(mapping) => mapping,
             Err(reason) => {
+                note(&candidate, PackReason::mapping(&reason));
                 diagnostics.push(reason);
                 continue;
             }
@@ -289,6 +312,9 @@ pub(crate) async fn find_episode_batch_choices(
         candidate.is_batch = false;
         candidate.release_mapping = Some(mapping);
         if eligible.is_some_and(|allows| !allows(&candidate, &incoming)) {
+            if additional.is_none() {
+                note(&candidate, PackReason::Policy);
+            }
             continue;
         }
         if let (Some(full), Some(allows)) = (&full_proof, additional) {
@@ -308,6 +334,7 @@ pub(crate) async fn find_episode_batch_choices(
                     candidate.release_mapping = Some(mapping);
                 }
                 Err(reason) => {
+                    note(&candidate, PackReason::mapping(&reason));
                     diagnostics.push(reason);
                     continue;
                 }
@@ -332,6 +359,7 @@ pub(crate) async fn find_episode_batch_choices(
                     candidate.is_batch = true;
                 }
                 Err(reason) => {
+                    note(&candidate, PackReason::mapping(&reason));
                     diagnostics.push(reason);
                     continue;
                 }
@@ -340,12 +368,20 @@ pub(crate) async fn find_episode_batch_choices(
         let mapping = candidate.release_mapping.as_ref();
         if let Some(retry) = retry {
             // A private rotation can never claim only part of its current selection.
-            let Some(proof) = mapping.and_then(ReleaseMapping::bound_source) else {
+            let Some(proof) = mapping.and_then(ReleaseMapping::bound_source).filter(|p| {
+                p.origin() == Ok(crate::services::source_numbering::ProofOrigin::AutomaticUnique)
+            }) else {
+                note(&candidate, PackReason::PrivateProof);
                 continue;
             };
-            if proof.origin() != Ok(crate::services::source_numbering::ProofOrigin::AutomaticUnique)
-                || proof.episodes() != retry.wanted
+            if proof.episodes() != retry.wanted {
+                note(&candidate, PackReason::Coverage);
+                continue;
+            }
+            if incoming.resolution == source::Resolution::Unknown
+                && !unlabelled_files_allow_inspection(proof, config)
             {
+                note(&candidate, PackReason::FileQuality);
                 continue;
             }
         }
@@ -375,6 +411,7 @@ pub(crate) async fn find_episode_batch_choices(
                 false
             };
             if !retained {
+                note(&candidate, PackReason::Ownership);
                 diagnostics.push(reason);
                 continue;
             }
@@ -390,6 +427,14 @@ pub(crate) async fn find_episode_batch_choices(
                 MatchProvenance::reviewed_source(phase)
             },
         );
+        note(
+            &candidate,
+            if retry.is_some() {
+                PackReason::Waiting
+            } else {
+                PackReason::Selected
+            },
+        );
         choices.push(candidate);
         if retry.is_none()
             || retry.is_some_and(|r| r.turn == 0 && choices.len() == PUBLICATION_LIMIT)
@@ -400,9 +445,27 @@ pub(crate) async fn find_episode_batch_choices(
     if let Some(retry) = retry {
         // Cached proofs can outnumber this turn's native checks. Cycle
         // through them too, so stale client entries cannot starve the rest.
+        // Rotate a single window so stale high-ranked candidates cannot
+        // monopolize the budget. Prefer labelled choices within that window.
         next_inspection_window(&mut choices, retry.turn);
+        prefer_target_packs(&mut choices, config);
     }
     (choices, super::dedupe_strings(diagnostics))
+}
+
+// A missing label is not a pass. Contrary file or folder claims can veto
+// the private trial, but only measured streams can establish an upgrade.
+fn unlabelled_files_allow_inspection(proof: &BoundSourceProof, cfg: &Config) -> bool {
+    use source::Resolution;
+    let target = Resolution::from_str(&cfg.target_resolution);
+    proof.selected_files.iter().all(|file| {
+        file.name.split('/').all(|part| {
+            let c = crate::services::source_filename::classify_filename(part);
+            !c.is_bdmv
+                && !c.evidence.iter().any(|e| e.source == source::Source::Dvd)
+                && (c.resolution == Resolution::Unknown || c.resolution.rank() >= target.rank())
+        })
+    })
 }
 
 fn next_inspection_window<T>(choices: &mut Vec<T>, turn: u32) {
@@ -457,6 +520,42 @@ mod tests {
         let mut choices = vec![1, 2, 3, 4, 5];
         next_inspection_window(&mut choices, 1);
         assert_eq!(choices, vec![4, 5, 1]);
+    }
+
+    #[test]
+    fn private_trial_vetoes_contradictory_selected_files_and_folders() {
+        let cfg = Config {
+            target_resolution: "1080p".into(),
+            ..Config::default()
+        };
+        let mut proof = lagoon_proof();
+        for file in &mut proof.selected_files {
+            file.name = format!("Season/E{:02}.mkv", file.source_first);
+        }
+        assert!(unlabelled_files_allow_inspection(&proof, &cfg));
+        for bad in [
+            "720p/E01.mkv",
+            "Season/E01 [480p].mkv",
+            "Season/E01 [DVD].mkv",
+            "BDMV/E01.mkv",
+        ] {
+            proof.selected_files.last_mut().unwrap().name = bad.into();
+            assert!(!unlabelled_files_allow_inspection(&proof, &cfg), "{bad}");
+        }
+    }
+
+    #[test]
+    fn failed_labelled_packs_cannot_starve_unknowns() {
+        for known in [2, 3] {
+            let all: Vec<_> = (0..known + 3).collect();
+            let mut seen = std::collections::BTreeSet::new();
+            for turn in 0..2 {
+                let mut choices = all.clone();
+                next_inspection_window(&mut choices, turn);
+                seen.extend(choices);
+            }
+            assert_eq!(seen.into_iter().collect::<Vec<_>>(), all);
+        }
     }
 
     #[test]

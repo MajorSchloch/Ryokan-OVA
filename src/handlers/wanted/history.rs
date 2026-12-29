@@ -44,6 +44,7 @@ struct Entry {
     episodes: Vec<i32>,
     explanation: String,
     metrics: Vec<String>,
+    packs: Vec<crate::services::auto_search::pack_decisions::Decision>,
     retry_at: Option<DateTime<Utc>>,
 }
 
@@ -59,6 +60,7 @@ impl Entry {
             episodes,
             explanation: String::new(),
             metrics: vec![],
+            packs: vec![],
             retry_at: None,
         }
     }
@@ -261,8 +263,15 @@ async fn records(
             .push(" AND a.provider_id=")
             .push_bind(r.provider);
     }
+    query.push(" AND a.action IN (");
+    // A pack comparison belongs to one release. Keep it out of the
+    // library-wide blocker counts and their bounded event window.
+    if release.is_some() {
+        query
+            .push_bind(crate::services::auto_search::pack_decisions::ACTION)
+            .push(",");
+    }
     query
-        .push(" AND a.action IN (")
         .push_bind(recent_episodes::FINISHED)
         .push(",")
         .push_bind(recent_episodes::PACK_CHECK)
