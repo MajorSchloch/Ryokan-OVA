@@ -51,15 +51,9 @@ public sealed class SeasonDisplayOrder(NativeLayoutState state, ILibraryManager 
             || !NativeViewBuilder.IsBelow(series.Path, NativeLayoutState.LibraryPath)) return;
         try
         {
-            if (state.Presentation().GetValueOrDefault(series.Path) is not
-                { Guide.ReleaseOrder: { } order } group || !NativePlaybackRoute.HasOrder(group)
+            if (state.Presentation().GetValueOrDefault(series.Path) is not { } group
                 || !PresentationRegistry.IndexMatches(group, id, library)) return;
-            var positions = order.Select((releaseId, index) => (releaseId, index)).ToDictionary(pair => pair.releaseId, pair => pair.index);
-            var bySlot = group.Layout.Seasons.ToDictionary(season => season.Number);
-            if (result.Items.Any(item => item.IndexNumber is not int number || !bySlot.TryGetValue(number, out var season)
-                || !positions.ContainsKey(season.AniListId))) return;
-            result.Items = result.Items.OrderBy(item => positions[bySlot[item.IndexNumber!.Value].AniListId])
-                .ThenBy(item => bySlot[item.IndexNumber!.Value].IsSpecials).ToArray();
+            if (Order(group, result.Items, item => item.IndexNumber) is { } ordered) result.Items = ordered;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException or ArgumentException or InvalidOperationException)
         {
@@ -68,4 +62,15 @@ public sealed class SeasonDisplayOrder(NativeLayoutState state, ILibraryManager 
     }
 
     public void OnResultExecuted(ResultExecutedContext context) { }
+
+    internal static T[]? Order<T>(NativeRegistration group, IEnumerable<T> items, Func<T, int?> slot)
+    {
+        if (group.Guide?.ReleaseOrder is not { } order || !NativePlaybackRoute.HasOrder(group)) return null;
+        var ranks = order.Select((releaseId, index) => (releaseId, index)).ToDictionary(pair => pair.releaseId, pair => pair.index);
+        var bySlot = group.Layout.Seasons.ToDictionary(season => season.Number);
+        if (items.Any(item => slot(item) is not int number || !bySlot.TryGetValue(number, out var season)
+            || !ranks.ContainsKey(season.AniListId))) return null;
+        return items.OrderBy(item => ranks[bySlot[slot(item)!.Value].AniListId])
+            .ThenBy(item => bySlot[slot(item)!.Value].IsSpecials).ToArray();
+    }
 }

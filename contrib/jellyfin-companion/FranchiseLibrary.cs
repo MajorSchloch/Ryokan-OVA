@@ -195,7 +195,7 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             playback, nativeTvNote, nextRelease, OptionalChoices(index, playback.Next).ToArray(), availableStart);
     }
 
-    private static (IReadOnlyList<GuideRelease> Route, string? Label) DisplayRoute(FranchiseGuide guide,
+    internal static (IReadOnlyList<GuideRelease> Route, string? Label) DisplayRoute(FranchiseGuide guide,
         IReadOnlyDictionary<int, int> assignments, IReadOnlyDictionary<int, GuideRelease> releases)
     {
         IReadOnlyList<GuideRelease> route = guide.Route.Count > 0 ? guide.Route : [releases[guide.Owner]];
@@ -217,7 +217,7 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
         return between.All(release => release.Optional && !guide.Route.Contains(release)) ? between : [];
     }
 
-    private static IEnumerable<(int AniListId, WatchFile File)> UniqueSpecials(IEnumerable<GuideRelease> releases,
+    internal static IEnumerable<(int AniListId, WatchFile File)> UniqueSpecials(IEnumerable<GuideRelease> releases,
         IReadOnlyList<(int Parent, WatchFile File)> specials)
     {
         var matches = (from release in releases

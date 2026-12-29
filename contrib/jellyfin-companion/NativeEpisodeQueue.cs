@@ -43,7 +43,8 @@ public sealed class NativeEpisodeQueue(NativeLayoutState state, ILibraryManager 
             {
                 availability = state.Availability.Read(group);
                 routed = !seasonOnly && NativePlaybackRoute.Eligible(group);
-                if ((!routed && !availability.HasData) || !PresentationRegistry.IndexMatches(group, seriesId, library))
+                if ((!routed && !availability.HasData && (seasonOnly || !NativeEpisodeGaps.Aligned(group)))
+                    || !PresentationRegistry.IndexMatches(group, seriesId, library))
                     group = null;
             }
         }
@@ -83,13 +84,13 @@ public sealed class NativeEpisodeQueue(NativeLayoutState state, ILibraryManager 
                     var byId = items.ToDictionary(item => item.Id);
                     items = route.Segment(anchor).Select(id => byId[id]).ToArray();
                 }
-                else if (availability.HasData)
+                else if (!routed || availability.HasData)
                 {
-                    var byId = episodes.ToDictionary(item => item.Id);
-                    var from = anchor.HasValue ? byId.GetValueOrDefault(anchor.Value) : null;
+                    var byId = items.ToDictionary(item => item.Id);
                     var gaps = new NativeEpisodeGaps(group, availability, episodes, _ => true,
                         seasonOnly ? episodes[0].ParentIndexNumber : null);
-                    items = items.Where(item => gaps.Allows(from, byId[item.Id])).ToArray();
+                    items = gaps.Queue(group, items.Select(item => item.Id), episodes.ToDictionary(e => e.Id), anchor, !seasonOnly)
+                        .Select(id => byId[id]).ToArray();
                 }
             }
         }

@@ -110,8 +110,9 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
         }
 
         void PlaybackStopped(object? sender, EventArgs args) => changes.Writer.TryWrite(true);
-        void DecisionSubmitted() => changes.Writer.TryWrite(true);
-        migration.Health.DecisionSubmitted += DecisionSubmitted;
+        void Wake() => changes.Writer.TryWrite(true);
+        migration.Health.DecisionSubmitted += Wake;
+        migration.RecheckRequested += Wake;
         library.ItemAdded += SourceAdded;
         library.ItemAdded += GroupChanged;
         library.ItemUpdated += GroupChanged;
@@ -174,7 +175,8 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
             library.ItemRemoved -= GroupChanged;
             watcher?.Dispose();
             tasks.TaskCompleted -= ScanCompleted;
-            migration.Health.DecisionSubmitted -= DecisionSubmitted;
+            migration.Health.DecisionSubmitted -= Wake;
+            migration.RecheckRequested -= Wake;
             sessions.PlaybackStopped -= PlaybackStopped;
         }
     }

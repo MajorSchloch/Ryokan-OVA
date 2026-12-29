@@ -26,13 +26,15 @@ def run(args, root, container, base):
     solo = release(981004, "Sea Glass")
     bonus = release(981005, "Shore", "movie", "side-story", 981004)
     solo["episodes"], bonus["episodes"], bonus["optional"] = 6, 1, True
+    long_run = dict(release(981007, "Voyagers"), episodes=170)
+    sequel = dict(release(981008, "Voyagers Season 2", "tv", "sequel", 981007), episodes=12)
     media = root / "media"
-    write_media(root, container, parts + [standalone, solo, bonus])
+    write_media(root, container, parts + [standalone, solo, bonus, long_run, sequel])
     interlude, = (media / extra["alias"] / "Season 01").glob("*.mp4")
     interlude.with_suffix(".nfo").write_text(
         "<episodedetails><title>Side story</title><season>1</season><episode>1</episode>"
         "<tag>restricted</tag></episodedetails>")
-    for part, count in [(show, 12), (standalone, 7)]:
+    for part, count in [(show, 12), (standalone, 7), (long_run, long_run["episodes"])]:
         video, = (media / part["alias"] / "Season 01").glob("*.mp4")
         for n in range(2, count + 1):
             file = video.with_name(video.name.replace("E01", f"E{n:02}"))
@@ -47,8 +49,10 @@ def run(args, root, container, base):
     guide = group(981001, show["title"], [{"title": "Main", "releases": parts}], [show, combined, film])
     guide["curatedReleaseOrder"] = True
     with_bonus = group(981004, solo["title"], [{"title": "Main", "releases": [solo, bonus]}], [solo])
+    long_series = group(981007, long_run["title"], [{"title": "Main", "releases": [long_run, sequel]}],
+                        [long_run, sequel])
     (media / ".ryokan-franchises.json").write_text(json.dumps({
-        "schemaVersion": 1, "retirementRevision": 0, "retirements": [], "franchises": [guide, with_bonus]}))
+        "schemaVersion": 1, "retirementRevision": 0, "retirements": [], "franchises": [guide, with_bonus, long_series]}))
     app.call("/Library/VirtualFolders?name=Anime&collectionType=tvshows&paths=/media&refreshLibrary=false", "POST",
              {"LibraryOptions": {"EnableRealtimeMonitor": False, "EnableAutomaticSeriesGrouping": False,
               "TypeOptions": [{"Type": k, "MetadataFetchers": [], "ImageFetchers": []} for k in ("Series", "Season", "Episode")]}}, 204)
@@ -63,6 +67,18 @@ def run(args, root, container, base):
 
     def overview(item, expected=200, viewer=app):
         return viewer.call(f"/RyokanCompanion/Overview/{item}", expected=expected)
+
+    # Count past a typical first page of episodes. The sequel belongs in
+    # the series overview, never in the current season's remaining count.
+    voyagers = series[long_run["title"]]
+    first_season = {e["IndexNumber"]: e["Id"] for e in app.items("Episode", ParentId=voyagers)
+                    if e["ParentIndexNumber"] == 1}
+    assert len(first_season) == 170
+    for n in (5, 99, 100, 169, 170):
+        state = counter(first_season[n])
+        assert state["total"] == 170 and state["remaining"] == state["available"] == 170 - n, state
+        assert state.get("nextPlayable") == (n + 1 if n < 170 else None)
+    assert overview(voyagers)["summary"]["available"] == 171
 
     north = series["Northern Lights"]
     seasons = {s["IndexNumber"]: s["Id"] for s in app.items("Season", ParentId=north)}

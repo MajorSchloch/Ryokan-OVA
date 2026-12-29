@@ -80,11 +80,17 @@ def run(args, root, container, base):
         value = app.call("/RyokanCompanion/Health")
         return value if value["status"] == "Checked" and value["lastFullCheck"] != previous else None
 
+    def verified(previous=None):
+        state = checked()
+        audit = (state or {}).get("playbackOrder")
+        return state if audit and audit["at"] != previous and audit["verified"] == 1 and not (
+            audit["conflicts"] or audit["waiting"]) else None
+
     original = snapshot()
     verify()
     app.call(config, "POST", dict(app.call(config), EnableAutomaticUpdates=True), 204)
     app.run_task("RefreshLibrary")
-    baseline = wait_for(checked)
+    baseline = wait_for(verified)
     path, = (root / "config/plugins" / ASSEMBLY / "native-franchise/library").rglob("S01E01.nfo")
     original_sidecar = path.read_bytes()
     # Simulate a bad index refresh. Jellyfin's editor also writes its own
@@ -120,11 +126,54 @@ def run(args, root, container, base):
     attempt(3, locked=True)
     attempt(2)
     attempt(3, conflicting=True)
+    # A parent metadata edit breaks the guide even if every child still
+    # has the right episode number. Restore only the proven empty slot.
+    parent = item(one)["SeasonId"]
+    season_path = path.with_name("season.nfo")
+    season_sidecar = season_path.read_bytes()
+
+    def change_season(number, locked=False):
+        edit(parent, IndexNumber=number, LockData=locked)
+        # The editor rewrites child sidecars too. Simulate an index-only
+        # refresh, leaving the independent generated evidence in place.
+        path.write_bytes(original_sidecar)
+        season_path.write_bytes(season_sidecar)
+        assert item(parent)["IndexNumber"] == number
+
+    for number, locked in [(2, False), (7, True)]:
+        change_season(number, locked)
+        wait_for(held, 35)
+        assert item(parent)["IndexNumber"] == number and snapshot() == original
+        assert app.call("/RyokanCompanion/Decisions", token=key) == []
+        change_season(7)
+        wait_for(lambda: item(parent)["IndexNumber"] == 1 and verified() and not held(), 35)
+        assert [s["IndexNumber"] for s in app.call(f"/Shows/{sid}/Seasons?userId={admin}")["Items"]] == [1, 2]
+        verify()
+    assert any(c["kind"] == "SeasonPosition" for c in verified()["recentChanges"])
+    # A contradictory shelf must leave season numbers intact. Publishing
+    # the corrected guide alone must clear the finding.
+    def publish_order():
+        temp = catalog.with_suffix(".tmp")
+        temp.write_text(json.dumps({"schemaVersion": 1, "franchises": [guide],
+                                    "retirementRevision": 0, "retirements": []}))
+        temp.replace(catalog)
+
+    guide["releaseOrder"].reverse()
+    publish_order()
+    wait_for(held, 60)
+    assert checked()["playbackOrder"]["conflicts"] == 1
+    assert item(parent)["IndexNumber"] == 1 and snapshot() == original
+    assert app.call("/RyokanCompanion/Decisions", token=key) == []
+    guide["releaseOrder"].reverse()
+    publish_order()
+    wait_for(verified, 60)
+    verify()
     # A full scan is idempotent and keeps both users' original progress.
     app.run_task("RefreshLibrary")
     verify()
     # A new source episode and an existing bad index can arrive together.
     # Staging the import first would reject its unchanged older sibling.
+    previous_check = wait_for(verified)["playbackOrder"]["at"]
     app.call(config, "POST", dict(app.call(config), EnableAutomaticUpdates=False), 204)
     second["episodes"] = 2
     new_folder = media / second["alias"] / "Season 01"
@@ -139,6 +188,7 @@ def run(args, root, container, base):
     wait_for(lambda: any(c["kind"] == "Added" and c["count"] == 1
                          for c in app.call("/RyokanCompanion/Health")["recentChanges"]))
     after = queue()
+    wait_for(lambda: verified(previous_check), 40)
     assert after[:3] == expected and len(set(after)) == 4
     assert (item(after[3])["ParentIndexNumber"], item(after[3])["IndexNumber"]) == (2, 2)
     assert next_up(admin) == [two] and snapshot() == original

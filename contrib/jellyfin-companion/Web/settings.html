@@ -62,7 +62,7 @@
             History: ['Incoming and grouped playback histories disagree.', 'Companion kept both histories. Check the original release and grouped episode before changing progress.'],
             Metadata: ['Jellyfin and the grouped metadata disagree.', 'Compare the listed fields in Edit Metadata and the grouped tvshow.nfo. Keep the same value in both. Companion will recheck automatically.'],
             Storyline: ['Companion could not separate a storyline.', 'Check for overlapping releases or attached specials in the two storylines.'],
-            WatchOrder: ['Companion could not verify the episode order.', 'Check for locked episodes, duplicate numbers or conflicting metadata before changing the watch order.'],
+            WatchOrder: ['Companion could not verify playback order.', 'Check for locked seasons or episodes, duplicate numbers or conflicting watch guide metadata.'],
             Activation: ['The group could not be updated safely.', 'Check the Jellyfin log for the affected release and verify its original episode list.'],
             Recovery: ['An interrupted update needs to finish.', 'Check the Jellyfin log for recovery errors before starting a new preview.'],
             Catalog: ['The Ryokan catalog is unavailable.', 'Check the shared library folder and Ryokan’s catalog export.'],
@@ -75,6 +75,7 @@
             Replaced: n => 'Verified ' + count(n, 'replacement'),
             Removed: n => 'Updated the group after ' + count(n, 'removal'),
             Position: n => 'Corrected ' + count(n, 'episode position'),
+            SeasonPosition: n => 'Corrected ' + count(n, 'season position'),
             Title: n => 'Updated ' + count(n, 'episode title'),
             Label: n => 'Updated ' + count(n, 'series label'),
             Metadata: () => 'Updated series metadata',
@@ -188,6 +189,12 @@
             add(facts, 'p', [data.library, data.registered == null ? '' : count(data.registered, 'registered group'),
                 data.limited ? 'Selected groups only' : ''].filter(Boolean).join(' · '));
             if (data.lastFullCheck) add(facts, 'p', 'Last full check · ' + time(data.lastFullCheck));
+            if (data.playbackOrder) {
+                const audit = data.playbackOrder;
+                add(facts, 'p', 'Watch guide, seasons, Next Up and Play All · ' + count(audit.verified, 'group') + ' verified'
+                    + (audit.waiting ? ' · ' + audit.waiting + ' waiting' : '')
+                    + (audit.conflicts ? ' · ' + count(audit.conflicts, 'conflict') : '') + ' · ' + time(audit.at));
+            }
             if (data.lastAttempt && data.lastAttempt !== data.lastFullCheck) add(facts, 'p', 'Last attempt · ' + time(data.lastAttempt));
             const change = data.lastChange;
             if (change && !data.recentChanges?.some(c => c.kind === 'Replaced' || c.kind === 'Removed')) {

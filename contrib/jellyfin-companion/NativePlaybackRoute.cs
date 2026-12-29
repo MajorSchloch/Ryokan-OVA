@@ -2,6 +2,8 @@ using MediaBrowser.Controller.Entities.TV;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
+internal enum RouteCheck { PlayAll, NextUp, Index }
+
 // Keep storage slots and Jellyfin IDs stable. Resolve only the episodes that
 // Jellyfin returned for this viewer, against the same manifest as the Web guide.
 internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slot[][] optional, int continuationIndex)
@@ -60,7 +62,7 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
     }
 
     internal static NativePlaybackRoute? Resolve(NativeRegistration group, EpisodeAvailability availability, IReadOnlyList<Episode> episodes,
-        Func<Episode, (bool Played, long Position, DateTime? LastPlayed)> playback, bool checkFiles = true)
+        Func<Episode, (bool Played, long Position, DateTime? LastPlayed)> playback, RouteCheck check = RouteCheck.PlayAll)
     {
         var guide = group.Guide!;
         guide.Validate();
@@ -80,7 +82,8 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
                     || (item.IndexNumberEnd ?? video.Number) != end || end < video.Number
                     || item.PrimaryVersionId.HasValue || !matched.Add(item.Id)) return null;
 
-                if ((checkFiles || prequels.Contains(season.AniListId)) && !EpisodeAvailability.Playable(video)) continue;
+                if ((check == RouteCheck.PlayAll || (check == RouteCheck.NextUp && prequels.Contains(season.AniListId)))
+                    && !EpisodeAvailability.Playable(video)) continue;
                 var data = playback(item);
                 var file = new WatchFile(video.Number, end, item.Id, item.Name,
                     data.Played, data.Position, data.LastPlayed, video.SpecialAniListId);

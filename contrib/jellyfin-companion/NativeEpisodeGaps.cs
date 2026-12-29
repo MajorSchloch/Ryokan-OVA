@@ -2,8 +2,8 @@ using MediaBrowser.Controller.Entities.TV;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-// For stock queues keep the server's own order and progress rules. Only mark
-// boundaries within a known, tracked release. The availability document cannot
+// Keep stock progress rules. Only mark boundaries within a known, tracked release.
+// The availability document cannot
 // add an episode, move it between seasons or make it visible to another viewer.
 internal sealed class NativeEpisodeGaps
 {
@@ -47,6 +47,33 @@ internal sealed class NativeEpisodeGaps
     }
 
     private static (int, int) Key(Episode item) => (item.ParentIndexNumber ?? 0, item.IndexNumber ?? 0);
+
+    // Jellyfin can keep the old season order in /Shows/.../Episodes after a
+    // metadata repair even when the indexed numbers and sort names are correct.
+    // Only normalize stock playback when the guide and physical order agree
+    // on every regular release. Keep sparse numbering and stock progress rules.
+    internal static bool Aligned(NativeRegistration group) =>
+        group.Guide is { Route.Count: > 0 } guide && !guide.Route.Any(r => r.Optional)
+        && group.Layout.Seasons.All(s => !s.IsSpecials && s.Number > 0)
+        && group.Layout.Seasons.Where(s => group.Features?.Any(f => f.ReleaseId == s.AniListId) != true)
+            .OrderBy(s => s.Number).Select(s => s.AniListId).SequenceEqual(guide.Route.Select(r => r.AniListId));
+
+    internal IEnumerable<Guid> Queue(NativeRegistration group, IEnumerable<Guid> stock,
+        IReadOnlyDictionary<Guid, Episode> items, Guid? anchor, bool series)
+    {
+        var from = anchor.HasValue ? items.GetValueOrDefault(anchor.Value) : null;
+        var queue = stock.Where(id => Allows(from, items[id]));
+        if (!series || !Aligned(group)) return queue;
+        var paths = group.Layout.Seasons.SelectMany(s => s.Videos.Select(v => (s.Number, Video: v)))
+            .ToDictionary(pair => pair.Video.TargetPath, StringComparer.Ordinal);
+        foreach (var item in items.Values)
+        {
+            if (!paths.Remove(item.Path, out var saved) || item.PrimaryVersionId.HasValue
+                || item.ParentIndexNumber != saved.Number || item.IndexNumber != saved.Video.Number
+                || (item.IndexNumberEnd ?? item.IndexNumber) != (saved.Video.End ?? saved.Video.Number)) return queue;
+        }
+        return queue.OrderBy(id => items[id].ParentIndexNumber).ThenBy(id => items[id].IndexNumber);
+    }
 
     // Keep an explicit start or an existing resume on the far side of the
     // gap. Play All starts at the beginning and cannot jump across it.

@@ -40,7 +40,8 @@ def run(args, root, container, base):
 
     def publish():
         temp = media / ".catalog.tmp"
-        temp.write_text(json.dumps({"schemaVersion": 1, "franchises": [guide]}))
+        temp.write_text(json.dumps({"schemaVersion": 1, "retirementRevision": 0, "retirements": [],
+                                    "franchises": [guide]}))
         temp.replace(media / ".ryokan-franchises.json")
 
     publish()
@@ -100,6 +101,13 @@ def run(args, root, container, base):
     ordered = shelf()
     assert [row[0] for row in ordered] == [part["aniListId"] for part in parts], ordered
     assert [row[1] for row in ordered] == [1, 3, 4, 2]
+
+    def verified():
+        health = app.call("/RyokanCompanion/Health")
+        audit = health.get("playbackOrder")
+        return health["status"] == "Checked" and audit and audit["verified"] == 1 and not health["issues"]
+
+    wait_for(verified, 60)
     assert [ordered[0], ordered[-1]] == initial
     assert shelf("&sortBy=IndexNumber") == sorted(ordered, key=lambda row: row[1])
     physical = [files[key] for key in sorted(files)]
