@@ -112,6 +112,14 @@ async fn retry(
         &mut lookups,
     ))
     .await;
+    // Both an exhausted search and a successful handoff spent publication
+    // lookups. Keep the ordering hint outside the dispatch locks. A failed
+    // hint write must never make a committed transfer look unsuccessful.
+    if matches!(result, Ok(Some(_)))
+        && let Err(reason) = lookups.finish_discovery(db).await
+    {
+        tracing::warn!(series=sid, grab=grab.id, %reason, "Could not save pack lookup order");
+    }
     lookups.save_checks(db, &row, &grab.episode_numbers).await;
     result
 }
@@ -230,11 +238,9 @@ async fn retry_candidates(
         excluded: skipped,
         replacing,
     });
-    if status.is_none() {
-        lookups
-            .resume_discovery(db, sid, detail.id, grab.id)
-            .await?;
-    }
+    lookups
+        .resume_discovery(db, sid, detail.id, grab.id)
+        .await?;
     let (client, client_id) = state
         .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
         .await
@@ -522,14 +528,11 @@ async fn retry_candidates(
         .await;
         return Ok(Some(true));
     }
-    if status.is_none() {
-        lookups.finish_discovery(db).await?;
-        if check == rejected::Check::Scheduled {
-            sqlx::query("UPDATE episode_upgrade_outcomes SET checked_at=unixepoch()
+    if status.is_none() && check == rejected::Check::Scheduled {
+        sqlx::query("UPDATE episode_upgrade_outcomes SET checked_at=unixepoch()
                 WHERE series_id=? AND provider_id=? AND grab_id=? AND grabbed_at=? AND outcome='pack_retry_checked'")
                 .bind(sid).bind(row.anilist_id).bind(grab.id).bind(&grab.grabbed_at)
                 .execute(db).await.map_err(|e|e.to_string())?;
-        }
     }
     logger::info(
         db,

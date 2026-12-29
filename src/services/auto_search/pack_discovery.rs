@@ -1,11 +1,61 @@
-//! Remember lookup order, never proof. A release search and each rejected
-//! receive-only job have independent cursors. No URLs or file facts persist.
+//! Remember lookup order, never proof. Replacement jobs for the same selection
+//! share publication history, but retain independent native inspection turns.
 use std::sync::Mutex;
 
 use super::{BatchLookups, SearchResult};
 use crate::services::source_numbering::loader::Resolver;
 
 const RECENT_LIMIT: usize = 96;
+
+fn remember(recent: &mut Vec<String>, hashes: Vec<String>) {
+    for mut hash in hashes {
+        if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        hash.make_ascii_lowercase();
+        recent.retain(|h| h != &hash);
+        recent.push(hash);
+    }
+    recent.drain(..recent.len().saturating_sub(RECENT_LIMIT));
+}
+
+// Older installations already have several overlapping per-job windows.
+// Combine them oldest first, even if this job has already had its own scan.
+// An ordinary release scan (grab 0) has no exact selection and stays separate.
+async fn previous_lookups(
+    db: &sqlx::SqlitePool,
+    sid: i64,
+    provider: i64,
+    grab: i64,
+    wanted: &[i32],
+) -> Result<Vec<String>, String> {
+    let rows = sqlx::query_scalar::<_, String>(
+        "SELECT d.recent FROM upgrade_pack_discovery d
+         JOIN grabbed_torrents g ON g.id=d.retry_grab AND g.series_id=d.series_id
+         WHERE d.series_id=? AND d.provider_id=? AND d.retry_grab<?
+           AND g.state='failed' AND g.hash LIKE 'receive-%' AND g.episode_numbers=?
+           AND CASE WHEN json_valid(g.release_mapping) THEN
+               json_extract(g.release_mapping,'$.stranded_upgrade')=1 AND
+               json_extract(g.release_mapping,'$.bound_source.target_anilist_id')=d.provider_id
+           END
+         ORDER BY d.retry_grab DESC LIMIT ?",
+    )
+    .bind(sid)
+    .bind(provider)
+    .bind(grab)
+    .bind(serde_json::json!(wanted).to_string())
+    .bind(RECENT_LIMIT as i64)
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut recent = Vec::new();
+    for row in rows.into_iter().rev() {
+        if let Ok(hashes) = serde_json::from_str(&row) {
+            remember(&mut recent, hashes);
+        }
+    }
+    Ok(recent)
+}
 
 pub(super) struct Window {
     sid: i64,
@@ -66,16 +116,22 @@ impl BatchLookups {
         .fetch_optional(db)
         .await
         .map_err(|e| e.to_string())?;
-        let (turn, recent) = if let Some((turn, recent)) = saved {
-            (
-                turn,
-                serde_json::from_str(&recent).map_err(|e| e.to_string())?,
-            )
-        } else {
-            (self.retry.as_ref().map_or(0, |r| r.turn), Vec::new())
-        };
+        let mut recent = Vec::new();
+        let mut turn = saved.as_ref().map_or(0, |(turn, _)| *turn);
         if let Some(retry) = &mut self.retry {
-            retry.turn = turn;
+            recent = previous_lookups(db, sid, provider, grab, &retry.wanted).await?;
+            // Stalled transfers take their inspection turn from worker progress.
+            if retry.replacing.is_some() || saved.is_none() {
+                turn = retry.turn;
+            } else {
+                retry.turn = turn;
+            }
+        }
+        if let Some((_, hashes)) = saved {
+            remember(
+                &mut recent,
+                serde_json::from_str(&hashes).map_err(|e| e.to_string())?,
+            );
         }
         self.discovery = Some(Box::new(Window {
             sid,
@@ -104,9 +160,11 @@ impl BatchLookups {
         if crate::services::shutdown::stopping() {
             return Ok(());
         }
-        let mut spent = self.upgrade_proofs(false).spent_window().await;
-        spent.extend(self.upgrade_proofs(true).spent_window().await);
-        spent.extend(window.early.spent_window().await);
+        // A handoff can end the search before a fourth lookup hits the cap.
+        let private = self.retry.is_some();
+        let mut spent = self.upgrade_proofs(false).spent_window(private).await;
+        spent.extend(self.upgrade_proofs(true).spent_window(private).await);
+        spent.extend(window.early.spent_window(private).await);
         spent.extend(window.unmarked.lock().unwrap().iter().cloned());
         // A private job can also exhaust the separate native inspection limit
         // on cached proofs. Its next inspection window must advance regardless.
@@ -114,11 +172,8 @@ impl BatchLookups {
             return Ok(());
         }
         let mut recent = window.recent.clone();
-        for hash in &spent {
-            recent.retain(|h| h != hash);
-            recent.push(hash.clone());
-        }
-        recent.drain(..recent.len().saturating_sub(RECENT_LIMIT));
+        let checked = spent.len();
+        remember(&mut recent, spent);
         sqlx::query("INSERT INTO upgrade_pack_discovery (series_id,provider_id,retry_grab,turn,recent)
             SELECT id,anilist_id,?,?,? FROM series WHERE id=? AND anilist_id=?
             ON CONFLICT(series_id,retry_grab) DO UPDATE SET provider_id=excluded.provider_id, turn=excluded.turn, recent=excluded.recent")
@@ -130,20 +185,119 @@ impl BatchLookups {
             .execute(db)
             .await
             .map_err(|e|e.to_string())?;
-        if !spent.is_empty() {
+        if checked > 0 {
             crate::services::logger::info(
                 db,
                 crate::models::log::LogCategory::AutoSearch,
-                "Pack lookup limit reached. Untested sources go first on the next upgrade scan.",
+                "Saved pack lookup order. Untested sources go first on the next upgrade scan.",
                 &format!(
                     "series={}, checked={}, recent={}",
                     window.sid,
-                    spent.len(),
+                    checked,
                     recent.len()
                 ),
             )
             .await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{services::auto_search::PrivateRetry, test_support};
+
+    fn retry(replacing: Option<i64>) -> BatchLookups {
+        let mut scope = BatchLookups::default();
+        scope.set_private_retry(PrivateRetry {
+            wanted: vec![1, 2, 8, 10, 12, 20],
+            turn: 0,
+            excluded: Default::default(),
+            replacing,
+        });
+        scope
+    }
+
+    #[tokio::test]
+    async fn replacement_merges_only_matching_windows_and_keeps_its_own_turn() {
+        let db = test_support::in_memory_pool().await;
+        let sid = test_support::seed_series(&db, 701, "Quiet Horizon").await;
+        let wanted = "[1,2,8,10,12,20]";
+        for (id, provider, episodes, stranded) in [
+            (1, 701, wanted, true),
+            (2, 701, "[1,2]", true),
+            (3, 702, wanted, true),
+            (4, 701, wanted, false),
+            (5, 701, wanted, true),
+            (6, 701, wanted, true),
+        ] {
+            sqlx::query(
+                "INSERT INTO grabbed_torrents
+                (id,series_id,hash,state,episode_numbers,release_mapping)
+                VALUES(?,?,?,'failed',?,?)",
+            )
+            .bind(id)
+            .bind(sid)
+            .bind(format!("receive-{id:032x}"))
+            .bind(episodes)
+            .bind(
+                serde_json::json!({"stranded_upgrade":stranded,
+                    "bound_source":{"target_anilist_id":provider}})
+                .to_string(),
+            )
+            .execute(&db)
+            .await
+            .unwrap();
+            let hashes = match id {
+                1 => vec!["a".repeat(40), "b".repeat(40)],
+                5 => vec!["A".repeat(40), "c".repeat(40)],
+                _ => vec!["d".repeat(40)],
+            };
+            sqlx::query(
+                "INSERT INTO upgrade_pack_discovery
+                (series_id,provider_id,retry_grab,turn,recent) VALUES(?,701,?,?,?)",
+            )
+            .bind(sid)
+            .bind(id)
+            .bind(id)
+            .bind(serde_json::json!(hashes).to_string())
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        // Existing rows can overlap after a server update. Recent duplicates
+        // move to the back. A newer job must not affect a prior job's retry.
+        for replacing in [None, Some(5)] {
+            let mut scope = retry(replacing);
+            scope.resume_discovery(&db, sid, 701, 5).await.unwrap();
+            assert_eq!(scope.lookup_turn(), if replacing.is_some() { 0 } else { 5 });
+            let window = scope.discovery.as_ref().unwrap();
+            assert_eq!(
+                window.recent,
+                ["b".repeat(40), "a".repeat(40), "c".repeat(40)]
+            );
+        }
+        let mut next = retry(None);
+        next.resume_discovery(&db, sid, 701, 7).await.unwrap();
+        assert_eq!(next.lookup_turn(), 0);
+        assert_eq!(next.discovery.unwrap().recent.len(), 4);
+    }
+
+    #[test]
+    fn repeated_handoffs_keep_the_newest_distinct_lookups_bounded() {
+        let mut recent = Vec::new();
+        remember(
+            &mut recent,
+            (0..RECENT_LIMIT).map(|i| format!("{i:040x}")).collect(),
+        );
+        remember(
+            &mut recent,
+            vec!["0".repeat(40), "invalid".into(), "f".repeat(40)],
+        );
+        assert_eq!(recent.len(), RECENT_LIMIT);
+        assert_eq!(recent[0], format!("{:040x}", 2));
+        assert_eq!(recent[RECENT_LIMIT - 2], "0".repeat(40));
+        assert_eq!(recent[RECENT_LIMIT - 1], "f".repeat(40));
     }
 }

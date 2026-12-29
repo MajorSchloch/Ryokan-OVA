@@ -376,8 +376,8 @@ impl Resolver {
 
     // Only real publication attempts can move a candidate behind its peers.
     // Repeated visits to the same manifest and budget holds never count.
-    pub(crate) async fn spent_window(&self) -> Vec<String> {
-        if !self.deferred.load(std::sync::atomic::Ordering::Relaxed) {
+    pub(crate) async fn spent_window(&self, include_uncapped: bool) -> Vec<String> {
+        if !include_uncapped && !self.deferred.load(std::sync::atomic::Ordering::Relaxed) {
             return Vec::new();
         }
         let mut hashes: Vec<_> = self
