@@ -178,6 +178,14 @@ impl Record {
                 };
                 e.metrics = metrics(&v);
             }
+            auto_search::pack_decisions::ACTION => {
+                e.stage = "Upgrade packs";
+                e.status = "Checked";
+                e.packs = serde_json::from_value(v["packs"].clone()).unwrap_or_default();
+                if let Some(extra) = v["omitted"].as_u64().filter(|n| *n > 0) {
+                    e.explanation = format!("{extra} additional listings omitted.");
+                }
+            }
             recent_episodes::FINISHED => {
                 e.stage = "Episode check";
                 match v["outcome"].as_str() {

@@ -1571,6 +1571,13 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
     pack_mappings: &HashMap<String, ReleaseMapping>,
     mut upgrade_proofs: Option<(&auto_search::BatchLookups, &mut Vec<String>)>,
 ) -> Vec<crate::services::nyaa::SearchResult> {
+    use auto_search::PackReason;
+    let audit = upgrade_proofs.as_ref().map(|(scope, _)| *scope);
+    let note = |row: &crate::services::nyaa::SearchResult, reason| {
+        if let Some(scope) = audit {
+            scope.note(row, reason);
+        }
+    };
     let standalone = detail.format == "MOVIE"
         || (matches!(detail.format.as_str(), "SPECIAL" | "OVA" | "ONA")
             && detail.episodes == Some(1));
@@ -1615,6 +1622,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 .as_ref()
                 .is_some_and(|p| p.phase == auto_search::MatchPhase::Franchise);
         if let Err(reason) = checks.check_result(&candidate) {
+            note(&candidate, PackReason::mapping(&reason));
             holds.record("Automatic grab held", reason, &candidate.title);
             continue;
         }
@@ -1640,6 +1648,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 false
             };
             if !matches!(claimed, Ok(false)) && !retained {
+                note(&candidate, PackReason::Ownership);
                 if let Some((_, diagnostics)) = upgrade_proofs.as_mut() {
                     diagnostics
                         .push("Episode mapping: existing source assignment is protected".into());
@@ -1677,6 +1686,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 continue;
             }
             Err(reason) => {
+                note(&candidate, PackReason::mapping(&reason));
                 holds.record(
                     "Automatic grab held: reviewed source",
                     reason,
@@ -1713,6 +1723,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 continue;
             }
             Err(reason) => {
+                note(&candidate, PackReason::mapping(&reason));
                 holds.record(
                     "Automatic grab held: provider numbering",
                     reason,
@@ -1740,6 +1751,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
         if pack_check.as_ref().is_some_and(|check| check.held())
             && let Some((_, diagnostics)) = upgrade_proofs.as_mut()
         {
+            note(&candidate, PackReason::Numbering);
             diagnostics.push(crate::services::anibridge::UNSUPPORTED_RANGES.into());
             continue;
         }
@@ -1786,6 +1798,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 continue;
             }
             Err(reason) => {
+                note(&candidate, PackReason::mapping(&reason));
                 holds.record(
                     "Automatic grab held: source evidence",
                     reason,
@@ -1826,11 +1839,15 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                     if let Some(check) = pack_check {
                         check.record(&reason);
                     }
+                    note(&candidate, PackReason::mapping(&reason));
                     diagnostics.push(reason);
                 }
             }
         }
         if deferred {
+            if root_pack {
+                note(&candidate, PackReason::Numbering);
+            }
             continue;
         }
         let decision = context.as_ref().map_err(Clone::clone).and_then(|ctx| {
@@ -1866,11 +1883,12 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 candidate.release_mapping = Some(mapping);
                 accepted.push(candidate);
             }
-            Ok(_) => {}
+            Ok(_) => note(&candidate, PackReason::Coverage),
             Err(reason) => {
                 if let Some((_, diagnostics)) = upgrade_proofs.as_mut() {
                     diagnostics.push(reason.clone());
                 }
+                note(&candidate, PackReason::mapping(&reason));
                 holds.record("Automatic grab held", reason, &candidate.title);
             }
         }
@@ -1900,6 +1918,7 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 compatible.push(candidate)
             }
             Err(reason) => {
+                note(&candidate, PackReason::Ownership);
                 holds.record(
                     "Automatic candidate held: existing source assignment",
                     reason,

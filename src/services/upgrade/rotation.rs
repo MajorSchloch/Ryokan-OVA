@@ -8,6 +8,7 @@ use crate::services::{
     release_availability::{Policy, Protocol},
     source_numbering,
 };
+use auto_search::PackReason;
 
 pub(super) static SEARCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -93,6 +94,39 @@ async fn retry(
     if !enabled(&cfg) || crate::services::shutdown::stopping() {
         return Ok(None);
     }
+    let row = series::get_by_id(db, sid)
+        .await
+        .map_err(|e| e.to_string())?
+        .filter(|s| s.allow_upgrades && !s.folder_name.is_empty())
+        .ok_or("Upgrades unavailable")?;
+    // Dispatch can still stop on a changed setting, receipt or client.
+    // Save the search after dropping all dispatch locks, even on an error.
+    let mut lookups = auto_search::BatchLookups::default();
+    let result = Box::pin(retry_candidates(
+        state,
+        grab,
+        status,
+        check,
+        cfg,
+        &row,
+        &mut lookups,
+    ))
+    .await;
+    lookups.save_checks(db, &row, &grab.episode_numbers).await;
+    result
+}
+
+async fn retry_candidates(
+    state: &AppState,
+    grab: &GrabbedTorrent,
+    status: Option<Progress>,
+    check: rejected::Check,
+    cfg: config::Config,
+    row: &series::Series,
+    lookups: &mut auto_search::BatchLookups,
+) -> Result<Option<bool>, String> {
+    let db = &state.db;
+    let sid = grab.series_id;
     let old = grabbed_torrents::get_release_mapping(db, grab.id)
         .await?
         .filter(|m| m.stranded_upgrade())
@@ -101,6 +135,7 @@ async fn retry(
     if proof.episodes() != grab.episode_numbers {
         return Ok(None);
     }
+    let previous_hash = proof.info_hash.clone();
     if let Some(window) = status.clone() {
         let key = grab.hash.clone();
         if !tokio::task::spawn_blocking(move || turn::claim_search(&key, &proof, &window))
@@ -132,18 +167,13 @@ async fn retry(
             return Ok(None);
         }
     }
-    let row = series::get_by_id(db, sid)
-        .await
-        .map_err(|e| e.to_string())?
-        .filter(|s| s.allow_upgrades && !s.folder_name.is_empty())
-        .ok_or("Upgrades unavailable")?;
     let cached = metadata_cache::get_by_series_id(db, sid)
         .await
         .map_err(|e| e.to_string())?
         .ok_or("Missing release metadata")?;
     let detail = auto_search::with_alternate_titles(cached.detail, &row.alternate_titles);
     let requirements = RequirementsPolicy::from_config(&cfg);
-    let files = media::scan_series_folder_checked(&cfg.media_root, &row).await?;
+    let files = media::scan_series_folder_checked(&cfg.media_root, row).await?;
     let observed = crate::services::post_processing::content_guard::observe_for_search(
         db,
         &cfg,
@@ -190,7 +220,7 @@ async fn retry(
     let cfs = state.custom_formats.read().await.clone();
     let availability = Policy::load(&cfg, &state.indexers).await;
     let replacing = status.as_ref().map(|_| grab.id);
-    let mut lookups = auto_search::BatchLookups::private_retry(auto_search::PrivateRetry {
+    lookups.set_private_retry(auto_search::PrivateRetry {
         turn: status
             .as_ref()
             .map_or(u32::from(check == rejected::Check::Scheduled), |report| {
@@ -219,22 +249,55 @@ async fn retry(
         else {
             return false;
         };
-        result.indexer_id.is_none()
-            && result.replay_episodes.is_none()
-            && availability.allows_result(result)
-            && !observed.is_installed_special(ep, result)
-            && judge_replacement_file(
-                &requirements,
-                observed.files.get(&ep),
-                existing,
-                tags.get(&ep),
-                files.iter().find(|f| f.holds(ep)),
-                incoming,
-                result,
-            )
-            .is_ok()
+        let reject = |reason| {
+            if ep == first {
+                lookups.note(result, reason);
+            }
+            false
+        };
+        if result.indexer_id.is_some() || result.replay_episodes.is_some() {
+            return reject(PackReason::PrivateProof);
+        }
+        if !availability.allows_result(result) {
+            return reject(PackReason::Availability);
+        }
+        if observed.is_installed_special(ep, result) {
+            return reject(PackReason::Policy);
+        }
+        let installed = observed.files.get(&ep);
+        let decision = judge_replacement_file(
+            &requirements,
+            installed,
+            existing,
+            tags.get(&ep),
+            files.iter().find(|f| f.holds(ep)),
+            incoming,
+            result,
+        );
+        // Only a completed rejection can justify measuring an unknown alternative.
+        // Never displace a partial transfer. All other vetoes in the shared judge
+        // still apply, and the worker preflight requires the actual target for
+        // every selected file before any replacement is imported.
+        if incoming.resolution == Resolution::Unknown
+            && status.is_none()
+            && matches!(decision, Err(source::UpgradeRejection::RequirementsMinimum))
+            && installed.is_some_and(|old| {
+                requirements.minimum_met(old)
+                    && old.resolution.rank() < requirements.target_resolution.rank()
+            })
+            && incoming.source != source::Source::Dvd
+        {
+            return true;
+        }
+        if let Err(reason) = decision {
+            return reject(PackReason::policy(reason, incoming.resolution));
+        }
+        if incoming.resolution.rank() < requirements.target_resolution.rank() {
+            return reject(PackReason::BelowTarget);
+        }
+        true
     };
-    let (choices, _) = auto_search::find_episode_batch_choices(
+    let (choices, _) = Box::pin(auto_search::find_episode_batch_choices(
         db,
         &detail,
         &cfg,
@@ -242,13 +305,19 @@ async fn retry(
         &cfs,
         &state.indexers,
         Some(&|r, c| eligible(first, r, c)),
-        Some(&lookups),
+        Some(lookups),
         Some(&eligible),
         &[],
         None,
-    )
+    ))
     .await;
+    if status.is_none() {
+        lookups
+            .explain_previous(db, grab, detail.id, &previous_hash)
+            .await;
+    }
     for result in choices {
+        lookups.note(&result, PackReason::PrivateProof);
         let Some(mapping) = result
             .release_mapping
             .as_ref()
@@ -268,10 +337,12 @@ async fn retry(
         };
         let url = auto_search::verified_source::grab_url(&result, false);
         if url.is_empty() {
+            lookups.note(&result, PackReason::Unavailable);
             continue;
         }
         // A bad listing must not exhaust the entire window. Nothing has
         // been written or submitted, so another distinct candidate is safe.
+        lookups.note(&result, PackReason::Inspection);
         let inspect = async {
             let mut decision = mapping.clone().into_stranded_upgrade()?;
             if !client.confirms_torrent_absent(&proof.info_hash).await? {
@@ -305,6 +376,7 @@ async fn retry(
                 continue;
             }
         };
+        lookups.note(&result, PackReason::Recheck);
         let incoming = source::classify_release(
             db,
             &result.title,
@@ -340,7 +412,7 @@ async fn retry(
             || current.minimum_torrent_seeders != cfg.minimum_torrent_seeders
             || !pack_selection_is_current(
                 db,
-                &row,
+                row,
                 &requirements,
                 &cfg,
                 &files,
@@ -426,9 +498,17 @@ async fn retry(
             .map_err(|e| e.to_string())?;
             outcomes.push((ep, Outcome::Queued(saved.id)));
         }
-        record_outcomes(db, &row, &outcomes).await;
-        outcomes::record_history(db, &row, &outcomes).await;
+        record_outcomes(db, row, &outcomes).await;
+        outcomes::record_history(db, row, &outcomes).await;
         worker.publish().await?;
+        lookups.note(
+            &result,
+            if incoming.resolution == Resolution::Unknown {
+                PackReason::Measuring
+            } else {
+                PackReason::Queued
+            },
+        );
         logger::info(
             db,
             LogCategory::Grab,

@@ -24,8 +24,10 @@ mod batch_lookups;
 mod episode_pack_fallback;
 pub(crate) mod evidence;
 mod numeric_title;
+pub(crate) mod pack_decisions;
 mod pack_detection;
 mod pack_discovery;
+pub(crate) use pack_decisions::Reason as PackReason;
 mod provenance;
 mod published_packs;
 mod related_identity;
@@ -950,15 +952,24 @@ async fn collect_scored_batches_for_target_filtered(
             .and_then(|l| l.retry.as_ref())
             .is_some_and(|r| r.excluded.contains(&result.info_hash.to_ascii_lowercase()))
         {
+            if let Some(scope) = lookups {
+                scope.note(&result, PackReason::Previous);
+            }
             continue;
         }
         if require_verbatim && !availability.allows_result(&result) {
+            if let Some(scope) = lookups {
+                scope.note(&result, PackReason::Availability);
+            }
             continue;
         }
         if let Some(checks) = source_checks
             && let Err(reason) = checks.check_result(&result)
         {
             holds.record("Automatic grab held", reason, &result.title);
+            if let Some(scope) = lookups {
+                scope.note(&result, PackReason::Identity);
+            }
             continue;
         }
         if require_verbatim
@@ -969,6 +980,9 @@ async fn collect_scored_batches_for_target_filtered(
                 None,
             )
         {
+            if let Some(scope) = lookups {
+                scope.note(&result, PackReason::Minimum);
+            }
             continue;
         }
         let dedupe_key = if !result.info_hash.is_empty() {
@@ -1007,6 +1021,7 @@ async fn collect_scored_batches_for_target_filtered(
         direct_pack_aliases: verify_packs.then_some(direct_pack_aliases.as_slice()),
         provider_numbering: None,
         allow_single_episode_pack,
+        pack_checks: lookups,
         window,
         automatic_sources: window.map_or(&automatic_sources, |w| &w.early),
         source_checks,
@@ -1131,8 +1146,11 @@ async fn collect_scored_batches_for_target_filtered(
             .match_provenance
             .as_ref()
             .is_some_and(|p| p.kind == MatchKind::SeadexCurated)
-            && ctx.apply_source(&mut candidate).await.is_err()
+            && let Err(reason) = ctx.apply_source(&mut candidate).await
         {
+            if let Some(scope) = lookups {
+                scope.note(&candidate, PackReason::mapping(&reason));
+            }
             continue;
         }
         if (verify_packs
@@ -1143,6 +1161,8 @@ async fn collect_scored_batches_for_target_filtered(
             || published_packs::identity_allows(detail, &candidate, &aliases, &sibling_precompute)
         {
             identity_checked.push(candidate);
+        } else {
+            ctx.skipped(&candidate, PackReason::Identity);
         }
     }
     candidates = identity_checked;
@@ -1155,11 +1175,9 @@ async fn collect_scored_batches_for_target_filtered(
         &mut candidates,
         ctx.eligible,
         require_verbatim,
-        window,
+        lookups,
     )
     .await;
-
-    holds.into_inner().unwrap().log(db, detail.id, target).await;
 
     // Drop non-batches before the classify/rescore pass so we don't pay
     // the classification cost on candidates we're going to throw away.
@@ -1257,6 +1275,8 @@ async fn collect_scored_batches_for_target_filtered(
             c.score_breakdown.extend(cf_parts);
             crate::services::language_preferences::apply_audio_hint(config, &mut c);
             scored.push(c);
+        } else {
+            ctx.skipped(&c, PackReason::Score);
         }
     }
 
@@ -1276,6 +1296,7 @@ async fn collect_scored_batches_for_target_filtered(
             let blocked =
                 blocklist.rejects_source(&c.info_hash, &c.title, availability.result_protocol(c));
             if blocked {
+                ctx.skipped(c, PackReason::Blocked);
                 evidence::observe(|e| e.blocked += 1);
             }
             !blocked
@@ -1288,6 +1309,7 @@ async fn collect_scored_batches_for_target_filtered(
             );
         }
     }
+    holds.into_inner().unwrap().log(db, detail.id, target).await;
     if let Some(mirrors) = mirrors {
         // These candidates passed the normal source and scoring gates. They
         // still need byte-level pack evidence before automatic selection.
@@ -1583,6 +1605,7 @@ async fn collect_scored_for_target_filtered(
         receive_only_backfill: false,
         provider_numbering: provider_numbering.as_ref(),
         allow_single_episode_pack: false,
+        pack_checks: None,
         window: None,
         automatic_sources: &automatic_sources,
         source_checks: Some(source_checks),
@@ -1972,6 +1995,27 @@ fn listing_key(result: &SearchResult) -> String {
 /// Phase 1.5 alias override can reuse most fields via
 /// `AutoQueryCtx { aliases: &all_aliases, ..ctx }`.
 impl AutoQueryCtx<'_> {
+    fn skipped(&self, result: &SearchResult, reason: PackReason) {
+        if let Some(scope) = self.pack_checks
+            && scope.audit.is_some()
+            && (result.is_batch
+                || result.release_mapping.is_some()
+                || (self.direct_pack_aliases.is_some_and(|aliases| {
+                    !is_media_filename(&result.title)
+                        && media::parse_episode_span(&result.title.to_ascii_lowercase()).is_none()
+                        && crate::services::source_numbering::publication_names_owner(
+                            &result.title,
+                            aliases,
+                        )
+                }))
+                || self
+                    .excluded_packs
+                    .is_some_and(|packs| packs.contains(&result.info_hash.to_ascii_lowercase())))
+        {
+            scope.note(result, reason);
+        }
+    }
+
     /// Keep promising complete owner packs for ranked file-list checks.
     /// Fuzzy here marks an unproven candidate. It cannot leave the batch
     /// search without exact file proof.
@@ -2098,6 +2142,7 @@ struct AutoQueryCtx<'a> {
     direct_pack_aliases: Option<&'a [String]>,
     provider_numbering: Option<&'a crate::services::release_numbering::ProviderNumbering>,
     allow_single_episode_pack: bool,
+    pack_checks: Option<&'a BatchLookups>,
     window: Option<&'a pack_discovery::Window>,
     automatic_sources: &'a crate::services::source_numbering::loader::Resolver,
     source_checks: Option<SourceIdentityChecks>,
@@ -2335,8 +2380,16 @@ async fn run_queries_with_indexer_probes(
             }
             match outcome.result {
                 Ok(rs) => indexer_releases.extend(rs.into_iter().filter(|release| {
-                    ctx.availability
-                        .is_none_or(|policy| policy.check_indexer_release(release).is_ok())
+                    let available = ctx
+                        .availability
+                        .is_none_or(|policy| policy.check_indexer_release(release).is_ok());
+                    if !available && ctx.pack_checks.is_some_and(|scope| scope.audit.is_some()) {
+                        ctx.skipped(
+                            &release.clone().into_search_result(),
+                            PackReason::Availability,
+                        );
+                    }
+                    available
                 })),
                 Err(e) => {
                     tracing::debug!(
@@ -2380,6 +2433,7 @@ async fn run_queries_with_indexer_probes(
                 .availability
                 .is_some_and(|policy| !policy.allows_result(&result))
             {
+                ctx.skipped(&result, PackReason::Availability);
                 continue;
             }
             let dedupe_key = if !result.info_hash.is_empty() {
@@ -2394,6 +2448,7 @@ async fn run_queries_with_indexer_probes(
                 .excluded_packs
                 .is_some_and(|packs| packs.contains(&result.info_hash.to_ascii_lowercase()))
             {
+                ctx.skipped(&result, PackReason::Previous);
                 continue;
             }
             // SeaDex trusts its AniList-ID-based curation over any
@@ -2412,6 +2467,7 @@ async fn run_queries_with_indexer_probes(
             // bypass that setting. SeaDex bypasses *heuristic* title
             // matching, not the user's batch-allowed policy.
             if !passes_presearch_requirements(&result, ctx.minimum_resolution, None) {
+                ctx.skipped(&result, PackReason::Minimum);
                 continue;
             }
             if !ctx.require_verbatim && !ctx.allow_batch && result.is_batch {
@@ -2426,6 +2482,7 @@ async fn run_queries_with_indexer_probes(
             let reviewed = match ctx.apply_source(&mut result).await {
                 Ok(value) => value,
                 Err(reason) => {
+                    ctx.skipped(&result, PackReason::mapping(&reason));
                     ctx.holds
                         .lock()
                         .unwrap()
@@ -2442,6 +2499,7 @@ async fn run_queries_with_indexer_probes(
             if !reviewed && ctx.reject_specials && media::is_special_release(&result.title) {
                 tracing::debug!("auto-search: skipping special release {:?}", result.title);
                 rejected_here.insert(dedupe_key);
+                ctx.skipped(&result, PackReason::Identity);
                 continue;
             }
             let provenance = if reviewed {
@@ -2460,6 +2518,7 @@ async fn run_queries_with_indexer_probes(
                     ctx.target,
                 ) {
                     rejected_here.insert(dedupe_key);
+                    ctx.skipped(&result, PackReason::Identity);
                     continue;
                 }
                 match classify_match(
@@ -2472,6 +2531,7 @@ async fn run_queries_with_indexer_probes(
                     ctx.absolute_offset,
                 ) {
                     Some(m) if ctx.require_verbatim && m.kind == MatchKind::Fuzzy => {
+                        ctx.skipped(&result, PackReason::Identity);
                         ctx.note_rejected(&result.title);
                         rejected_here.insert(dedupe_key);
                         continue;
@@ -2481,12 +2541,16 @@ async fn run_queries_with_indexer_probes(
                             && m.kind == MatchKind::Verbatim
                             && aliases::names_more_than_the_series(&result.title, ctx.aliases) =>
                     {
+                        ctx.skipped(&result, PackReason::Identity);
                         ctx.note_rejected(&result.title);
                         rejected_here.insert(dedupe_key);
                         continue;
                     }
                     Some(m) => m.into_provenance(ctx.phase),
-                    None => continue,
+                    None => {
+                        ctx.skipped(&result, PackReason::Identity);
+                        continue;
+                    }
                 }
             };
             // Only an accepted candidate counts as seen: a release a later
@@ -2504,6 +2568,7 @@ async fn run_queries_with_indexer_probes(
             .availability
             .is_some_and(|policy| !policy.allows_result(&result))
         {
+            ctx.skipped(&result, PackReason::Availability);
             continue;
         }
         let dedupe_key = listing_key(&result);
@@ -2511,6 +2576,7 @@ async fn run_queries_with_indexer_probes(
             continue;
         }
         if !passes_presearch_requirements(&result, ctx.minimum_resolution, None) {
+            ctx.skipped(&result, PackReason::Minimum);
             continue;
         }
         if !ctx.require_verbatim && !ctx.allow_batch && result.is_batch {
@@ -2525,6 +2591,7 @@ async fn run_queries_with_indexer_probes(
         let reviewed = match ctx.apply_source(&mut result).await {
             Ok(value) => value,
             Err(reason) => {
+                ctx.skipped(&result, PackReason::mapping(&reason));
                 ctx.holds
                     .lock()
                     .unwrap()
@@ -2541,6 +2608,7 @@ async fn run_queries_with_indexer_probes(
         if !reviewed && ctx.reject_specials && media::is_special_release(&result.title) {
             tracing::debug!("auto-search: skipping special release {:?}", result.title);
             rejected_here.insert(dedupe_key);
+            ctx.skipped(&result, PackReason::Identity);
             continue;
         }
         let provenance = if reviewed {
@@ -2554,6 +2622,7 @@ async fn run_queries_with_indexer_probes(
                 ctx.target,
             ) {
                 rejected_here.insert(dedupe_key);
+                ctx.skipped(&result, PackReason::Identity);
                 continue;
             }
             match classify_match(
@@ -2566,6 +2635,7 @@ async fn run_queries_with_indexer_probes(
                 ctx.absolute_offset,
             ) {
                 Some(m) if ctx.require_verbatim && m.kind == MatchKind::Fuzzy => {
+                    ctx.skipped(&result, PackReason::Identity);
                     ctx.note_rejected(&result.title);
                     rejected_here.insert(dedupe_key);
                     continue;
@@ -2575,12 +2645,16 @@ async fn run_queries_with_indexer_probes(
                         && m.kind == MatchKind::Verbatim
                         && aliases::names_more_than_the_series(&result.title, ctx.aliases) =>
                 {
+                    ctx.skipped(&result, PackReason::Identity);
                     ctx.note_rejected(&result.title);
                     rejected_here.insert(dedupe_key);
                     continue;
                 }
                 Some(m) => m.into_provenance(ctx.phase),
-                None => continue,
+                None => {
+                    ctx.skipped(&result, PackReason::Identity);
+                    continue;
+                }
             }
         };
         // Only an accepted candidate counts as seen: a release a later

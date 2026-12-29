@@ -430,3 +430,9 @@
 }
 .acq-guidance { margin: 0 16px 14px 38px; font-size: 14px; }
 .acq-recovered { display: block; color: var(--green); font-size: 13px; }
+
+.acq-packs { margin-top: 6px; }
+.acq-packs summary { color: var(--accent); cursor: pointer; }
+.acq-packs ul { list-style: none; padding: 0; margin: 4px 0; }
+.acq-packs li { padding: 7px 0; overflow-wrap: anywhere; }
+.acq-packs li + li { border-top: 1px solid var(--border); }

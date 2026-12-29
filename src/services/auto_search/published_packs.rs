@@ -338,8 +338,15 @@ pub(super) async fn promote(
     candidates: &mut [SearchResult],
     eligibility: Option<super::CandidateFilter<'_>>,
     automatic: bool,
-    window: Option<&super::pack_discovery::Window>,
+    lookups: Option<&super::BatchLookups>,
 ) -> HashMap<String, ReleaseMapping> {
+    use super::PackReason;
+    let window = lookups.and_then(|scope| scope.discovery.as_deref());
+    let note = |row: &SearchResult, reason| {
+        if let Some(scope) = lookups {
+            scope.note(row, reason);
+        }
+    };
     let mut mappings = HashMap::new();
     if !supports(detail) {
         return mappings;
@@ -396,6 +403,9 @@ pub(super) async fn promote(
     )
     .await;
     let capped = eligible.len() > VIEW_FETCH_CAP;
+    for &index in eligible.iter().skip(VIEW_FETCH_CAP) {
+        note(&candidates[index], PackReason::Budget);
+    }
     for index in eligible.into_iter().take(VIEW_FETCH_CAP) {
         let candidate = &mut candidates[index];
         if capped && let Some(window) = window {
@@ -404,9 +414,11 @@ pub(super) async fn promote(
         let Ok(published) =
             nyaa::fetch_published_files(&candidate.link, &candidate.info_hash).await
         else {
+            note(candidate, PackReason::Unavailable);
             continue;
         };
         if !full_own_title(&published.title, aliases, siblings, season) {
+            note(candidate, PackReason::Identity);
             continue;
         }
         if !super::canonical_owner_supports_release(
@@ -414,6 +426,7 @@ pub(super) async fn promote(
             &canonical,
             &SearchTarget::Episode(1),
         ) {
+            note(candidate, PackReason::Identity);
             continue;
         }
         let files = published.files;
@@ -431,6 +444,7 @@ pub(super) async fn promote(
         })
         .await;
         let Ok(Some((episodes, source_season, picker_compatible))) = proof else {
+            note(candidate, PackReason::Numbering);
             continue;
         };
         // Fresh pickers still use their existing source-number projection.

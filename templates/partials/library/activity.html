@@ -6,6 +6,6 @@
         <div class="activity-heading"><strong>{{ event.action }}</strong><time>{{ event.occurred_at }}</time></div>
         <p>{% if let Some(provider_id) = event.provider_id %}<a href="{{ crate::handlers::library::detail::path(*provider_id) }}">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %}</p><p>{{ event.reason }}</p>
         {% if !event.note.is_empty() %}<p><strong>Note:</strong> {{ event.note }}</p>{% endif %}
-        {% if !event.detail.is_empty() %}<details><summary>Details</summary><p class="activity-detail">{{ event.detail }}</p></details>{% endif %}
+        {% if event.action != crate::services::auto_search::pack_decisions::ACTION && !event.detail.is_empty() %}<details><summary>Details</summary><p class="activity-detail">{{ event.detail }}</p></details>{% endif %}
     </li>{% endfor %}</ol>{% endif %}
 </section>

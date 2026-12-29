@@ -157,3 +157,7 @@ Ryokan rechecks the saved numbering, the complete torrent file list and the moni
 The scheduled upgrade scan can also use this worker when an older qBittorrent metadata job is stuck. Ryokan checks that the job is stopped, has transferred no payload and still has its original file priorities. It verifies the complete file list against the public source and requests only the episodes below their configured target. The original job stays stopped.
 
 Before replacing any files, Ryokan checks the entire selection for the target quality, audio and selectable subtitles. If a check is inconclusive, the current library copies stay in place. Without the worker, Ryokan skips the occupied pack and looks for another eligible source.
+
+If a completed receive-only upgrade fails verification, Ryokan can try another pack even when its resolution is missing. This applies when the installed episodes meet the minimum but fall short of the resolution target. Ryokan must prove the same episode selection and rule out conflicting quality labels first. Allow space for the full selected files. The worker downloads them so Ryokan can measure the video and verify every file before replacing any episode. A missing label never displaces a partial download.
+
+To see why an upgrade search skipped a pack, open the release’s **Acquisition history** in **Wanted** and expand **Pack decisions**. Each search lists up to 128 distinct sources, including packs deferred to a later scan. A queued inspection means verification is still pending.

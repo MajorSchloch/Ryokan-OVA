@@ -116,30 +116,28 @@ struct Recorded {
     imported: bool,
 }
 
+pub(crate) fn import_reason(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "wrong_episode" => {
+            "The video, audio and dialogue subtitles matched an episode from another series."
+        }
+        "subtitles" => "The replacement failed the selectable subtitle check.",
+        "dialogue_audio" => "The replacement failed the dialogue audio check.",
+        "resolution" => "The replacement was below the minimum resolution.",
+        "below_target" => "The replacement did not reach the configured upgrade target.",
+        "target_audio" => "The replacement failed the good enough audio check.",
+        "media_requirements" => "The replacement failed the file requirements.",
+        "edition" => "The replacement was held because it is substantially shorter.",
+        _ => return None,
+    })
+}
+
 impl Recorded {
     fn reason(&self) -> &'static str {
-        if !self.imported {
-            match self.import_rejection.as_deref() {
-                Some("wrong_episode") => {
-                    return "The video, audio and dialogue subtitles matched an episode from another series.";
-                }
-                Some("subtitles") => return "The replacement failed the selectable subtitle check.",
-                Some("dialogue_audio") => return "The replacement failed the dialogue audio check.",
-                Some("resolution") => return "The replacement was below the minimum resolution.",
-                Some("below_target") => {
-                    return "The replacement did not reach the configured upgrade target.";
-                }
-                Some("target_audio") => {
-                    return "The replacement failed the good enough audio check.";
-                }
-                Some("media_requirements") => {
-                    return "The replacement failed the file requirements.";
-                }
-                Some("edition") => {
-                    return "The replacement was held because it is substantially shorter.";
-                }
-                _ => {}
-            }
+        if !self.imported
+            && let Some(reason) = self.import_rejection.as_deref().and_then(import_reason)
+        {
+            return reason;
         }
         match self.outcome.as_str() {
             "numbering_hold" => "Could not verify episode numbering for the candidate releases.",

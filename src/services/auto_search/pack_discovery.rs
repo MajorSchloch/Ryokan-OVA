@@ -55,6 +55,7 @@ impl BatchLookups {
         provider: i64,
         grab: i64,
     ) -> Result<(), String> {
+        self.audit = Some(Default::default());
         let saved: Option<(u32, String)> = sqlx::query_as(
             "SELECT turn,recent FROM upgrade_pack_discovery
              WHERE series_id=? AND provider_id=? AND retry_grab=?",

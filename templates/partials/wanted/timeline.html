@@ -15,6 +15,14 @@
         </div>
         {% if let Some(cause) = item.blocker %}<p>{{ cause }}</p>{% endif %}
         {% if !item.explanation.is_empty() %}<p>{{ item.explanation }}</p>{% endif %}
+        {% if !item.packs.is_empty() %}
+        <details class="acq-packs">
+            <summary>Pack decisions ({{ item.packs.len() }})</summary>
+            <ul>{% for pack in item.packs %}
+                <li><strong>{{ pack.label() }}</strong><br>{{ pack.explanation() }}</li>
+            {% endfor %}</ul>
+        </details>
+        {% endif %}
         {% if !item.metrics.is_empty() %}
         <ul class="acq-metrics">{% for stat in item.metrics %}<li>{{ stat }}</li>{% endfor %}</ul>
         {% endif %}

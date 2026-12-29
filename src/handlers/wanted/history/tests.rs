@@ -402,3 +402,58 @@ async fn historical_holds_keep_reasons_separate_from_samples_and_pacing() {
     assert!(html.contains("Deferred"));
     assert!(!html.contains("PRIVATE"));
 }
+
+#[tokio::test]
+async fn pack_history_shows_structured_decisions_only_on_the_matching_release() {
+    let db = in_memory_pool().await;
+    let id = seed_series(&db, 701, "Harbor Crossings").await;
+    let other = seed_series(&db, 702, "Other").await;
+    add(
+        &db,
+        id,
+        crate::services::auto_search::pack_decisions::ACTION,
+        "PRIVATE",
+        &json!({
+            "episodes":[1,2,8,10,12,20],
+            "packs":[
+                {"id":42,"reason":"measuring","height":0,"group":"Alternate","mib":20480},
+                {"id":43,"reason":"budget","height":1080,"group":"https://PRIVATE/","mib":0},
+                {"id":44,"reason":"blocked","height":720,"group":"<script>PRIVATE","mib":0},
+                {"id":45,"reason":"previous","height":1080,"group":"Old","mib":1000,"prior":[2,"subtitles"]}
+            ],"omitted":3
+        })
+        .to_string(),
+    )
+    .await;
+    for boosted in [false, true] {
+        let html = render(&db, scoped(id), boosted).await;
+        for text in [
+            "Pack decisions (4)",
+            "E02 · The replacement failed the selectable subtitle check.",
+            "E01-E02, E08, E10, E12, E20",
+            "Alternate · Unlabelled · 20.0 GiB",
+            "measure each selected video",
+            "Deferred to a later scan",
+            "On the blocklist",
+            "3 additional listings omitted",
+        ] {
+            assert!(html.contains(text), "{text}");
+        }
+        assert!(!html.contains("PRIVATE"));
+    }
+    let different = HistoryQuery {
+        provider_id: Some(702),
+        ..scoped(other)
+    };
+    assert!(
+        !render(&db, different, false)
+            .await
+            .contains("Pack decisions")
+    );
+    assert!(
+        records(&db, None, 7, i64::MAX, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
