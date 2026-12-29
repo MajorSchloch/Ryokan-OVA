@@ -2,7 +2,10 @@
 //! retirement receipts. A pending upgrade says nothing about the old copy.
 //! Only Companion knows what Jellyfin can actually play for a viewer.
 use super::{LOCK, STATE, State, error, media};
-use crate::{models::monitoring, services::anilist::MAX_PLAUSIBLE_EPISODES};
+use crate::{
+    models::{episode_airings, monitoring},
+    services::{anilist::MAX_PLAUSIBLE_EPISODES, auto_search},
+};
 use serde::Serialize;
 use sqlx::SqlitePool;
 use std::{
@@ -48,9 +51,39 @@ impl Snapshot {
 #[derive(Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 struct Season {
+    #[serde(skip)]
+    series_id: i64,
+    #[serde(skip)]
+    title: String,
+    #[serde(skip)]
+    title_english: String,
+    #[serde(skip)]
+    title_romaji: String,
     source_provider_id: i64,
     alias: String,
     total: Option<i32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    single_main_season: bool,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    upcoming: Vec<i32>,
+}
+
+impl Season {
+    fn apply_schedule(&mut self, mut schedule: episode_airings::Schedule) {
+        // A sparse calendar does not establish a future tail. Only the
+        // provider's next episode can do so, up to a known season length.
+        if let (Some(first), Some(total)) = (schedule.future_frontier, self.total)
+            && schedule.aired.range(first..).next().is_none()
+        {
+            schedule.upcoming.extend(first..=total);
+        }
+        self.upcoming = schedule
+            .upcoming
+            .into_iter()
+            .filter(|&n| self.total.is_none_or(|total| n <= total))
+            .collect();
+    }
 }
 
 #[derive(Serialize)]
@@ -115,9 +148,40 @@ async fn snapshot(db: &SqlitePool) -> Result<Snapshot, String> {
     .await
     .map_err(error)?;
 
+    // A folder named Season 01 is also used for standalone sequels. Require
+    // verified numbering, veto predecessor evidence in either direction and
+    // count tracked seasons even before their first file or alias exists.
     let mut seasons = sqlx::query_as::<_, Season>(
-        "SELECT s.anilist_id AS source_provider_id, a.folder_name AS alias,
-                CASE WHEN s.episodes BETWEEN 1 AND ?1 THEN s.episodes END AS total
+        "WITH links(src,dst,kind,format) AS (
+            SELECT provider_id,related_provider_id,relation_type,format FROM provider_relations_cache
+            WHERE media_type='ANIME'
+            UNION ALL
+            SELECT s.anilist_id,r.related_provider_id,r.relation_type,r.format
+            FROM series_relations_cache r JOIN series s ON s.id=r.series_id WHERE r.media_type='ANIME'
+         ), extras(id) AS (
+            SELECT src FROM links WHERE kind IN ('PARENT','PARENT_STORY','FULL_STORY')
+            UNION SELECT dst FROM links WHERE kind IN ('SIDE_STORY','SPIN_OFF','SUMMARY')
+         ), peers(id) AS (
+            SELECT anilist_id FROM series WHERE format IN ('TV','TV_SHORT','ONA')
+              AND anilist_id NOT IN (SELECT id FROM extras)
+         ), sequels(first,second) AS (
+            SELECT src,dst FROM links WHERE kind='SEQUEL'
+            UNION SELECT dst,src FROM links WHERE kind='PREQUEL' AND format IN ('','TV','TV_SHORT','ONA')
+         )
+         SELECT s.id AS series_id,s.title,s.title_english,s.title_romaji,
+                s.anilist_id AS source_provider_id, a.folder_name AS alias,
+                CASE WHEN s.episodes BETWEEN 1 AND ?1 THEN s.episodes END AS total,
+                (s.cumulative_offset_known=1 AND s.cumulative_prior_episodes=0
+                 AND coalesce(s.tvdb_season,1)=1 AND s.anilist_id IN (SELECT id FROM peers)
+                 AND s.anilist_id NOT IN (SELECT second FROM sequels)
+                 AND s.anilist_id NOT IN (SELECT first FROM sequels JOIN peers ON second=peers.id)
+                 AND s.anilist_id NOT IN (
+                    SELECT provider_id FROM library_franchise_members WHERE folder IN (
+                        SELECT folder FROM library_franchise_members
+                        WHERE provider_id IN (SELECT id FROM peers)
+                        GROUP BY folder HAVING count(*) > 1
+                    )
+                 )) AS single_main_season
          FROM series s JOIN series_library_aliases a ON a.series_id=s.id
          WHERE s.anilist_id BETWEEN -2147483647 AND 2147483647 AND s.anilist_id!=0
            AND s.format IN ('TV','TV_SHORT','ONA','OVA')
@@ -127,11 +191,34 @@ async fn snapshot(db: &SqlitePool) -> Result<Snapshot, String> {
     .fetch_all(&mut *tx)
     .await
     .map_err(error)?;
+    // A malformed cached air date must not suppress the playback boundaries.
+    let mut schedules = match episode_airings::schedules(&mut *tx, now).await {
+        Ok(schedules) => schedules,
+        Err(sqlx::Error::ColumnDecode { .. }) => {
+            tracing::warn!("Skipped invalid air dates in the Jellyfin episode counter");
+            Default::default()
+        }
+        Err(e) => return Err(error(e)),
+    };
     tx.commit().await.map_err(error)?;
     let usable = |alias: &str| {
         media::usable_folder_name(alias) && alias.trim() == alias && !alias.starts_with('.')
     };
     seasons.retain(|season| usable(&season.alias));
+    for season in &mut seasons {
+        if season.single_main_season {
+            season.single_main_season =
+                [&season.title, &season.title_english, &season.title_romaji]
+                    .into_iter()
+                    .all(|title| {
+                        auto_search::parse_release_season(title) <= 1
+                            && !auto_search::part_cour_numbers(title).iter().any(|&n| n > 1)
+                    });
+        }
+        if let Some(schedule) = schedules.remove(&season.series_id) {
+            season.apply_schedule(schedule);
+        }
+    }
     let mut releases = BTreeMap::new();
     for (source_provider_id, alias, episode, status) in rows {
         if !usable(&alias) {
@@ -293,6 +380,106 @@ mod tests {
             .unwrap();
         publish(&db, view.clone()).await.unwrap();
         assert!(read(&view).get("seasons").is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_verified_first_season_without_a_tracked_sequel_loses_its_label() {
+        let (_temp, db, root, view, source, _) = setup().await;
+        sqlx::query("UPDATE series SET episodes=12,format='TV',cumulative_offset_known=1")
+            .execute(&db)
+            .await
+            .unwrap();
+        sync_with_paths(&db, root, view.clone(), source)
+            .await
+            .unwrap();
+        let compact = || async { snapshot(&db).await.unwrap().seasons[0].single_main_season };
+        assert!(compact().await);
+        sqlx::query("UPDATE series SET title_romaji='Northern Lights 2nd Season'")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(!compact().await);
+        sqlx::query("UPDATE series SET title_romaji=title, cumulative_prior_episodes=12")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(!compact().await);
+        sqlx::query("UPDATE series SET cumulative_prior_episodes=0")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO provider_relations_cache(provider_id,related_provider_id,relation_type,media_type)
+                     VALUES(1,2,'SEQUEL','ANIME')")
+            .execute(&db).await.unwrap();
+        assert!(compact().await); // Announced only.
+        seed_series(&db, 2, "Dawn").await;
+        sqlx::query("UPDATE series SET format='ONA' WHERE anilist_id=2")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(!compact().await); // No file or exported alias yet.
+        sqlx::query("UPDATE provider_relations_cache SET relation_type='SIDE_STORY'")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::raw_sql("INSERT INTO library_franchises(folder,owner_provider_id) VALUES('Lights',1);
+                       INSERT INTO library_franchise_members(provider_id,folder) VALUES(1,'Lights'),(2,'Lights');")
+            .execute(&db).await.unwrap();
+        assert!(compact().await);
+        sqlx::query("DELETE FROM provider_relations_cache")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(!compact().await);
+        sqlx::query("UPDATE series SET format='MOVIE' WHERE anilist_id=2")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(compact().await);
+        sqlx::query("INSERT INTO series_relations_cache(series_id,related_provider_id,relation_type,media_type)
+                     SELECT id,3,'PREQUEL','ANIME' FROM series WHERE anilist_id=1")
+            .execute(&db).await.unwrap();
+        assert!(!compact().await);
+    }
+
+    #[tokio::test]
+    async fn counter_uses_known_airings_without_changing_monitoring_or_filling_sparse_gaps() {
+        let (_temp, db, root, view, source, id) = setup().await;
+        sqlx::query("UPDATE series SET format='TV',episodes=12,monitor_mode='none'")
+            .execute(&db)
+            .await
+            .unwrap();
+        sync_with_paths(&db, root, view.clone(), source)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO episode_airings(series_id,episode,airing_at)
+                     VALUES(?1,10,unixepoch()+5000),(?1,13,unixepoch()+6000)",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let current = || async { snapshot(&db).await.unwrap().seasons.remove(0).upcoming };
+        assert_eq!(current().await, vec![10]);
+        sqlx::query("INSERT INTO series_metadata_cache(series_id,provider_id,detail_json)
+                     VALUES(?,1,json_object('next_airing_episode',8,'next_airing_at',unixepoch()+1000))")
+            .bind(id).execute(&db).await.unwrap();
+        assert_eq!(current().await, vec![8, 9, 10, 11, 12]);
+        assert!(snapshot(&db).await.unwrap().releases.is_empty());
+        sqlx::query("UPDATE series SET episodes=NULL")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(current().await, vec![8, 10, 13]);
+        sqlx::query(
+            "INSERT INTO episode_airings(series_id,episode,airing_at) VALUES(?,8,unixepoch()-1)",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(current().await, vec![10, 13]);
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ import time
 import uuid
 
 from library import ACTIVATE, PREPARE, group, release
-from verify import GUID, Jellyfin, main, wait_for, write_media
+from verify import GUID, Jellyfin, main, publish_availability, wait_for, write_media
 
 
 def run(args, root, container, base):
@@ -170,10 +170,8 @@ def run(args, root, container, base):
                  "5": "required", "6": "unmonitored", "7": "required"}
         entry = dict(sourceProviderId=story["sourceProviderId"], alias=story["alias"], episodes=slots)
         entry.update(changes)
-        temp = status.with_suffix(".tmp")
-        temp.write_text(json.dumps({"kind": "ryokan-availability", "schemaVersion": 1, "generatedAt": int(time.time()) - age,
-                                    "releases": [entry]}))
-        temp.replace(status)
+        publish_availability(container, media, {"kind": "ryokan-availability", "schemaVersion": 1,
+                             "generatedAt": int(time.time()) - age, "releases": [entry]})
 
     assert queue(sid) == original
     # A restricted viewer cannot see the status of an upgrade for a hidden file.
@@ -195,7 +193,14 @@ def run(args, root, container, base):
     assert [r["Id"] for r in restricted.call(f"/Shows/{sid}/Episodes?startItemId={one}")["Items"]] == [one]
     publish("pending")
     wait_for(lambda: queue(sid) == [one], 10)
-    assert counter(one) == {"first": 1, "last": 1, "total": 7, "remaining": 6, "nextGap": "pending"}
+    assert counter(one) == {"first": 1, "last": 1, "total": 7, "remaining": 6, "nextGap": "pending",
+                            "available": 3, "upcoming": 0, "compactSeriesName": None}
+    assert counter(one, restricted)["available"] == 2
+    publish("upcoming")
+    assert counter(one)["upcoming"] == 1
+    publish("upcoming", age=600)
+    assert counter(one)["upcoming"] == 0
+    publish("pending")
     assert not counter(three)["nextGap"]
     assert watch(sid)["playback"]["next"]["itemId"].replace("-", "") == one
     assert queue(sid, f"startItemId={one}&isMissing=false") == [one]
