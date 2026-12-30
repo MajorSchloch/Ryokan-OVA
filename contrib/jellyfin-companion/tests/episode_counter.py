@@ -14,7 +14,7 @@ def run(args, root, container, base):
     app = Jellyfin(base)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
     password = uuid.uuid4().hex
-    app.setup("CounterViewer", password)
+    user = app.setup("CounterViewer", password)
     show = release(981001, "Northern Lights")
     combined = release(20918, "Voyage", "ona", "sequel", 981001)
     film = release(981002, "Afterglow", "movie", "sequel", 20918)
@@ -28,13 +28,21 @@ def run(args, root, container, base):
     solo["episodes"], bonus["episodes"], bonus["optional"] = 6, 1, True
     long_run = dict(release(981007, "Voyagers"), episodes=170)
     sequel = dict(release(981008, "Voyagers Season 2", "tv", "sequel", 981007), episodes=12)
+    # A missing special sits after a film. The last local release is not
+    # covered by the guide and has no explicit optional flag.
+    bridge = dict(release(981009, "High Tide", "movie"), episodes=1)
+    missing = dict(release(981010, "Low Tide", "special", "sequel", 981009), episodes=1)
+    horizon = dict(release(981011, "On the Horizon", "tv", "sequel", 981010), episodes=2)
+    later = dict(release(981012, "The Crossing", "movie", "sequel", 981011), episodes=1)
+    tides = group(981009, "Tides", [{"title": "Sequence", "releases": [bridge, missing, horizon, later]}],
+                  [bridge, missing, horizon])
     media = root / "media"
-    write_media(root, container, parts + [standalone, solo, bonus, long_run, sequel])
+    write_media(root, container, parts + [standalone, solo, bonus, long_run, sequel, bridge, horizon, later])
     interlude, = (media / extra["alias"] / "Season 01").glob("*.mp4")
     interlude.with_suffix(".nfo").write_text(
         "<episodedetails><title>Side story</title><season>1</season><episode>1</episode>"
         "<tag>restricted</tag></episodedetails>")
-    for part, count in [(show, 12), (standalone, 7), (long_run, long_run["episodes"])]:
+    for part, count in [(show, 12), (standalone, 7), (long_run, long_run["episodes"]), (horizon, 2)]:
         video, = (media / part["alias"] / "Season 01").glob("*.mp4")
         for n in range(2, count + 1):
             file = video.with_name(video.name.replace("E01", f"E{n:02}"))
@@ -52,7 +60,7 @@ def run(args, root, container, base):
     long_series = group(981007, long_run["title"], [{"title": "Main", "releases": [long_run, sequel]}],
                         [long_run, sequel])
     (media / ".ryokan-franchises.json").write_text(json.dumps({
-        "schemaVersion": 1, "retirementRevision": 0, "retirements": [], "franchises": [guide, with_bonus, long_series]}))
+        "schemaVersion": 1, "retirementRevision": 0, "retirements": [], "franchises": [guide, with_bonus, long_series, tides]}))
     app.call("/Library/VirtualFolders?name=Anime&collectionType=tvshows&paths=/media&refreshLibrary=false", "POST",
              {"LibraryOptions": {"EnableRealtimeMonitor": False, "EnableAutomaticSeriesGrouping": False,
               "TypeOptions": [{"Type": k, "MetadataFetchers": [], "ImageFetchers": []} for k in ("Series", "Season", "Episode")]}}, 204)
@@ -67,6 +75,16 @@ def run(args, root, container, base):
 
     def overview(item, expected=200, viewer=app):
         return viewer.call(f"/RyokanCompanion/Overview/{item}", expected=expected)
+
+    tide = series["Tides"]
+    queue = app.call(f"/Shows/{tide}/Episodes?userId={user}&sortBy=SortName&isMissing=false")["Items"]
+    assert [row["ParentIndexNumber"] for row in queue] == [1, 2, 2, 3]
+    film_id = queue[0]["Id"]
+    steps = overview(tide)["guide"]["route"]
+    assert counter(film_id)["afterSeason"] == steps[0]["afterSeason"] == dict(
+        title="On the Horizon", missing="Low Tide · Special", optionalBefore=[]), steps
+    assert counter(queue[2]["Id"])["afterSeason"] == steps[2]["afterSeason"] == dict(
+        title="The Crossing · Movie", outsideGuide=True, optionalBefore=[]), steps
 
     # Count past a typical first page of episodes. The sequel belongs in
     # the series overview, never in the current season's remaining count.
@@ -108,9 +126,9 @@ def run(args, root, container, base):
     wait_for(lambda: counter(files[1, 5]).get("afterSeason"))
     assert counter(files[1, 12])["remaining"] == 0
     counter(files[2, 1], 204)
+    # Episodes 3 and 4 are absent. Do not promise the film after episode 2.
     assert counter(files[3, 1]) == dict(first=1, last=2, total=4, remaining=2, nextGap=None,
-                                        available=0, upcoming=0, compactSeriesName=None,
-                                        afterSeason=dict(title="Afterglow · Movie", optionalBefore=[]))
+                                        available=0, upcoming=0, compactSeriesName=None)
     counter(files[4, 1], 204)
     app.call(f"/RyokanCompanion/Counter/{files[1, 5]}", token="", expected=401)
     counter(series["Northern Lights"], 204)
@@ -119,10 +137,15 @@ def run(args, root, container, base):
     counter(harbor[1], 204)
 
     publish_availability(container, media, {
-        "schemaVersion": 1, "kind": "ryokan-availability", "generatedAt": int(time.time()), "releases": [],
+        "schemaVersion": 1, "kind": "ryokan-availability", "generatedAt": int(time.time()),
+        "releases": [dict(sourceProviderId=981010, alias=missing["alias"], episodes={"1": "upcoming"})],
         "seasons": [dict(sourceProviderId=20918, alias=combined["alias"], total=4, upcoming=[2, 3, 4],
                          nextAiring=dict(episode=3, date="2099-07-12"))]})
     airing = dict(episode=3, at=None, date="2099-07-12")
+    waiting = counter(film_id)["afterSeason"]
+    assert waiting == dict(title="On the Horizon", optionalBefore=[],
+                           waiting="Low Tide · Special · This episode has not aired yet."), waiting
+    assert waiting == overview(tide)["guide"]["route"][0]["afterSeason"]
     assert overview(north)["summary"] == dict(available=14, total=16, upcoming=2, label="Voyage",
                                                releases=2, nextAiring=airing)
     assert overview(seasons[3])["summary"]["nextAiring"] == airing == counter(files[3, 1])["nextAiring"]
@@ -207,13 +230,16 @@ def run(args, root, container, base):
                                       nextAiring=dict(episode=8, at=future, date=None))
     app.call(f"/Users/{denied['Id']}/Policy", "POST", dict(denied["Policy"], EnableMediaPlayback=False), 204)
     overview(series["Harbor"], 204, restricted)
-    assert overview(north, viewer=restricted)["summary"] is None
+    disabled = overview(north, viewer=restricted)
+    assert disabled["summary"] is None
+    assert disabled["guide"] == restricted.call(f"/RyokanCompanion/Guide/{north}")
+    assert not disabled["guide"]["afterSeason"] and not any(r["afterSeason"] for r in disabled["guide"]["route"])
     print("Verified season counts, combined episodes, unknown totals, movies and inconsistent metadata.", flush=True)
 
     if args.playwright:
         subprocess.run(["node", str(Path(__file__).with_name("episode_counter_browser.cjs"))], check=True, text=True,
                        input=json.dumps(dict(base=base, password=password, item=files[1, 5], partial=harbor[5],
-                                             series=north, season=seasons[3], harbor=series["Harbor"],
+                                             series=north, season=seasons[3], harbor=series["Harbor"], bridge=film_id,
                                              standalone=standalone_season["Id"], film=seasons[4],
                                              status=str(media / ".ryokan-availability.json"),
                                              playwright=str(args.playwright.resolve()),

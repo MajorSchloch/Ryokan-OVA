@@ -33,6 +33,12 @@ async function check(browser, mode, width, height) {
         await page.close();
         return;
     }
+    if (fixture.gap) {
+        const transition = guide.locator('.ryokan-continuation').first();
+        assert.match(await transition.innerText(), /Missing · Crossing the Sound · Movie[\s\S]*Play All → Southern Lights/);
+        assert.ok(await guide.evaluate(el => el.scrollWidth <= el.clientWidth));
+        if (fixture.output) await guide.screenshot({path: path.join(fixture.output, mode + '-order.png')});
+    }
     await guide.getByRole('tab', { name: 'Up next' }).click();
     if (fixture.gap) {
         const later = guide.getByRole('link', { name: /Southern Lights/ });

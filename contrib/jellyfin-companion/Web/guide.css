@@ -87,7 +87,17 @@
     padding-top: .65em;
 }
 .ryokan-counter-row > span { color: #60d4f7; font-size: .85em; }
-.ryokan-counter-extra { color: #c4ccd1; font-size: .92em; }
+.ryokan-continuation { overflow-wrap: anywhere; line-height: 1.45; }
+.ryokan-franchise-guide .ryokan-continuation {
+    margin-top: .45em;
+    padding-inline-start: .7em;
+    border-inline-start: 2px solid var(--ryokan-guide-accent);
+    font-size: .92em;
+}
+.ryokan-continuation-label { font-weight: 600; }
+.ryokan-continuation-extra { color: var(--jf-palette-text-secondary, #c4ccd1); font-size: .95em; }
+.ryokan-counter-info .ryokan-continuation-extra { color: #c4ccd1; }
+.ryokan-counter-info .ryokan-guide-gap { color: #ffc76d; }
 
 @media (orientation: landscape) and (max-height: 28rem) {
     .ryokan-counter-info {

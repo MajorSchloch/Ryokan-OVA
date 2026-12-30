@@ -30,7 +30,6 @@ internal sealed record CounterAiring(int Episode, long? At, string? Date)
     }
 }
 
-internal sealed record CounterRoute(string Title, string[] OptionalBefore);
 internal sealed record SeasonLabel(string Series, int Slot, int Number);
 internal sealed record EpisodeCounter(int First, int Last, int? Total, int Remaining, string? NextGap,
     int Available, int Upcoming, string? CompactSeriesName,
@@ -49,50 +48,20 @@ public sealed partial class FranchiseLibrary
         var saved = group.Layout.Seasons.Where(s => !s.IsSpecials).ToDictionary(s => s.AniListId);
         var releases = guide.Releases.ToDictionary(r => r.AniListId);
         var (route, _) = DisplayRoute(guide, saved.ToDictionary(p => p.Key, p => p.Value.Number), releases);
-        var next = route.SkipWhile(r => r.AniListId != current.AniListId).Skip(1)
-            .FirstOrDefault(r => !r.Optional && (saved.ContainsKey(r.AniListId)
-                || WatchRoute.Slots(r, [], availability).Any()));
-        // Never skip an unknown or hidden release to suggest a later one.
-        if (next is null) return null;
         var seasons = library.GetItemList(new InternalItemsQuery(user)
         {
             ParentId = series.Id, IncludeItemTypes = [BaseItemKind.Season], IsVirtualItem = false
         }).OfType<Season>().Where(s => s.ParentId == series.Id && s.IndexNumber.HasValue)
             .ToDictionary(s => s.IndexNumber!.Value);
-        Episode? Find(NativeSeason slot, NativeVideo video)
-        {
-            if (!seasons.TryGetValue(slot.Number, out var season)
-                || !NativeViewBuilder.HasProvider(season, releases[slot.AniListId].SourceProviderId ?? slot.AniListId)
-                || library.FindByPath(video.TargetPath, false) is not Episode episode
-                || episode.ParentId != season.Id || episode.SeriesId != series.Id || episode.ParentIndexNumber != slot.Number
-                || episode.IndexNumber != video.Number || (episode.IndexNumberEnd ?? video.Number) != (video.End ?? video.Number)
-                || !episode.IsVisible(user) || !EpisodeAvailability.Playable(video)) return null;
-            return episode;
-        }
-        HashSet<int> Attached()
-        {
-            var specials = new List<(int, WatchFile)>();
-            foreach (var shelf in group.Layout.Seasons.Where(s => s.IsSpecials))
-            foreach (var video in shelf.Videos)
-            {
-                if (Find(shelf, video) is not { } episode) continue;
-                specials.Add((shelf.AniListId, new WatchFile(video.Number, video.End ?? video.Number, episode.Id,
-                    episode.Name, false, 0, null, video.SpecialAniListId)));
-            }
-            return UniqueSpecials(releases.Values, specials).Select(match => match.AniListId).ToHashSet();
-        }
-        HashSet<int>? attached = null;
-        bool Visible(GuideRelease release)
+        var stock = PlayAllEpisodes(series, user);
+        bool VisibleExtra(GuideRelease release)
         {
             if (group.Features?.FirstOrDefault(f => f.ReleaseId == release.AniListId) is { } feature)
                 return series.GetExtras(user).Any(item => item.Path == feature.ExtraPath) && File.Exists(feature.ExtraPath);
-            if (!saved.TryGetValue(release.AniListId, out var slot))
-                return (attached ??= Attached()).Contains(release.AniListId);
-            return slot.Videos.FirstOrDefault(v => v.Number == 1) is { } first && Find(slot, first) is not null;
+            return false;
         }
-        if (!Visible(next)) return null;
-        var names = new ReleaseNames(guide);
-        return new(names.Label(next), Between(guide, current, next).Where(Visible).Select(names.Label).ToArray());
+        return SeasonTransitions(group, guide, route, new ReleaseNames(guide), availability, series.Id, seasons,
+            stock, VisibleExtra, current.AniListId).GetValueOrDefault(current.AniListId);
     }
 
     // Both the player and the detail pages verify the viewer, folder and
@@ -130,10 +99,11 @@ public sealed partial class FranchiseLibrary
             if (saved is null || saved.IsSpecials
                 || guide.Releases.SingleOrDefault(r => r.AniListId == saved.AniListId) is not { } release
                 || release.Format is not (ReleaseFormat.Tv or ReleaseFormat.Ona or ReleaseFormat.Ova)
+                    && !(playback && release.Format is ReleaseFormat.Movie or ReleaseFormat.Special)
                 || release.SpecialSource is not null || release.Optional
                 || !NativeViewBuilder.HasProvider(season, release.SourceProviderId ?? release.AniListId)) return null;
             releaseId = release.AniListId;
-            total = release.Episodes;
+            total = release.Episodes ?? (release.Format == ReleaseFormat.Movie ? 1 : (int?)null);
             availability = state.Availability.Read(group);
             if (playback) afterSeason = AfterSeason(guide, group, release, availability, series, user);
             if (season.Name == saved.Title && new DisplaySeasons(guide).Number(release) is int number && number != saved.Number)
@@ -171,7 +141,9 @@ public sealed partial class FranchiseLibrary
             availability = EpisodeAvailability.Empty;
         }
 
-        if (total is <= 1 or > EpisodeAvailability.MaxEpisode) return null;
+        // A grouped film or special can sit between two series. Only offer
+        // the watch order disclosure when there is a continuation to explain.
+        if (total is <= 0 or > EpisodeAvailability.MaxEpisode || total == 1 && afterSeason is null) return null;
         var files = library.GetItemList(new InternalItemsQuery(user)
         {
             ParentId = season.Id, IncludeItemTypes = [BaseItemKind.Episode], IsVirtualItem = false,

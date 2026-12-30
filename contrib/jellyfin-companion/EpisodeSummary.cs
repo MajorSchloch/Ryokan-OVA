@@ -37,7 +37,7 @@ public sealed partial class FranchiseLibrary
         if (series is null || !series.IsVisible(user)) return null;
         if (item is Series && NativeViewBuilder.IsBelow(series.Path, NativeLayoutState.LibraryPath))
         {
-            var guide = BuildGuide(id, user, playback, out var summary);
+            var guide = BuildGuide(id, user, playback, out var summary, showOrder: playback);
             return guide is null ? null : new PageOverview(guide, summary);
         }
         if (!playback) return null;

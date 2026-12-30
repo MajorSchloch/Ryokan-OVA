@@ -98,6 +98,11 @@ def run(args, root, container, base):
     sid = shows["Lights"]
     files = episodes(sid)
     assert queue(sid) == [files[k] for k in sorted(files)]
+    # Stock Play All continues past the missing film. Watch next holds.
+    jump = counter(files[1, 2])["afterSeason"]
+    assert jump == dict(title="Southern Lights", optionalBefore=[], missing="Crossing the Sound · Movie"), jump
+    assert watch(sid)["route"][1]["afterSeason"] == jump
+    assert queue(sid, f"startItemId={files[1, 2]}&isMissing=false")[1] == files[2, 1]
 
     def gap(client, missing, text, choice):
         page = watch(sid, client)
@@ -116,11 +121,13 @@ def run(args, root, container, base):
     saved = app.call(progress)
     played(files[1, 1])
     check_next(sid, files[1, 2])
+    assert watch(sid)["afterSeason"] == jump
     played(files[1, 2])
     gap(viewer, bridge, "movie", files[2, 1])
     if args.playwright:
         subprocess.run(["node", str(Path(__file__).with_name("optional_browser.cjs"))], check=True, text=True,
                        input=json.dumps(dict(base=base, series=sid, password=password, gap=files[2, 1],
+                                             output=str(args.output.resolve()) if args.output else None,
                                              playwright=str(args.playwright.resolve()))))
     played(files[2, 1])
     check_next(sid, files[2, 2])

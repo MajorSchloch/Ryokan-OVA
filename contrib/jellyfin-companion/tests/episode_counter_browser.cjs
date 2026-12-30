@@ -84,7 +84,7 @@ async function check(browser) {
     await page.keyboard.press('Enter');
     await checkPanel();
     assert.match(await panel.innerText(), /Episode 6 · Available/);
-    assert.match(await panel.innerText(), /After this season[\s\S]*Interlude · Optional OVA[\s\S]*Voyage · ONA/);
+    assert.match(await panel.innerText(), /After this season[\s\S]*Interlude · Optional OVA[\s\S]*Play All → Voyage · ONA/);
     if (f.output) await page.screenshot({ path: path.join(f.output, 'Order.png') });
     await page.keyboard.press('Escape');
     assert.equal(await panel.count(), 0);
@@ -236,6 +236,15 @@ async function check(browser) {
     await advance();
     await counter.waitFor({ state: 'attached' });
     assert.equal(await counter.textContent(), '7 left · 2 available · 4 upcoming');
+    await page.goBack();
+    await counter.waitFor({ state: 'detached' });
+    await play(f.bridge);
+    await page.getByRole('button', { name: 'Watch order', exact: true }).tap();
+    await checkPanel();
+    assert.equal(await counter.innerText(), 'Watch order');
+    assert.doesNotMatch(await panel.innerText(), /Season finale|Episode 1 of 1/);
+    assert.match(await panel.innerText(), /Missing · Low Tide · Special[\s\S]*Play All → On the Horizon/);
+    if (f.output) await page.screenshot({path: path.join(f.output, 'Movie.png')});
     console.log('Verified controls, autoplay, late responses, narrow screens and automatic S1 restoration during playback.');
 }
 

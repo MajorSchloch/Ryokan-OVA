@@ -130,6 +130,9 @@ def run(args, root, container, base):
     viewer.call(f"/UserPlayedItems/{before[1, 2]}?userId={user}", "POST")
     check_next(None, missing=movie["title"])
     page = viewer.call(f"/RyokanCompanion/Guide/{sid}")
+    stopped = viewer.call(f"/RyokanCompanion/Counter/{before[1, 2]}")["afterSeason"]
+    assert stopped == page["route"][0]["afterSeason"], stopped
+    assert not stopped.get("title") and stopped["missing"] == "Bridge film · Movie", stopped
     assert page["availableStart"]["itemId"].replace("-", "") == before[3, 1]
     viewer.call(f"/RyokanCompanion/Guide/{sid}/Play", "POST", expected=409)
 
@@ -166,6 +169,7 @@ def run(args, root, container, base):
     order = viewer.call(f"/RyokanCompanion/Counter/{files[1, 2]}")
     assert order.get("afterSeason") == dict(title="Bridge film · Movie",
                                             optionalBefore=["Alternate ending · Optional special"]), order
+    assert viewer.call(f"/RyokanCompanion/Guide/{sid}")["route"][0]["afterSeason"] == order["afterSeason"]
 
     def bonus_poster():
         images = app.call(f"/Items/{shelf[2]}/Images")

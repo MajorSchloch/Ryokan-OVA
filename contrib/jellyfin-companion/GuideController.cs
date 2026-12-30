@@ -106,10 +106,11 @@ public sealed class GuideController(
 
         try
         {
-            var guide = library.GetGuide(itemId, user);
+            var allowed = user.HasPermission(PermissionKind.EnableMediaPlayback);
+            var guide = library.GetGuide(itemId, user, showOrder: !play && allowed);
             if (guide is null) return NotFound();
             if (!play) return new JsonResult(guide, GuideJson);
-            if (!user.HasPermission(PermissionKind.EnableMediaPlayback)) return Forbid();
+            if (!allowed) return Forbid();
             if (guide.Playback.Next is not { ItemId: not null } next || guide.Playback.Queue.Length == 0) return Conflict();
 
             var session = await sessions.GetSessionByAuthenticationToken(identity.Token, identity.DeviceId,
