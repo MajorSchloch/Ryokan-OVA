@@ -202,6 +202,66 @@ pub(crate) async fn project(
 }
 
 impl Resolver {
+    /// A listing with no batch marker can include a complete season and
+    /// absolute numbers redirected to another entry. Use the same hash-checked
+    /// page as discovery. Never synthesize an entry-relative mapping by
+    /// dropping the extra files.
+    pub(crate) async fn prove_redirected_pack(
+        &self,
+        db: &SqlitePool,
+        detail: &AnimeDetail,
+        candidate: &nyaa::SearchResult,
+        published: nyaa::PublishedFiles,
+    ) -> Result<Option<ReleaseMapping>, String> {
+        let hash = normalized_hash(&candidate.info_hash)?;
+        let url = nyaa::view_page_url(&candidate.link)
+            .ok_or_else(|| fail("missing file list publication"))?;
+        let source = resolve_published(db, self.catalogue(db).await?, published, &hash).await?;
+        let owner = detail.id;
+        let count = detail.episodes.unwrap_or_default();
+        let domain = source.domain();
+        if domain.root_anilist_id != owner
+            || !domain
+                .entries
+                .iter()
+                .any(|entry| entry.anilist_id == owner && entry.episodes == Some(count))
+            || source
+                .excluded_files()
+                .iter()
+                .any(|f| f.kind == automatic::ExclusionKind::OutsideFiniteDomain)
+        {
+            return Ok(None);
+        }
+        let mut redirected = false;
+        for file in source.assignments() {
+            if file.source_first != file.source_last {
+                return Ok(None);
+            }
+            if file.target_anilist_id == owner {
+                if file.source_first != file.target_first {
+                    return Ok(None);
+                }
+            } else if file.source_first > count {
+                redirected = true;
+            } else {
+                return Ok(None);
+            }
+        }
+        if !redirected {
+            return Ok(None);
+        }
+        let Some(proof) = project(source, vec![owner], Vec::new(), url).await?.pop() else {
+            return Ok(None);
+        };
+        if proof.episodes().into_iter().ne(1..=count) {
+            return Ok(None);
+        }
+        // As with apply(), later scoring and dispatch revalidate the exact
+        // saved source. A conflicting review always wins over a fresh guess.
+        let saved = crate::models::source_numbering::save_automatic(db, &proof).await?;
+        ReleaseMapping::from_bound_source(&saved.proof).map(Some)
+    }
+
     pub(crate) async fn prove_named_pack(
         &self,
         db: &SqlitePool,

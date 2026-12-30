@@ -440,33 +440,76 @@ pub(super) async fn promote(
             note(candidate, PackReason::Identity);
             continue;
         }
-        let files = published.files;
         let owned_detail = detail.clone();
         let owned_aliases = aliases.to_vec();
         let owned_siblings = siblings.clone();
-        let proof = tokio::task::spawn_blocking(move || {
-            complete_coverage(
-                &files,
+        let Ok((mut published, proof)) = tokio::task::spawn_blocking(move || {
+            let proof = complete_coverage(
+                &published.files,
                 &owned_detail,
                 &owned_aliases,
                 &owned_siblings,
                 offset,
-            )
+            );
+            (published, proof)
         })
-        .await;
-        let (episodes, source_season, picker_compatible) =
-            match proof.unwrap_or(Err(PackReason::Unavailable)) {
-                Ok(coverage) => coverage,
-                Err(reason) => {
-                    note(candidate, reason);
+        .await
+        else {
+            note(candidate, PackReason::Unavailable);
+            continue;
+        };
+        let description = std::mem::take(&mut published.description);
+        let episode_count = match proof {
+            Ok((episodes, source_season, picker_compatible)) => {
+                if !automatic && !picker_compatible {
                     continue;
                 }
-            };
-        // Fresh pickers still use their existing source-number projection.
-        // Automatic grabs carry the explicit proven mapping instead.
-        if !automatic && !picker_compatible {
-            continue;
-        }
+                if let Ok(mapping) = context
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|ctx| ctx.choose_published_entry_pack(&episodes, source_season))
+                {
+                    mappings.insert(candidate.info_hash.to_ascii_lowercase(), mapping);
+                }
+                episodes.len()
+            }
+            Err(reason) => {
+                // A private retry may use the complete finite-source proof
+                // instead. Never pass its cross-entry list to the picker or
+                // create an entry-relative mapping from a subset.
+                let Some(scope) = lookups.filter(|scope| {
+                    automatic
+                        && scope.retry.is_some()
+                        && matches!(reason, PackReason::FileTitle | PackReason::FileNumber)
+                        && detail
+                            .episodes
+                            .is_some_and(|count| published.files.len() > count as usize)
+                        && anime_relations::has_source_namespace(detail.id)
+                }) else {
+                    note(candidate, reason);
+                    continue;
+                };
+                match scope
+                    .upgrade_proofs(false)
+                    .prove_redirected_pack(db, detail, candidate, published)
+                    .await
+                {
+                    Ok(Some(mapping)) => {
+                        let count = mapping.episodes().len();
+                        candidate.release_mapping = Some(mapping);
+                        count
+                    }
+                    Ok(None) => {
+                        note(candidate, reason);
+                        continue;
+                    }
+                    Err(error) => {
+                        note(candidate, PackReason::mapping(&error));
+                        continue;
+                    }
+                }
+            }
+        };
         candidate.is_batch = true;
         candidate
             .score_breakdown
@@ -475,7 +518,7 @@ pub(super) async fn promote(
                 delta: 0,
                 detail: Some(format!(
                     "{} distinct episodes in the listing's file list",
-                    episodes.len()
+                    episode_count
                 )),
             });
         // Reuse the exact fetched page for classification instead of making
@@ -484,19 +527,8 @@ pub(super) async fn promote(
             .await
             .is_none()
         {
-            crate::models::nyaa_description_cache::upsert(
-                db,
-                &candidate.info_hash,
-                &published.description,
-            )
-            .await;
-        }
-        if let Ok(mapping) = context
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|ctx| ctx.choose_published_entry_pack(&episodes, source_season))
-        {
-            mappings.insert(candidate.info_hash.to_ascii_lowercase(), mapping);
+            crate::models::nyaa_description_cache::upsert(db, &candidate.info_hash, &description)
+                .await;
         }
     }
     mappings
