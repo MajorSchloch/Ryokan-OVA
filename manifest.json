@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.11.0",
+        "changelog": "See what Play All plays after a season in the watch guide and expanded episode counter. Spot missing releases, optional stories and titles outside the guide. Your queue and saved progress stay the same.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.11/Jellyfin.Plugin.RyokanCompanion-v0.18.11.zip",
+        "checksum": "de181254fa6d9223b3ee073cd42d8958",
+        "timestamp": "2026-12-30T09:49:54Z"
+      },
+      {
         "version": "0.18.10.0",
         "changelog": "Check the watch guide, season order, Next Up and Play All after library changes. Automatically repair confirmed season positions and see pending checks and conflicts in Companion settings.",
         "targetAbi": "12.4.0.0",
