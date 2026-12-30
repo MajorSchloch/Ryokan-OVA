@@ -5,20 +5,22 @@
         const s = Math.floor(seconds);
         return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
     };
+    class StaleReview extends Error {}
+    class PreviewBusy extends Error {}
     async function media(url, type, signal) {
         const response = await fetch(url, { signal, redirect: 'error' });
         if (response.status === 409 || response.status === 404) {
-            throw new Error('Review or file changed. Reload this comparison.');
+            throw new StaleReview('Review or file changed. Reload this comparison.');
         }
+        if (response.status === 503) throw new PreviewBusy('Preview busy. Please retry.');
         if (!response.ok || response.headers.get('Content-Type') !== type) {
             throw new Error('Preview unavailable. Retry or select another track.');
         }
         return response.blob();
     }
 
-    // The browser parses WebVTT from the full episode once per selection.
-    // Rebase overlapping cues onto each local MP4, including cues already
-    // in progress at the seek point. Never insert subtitle text as HTML.
+    // Both windowed and sidecar cues use absolute episode timestamps.
+    // Never insert subtitle text as HTML.
     async function parseCues(blob, signal) {
         const loader = document.createElement('video');
         const track = document.createElement('track');
@@ -61,6 +63,7 @@
         const stage = find('.edition-stage');
         if (!stage) return;
         const segment = Number(root.dataset.segment);
+        const captionSeconds = Number(root.dataset.captionSeconds);
         // A container may outlast its last frame by a few milliseconds.
         // Never request an empty tail or seek back into the previous segment.
         const endTolerance = 0.05;
@@ -82,7 +85,7 @@
                 el, file, video, duration: Number(el.dataset.duration), offset: 0,
                 listen: el.querySelector('[data-listen]'), overlay: el.querySelector('[data-overlay]'),
                 time: el.querySelector('[data-clock]'), captions: video.addTextTrack('subtitles'),
-                cues: [], loading: null, ahead: null, url: null, key: null
+                text: null, loading: null, ahead: null, url: null, key: null
             };
         });
         let pair, audible, length, position = 0, base = 0, frame;
@@ -93,7 +96,7 @@
             track.mode = 'hidden';
             for (const cue of Array.from(track.cues)) track.removeCue(cue);
             const start = base + side.offset;
-            for (const cue of side.cues) {
+            for (const cue of side.text?.cues ?? []) {
                 if (cue.end > start && cue.start < start + segment) {
                     track.addCue(new VTTCue(Math.max(0, cue.start - start), cue.end - start, cue.text));
                 }
@@ -106,34 +109,74 @@
                 side.video.currentTime = 0.001;
             }
         }
-        async function subtitles(side) {
-            side.loading?.abort();
-            const control = new AbortController();
-            side.loading = control;
-            const input = side.file.querySelector('[data-subtitle]:checked');
+        function covers(side, range) {
+            const start = base + side.offset;
+            return range && start >= range.start && start < side.duration &&
+                Math.min(start + segment, side.duration) <= range.end + 0.001;
+        }
+        function cancelCaptions(side) {
+            side.loading?.control.abort();
+            side.loading = null;
             const status = side.file.querySelector('[data-caption-message]');
-            status.hidden = true;
-            side.cues = [];
+            if (status) status.hidden = true;
+        }
+        function clearCaptions(side) {
+            cancelCaptions(side);
+            side.text = null;
             updateCues(side);
-            if (!input.value || input.hasAttribute('data-image')) return;
-            status.hidden = false;
+        }
+        async function subtitles(side) {
+            const input = side.file.querySelector('[data-subtitle]:checked');
+            if (!side.key || side.loading || !input?.value || input.hasAttribute('data-image')) return;
+            const start = base + side.offset;
+            // Refresh in the final segment so playback can cross the boundary
+            // with cues ready. A silent span is valid coverage too.
+            const text = side.text;
+            if (text && start >= text.start &&
+                (text.end >= side.duration || start + segment < text.end - 0.001)) return;
+            const external = input.value.startsWith('s');
+            const url = endpoint(side);
+            url.pathname = url.pathname.replace('/start', '/captions');
+            url.searchParams.set('subtitle', input.value);
+            if (!external) url.searchParams.set('at', start.toFixed(3));
+            const control = new AbortController();
+            const range = external ? {start: 0, end: Infinity}
+                : {start, end: start + captionSeconds};
+            const response = media(url, 'text/vtt', control.signal);
+            side.loading = {control, response, ...range};
+            const status = side.file.querySelector('[data-caption-message]');
+            status.hidden = !!covers(side, text);
             status.textContent = 'Loading subtitles…';
             try {
-                const url = endpoint(side);
-                url.pathname = url.pathname.replace('/start', '/captions');
-                url.searchParams.set('subtitle', input.value);
-                const blob = await media(url, 'text/vtt', control.signal);
+                const blob = await response;
                 const cues = await parseCues(blob, control.signal);
                 control.signal.throwIfAborted();
-                if (!cues.length) throw new Error('No readable subtitle cues. Choose another track.');
-                side.cues = cues;
+                if (external && !cues.length) throw new Error('No readable subtitle cues. Choose another track.');
+                // Keep unusually long cues that began before the new preroll.
+                if (text && start >= text.start && start <= text.end) {
+                    const alreadyPresent = new Set(cues.map(c => JSON.stringify(c)));
+                    for (const old of text.cues) {
+                        if (old.start < start && old.end > start &&
+                            !alreadyPresent.has(JSON.stringify(old))) cues.push(old);
+                    }
+                }
+                side.text = {...range, cues};
                 updateCues(side);
                 status.hidden = true;
             } catch (error) {
                 if (!control.signal.aborted) {
+                    // A failed lookahead can retry at the next boundary.
+                    if (!(error instanceof StaleReview) && covers(side, text)) {
+                        status.hidden = true;
+                        return;
+                    }
+                    clearCaptions(side);
+                    status.hidden = false;
                     status.textContent = 'Subtitles unavailable. ' + error.message;
                     side.file.querySelector('[data-subtitle][value=""]').checked = true;
                 }
+            } finally {
+                if (side.loading?.control === control) side.loading = null;
             }
         }
         function endpoint(side) {
@@ -146,6 +189,7 @@
         function urlFor(side, start) {
             const url = endpoint(side);
             url.searchParams.set('at', (start + side.offset).toFixed(3));
+            url.searchParams.set('seconds', segment);
             const audio = side.file.querySelector('[data-audio]:checked');
             const image = side.file.querySelector('[data-image]:checked');
             if (audio) url.searchParams.set('audio', audio.value);
@@ -173,6 +217,19 @@
             const data = media(key, 'video/mp4', control.signal).catch(() => null);
             side.ahead = {key, control, data};
         }
+        async function visibleClip(key, signal) {
+            // Both FFmpeg slots may still be reading captions across a
+            // boundary. Retry a busy clip once when those reads finish.
+            const reads = pair.filter(s => s.loading).map(s => s.loading.response);
+            try {
+                return await media(key, 'video/mp4', signal);
+            } catch (error) {
+                if (!(error instanceof PreviewBusy) || !reads.length) throw error;
+                await Promise.allSettled(reads);
+                signal.throwIfAborted();
+                return media(key, 'video/mp4', signal);
+            }
+        }
         async function prepare(side, signal) {
             const {video, overlay} = side;
             if (!side.duration || position + side.offset >= side.duration ||
@@ -192,7 +249,7 @@
                 let blob = ahead?.key === key ? await ahead.data : null;
                 signal.throwIfAborted();
                 side.ahead = null;
-                if (!blob) blob = await media(key, 'video/mp4', signal);
+                if (!blob) blob = await visibleClip(key, signal);
                 signal.throwIfAborted();
                 release(side);
                 side.url = URL.createObjectURL(blob);
@@ -262,7 +319,7 @@
                     && Math.abs(lead.currentTime - s.video.currentTime) > 0.12) {
                     s.video.currentTime = lead.currentTime;
                 }
-                if (position >= base + segment / 2) preload(s);
+                if (!s.loading && position >= base + segment / 4) preload(s);
             }
             if (Math.abs(Number(seek.value) - position) >= 0.1) display(position);
             frame = requestAnimationFrame(tick);
@@ -276,6 +333,11 @@
             started = true;
             position = Math.max(0, Math.min(to, Math.max(0, length - endTolerance)));
             base = Math.floor(position / segment) * segment;
+            // Keep a slow window across clip boundaries. Track and pair
+            // changes always clear it, even at the same playback position.
+            for (const side of pair) {
+                if (side.loading && !covers(side, side.loading)) cancelCaptions(side);
+            }
             display(position);
             message.textContent = 'Preparing comparison…';
             try {
@@ -287,6 +349,9 @@
                     signal.throwIfAborted();
                 }
                 pending = null;
+                // Leave both server slots available for the visible videos
+                // before requesting text for either side.
+                for (const side of pair) subtitles(side);
                 message.textContent = align.checked ? 'Endings aligned. Each clock shows its file time.' : 'Both files follow the same timeline.';
                 if (playing) frame = requestAnimationFrame(tick);
             } catch (error) {
@@ -320,7 +385,7 @@
                 pending?.abort();
                 pending = null;
                 for (const s of pair) {
-                    s.loading?.abort();
+                    clearCaptions(s);
                     clearAhead(s);
                     release(s);
                 }
@@ -336,19 +401,21 @@
             }
             listen(pair.find(s => !s.listen.disabled));
             timeline();
-            for (const s of pair) {
-                const input = s.file.querySelector('[data-subtitle]:checked');
-                if (input?.value) subtitles(s);
-            }
             if (started && length) move(position);
         }
         for (const side of screens) {
             on(side.listen, 'click', () => listen(side));
             on(side.file, 'change', event => {
                 if (event.target.matches('[data-subtitle]')) {
-                    subtitles(side);
+                    clearCaptions(side);
                     const image = event.target.hasAttribute('data-image');
-                    if (!image && !side.image) return;
+                    if (!image && !side.image) {
+                        if (!pending && !seeking && event.target.value) {
+                            clearAhead(side);
+                            subtitles(side);
+                        }
+                        return;
+                    }
                     side.image = image;
                 } else if (event.target.matches('[data-audio]')) {
                     listen(side);
@@ -404,7 +471,7 @@
             pending?.abort();
             lifetime.abort();
             for (const s of screens) {
-                s.loading?.abort();
+                cancelCaptions(s);
                 clearAhead(s);
                 release(s);
             }

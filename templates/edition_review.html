@@ -20,7 +20,7 @@
 {% else if decision_pending %}<p class="alert alert-info" role="status">A decision for this episode is in progress.</p>{% endif %}
 {% if current_changed %}<p class="alert alert-warn" role="status">The library file changed since this case opened. Compare the new current file before choosing a replacement.</p>{% endif %}
 {% if candidates.is_empty() %}<p class="alert alert-warn">The saved candidates are unavailable or changed. You can close this review and keep the current file.</p>{% endif %}
-<div class="edition-review" data-segment="{{ player::SEGMENT_SECONDS }}">
+<div class="edition-review" data-segment="{{ player::SEGMENT_SECONDS }}" data-caption-seconds="{{ player::CAPTION_SECONDS }}">
 {% if !candidates.is_empty() %}
     {% if candidates.len() > 1 %}
     <div class="edition-choices" role="group" aria-label="Compare with" hidden>

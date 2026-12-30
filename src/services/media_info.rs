@@ -81,6 +81,9 @@ pub struct MediaInfo {
     pub cache_hit: bool,
     pub inspected_at: String,
     pub container: Option<String>,
+    /// Origin for converting absolute container timestamps to player time.
+    #[serde(skip)]
+    pub(crate) start_seconds: f64,
     pub duration_seconds: Option<f64>,
     pub video: Vec<VideoStream>,
     pub audio: Vec<AudioStream>,
@@ -525,6 +528,12 @@ pub fn parse_probe_json(
         cache_hit,
         inspected_at: chrono::Utc::now().to_rfc3339(),
         container: string(value.get("format").and_then(|f| f.get("format_name"))),
+        start_seconds: value
+            .get("format")
+            .and_then(|f| f.get("start_time"))
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+            .filter(|t| t.is_finite())
+            .unwrap_or_default(),
         duration_seconds: value
             .get("format")
             .and_then(|f| f.get("duration"))
@@ -1099,7 +1108,7 @@ mod tests {
                 {"index":2,"codec_type":"audio","codec_name":"aac","channels":2,"channel_layout":"stereo","sample_rate":"48000","tags":{"LANGUAGE":"jpn"},"disposition":{"default":1}},
                 sub("eng", "Full dialogue"),
                 {"index":4,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"und"},"disposition":{"forced":1}}
-            ],"format":{"format_name":"matroska,webm","duration":"1440.5"}
+            ],"format":{"format_name":"matroska,webm","duration":"1440.5","start_time":"-0.007"}
         }).to_string(), identity(), true).unwrap();
         assert_eq!(info.video.len(), 1);
         assert_eq!(info.video[0].bit_depth, Some(10));
@@ -1115,6 +1124,7 @@ mod tests {
         assert!(info.subtitles[1].forced);
         assert!(info.subtitles[1].language.is_none());
         assert_eq!(info.duration_seconds, Some(1440.5));
+        assert_eq!(info.start_seconds, -0.007);
         assert!(info.cache_hit);
     }
 
