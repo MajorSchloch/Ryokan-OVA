@@ -62,7 +62,13 @@ internal sealed class NativeEpisodeGaps
         IReadOnlyDictionary<Guid, Episode> items, Guid? anchor, bool series)
     {
         var from = anchor.HasValue ? items.GetValueOrDefault(anchor.Value) : null;
-        var queue = stock.Where(id => Allows(from, items[id]));
+        return Ordered(group, stock.Where(id => Allows(from, items[id])), items, series);
+    }
+
+    // Also used for the read-only continuation after each local season.
+    internal static IEnumerable<Guid> Ordered(NativeRegistration group, IEnumerable<Guid> queue,
+        IReadOnlyDictionary<Guid, Episode> items, bool series)
+    {
         if (!series || !Aligned(group)) return queue;
         var paths = group.Layout.Seasons.SelectMany(s => s.Videos.Select(v => (s.Number, Video: v)))
             .ToDictionary(pair => pair.Video.TargetPath, StringComparer.Ordinal);

@@ -301,7 +301,9 @@ def verify(args, root, container, base):
     counter = f"/RyokanCompanion/Counter/{watched_native_id}"
     assert app.call(counter)["remaining"] == 14
     assert app.call(f"/RyokanCompanion/Counter/{combined['Id']}")["remaining"] == 2
-    app.call(f"/RyokanCompanion/Counter/{resume_native_id}", expected=204)
+    movie = app.call(f"/RyokanCompanion/Counter/{resume_native_id}")
+    assert movie["total"] == 1 and movie["afterSeason"]["title"]
+    assert movie["afterSeason"] == guide["afterSeason"] == guide["route"][1]["afterSeason"]
     next_step = guide["playback"]["next"]
     assert uuid.UUID(next_step["itemId"]) == uuid.UUID(resume_native_id) and next_step["positionTicks"] == 370000000
     assert guide["optionalBranches"][0]["releases"][0]["itemId"] is None

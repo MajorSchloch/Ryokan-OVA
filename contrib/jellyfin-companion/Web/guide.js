@@ -17,6 +17,22 @@
         return element;
     }
 
+    // Play All follows the viewer's Jellyfin queue. Watch next can stop
+    // earlier, so keep its button and any suggested alternatives separate.
+    function continuation(after) {
+        const block = make('div', null, 'ryokan-continuation');
+        if (after.missing) block.append(make('div', (after.title ? 'Missing · ' : 'Not available · ') + after.missing, 'ryokan-guide-gap'));
+        if (after.waiting) block.append(make('div', after.waiting, 'ryokan-continuation-extra'));
+        if (after.guideTitle) block.append(make('div', 'Guide · ' + after.guideTitle));
+        for (const extra of after.optionalBefore) block.append(make('div', extra, 'ryokan-continuation-extra'));
+        const line = make('div');
+        line.append(make('span', 'Play All', 'ryokan-continuation-label'),
+            after.title ? ' → ' + after.title : ' stops here');
+        if (after.outsideGuide) line.append(make('span', ' · Outside the guide', 'ryokan-continuation-extra'));
+        block.append(line);
+        return block;
+    }
+
     function releaseList(releases, ordered) {
         const list = make(ordered ? 'ol' : 'ul', null, 'ryokan-guide-releases');
         for (const release of releases) {
@@ -42,6 +58,10 @@
                 row.append(make('p', range + ' · ' + gap.hold, 'ryokan-guide-gap'));
             }
             if (release.note) row.append(make('p', release.note, 'ryokan-guide-note'));
+            const after = release.afterSeason;
+            if (after && (after.missing || after.waiting || after.guideTitle || after.outsideGuide || after.optionalBefore.length)) {
+                row.append(continuation(after));
+            }
             list.append(row);
         }
         return list;
@@ -72,6 +92,7 @@
         const next = guide.playback.next;
         if (!next) {
             panel.append(make('p', 'You have finished this watch route.'));
+            if (guide.afterSeason) panel.append(continuation(guide.afterSeason));
             return;
         }
         const title = guide.nextRelease?.title || next.title;
@@ -121,6 +142,10 @@
                 extras.append(choiceLink(bonus.itemId, bonus.title, description(bonus), true));
             }
             panel.append(extras);
+        }
+        if (guide.afterSeason) {
+            const single = ['Movie', 'Special'].includes(guide.nextRelease?.format);
+            panel.append(make('h3', single ? 'After this release' : 'After this season'), continuation(guide.afterSeason));
         }
     }
 
@@ -289,7 +314,7 @@
         node.type = 'button';
         node.setAttribute('aria-expanded', 'false');
         const parts = [];
-        if (total) parts.push(remaining ? remaining + ' left' : 'Season finale');
+        if (total > 1) parts.push(remaining ? remaining + ' left' : 'Season finale');
         if (remaining || upcoming) {
             parts.push(total && available === remaining ? 'All available' : available + ' available');
         }
@@ -298,8 +323,8 @@
             ? 'Next episode ' + nextGap : '';
         const caption = [...parts, hint].filter(Boolean).join(' · ');
         if (!caption && !data.afterSeason) return null;
-        node.setAttribute('aria-label', [episodeRange(data), caption || 'Watch order'].join(' · '));
-        if (total && total <= 26) {
+        node.setAttribute('aria-label', total === 1 ? 'Watch order' : [episodeRange(data), caption || 'Watch order'].join(' · '));
+        if (total > 1 && total <= 26) {
             const ticks = make('span', null, 'ryokan-counter-ticks');
             for (let n = 1; n <= total; n++) {
                 ticks.append(make('i', null, n < first ? 'before' : n <= last ? 'current' : null));
@@ -345,12 +370,12 @@
             counter?.focus({ preventScroll: true });
         });
         panel.addEventListener('click', event => event.stopPropagation());
-        panel.append(close, make('strong', episodeRange(data)));
+        panel.append(close, make('strong', total === 1 ? 'After this release' : episodeRange(data)));
         const line = [total && remaining === available ? 'All available' : available + ' available'];
         if (upcoming) line.push(upcoming + ' upcoming');
         const other = remaining - available - upcoming;
         if (total && other > 0) line.push(other + ' unavailable');
-        if (total || available || upcoming) {
+        if (total !== 1 && (total || available || upcoming)) {
             panel.append(make('div', total && !remaining ? 'Season finale' :
                 (total ? remaining + ' left · ' : '') + line.join(' · '), 'ryokan-counter-summary'));
         }
@@ -365,9 +390,8 @@
         if (airing || upcoming) row('Next airing', airing || 'Date not confirmed');
         if (afterSeason) {
             const order = make('div', null, 'ryokan-counter-row');
-            order.append(make('span', 'After this season'));
-            for (const extra of afterSeason.optionalBefore) order.append(make('div', extra, 'ryokan-counter-extra'));
-            order.append(make('div', afterSeason.title));
+            if (total !== 1) order.append(make('span', 'After this season'));
+            order.append(continuation(afterSeason));
             panel.append(order);
         }
 

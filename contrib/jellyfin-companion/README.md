@@ -152,6 +152,10 @@ Jellyfin can store seasons 2 and 3 in slots 1 and 2 when you start a series part
 
 Bring up the video controls in the server-hosted Jellyfin Web player. Tap **7 left** to see how many episodes you can play, when the next episode airs and what follows this season in the watch order. On narrow screens the episode number stays ahead of long titles. Tap again, click outside or press Escape to close the panel. Playback continues.
 
+Companion 0.18.11 shows where the series **Play All** queue goes after this season. For a single film with a follow-up, tap **Watch order**. The expanded guide and player flag a missing release, a confirmed upcoming episode or an optional detour. **Outside the guide** means the local queue continues beyond the suggested route. Only explicitly marked extras count as optional.
+
+For example, if a film between two seasons is unavailable, **Watch next** can wait for the film while **Play All** goes straight to the second season. The preview uses the episodes visible to your profile and omits uncertain transitions. It leaves your current playlist, progress and playback controls alone.
+
 Companion 0.18.7 uses the matching Ryokan update for air dates. Times appear in your device’s time zone. If the schedule only lists a day, the panel shows that date without a time. The watch order follows the current release even during a rewatch. It lists accessible optional releases with a known place before the next main release. These suggestions never add anything to your queue.
 
 Episode 5 of a 12-episode season might show **7 left · 2 available · 5 upcoming**. A file containing episodes 5 and 6 leaves six. The marks show your position within this release, including on a rewatch.

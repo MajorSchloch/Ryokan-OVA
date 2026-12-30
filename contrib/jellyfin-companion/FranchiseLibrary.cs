@@ -8,22 +8,23 @@ using MediaBrowser.Controller.Library;
 namespace Jellyfin.Plugin.RyokanCompanion;
 
 public sealed record ReleaseView(string Title, string Format, string? Relation, string? Note, Guid? ItemId, bool Watched,
-    int? ReleaseId, bool Optional = false, string? DisplayTitle = null, WatchStep[]? Gaps = null);
+    int? ReleaseId, bool Optional = false, string? DisplayTitle = null, WatchStep[]? Gaps = null, CounterRoute? AfterSeason = null);
 public sealed record BranchView(string Title, IReadOnlyList<ReleaseView> Releases);
 public sealed record PlaybackChoice(string Title, string Format, Guid ItemId, long? RuntimeTicks);
 public sealed record GuideView(string? RouteLabel, string? RouteNote, IReadOnlyList<ReleaseView> Route,
     IReadOnlyList<BranchView> OptionalBranches, IReadOnlyList<BranchView> Storylines, WatchPlan Playback, string? NativeTvNote,
     PlaybackChoice? NextRelease, IReadOnlyList<PlaybackChoice> OptionalBeforeNext,
-    PlaybackChoice? AvailableStart);
+    PlaybackChoice? AvailableStart, CounterRoute? AfterSeason);
 
 public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoService dto, NativeLayoutState state)
 {
     internal static FranchiseGuide? ReadGuide() =>
         FranchiseGuide.Read(Path.Combine(Plugin.Instance.DataFolderPath, "franchise.json"));
 
-    public GuideView? GetGuide(Guid itemId, User user) => BuildGuide(itemId, user, false, out _);
+    public GuideView? GetGuide(Guid itemId, User user, bool showOrder = true) =>
+        BuildGuide(itemId, user, false, out _, showOrder);
 
-    private GuideView? BuildGuide(Guid itemId, User user, bool summarize, out EpisodeSummary? summary)
+    private GuideView? BuildGuide(Guid itemId, User user, bool summarize, out EpisodeSummary? summary, bool showOrder)
     {
         summary = null;
         if (library.GetItemById(itemId) is not Series series
@@ -118,6 +119,11 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             files[match.AniListId] = [match.File with { Number = 1, End = 1 }];
         }
 
+        var (route, routeLabel) = DisplayRoute(guide, assignments, releases);
+        var transitions = showOrder ? SeasonTransitions(entry, guide, route, names, state.Availability.Read(entry),
+            series.Id, byNumber, PlayAllEpisodes(series, user), r => featureItems.ContainsKey(r.AniListId)
+                && features.Any(f => f.ReleaseId == r.AniListId && File.Exists(f.ExtraPath))) : [];
+
         ReleaseView View(GuideRelease release)
         {
             if (featureItems.TryGetValue(release.AniListId, out var feature))
@@ -131,7 +137,7 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             return new ReleaseView(release.Title, FormatLabel(release.Format), RelationLabel(release, titles),
                 release.Note, item?.Id ?? special?.Id,
                 item is null ? special?.Played == true : userData.GetValueOrDefault(item.Id)?.Played == true,
-                release.AniListId, release.Optional, names.Title(release), gaps);
+                release.AniListId, release.Optional, names.Title(release), gaps, transitions.GetValueOrDefault(release.AniListId));
         }
 
         BranchView Section(GuideBranch branch) => new(branch.Title, branch.Releases.Select(View).ToArray());
@@ -141,7 +147,6 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             new ReleaseView(s.File.Name, "Special", titles[s.Parent], "Watch position unknown.",
                 s.File.Id, s.File.Played, null)).ToArray();
         if (unplaced.Length > 0) branches.Add(new BranchView("Additional specials", unplaced));
-        var (route, routeLabel) = DisplayRoute(guide, assignments, releases);
         string? nativeTvNote = null;
         if (NativeWatchOrder.Enrolled(guide.FranchiseId))
         {
@@ -192,7 +197,9 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             summary = SeriesSummary(entry, route, byNumber, files, names, episodes, availability);
         return new GuideView(routeLabel, guide.RouteNote,
             route.Select(View).ToArray(), branches, (guide.Storylines ?? []).Select(Section).ToArray(),
-            playback, nativeTvNote, nextRelease, OptionalChoices(index, playback.Next).ToArray(), availableStart);
+            playback, nativeTvNote, nextRelease, OptionalChoices(index, playback.Next).ToArray(), availableStart,
+            index >= 0 ? transitions.GetValueOrDefault(route[index].AniListId) : playback.Next is null
+                && route.Count > 0 ? transitions.GetValueOrDefault(route[^1].AniListId) : null);
     }
 
     internal static (IReadOnlyList<GuideRelease> Route, string? Label) DisplayRoute(FranchiseGuide guide,
