@@ -47,13 +47,20 @@ public sealed partial class FranchiseLibrary
     {
         var saved = group.Layout.Seasons.Where(s => !s.IsSpecials).ToDictionary(s => s.AniListId);
         var releases = guide.Releases.ToDictionary(r => r.AniListId);
-        var (route, _) = DisplayRoute(guide, saved.ToDictionary(p => p.Key, p => p.Value.Number), releases);
         var seasons = library.GetItemList(new InternalItemsQuery(user)
         {
             ParentId = series.Id, IncludeItemTypes = [BaseItemKind.Season], IsVirtualItem = false
         }).OfType<Season>().Where(s => s.ParentId == series.Id && s.IndexNumber.HasValue)
             .ToDictionary(s => s.IndexNumber!.Value);
         var stock = PlayAllEpisodes(series, user);
+        bool Visible(int id)
+        {
+            var season = saved[id];
+            return seasons.TryGetValue(season.Number, out var parent) && NativeViewBuilder.HasProvider(parent, id)
+                && stock.Any(item => item.ParentId == parent.Id && item.ParentIndexNumber == season.Number
+                    && EpisodeAvailability.Playable(group, item));
+        }
+        var (route, _) = DisplayRoute(guide, saved.ToDictionary(p => p.Key, p => p.Value.Number), releases, Visible);
         bool VisibleExtra(GuideRelease release)
         {
             if (group.Features?.FirstOrDefault(f => f.ReleaseId == release.AniListId) is { } feature)

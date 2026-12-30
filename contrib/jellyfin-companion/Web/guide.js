@@ -19,10 +19,14 @@
 
     // Play All follows the viewer's Jellyfin queue. Watch next can stop
     // earlier, so keep its button and any suggested alternatives separate.
-    function continuation(after) {
+    function continuation(after, inOrder = false) {
         const block = make('div', null, 'ryokan-continuation');
-        if (after.missing) block.append(make('div', (after.title ? 'Missing · ' : 'Not available · ') + after.missing, 'ryokan-guide-gap'));
-        if (after.waiting) block.append(make('div', after.waiting, 'ryokan-continuation-extra'));
+        // In Order the next row already names the release and its status.
+        if (after.missing && !(inOrder && after.missingReason)) {
+            const reason = after.missingReason || (after.title ? 'Missing' : 'Not available');
+            block.append(make('div', reason + ' · ' + after.missing, 'ryokan-guide-gap'));
+        }
+        if (after.waiting && !inOrder) block.append(make('div', after.waiting, 'ryokan-continuation-extra'));
         if (after.guideTitle) block.append(make('div', 'Guide · ' + after.guideTitle));
         for (const extra of after.optionalBefore) block.append(make('div', extra, 'ryokan-continuation-extra'));
         const line = make('div');
@@ -51,7 +55,7 @@
             if (release.optional) meta.append(make('span', 'Optional'));
             if (release.relation) meta.append(make('span', release.relation));
             if (release.watched && !release.gaps?.length) meta.append(make('span', 'Watched'));
-            if (!release.itemId) meta.append(make('span', 'Not in this library'));
+            if (!release.itemId) meta.append(make('span', release.availability || 'Unavailable', 'ryokan-guide-status'));
             row.append(meta);
             for (const gap of release.gaps || []) {
                 const range = gap.throughEpisode ? 'Episodes ' + gap.episode + '–' + gap.throughEpisode : 'Episode ' + gap.episode;
@@ -60,7 +64,7 @@
             if (release.note) row.append(make('p', release.note, 'ryokan-guide-note'));
             const after = release.afterSeason;
             if (after && (after.missing || after.waiting || after.guideTitle || after.outsideGuide || after.optionalBefore.length)) {
-                row.append(continuation(after));
+                row.append(continuation(after, ordered));
             }
             list.append(row);
         }
@@ -207,7 +211,8 @@
             .filter(branch => branch.releases.length);
         if (guide.optionalBranches.length || other.length) {
             const branches = addTab('branches', 'Branches');
-            appendBranches(branches, 'Optional branches', guide.optionalBranches);
+            const optional = guide.optionalBranches.every(branch => branch.releases.every(release => release.optional));
+            appendBranches(branches, optional ? 'Optional branches' : 'Related releases', guide.optionalBranches);
             appendBranches(branches, 'Other storylines', other);
         }
         select(0);
@@ -616,7 +621,8 @@
         const panel = document.querySelector('.' + panelClass);
         const row = document.querySelector('.ryokan-availability');
         const incomplete = availability && availability.available !== availability.total;
-        if (refreshing || document.hidden || !(incomplete || guide?.playback.next?.hold || guide?.route.some(r => r.gaps?.length))) return;
+        if (refreshing || document.hidden || !(incomplete || guide?.playback.next?.hold
+            || guide?.route.some(r => r.gaps?.length || r.availability && !r.itemId))) return;
         const view = (panel || row)?.closest('#itemDetailPage:not(.hide)');
         const items = view?.querySelector('.detailPagePrimaryContent .collectionItems');
         if (!items) return;

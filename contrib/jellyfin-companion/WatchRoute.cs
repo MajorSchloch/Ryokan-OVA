@@ -15,9 +15,15 @@ internal static class WatchRoute
         bool MissingRelease = false);
 
     internal static WatchPlan For(IReadOnlyList<GuideRelease> route, Func<GuideRelease, IReadOnlyList<WatchFile>> files,
-        EpisodeAvailability availability)
+        EpisodeAvailability availability, Func<GuideRelease, string?>? absentReason = null)
     {
-        return For(route.SelectMany(release => Slots(release, files(release), availability)).ToArray(),
+        IEnumerable<Slot> Steps(GuideRelease release)
+        {
+            foreach (var slot in Slots(release, files(release), availability))
+                yield return slot.MissingRelease && slot.Step.Episode is null && absentReason?.Invoke(release) is { } reason
+                    ? slot with { Step = slot.Step with { Hold = reason + "." } } : slot;
+        }
+        return For(route.SelectMany(Steps).ToArray(),
             ContinuationIndex(route, files));
     }
 

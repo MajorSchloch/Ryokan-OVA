@@ -8,7 +8,9 @@ using MediaBrowser.Controller.Library;
 namespace Jellyfin.Plugin.RyokanCompanion;
 
 public sealed record ReleaseView(string Title, string Format, string? Relation, string? Note, Guid? ItemId, bool Watched,
-    int? ReleaseId, bool Optional = false, string? DisplayTitle = null, WatchStep[]? Gaps = null, CounterRoute? AfterSeason = null);
+    int? ReleaseId, bool Optional = false, string? DisplayTitle = null, WatchStep[]? Gaps = null, CounterRoute? AfterSeason = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Availability = null);
 public sealed record BranchView(string Title, IReadOnlyList<ReleaseView> Releases);
 public sealed record PlaybackChoice(string Title, string Format, Guid ItemId, long? RuntimeTicks);
 public sealed record GuideView(string? RouteLabel, string? RouteNote, IReadOnlyList<ReleaseView> Route,
@@ -119,7 +121,12 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             files[match.AniListId] = [match.File with { Number = 1, End = 1 }];
         }
 
-        var (route, routeLabel) = DisplayRoute(guide, assignments, releases);
+        var (route, routeLabel) = DisplayRoute(guide, assignments, releases, id =>
+            files.TryGetValue(id, out var found) && found.Count > 0
+            && NativeViewBuilder.HasProvider(byNumber[assignments[id]], id));
+        string? AbsentReason(GuideRelease release) =>
+            showOrder && !assignments.ContainsKey(release.AniListId) && !attached.ContainsKey(release.AniListId)
+                && !HasAttachment(entry, release) ? availability.AbsentReason(guide, release)?.Label : null;
         var transitions = showOrder ? SeasonTransitions(entry, guide, route, names, state.Availability.Read(entry),
             series.Id, byNumber, PlayAllEpisodes(series, user), r => featureItems.ContainsKey(r.AniListId)
                 && features.Any(f => f.ReleaseId == r.AniListId && File.Exists(f.ExtraPath))) : [];
@@ -137,12 +144,27 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             return new ReleaseView(release.Title, FormatLabel(release.Format), RelationLabel(release, titles),
                 release.Note, item?.Id ?? special?.Id,
                 item is null ? special?.Played == true : userData.GetValueOrDefault(item.Id)?.Played == true,
-                release.AniListId, release.Optional, names.Title(release), gaps, transitions.GetValueOrDefault(release.AniListId));
+                release.AniListId, release.Optional, names.Title(release), gaps, transitions.GetValueOrDefault(release.AniListId),
+                AbsentReason(release));
+        }
+
+        ReleaseView OrderStep(GuideRelease release, int index)
+        {
+            var row = View(release);
+            // Avoid repeating a long title immediately above or below it.
+            if (!guide.CuratedReleaseOrder && guide.MetadataReleaseIds is not null
+                && (release.Relation == ReleaseRelation.Sequel && index > 0 && release.RelatedTo == route[index - 1].AniListId
+                    || release.Relation == ReleaseRelation.Prequel && index + 1 < route.Count && release.RelatedTo == route[index + 1].AniListId))
+                return row with { Relation = null };
+            return row;
         }
 
         BranchView Section(GuideBranch branch) => new(branch.Title, branch.Releases.Select(View).ToArray());
 
-        var branches = guide.OptionalBranches.Select(Section).ToList();
+        var inOrder = route.Select(r => r.AniListId).ToHashSet();
+        var branches = guide.OptionalBranches.Select(branch => new BranchView(branch.Title,
+            branch.Releases.Where(r => !inOrder.Contains(r.AniListId)).Select(View).ToArray()))
+            .Where(branch => branch.Releases.Count > 0).ToList();
         var unplaced = specials.Where(s => !identified.Contains(s.File.Id)).Select(s =>
             new ReleaseView(s.File.Name, "Special", titles[s.Parent], "Watch position unknown.",
                 s.File.Id, s.File.Played, null)).ToArray();
@@ -184,7 +206,7 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             }
         }
 
-        var playback = WatchRoute.For(route, Files, availability);
+        var playback = WatchRoute.For(route, Files, availability, AbsentReason);
         var index = playback.Next?.ItemId is Guid id
             ? Array.FindIndex(route.ToArray(), release => Files(release).Any(file => file.Id == id))
             : -1;
@@ -196,19 +218,22 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
         if (summarize)
             summary = SeriesSummary(entry, route, byNumber, files, names, episodes, availability);
         return new GuideView(routeLabel, guide.RouteNote,
-            route.Select(View).ToArray(), branches, (guide.Storylines ?? []).Select(Section).ToArray(),
+            route.Select(OrderStep).ToArray(), branches, (guide.Storylines ?? []).Select(Section).ToArray(),
             playback, nativeTvNote, nextRelease, OptionalChoices(index, playback.Next).ToArray(), availableStart,
             index >= 0 ? transitions.GetValueOrDefault(route[index].AniListId) : playback.Next is null
                 && route.Count > 0 ? transitions.GetValueOrDefault(route[^1].AniListId) : null);
     }
 
     internal static (IReadOnlyList<GuideRelease> Route, string? Label) DisplayRoute(FranchiseGuide guide,
-        IReadOnlyDictionary<int, int> assignments, IReadOnlyDictionary<int, GuideRelease> releases)
+        IReadOnlyDictionary<int, int> assignments, IReadOnlyDictionary<int, GuideRelease> releases,
+        Func<int, bool>? visible = null)
     {
         IReadOnlyList<GuideRelease> route = guide.Route.Count > 0 ? guide.Route : [releases[guide.Owner]];
         if ((assignments.Count == 1 || !route.Any(r => assignments.ContainsKey(r.AniListId)))
             && guide.LocalSeasons(assignments.Keys.Select(id => releases[id])) is { Length: > 0 } local)
             return (local, "In this library");
+        if (GuideSequence.Extend(guide, assignments, releases, visible) is { } sequence)
+            return (sequence, "Watch sequence");
         return (route, guide.Route.Count > 0 ? guide.RouteLabel : "Release order");
     }
 

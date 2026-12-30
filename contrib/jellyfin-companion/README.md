@@ -154,6 +154,10 @@ Bring up the video controls in the server-hosted Jellyfin Web player. Tap **7 le
 
 Companion 0.18.11 shows where the series **Play All** queue goes after this season. For a single film with a follow-up, tap **Watch order**. The expanded guide and player flag a missing release, a confirmed upcoming episode or an optional detour. **Outside the guide** means the local queue continues beyond the suggested route. Only explicitly marked extras count as optional.
 
+Companion 0.18.12 extends a release-order guide when the catalog links lead to a single sequence that agrees with the local seasons. It keeps missing steps in place. A film with another edition can connect two seasons only when both neighbours point to that edition and the other edition is untracked. Curated guides and Jellyfin’s native queues stay unchanged.
+
+Expand **Watch order** or the episode counter to see why a release is unavailable. **Not added to Ryokan** means the release appears in the franchise but has no library entry. **Unmonitored** means monitoring is off for all its episodes. For monitored releases, Companion can show a future airing, a pending download or import, verification, or a review hold. A pending transfer never counts as playable.
+
 For example, if a film between two seasons is unavailable, **Watch next** can wait for the film while **Play All** goes straight to the second season. The preview uses the episodes visible to your profile and omits uncertain transitions. It leaves your current playlist, progress and playback controls alone.
 
 Companion 0.18.7 uses the matching Ryokan update for air dates. Times appear in your device’s time zone. If the schedule only lists a day, the panel shows that date without a time. The watch order follows the current release even during a rewatch. It lists accessible optional releases with a known place before the next main release. These suggestions never add anything to your queue.

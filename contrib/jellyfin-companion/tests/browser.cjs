@@ -123,9 +123,9 @@ async function check(browser, width, height) {
     await page.keyboard.press('End');
     await guide.getByRole('tabpanel', { name: 'Branches', exact: true }).waitFor();
     assert.equal(await branchesTab.getAttribute('aria-selected'), 'true');
-    await guide.getByRole('heading', { name: 'Optional branches', exact: true }).waitFor();
+    await guide.getByRole('heading', { name: 'Related releases', exact: true }).waitFor();
     await guide.getByText('Kizumonogatari: Koyomi Vamp', { exact: true }).waitFor();
-    assert.match(await guide.getByRole('tabpanel').innerText(), /Not in this library/);
+    assert.match(await guide.getByRole('tabpanel').innerText(), /Unavailable/);
     assert.equal(await guide.getByRole('heading', { name: 'Other storylines', exact: true }).count(), 0);
 
     await page.keyboard.press('Escape');

@@ -420,7 +420,8 @@ a.ryokan-guide-title {
     margin-top: .25em;
 }
 
-.ryokan-guide-format {
+.ryokan-guide-format,
+.ryokan-guide-status {
     font-weight: 600;
 }
 
