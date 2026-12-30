@@ -14,17 +14,61 @@
     <a href="/review">Back to review queue</a> · <a href="/series/{{ series_id }}">Back to release</a>
 </nav>
 <div class="page-header"><h2>{{ title }} · Episode {{ episode }}</h2></div>
-<p>Compare the current file with the shorter editions Ryokan held. Each 12-second sample uses the first audio track.</p>
+
 {% include "partials/review/decision_progress.html" %}
 {% if !message.is_empty() %}<p class="alert alert-warn" role="alert">{{ message }}</p>
 {% else if decision_pending %}<p class="alert alert-info" role="status">A decision for this episode is in progress.</p>{% endif %}
 {% if current_changed %}<p class="alert alert-warn" role="status">The library file changed since this case opened. Compare the new current file before choosing a replacement.</p>{% endif %}
 {% if candidates.is_empty() %}<p class="alert alert-warn">The saved candidates are unavailable or changed. You can close this review and keep the current file.</p>{% endif %}
+<div class="edition-review" data-segment="{{ player::SEGMENT_SECONDS }}">
+{% if !candidates.is_empty() %}
+    {% if candidates.len() > 1 %}
+    <div class="edition-choices" role="group" aria-label="Compare with" hidden>
+        <span>Compare with</span>
+        {% for file in candidates %}
+        <button type="button" class="btn btn-secondary btn-sm" data-candidate="{{ file.id }}" title="{{ file.name }}">Candidate {{ loop.index }} · {{ file.duration }}</button>
+        {% endfor %}
+    </div>
+    {% endif %}
+    <div class="edition-stage" hidden>
+        <div class="edition-screens">
+            {% let file = current %}
+            {% let part = "current" %}
+            {% let label = "Current file" %}
+            {% include "partials/system/edition_screen.html" %}
+            {% for file in candidates %}
+            {% let part = "candidate" %}
+            {% let label = "Candidate" %}
+            {% include "partials/system/edition_screen.html" %}
+            {% endfor %}
+        </div>
+        <div class="edition-transport">
+            <div class="edition-timeline">
+                <span data-position>0:00</span>
+                <input type="range" min="0" max="1" value="0" step="0.1" data-seek aria-label="Seek both files">
+                <span data-length></span>
+            </div>
+            <div class="edition-controls">
+                <button type="button" class="btn btn-primary" data-play>
+                    <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M3 1L15 8L3 15Z"/></svg>
+                    <span>Play</span>
+                </button>
+                <button type="button" class="btn btn-secondary" data-skip="-10" aria-label="Back 10 seconds">−10s</button>
+                <button type="button" class="btn btn-secondary" data-skip="10" aria-label="Forward 10 seconds">+10s</button>
+                <button type="button" class="btn btn-secondary" data-end>Last 30s</button>
+                <label class="checkbox-row"><input type="checkbox" data-align> Align endings</label>
+                <label class="edition-volume">Volume <input type="range" min="0" max="1" step="0.05" value="1" data-volume></label>
+            </div>
+            <p class="form-hint" data-message role="status">Seek both files together. Choose which one to hear.</p>
+        </div>
+    </div>
+    <noscript>Enable JavaScript for synchronized playback.</noscript>
+{% endif %}
 <div class="edition-comparison">
     {% let file = current %}
     {% let label = "Current file" %}
     {% let part = "current" %}
-    <section class="rss-panel edition-file">
+    <section class="rss-panel edition-file" data-file="{{ part }}" data-id="{{ file.id }}">
         {% include "partials/system/edition_file.html" %}
         <form method="post" action="/system/edition-review/{{ file.id }}" hx-boost="false">
             <input type="hidden" name="decision" value="keep">
@@ -36,7 +80,7 @@
     {% for file in candidates %}
     {% let label = "Candidate" %}
     {% let part = "candidate" %}
-    <section class="rss-panel edition-file">
+    <section class="rss-panel edition-file" data-file="{{ part }}" data-id="{{ file.id }}">
         {% include "partials/system/edition_file.html" %}
         {% if file.meets_minimum %}
         <form method="post" action="/system/edition-review/{{ file.id }}" hx-boost="false"
@@ -60,6 +104,7 @@
         </form>
     </section>
     {% endfor %}
+</div>
 </div>
 {% endblock %}
 

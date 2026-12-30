@@ -118,6 +118,14 @@ Ryokan stops searching again automatically after three misgrabs for the same ser
 
 If you would rather decide yourself, turn off "Remove and blocklist detected misgrabs" under Settings, General. Downloads are then held in the client and listed on the Misgrabs tab until you restore or dismiss them.
 
+## How do I compare two cuts of an episode?
+
+Open **Review → Compare files**. Press **Play** or drag the timeline to seek both files together. For different runtimes, try **Align endings** to compare the same point before the credits. The clock above each video shows the time in that file. **Last 30s** jumps to the end of both files.
+
+Choose audio and subtitles under each video. **Listen** switches which file you hear. Preview choices only affect playback. Ryokan uses FFmpeg to prepare short previews on demand, so seeking may briefly pause both videos. Jellyfin is optional.
+
+**Keep current file and close review** closes the episode review. **Dismiss candidate** skips just that option. **Use this file** asks for confirmation and rechecks the replacement against your requirements. You can cancel without changing the files.
+
 ## I deleted an episode or series by accident
 
 Open **Library → Recycle Bin** or go to `/library/recycle`. **Restore** returns the copy and its companion files to their original location. It refuses to overwrite an existing file. If the replacement has a different name, you may end up with two copies. After restoring a whole folder, re-add the series from Search so Ryokan can track it again.
@@ -132,4 +140,4 @@ The reason explains how a file got into the bin. For older entries, **Inferred f
 
 ---
 
-*Last updated: 2026-12-23.*
+*Last updated: 2026-12-30.*

@@ -1,12 +1,11 @@
 //! Browser entry points for an exact episode edition review.
-use std::{path::Path, process::Stdio, time::Duration};
+use std::path::Path;
 
 use askama::Template;
 use axum::{
     Form,
-    body::Body,
     extract::{Path as UrlPath, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::StatusCode,
     response::{Html, IntoResponse, Response},
 };
 use axum_htmx::HxRequest;
@@ -15,16 +14,14 @@ use crate::{
     AppState,
     models::{config, edition_review as reviews, series},
     services::{
-        edition_review::{
-            checked_current, checked_paths, checked_source, comparison_token, matches_comparison,
-        },
+        edition_review::{checked_current, checked_source, comparison_token},
         media_info::{self, MediaInfo},
         media_requirements::Policy,
     },
 };
 
-const MAX_CLIP_BYTES: u64 = 4 << 20;
-static CLIP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+mod player;
+pub use player::preview;
 
 #[derive(Template)]
 #[template(path = "edition_review.html")]
@@ -53,7 +50,8 @@ struct Candidate {
     status: String,
     reason: String,
     comparison: String,
-    playable: bool,
+    seconds: f64,
+    tracks: player::Tracks,
     meets_minimum: bool,
 }
 
@@ -73,12 +71,13 @@ impl Candidate {
             status: "Current file changed or unavailable".into(),
             reason: String::new(),
             comparison: String::new(),
-            playable: false,
+            seconds: 0.0,
+            tracks: player::Tracks::default(),
             meets_minimum: false,
         }
     }
 
-    fn from_info(
+    async fn from_info(
         review: &reviews::Review,
         path: &Path,
         info: &MediaInfo,
@@ -114,7 +113,8 @@ impl Candidate {
                 String::new()
             },
             comparison: String::new(),
-            playable: info.duration_seconds.is_some_and(|seconds| seconds > 0.0),
+            seconds: player::duration(info),
+            tracks: player::Tracks::for_file(info, path).await,
             meets_minimum: policy.enabled && verdict.minimum_met,
         }
     }
@@ -296,15 +296,17 @@ async fn show(
         && let Ok(info) = media_info::inspect(&state.db, &path).await
         && info.identity.cache_key() == identity
     {
-        current = Candidate::from_info(&review, &path, &info, &policy, false);
+        current = Candidate::from_info(&review, &path, &info, &policy, false).await;
         current_changed = review.current_identity != identity;
         let rows = reviews::for_episode(&state.db, series.id, review.episode)
             .await
             .unwrap_or_default();
-        for receipt in rows
+        // Open the requested comparison first, even when a newer candidate
+        // has since been retained for the same episode.
+        let others = rows
             .into_iter()
-            .filter(|other| other.current_path == review.current_path)
-        {
+            .filter(|other| other.id != review.id && other.current_path == review.current_path);
+        for receipt in std::iter::once(review.clone()).chain(others) {
             // The first receipt already established this path and identity.
             // Older baselines still need to prove the current file's episode.
             if receipt.current_identity != identity
@@ -324,7 +326,7 @@ async fn show(
             if info.identity.cache_key() != receipt.source_identity {
                 continue;
             }
-            let mut candidate = Candidate::from_info(&receipt, &source, &info, &policy, true);
+            let mut candidate = Candidate::from_info(&receipt, &source, &info, &policy, true).await;
             candidate.comparison = comparison_token(&receipt, &identity);
             candidates.push(candidate);
             if candidates.len() == 5 {
@@ -336,7 +338,7 @@ async fn show(
         current.id = candidate.id;
         current.comparison = candidate.comparison.clone();
     } else {
-        current.playable = false;
+        current.seconds = 0.0;
     }
     let view = Page {
         page: "system",
@@ -537,176 +539,4 @@ pub async fn decide(
             )
         }
     }
-}
-
-#[derive(serde::Deserialize)]
-pub struct PreviewComparison {
-    comparison: Option<String>,
-}
-
-pub async fn preview(
-    State(state): State<AppState>,
-    UrlPath((id, part, sample)): UrlPath<(i64, String, String)>,
-    Query(input): Query<PreviewComparison>,
-    headers: HeaderMap,
-) -> Response {
-    if let Some(refused) = crate::handlers::auth::refuse_cross_site_get(&headers) {
-        return refused;
-    }
-    let source = match part.as_str() {
-        "candidate" => true,
-        "current" => false,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let Ok(_slot) = CLIP_SLOTS.try_acquire() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let Ok(Some(mut review)) = reviews::get_open(&state.db, id).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let (Ok(Some(cfg)), Ok(Some(series))) = tokio::join!(
-        config::get_config(&state.db),
-        series::get_by_id(&state.db, review.series_id),
-    ) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Ok((current_path, source_path, identity)) = checked_paths(&review, &cfg, &series).await
-    else {
-        return StatusCode::CONFLICT.into_response();
-    };
-    if !matches_comparison(&review, &identity, input.comparison.as_deref()) {
-        return StatusCode::CONFLICT.into_response();
-    }
-    review.current_identity = identity;
-    let (Ok(current_info), Ok(source_info)) = tokio::join!(
-        media_info::inspect(&state.db, &current_path),
-        media_info::inspect(&state.db, &source_path),
-    ) else {
-        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-    };
-    if current_info.identity.cache_key() != review.current_identity
-        || source_info.identity.cache_key() != review.source_identity
-    {
-        return StatusCode::CONFLICT.into_response();
-    }
-    let current_duration = current_info.duration_seconds.unwrap_or_default();
-    let source_duration = source_info.duration_seconds.unwrap_or_default();
-    let offset = match sample.as_str() {
-        "start" => (current_duration.min(source_duration) - 12.0).clamp(0.0, 60.0),
-        "end" => {
-            let duration = if source {
-                source_duration
-            } else {
-                current_duration
-            };
-            (duration - 30.0).max(0.0)
-        }
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    }
-    .floor()
-    .to_string();
-    let (path, info) = if source {
-        (source_path, source_info)
-    } else {
-        (current_path, current_info)
-    };
-    let Some(stream) = info
-        .video
-        .iter()
-        .find(|v| v.default)
-        .or_else(|| info.video.first())
-    else {
-        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-    };
-    let Ok(dir) = tempfile::tempdir() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let out = dir.path().join("preview.mp4");
-    let mut command = tokio::process::Command::new("ffmpeg");
-    command
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mpegts,avi,mpeg,flv,asf",
-            "-max_alloc",
-            "134217728",
-            "-threads",
-            "1",
-            "-ss",
-            &offset,
-            "-i",
-        ])
-        .arg(&path)
-        .args([
-            "-map",
-            &format!("0:{}", stream.index),
-            "-map",
-            "0:a:0?",
-            "-sn",
-            "-dn",
-            "-t",
-            "12",
-            "-filter_threads",
-            "1",
-            "-vf",
-            "scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2",
-            "-c:v",
-            "libx264",
-            "-threads",
-            "1",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
-            "-b:v",
-            "700k",
-            "-maxrate",
-            "900k",
-            "-bufsize",
-            "1800k",
-            "-c:a",
-            "aac",
-            "-ac",
-            "2",
-            "-b:a",
-            "96k",
-            "-movflags",
-            "+faststart",
-            "-fs",
-            "4194304",
-        ])
-        .arg(&out)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(25), command.status()).await
-    else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let Ok(size) = tokio::fs::metadata(&out).await.map(|meta| meta.len()) else {
-        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-    };
-    if !status.success()
-        || size == 0
-        || size > MAX_CLIP_BYTES
-        || review.check_files().await.is_err()
-    {
-        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-    }
-    let Ok(bytes) = tokio::fs::read(out).await else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    (
-        [
-            (header::CONTENT_TYPE, "video/mp4"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        Body::from(bytes),
-    )
-        .into_response()
 }
