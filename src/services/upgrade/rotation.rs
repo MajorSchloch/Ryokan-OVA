@@ -529,10 +529,9 @@ async fn retry_candidates(
         return Ok(Some(true));
     }
     if status.is_none() && check == rejected::Check::Scheduled {
-        sqlx::query("UPDATE episode_upgrade_outcomes SET checked_at=unixepoch()
-                WHERE series_id=? AND provider_id=? AND grab_id=? AND grabbed_at=? AND outcome='pack_retry_checked'")
-                .bind(sid).bind(row.anilist_id).bind(grab.id).bind(&grab.grabbed_at)
-                .execute(db).await.map_err(|e|e.to_string())?;
+        outcomes::record_pack_hold(db, row, grab)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     logger::info(
         db,

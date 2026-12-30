@@ -6,8 +6,8 @@ use sqlx::SqlitePool;
 
 use super::aliases::{SiblingRejectPrecompute, sibling_match_rejects};
 use super::{
-    MatchKind, SearchTarget, classify_match, infer_season_from_detail, is_media_filename,
-    normalize_title, part_cour_numbers, season_mismatch, token_set,
+    MatchKind, PackReason, SearchTarget, classify_match, infer_season_from_detail,
+    is_media_filename, normalize_title, part_cour_numbers, season_mismatch, token_set,
 };
 use crate::services::anilist::{AnimeDetail, MAX_PLAUSIBLE_EPISODES};
 use crate::services::nyaa::SearchResult;
@@ -173,10 +173,11 @@ fn complete_coverage(
     aliases: &[String],
     siblings: &SiblingRejectPrecompute,
     offset: i32,
-) -> Option<(Vec<i32>, Option<i32>, bool)> {
+) -> Result<(Vec<i32>, Option<i32>, bool), PackReason> {
     let count = detail
         .episodes
-        .filter(|n| (2..=MAX_PLAUSIBLE_EPISODES).contains(n))?;
+        .filter(|n| (2..=MAX_PLAUSIBLE_EPISODES).contains(n))
+        .ok_or(PackReason::Numbering)?;
     let expected_season = infer_season_from_detail(detail).max(1);
     let canonical = super::collect_aliases(detail);
     let own_parts: HashSet<_> = canonical
@@ -191,7 +192,10 @@ fn complete_coverage(
             continue;
         }
         let path = Path::new(name);
-        let filename = path.file_name()?.to_str()?;
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(PackReason::FileTitle)?;
         let lower = filename.to_ascii_lowercase();
         if !main_video_file(path, media::is_tv_format(&detail.format))
             || (crate::services::release_numbering::regular_episode_format(
@@ -201,12 +205,12 @@ fn complete_coverage(
         {
             continue;
         }
-        let span = media::parse_episode_span(&lower)?;
+        let span = media::parse_episode_span(&lower).ok_or(PackReason::FileNumber)?;
         if span.first != span.last || span.first < 1 || span.first > count {
-            return None;
+            return Err(PackReason::FileNumber);
         }
         if span.season.is_some_and(|s| s != expected_season) {
-            return None;
+            return Err(PackReason::OtherRelease);
         }
         if let Some(season) = span.season {
             seasons.insert(season);
@@ -218,14 +222,14 @@ fn complete_coverage(
         )
         .as_deref()
             == Some(std::slice::from_ref(&span.first));
-        for folder in path.parent()?.components() {
-            let folder = folder.as_os_str().to_str()?;
+        for folder in path.parent().ok_or(PackReason::FileTitle)?.components() {
+            let folder = folder.as_os_str().to_str().ok_or(PackReason::FileTitle)?;
             if season_mismatch(folder, expected_season) {
-                return None;
+                return Err(PackReason::OtherRelease);
             }
             let folder_parts = part_cour_numbers(folder);
             if !folder_parts.is_empty() && folder_parts != own_parts {
-                return None;
+                return Err(PackReason::OtherRelease);
             }
         }
         if !classify_match(
@@ -244,16 +248,16 @@ fn complete_coverage(
                 &SearchTarget::Episode(span.first),
             )
         {
-            return None;
+            return Err(PackReason::FileTitle);
         }
         if !numbers.insert(span.first) {
-            return None;
+            return Err(PackReason::Overlap);
         }
     }
     if numbers.iter().copied().ne(1..=count) || seasons.len() > 1 {
-        return None;
+        return Err(PackReason::Incomplete);
     }
-    Some((
+    Ok((
         numbers.into_iter().collect(),
         seasons.into_iter().next(),
         picker_compatible,
@@ -304,10 +308,16 @@ pub(crate) async fn entry_pack_proof(
     {
         return Err("Episode mapping: published pack does not name this exact release".into());
     }
-    let (episodes, source_season, _) =
-        complete_coverage(&published.files, detail, &aliases, &siblings, 0).ok_or(
-            "Episode mapping: published pack has missing, duplicate, or conflicting episode files",
-        )?;
+    let (episodes, source_season, _) = complete_coverage(
+        &published.files,
+        detail,
+        &aliases,
+        &siblings,
+        0,
+    )
+    .map_err(
+        |_| "Episode mapping: published pack has missing, duplicate, or conflicting episode files",
+    )?;
     NumberingContext::load(
         detail.id,
         detail.id_mal,
@@ -340,7 +350,6 @@ pub(super) async fn promote(
     automatic: bool,
     lookups: Option<&super::BatchLookups>,
 ) -> HashMap<String, ReleaseMapping> {
-    use super::PackReason;
     let window = lookups.and_then(|scope| scope.discovery.as_deref());
     let note = |row: &SearchResult, reason| {
         if let Some(scope) = lookups {
@@ -445,10 +454,14 @@ pub(super) async fn promote(
             )
         })
         .await;
-        let Ok(Some((episodes, source_season, picker_compatible))) = proof else {
-            note(candidate, PackReason::Numbering);
-            continue;
-        };
+        let (episodes, source_season, picker_compatible) =
+            match proof.unwrap_or(Err(PackReason::Unavailable)) {
+                Ok(coverage) => coverage,
+                Err(reason) => {
+                    note(candidate, reason);
+                    continue;
+                }
+            };
         // Fresh pickers still use their existing source-number projection.
         // Automatic grabs carry the explicit proven mapping instead.
         if !automatic && !picker_compatible {
@@ -511,7 +524,7 @@ mod tests {
                 .0,
             [1, 2, 3]
         );
-        for invalid in [
+        for (invalid, reason) in [
             valid[..2].to_vec(),
             [
                 valid[..2].to_vec(),
@@ -524,9 +537,19 @@ mod tests {
             (1..=3)
                 .map(|ep| format!("Quiet Horizon S02E{ep:02}.mkv"))
                 .collect(),
-        ] {
-            assert!(
-                complete_coverage(&invalid, &detail, &aliases, &siblings, 0).is_none(),
+        ]
+        .into_iter()
+        .zip([
+            PackReason::Incomplete,
+            PackReason::Incomplete,
+            PackReason::Overlap,
+            PackReason::FileTitle,
+            PackReason::FileNumber,
+            PackReason::OtherRelease,
+        ]) {
+            assert_eq!(
+                complete_coverage(&invalid, &detail, &aliases, &siblings, 0).unwrap_err(),
+                reason,
                 "{invalid:?}"
             );
         }
@@ -540,7 +563,7 @@ mod tests {
             ],
         ]
         .concat();
-        assert!(complete_coverage(&extras, &detail, &aliases, &siblings, 0).is_some());
+        assert!(complete_coverage(&extras, &detail, &aliases, &siblings, 0).is_ok());
     }
 
     #[test]
@@ -557,11 +580,11 @@ mod tests {
         let foreign: Vec<_> = (1..=3)
             .map(|ep| format!("Digimon Adventure - {ep:02}.mkv"))
             .collect();
-        assert!(complete_coverage(&foreign, &detail, &aliases, &siblings, 0).is_none());
+        assert!(complete_coverage(&foreign, &detail, &aliases, &siblings, 0).is_err());
         let own: Vec<_> = (1..=3)
             .map(|ep| format!("Digimon Adventure 02 - {ep:02}.mkv"))
             .collect();
-        assert!(complete_coverage(&own, &detail, &aliases, &siblings, 0).is_some());
+        assert!(complete_coverage(&own, &detail, &aliases, &siblings, 0).is_ok());
     }
 
     #[test]
@@ -581,7 +604,7 @@ mod tests {
                 .map(|ep| format!("{folder}/Quiet Horizon Part 2 - {ep:02}.mkv"))
                 .collect();
             assert_eq!(
-                complete_coverage(&names, &detail, &aliases, &siblings, 0).is_some(),
+                complete_coverage(&names, &detail, &aliases, &siblings, 0).is_ok(),
                 valid,
                 "{folder}"
             );

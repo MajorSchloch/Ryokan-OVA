@@ -404,6 +404,23 @@ async fn historical_holds_keep_reasons_separate_from_samples_and_pacing() {
 }
 
 #[tokio::test]
+async fn scheduled_pack_hold_explains_the_checked_slots() {
+    let db = in_memory_pool().await;
+    let id = seed_series(&db, 701, "Harbor Crossings").await;
+    add(
+        &db,
+        id,
+        outcomes::FINISHED,
+        "",
+        r#"{"checks":{"pack_retry_checked":[1,2,8,10,12,20]}}"#,
+    )
+    .await;
+    let html = render(&db, scoped(id), false).await;
+    assert!(html.contains("No alternate pack queued"));
+    assert!(html.contains("E01-E02, E08, E10, E12, E20"));
+}
+
+#[tokio::test]
 async fn pack_history_shows_structured_decisions_only_on_the_matching_release() {
     let db = in_memory_pool().await;
     let id = seed_series(&db, 701, "Harbor Crossings").await;
@@ -419,6 +436,8 @@ async fn pack_history_shows_structured_decisions_only_on_the_matching_release() 
                 {"id":42,"reason":"measuring","height":0,"group":"Alternate","mib":20480},
                 {"id":43,"reason":"budget","height":1080,"group":"https://PRIVATE/","mib":0},
                 {"id":44,"reason":"blocked","height":720,"group":"<script>PRIVATE","mib":0},
+                {"id":46,"reason":"file_number","height":1080,"group":"One","mib":20480},
+                {"id":47,"reason":"overlap","height":1080,"group":"Two","mib":10240},
                 {"id":45,"reason":"previous","height":1080,"group":"Old","mib":1000,"prior":[2,"subtitles"]}
             ],"omitted":3
         })
@@ -428,7 +447,9 @@ async fn pack_history_shows_structured_decisions_only_on_the_matching_release() 
     for boosted in [false, true] {
         let html = render(&db, scoped(id), boosted).await;
         for text in [
-            "Pack decisions (4)",
+            "Pack decisions (6)",
+            "Multiple files map to the same episode",
+            "A video filename does not give a clear episode number",
             "E02 · The replacement failed the selectable subtitle check.",
             "E01-E02, E08, E10, E12, E20",
             "Alternate · Unlabelled · 20.0 GiB",

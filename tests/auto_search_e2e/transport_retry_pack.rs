@@ -404,6 +404,7 @@ async fn automatic_decision(
 #[case::stopped_priorities_changed(&[8], "priority")]
 #[case::parent_disappears(&[8], "gone")]
 #[case::changed_on_restart(&[8], "restart")]
+#[case::unmarked_waits_for_exact_proof(&[1,2,8,10,12,20], "unmarked")]
 #[case::next_scheduled_window(&[1,2,8,10,12,20], "next")]
 #[case::previously_checked(&[1,2,8,10,12,20], "legacy")]
 #[case::rejected_selection(&[1,2,5,7,10,12], "retry")]
@@ -447,7 +448,7 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
     let title = "Harbor Crossings";
     let count = if case.starts_with("measure")
         || case.starts_with("unsafe_path")
-        || matches!(case, "next" | "legacy")
+        || matches!(case, "next" | "legacy" | "unmarked")
     {
         25
     } else {
@@ -817,6 +818,7 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
             || matches!(
                 case,
                 "subtitles"
+                    | "unmarked"
                     | "next"
                     | "legacy"
                     | "retry"
@@ -898,7 +900,14 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
     if case.starts_with("measure")
         || matches!(
             case,
-            "next" | "legacy" | "retry" | "historic" | "newer" | "cooldown" | "receipt"
+            "next"
+                | "legacy"
+                | "unmarked"
+                | "retry"
+                | "historic"
+                | "newer"
+                | "cooldown"
+                | "receipt"
         )
     {
         Box::pin(rejected_retry(
@@ -990,7 +999,12 @@ async fn rejected_retry(
     );
     second.view += 1;
     let mut rows = nyaa_row(&first.hash, first.view, &first.title, "40 GiB", 80);
-    let scheduled = matches!(case, "next" | "legacy");
+    if case == "unmarked" {
+        // This release needs a preliminary file-list check to recognize it as
+        // a pack, and a separate exact proof before a private transfer.
+        second.title = "[Alternate] Harbor Crossings (1080p)".into();
+    }
+    let scheduled = matches!(case, "next" | "legacy" | "unmarked");
     if scheduled || early {
         rows += &unmapped_packs(server, first.root, count).await;
     }
@@ -1063,6 +1077,19 @@ async fn rejected_retry(
                 .iter()
                 .all(|r| !r.url.path().starts_with("/download/"))
         );
+        if case == "unmarked" {
+            let detail: String = sqlx::query_scalar("SELECT detail FROM library_activity WHERE series_id=? AND action='Upgrade packs checked' ORDER BY id DESC LIMIT 1")
+                .bind(sid).fetch_one(&state.db).await.unwrap();
+            let report: Value = serde_json::from_str(&detail).unwrap();
+            assert!(
+                report["packs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|pack| pack["group"] == "Alternate" && pack["reason"] == "budget"),
+                "{detail}"
+            );
+        }
         if case == "legacy" {
             sqlx::query("DELETE FROM upgrade_pack_discovery")
                 .execute(&state.db)

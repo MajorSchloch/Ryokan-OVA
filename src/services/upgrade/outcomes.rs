@@ -47,7 +47,7 @@ impl Outcome {
 #[derive(Clone, Debug)]
 pub(crate) struct Status {
     pub provider_id: i64,
-    pub reason: &'static str,
+    pub reason: String,
     pub checked_at: DateTime<Utc>,
 }
 
@@ -139,11 +139,21 @@ pub(crate) fn import_reason(code: &str) -> Option<&'static str> {
 }
 
 impl Recorded {
-    fn reason(&self) -> &'static str {
-        if !self.imported
-            && let Some(reason) = self.import_rejection.as_deref().and_then(import_reason)
-        {
-            return reason;
+    fn reason(&self) -> String {
+        let rejection = self
+            .import_rejection
+            .as_deref()
+            .and_then(import_reason)
+            .filter(|_| !self.imported);
+        if self.outcome == "pack_retry_checked" {
+            let latest = "No alternate pack queued. Ryokan can retry on the next upgrade scan if the full selection is still eligible.";
+            return match rejection {
+                Some(why) => format!("{latest} Earlier pack rejected. {why}"),
+                None => latest.into(),
+            };
+        }
+        if let Some(reason) = rejection {
+            return reason.into();
         }
         match self.outcome.as_str() {
             "numbering_hold" => "Could not verify episode numbering for the candidate releases.",
@@ -163,9 +173,6 @@ impl Recorded {
             "pack_rejected" => {
                 "Another file failed verification. Ryokan kept the installed files and will check for another pack."
             }
-            "pack_retry_checked" => {
-                "Another file failed verification. No replacement was queued. The next upgrade scan can try again."
-            }
             "pack_failed" => "The receive-only transfer failed. The installed files were kept.",
             "queued" => match (self.grab_state.as_deref(), self.failure_reason.as_deref()) {
                 (_, Some("requirements_rejected")) => {
@@ -184,7 +191,7 @@ impl Recorded {
             },
             "no_candidate" => "No eligible replacement was found.",
             _ => "The upgrade result is unavailable.",
-        }
+        }.into()
     }
 }
 
@@ -236,13 +243,53 @@ pub(crate) const FINISHED: &str = "Automatic upgrade check finished";
 /// Only the final per-release result belongs in history. Early writes to
 /// episode_upgrade_outcomes are checkpoints for in-flight dispatches.
 pub(super) async fn record_history(db: &SqlitePool, series: &Series, outcomes: &[(i32, Outcome)]) {
-    use crate::models::library_activity::{self, Event};
     let mut checks = std::collections::BTreeMap::<_, Vec<i32>>::new();
     for &(episode, outcome) in outcomes {
         if episode > 0 {
             checks.entry(outcome.storage().0).or_default().push(episode);
         }
     }
+    append_history(db, series, checks).await;
+}
+
+/// Advance only the slots still owned by this exact attempt. Retain the old
+/// rejection and grab receipt for the next private retry.
+pub(super) async fn record_pack_hold(
+    db: &SqlitePool,
+    series: &Series,
+    grab: &GrabbedTorrent,
+) -> Result<(), sqlx::Error> {
+    let mut episodes: Vec<i32> = sqlx::query_scalar(
+        "UPDATE episode_upgrade_outcomes SET checked_at=unixepoch()
+         WHERE series_id=? AND provider_id=? AND grab_id=? AND grabbed_at=?
+           AND outcome='pack_retry_checked' AND episode IN (SELECT value FROM json_each(?))
+         RETURNING episode",
+    )
+    .bind(series.id)
+    .bind(series.anilist_id)
+    .bind(grab.id)
+    .bind(&grab.grabbed_at)
+    .bind(serde_json::json!(grab.episode_numbers).to_string())
+    .fetch_all(db)
+    .await?;
+    episodes.sort_unstable();
+    if !episodes.is_empty() {
+        append_history(
+            db,
+            series,
+            std::collections::BTreeMap::from([("pack_retry_checked", episodes)]),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+async fn append_history(
+    db: &SqlitePool,
+    series: &Series,
+    checks: std::collections::BTreeMap<&str, Vec<i32>>,
+) {
+    use crate::models::library_activity::{self, Event};
     if checks.is_empty() {
         return;
     }
@@ -372,9 +419,30 @@ mod tests {
                 rejected::checked(&mut db.acquire().await.unwrap(), &grab)
                     .await
                     .unwrap();
+                let retried = latest(&db, &[sid]).await.unwrap();
+                assert!(
+                    retried[&(sid, 2)]
+                        .reason
+                        .starts_with("No alternate pack queued.")
+                );
+                assert!(retried[&(sid, 2)].reason.contains("selectable subtitle"));
+                assert!(!retried[&(sid, 1)].reason.contains("subtitle"));
                 record(&db, &release, &[(2, Outcome::NoEligibleCandidate)])
                     .await
                     .unwrap();
+                record_pack_hold(&db, &release, &grab).await.unwrap();
+                let detail: String = sqlx::query_scalar(
+                    "SELECT detail FROM library_activity WHERE series_id=? AND action=?",
+                )
+                .bind(sid)
+                .bind(FINISHED)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&detail).unwrap(),
+                    serde_json::json!({"checks":{"pack_retry_checked":[1]}})
+                );
                 let mut targets = vec![
                     (SearchTarget::Episode(1), ClassificationResult::unknown()),
                     (SearchTarget::Episode(2), ClassificationResult::unknown()),

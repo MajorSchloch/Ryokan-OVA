@@ -19,7 +19,7 @@ pub(crate) struct Resolver {
     catalogue: OnceCell<Result<BTreeMap<i64, AnimeDetail>, String>>,
     evidence: Mutex<InterpretationCache>,
     publications: Mutex<PublicationCache>,
-    deferred: std::sync::atomic::AtomicBool,
+    deferred: std::sync::Mutex<BTreeSet<String>>,
 }
 
 async fn catalogue(db: &SqlitePool) -> Result<BTreeMap<i64, AnimeDetail>, String> {
@@ -374,10 +374,14 @@ impl Resolver {
         ))
     }
 
+    pub(crate) fn deferred_publication(&self, hash: &str) -> bool {
+        self.deferred.lock().unwrap().contains(hash)
+    }
+
     // Only real publication attempts can move a candidate behind its peers.
     // Repeated visits to the same manifest and budget holds never count.
     pub(crate) async fn spent_window(&self, include_uncapped: bool) -> Vec<String> {
-        if !include_uncapped && !self.deferred.load(std::sync::atomic::Ordering::Relaxed) {
+        if !include_uncapped && self.deferred.lock().unwrap().is_empty() {
             return Vec::new();
         }
         let mut hashes: Vec<_> = self
@@ -399,8 +403,7 @@ impl Resolver {
             return result.clone();
         }
         if publications.len() >= MAX_PUBLICATIONS {
-            self.deferred
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.deferred.lock().unwrap().insert(hash.to_owned());
             return Err(fail(
                 "automatic source evidence budget reached; source remains on hold",
             ));

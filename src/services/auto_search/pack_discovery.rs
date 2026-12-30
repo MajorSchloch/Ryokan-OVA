@@ -165,7 +165,19 @@ impl BatchLookups {
         let mut spent = self.upgrade_proofs(false).spent_window(private).await;
         spent.extend(self.upgrade_proofs(true).spent_window(private).await);
         spent.extend(window.early.spent_window(private).await);
-        spent.extend(window.unmarked.lock().unwrap().iter().cloned());
+        // Recognizing an unmarked pack is only a preliminary check. If it
+        // then ran out of exact proof slots, refreshing its age here would
+        // put it behind the same advertised packs on every retry. Failed
+        // preliminary checks still rotate, as do all real proof attempts.
+        spent.extend(
+            window
+                .unmarked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|hash| !self.upgrade_proofs(false).deferred_publication(hash))
+                .cloned(),
+        );
         // A private job can also exhaust the separate native inspection limit
         // on cached proofs. Its next inspection window must advance regardless.
         if spent.is_empty() && self.retry.is_none() {
