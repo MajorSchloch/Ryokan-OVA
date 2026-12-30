@@ -262,8 +262,11 @@ async fn authenticated_preview_tracks_timeline_and_stale_reviews() {
     assert!(pcm.status.success());
     let samples: Vec<_> = pcm
         .stdout
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_le_bytes)
         .collect();
     let hz = samples.windows(2).filter(|s| s[0] <= 0 && s[1] > 0).count();
     assert!(
