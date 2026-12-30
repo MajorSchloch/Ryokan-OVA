@@ -121,7 +121,7 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             files[match.AniListId] = [match.File with { Number = 1, End = 1 }];
         }
 
-        var (route, routeLabel) = DisplayRoute(guide, assignments, releases, id =>
+        var (route, routeLabel, fills) = DisplayRoute(guide, assignments, releases, entry, id =>
             files.TryGetValue(id, out var found) && found.Count > 0
             && NativeViewBuilder.HasProvider(byNumber[assignments[id]], id));
         string? AbsentReason(GuideRelease release) =>
@@ -206,7 +206,7 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             }
         }
 
-        var playback = WatchRoute.For(route, Files, availability, AbsentReason);
+        var playback = WatchRoute.For(route, Files, availability, AbsentReason, fills);
         var index = playback.Next?.ItemId is Guid id
             ? Array.FindIndex(route.ToArray(), release => Files(release).Any(file => file.Id == id))
             : -1;
@@ -224,17 +224,19 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
                 && route.Count > 0 ? transitions.GetValueOrDefault(route[^1].AniListId) : null);
     }
 
-    internal static (IReadOnlyList<GuideRelease> Route, string? Label) DisplayRoute(FranchiseGuide guide,
+    internal static (IReadOnlyList<GuideRelease> Route, string? Label, GapFill[]? Fills) DisplayRoute(FranchiseGuide guide,
         IReadOnlyDictionary<int, int> assignments, IReadOnlyDictionary<int, GuideRelease> releases,
-        Func<int, bool>? visible = null)
+        NativeRegistration group, Func<int, bool>? visible = null)
     {
         IReadOnlyList<GuideRelease> route = guide.Route.Count > 0 ? guide.Route : [releases[guide.Owner]];
         if ((assignments.Count == 1 || !route.Any(r => assignments.ContainsKey(r.AniListId)))
             && guide.LocalSeasons(assignments.Keys.Select(id => releases[id])) is { Length: > 0 } local)
-            return (local, "In this library");
+            return (local, "In this library", null);
+        if (GuideSequence.Recovered(group, visible) is { } recovered)
+            return (recovered, "Watch sequence", group.GapFills);
         if (GuideSequence.Extend(guide, assignments, releases, visible) is { } sequence)
-            return (sequence, "Watch sequence");
-        return (route, guide.Route.Count > 0 ? guide.RouteLabel : "Release order");
+            return (sequence, "Watch sequence", null);
+        return (route, guide.Route.Count > 0 ? guide.RouteLabel : "Release order", null);
     }
 
     // Branch membership and premiere dates alone never establish placement.
