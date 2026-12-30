@@ -1,13 +1,22 @@
-<h3>{{ label }}</h3>
+<h3>{{ label }}{% if part == "candidate" && candidates.len() > 1 %} <span data-candidate-number></span>{% endif %}</h3>
 <p class="edition-filename">{{ file.name }}</p>
-{% if file.playable %}
-<div class="edition-player">
-    <video controls preload="none" playsinline aria-label="{{ label }} preview" hidden></video>
-    <div class="edition-preview-buttons">
-        <button class="btn btn-secondary" type="button" data-edition-sample="/system/edition-review/{{ file.id }}/preview/{{ part }}/start?comparison={{ file.comparison }}">Preview start</button>
-        <button class="btn btn-secondary" type="button" data-edition-sample="/system/edition-review/{{ file.id }}/preview/{{ part }}/end?comparison={{ file.comparison }}">Preview end</button>
-    </div>
-    <p role="status" class="form-hint" hidden></p>
+{% if file.seconds > 0.0 %}
+<div class="edition-tracks" hidden>
+    <fieldset>
+        <legend>Audio</legend>
+        {% for track in file.tracks.audio %}
+        <label><input type="radio" name="audio-{{ part }}-{{ file.id }}" data-audio value="{{ track.id }}"{% if loop.first %} checked{% endif %}><span>{{ track.label }}</span></label>
+        {% endfor %}
+        {% if file.tracks.audio.is_empty() %}<span>No audio</span>{% endif %}
+    </fieldset>
+    <fieldset>
+        <legend>Subtitles</legend>
+        <label><input type="radio" name="subtitle-{{ part }}-{{ file.id }}" data-subtitle value="" checked><span>Off</span></label>
+        {% for track in file.tracks.subtitles %}
+        <label><input type="radio" name="subtitle-{{ part }}-{{ file.id }}" data-subtitle{% if track.image %} data-image{% endif %} value="{{ track.id }}"><span>{{ track.label }}</span></label>
+        {% endfor %}
+    </fieldset>
+    <p class="form-hint" role="status" data-caption-message hidden></p>
 </div>
 {% endif %}
 <dl class="edition-facts">

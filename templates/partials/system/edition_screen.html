@@ -1,0 +1,15 @@
+<div class="edition-screen" data-screen="{{ part }}" data-id="{{ file.id }}" data-duration="{{ file.seconds }}"
+    data-preview="/system/edition-review/{{ file.id }}/preview/{{ part }}/start?comparison={{ file.comparison }}">
+    <div class="edition-screen-heading">
+        <strong>{{ label }}<span data-number></span></strong>
+        <span class="edition-timing"><span data-clock>0:00</span> / {{ file.duration }}</span>
+        <button type="button" class="btn btn-secondary btn-sm" data-listen aria-label="Listen to {{ label }}" aria-pressed="false"{% if file.tracks.audio.is_empty() || file.seconds <= 0.0 %} disabled{% endif %}>
+            <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" width="16" height="16"><path d="M2 7h3l5-4v14l-5-4H2Z"/><path d="M13 6q4 4 0 8M16 3q6 7 0 14"/></svg>
+            <span>Listen</span>
+        </button>
+    </div>
+    <div class="edition-frame">
+        <video playsinline preload="auto" muted aria-label="{{ label }} preview"></video>
+        <span data-overlay>{% if file.seconds > 0.0 %}Ready to compare{% else %}Preview unavailable{% endif %}</span>
+    </div>
+</div>

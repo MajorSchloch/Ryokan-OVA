@@ -1,67 +1,430 @@
-// Explicit playback downloads one bounded preview. Native controls seek
-// the local blob, so a browser does not request another server encode.
-ryokanRegisterPageInit('episode-edition-review', (() => {
-    let root;
-    let page;
-
-    async function load(event) {
-        const button = event.target.closest('button[data-edition-sample]');
-        if (!button) return;
-        const player = button.closest('.edition-player');
-        const video = player.querySelector('video');
-        const status = player.querySelector('[role=status]');
-        const buttons = player.querySelectorAll('button');
-        if (video.dataset.sample === button.dataset.editionSample) {
-            video.play().catch(() => video.focus());
-            return;
+// Both files use the same timeline. Only the visible pair and at most
+// one section ahead per file are decoded. No file paths leave the server.
+(() => {
+    const clock = seconds => {
+        const s = Math.floor(seconds);
+        return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    };
+    async function media(url, type, signal) {
+        const response = await fetch(url, { signal, redirect: 'error' });
+        if (response.status === 409 || response.status === 404) {
+            throw new Error('Review or file changed. Reload this comparison.');
         }
-        buttons.forEach(item => item.disabled = true);
-        status.hidden = false;
-        status.textContent = 'Preparing preview…';
-        const signal = page.signal;
+        if (!response.ok || response.headers.get('Content-Type') !== type) {
+            throw new Error('Preview unavailable. Retry or select another track.');
+        }
+        return response.blob();
+    }
+
+    // The browser parses WebVTT from the full episode once per selection.
+    // Rebase overlapping cues onto each local MP4, including cues already
+    // in progress at the seek point. Never insert subtitle text as HTML.
+    async function parseCues(blob, signal) {
+        const loader = document.createElement('video');
+        const track = document.createElement('track');
+        track.src = URL.createObjectURL(blob);
         try {
-            const response = await fetch(button.dataset.editionSample, {signal});
-            if (response.status === 409) {
-                status.textContent = 'A file changed. Reload this comparison before trying again.';
-                return;
-            }
-            if (!response.ok || response.headers.get('Content-Type') !== 'video/mp4') {
-                throw new Error('Preview unavailable');
-            }
-            const clip = await response.blob();
-            if (signal.aborted) return;
-            if (video.src) URL.revokeObjectURL(video.src);
-            video.src = URL.createObjectURL(clip);
-            video.dataset.sample = button.dataset.editionSample;
-            video.hidden = false;
-            status.textContent = 'Preview ready.';
-            video.play().catch(() => video.focus());
-        } catch (error) {
-            if (!signal.aborted) {
-                status.textContent = 'Preview unavailable. The file details are still available.';
-            }
+            await ready(track, 'load', signal, () => {
+                loader.append(track);
+                track.track.mode = 'hidden';
+            });
+            return Array.from(track.track.cues, c => ({start: c.startTime, end: c.endTime, text: c.text}));
         } finally {
-            buttons.forEach(item => item.disabled = false);
+            track.remove();
+            URL.revokeObjectURL(track.src);
         }
     }
 
-    return {
-        check: () => !!document.querySelector('.edition-comparison'),
-        mount() {
-            root = document.querySelector('.edition-comparison');
-            page = new AbortController();
-            root.addEventListener('click', load);
-        },
-        unmount() {
-            page.abort();
-            root.removeEventListener('click', load);
-            root.querySelectorAll('video[src]').forEach(video => {
-                video.pause();
-                URL.revokeObjectURL(video.src);
+    function ready(element, event, signal, start) {
+        return new Promise((resolve, reject) => {
+            signal.throwIfAborted();
+            const cleanup = new AbortController();
+            const options = {signal: cleanup.signal};
+            const timer = setTimeout(fail, 15000);
+            function finish() {
+                clearTimeout(timer);
+                cleanup.abort();
+            }
+            function fail() {
+                finish();
+                reject(new Error('Preview could not be decoded. Retry or change tracks.'));
+            }
+            element.addEventListener(event, () => { finish(); resolve(); }, options);
+            element.addEventListener('error', fail, options);
+            signal.addEventListener('abort', fail, options);
+            start();
+        });
+    }
+
+    function mount(root) {
+        const find = selector => root.querySelector(selector);
+        const stage = find('.edition-stage');
+        if (!stage) return;
+        const segment = Number(root.dataset.segment);
+        // A container may outlast its last frame by a few milliseconds.
+        // Never request an empty tail or seek back into the previous segment.
+        const endTolerance = 0.05;
+        const play = find('[data-play]');
+        const seek = find('[data-seek]');
+        const align = find('[data-align]');
+        const volume = find('[data-volume]');
+        const message = find('[data-message]');
+        const lifetime = new AbortController();
+        const on = (el, event, fn) => el.addEventListener(event, fn, {signal: lifetime.signal});
+        const screens = Array.from(root.querySelectorAll('[data-screen]'), (el,index) => {
+            const file = find('[data-file="' + el.dataset.screen + '"][data-id="' + el.dataset.id + '"]');
+            const video = el.querySelector('video');
+            if (index && root.querySelector('[data-candidate]')) {
+                el.querySelector('[data-number]').textContent = ' ' + index;
+                file.querySelector('[data-candidate-number]').textContent = index;
+            }
+            return {
+                el, file, video, duration: Number(el.dataset.duration), offset: 0,
+                listen: el.querySelector('[data-listen]'), overlay: el.querySelector('[data-overlay]'),
+                time: el.querySelector('[data-clock]'), captions: video.addTextTrack('subtitles'),
+                cues: [], loading: null, ahead: null, url: null, key: null
+            };
+        });
+        let pair, audible, length, position = 0, base = 0, frame;
+        let playing = false, started = false, seeking = false, pending = null;
+
+        function updateCues(side) {
+            const track = side.captions;
+            track.mode = 'hidden';
+            for (const cue of Array.from(track.cues)) track.removeCue(cue);
+            const start = base + side.offset;
+            for (const cue of side.cues) {
+                if (cue.end > start && cue.start < start + segment) {
+                    track.addCue(new VTTCue(Math.max(0, cue.start - start), cue.end - start, cue.text));
+                }
+            }
+            track.mode = 'showing';
+            // Chromium can leave a newly inserted cue at time zero inactive
+            // until the first time update when the user is paused.
+            if (track.cues.length && side.video.paused && side.video.readyState >= 2 &&
+                !side.video.seeking && side.video.currentTime === 0) {
+                side.video.currentTime = 0.001;
+            }
+        }
+        async function subtitles(side) {
+            side.loading?.abort();
+            const control = new AbortController();
+            side.loading = control;
+            const input = side.file.querySelector('[data-subtitle]:checked');
+            const status = side.file.querySelector('[data-caption-message]');
+            status.hidden = true;
+            side.cues = [];
+            updateCues(side);
+            if (!input.value || input.hasAttribute('data-image')) return;
+            status.hidden = false;
+            status.textContent = 'Loading subtitles…';
+            try {
+                const url = endpoint(side);
+                url.pathname = url.pathname.replace('/start', '/captions');
+                url.searchParams.set('subtitle', input.value);
+                const blob = await media(url, 'text/vtt', control.signal);
+                const cues = await parseCues(blob, control.signal);
+                control.signal.throwIfAborted();
+                if (!cues.length) throw new Error('No readable subtitle cues. Choose another track.');
+                side.cues = cues;
+                updateCues(side);
+                status.hidden = true;
+            } catch (error) {
+                if (!control.signal.aborted) {
+                    status.textContent = 'Subtitles unavailable. ' + error.message;
+                    side.file.querySelector('[data-subtitle][value=""]').checked = true;
+                }
+            }
+        }
+        function endpoint(side) {
+            // The token binds both sides. A candidate switch also changes
+            // the current file's review ID and comparison token.
+            const url = new URL(pair[1].el.dataset.preview, location.href);
+            if (side === pair[0]) url.pathname = url.pathname.replace('/candidate/', '/current/');
+            return url;
+        }
+        function urlFor(side, start) {
+            const url = endpoint(side);
+            url.searchParams.set('at', (start + side.offset).toFixed(3));
+            const audio = side.file.querySelector('[data-audio]:checked');
+            const image = side.file.querySelector('[data-image]:checked');
+            if (audio) url.searchParams.set('audio', audio.value);
+            if (image) url.searchParams.set('subtitle', image.value);
+            return url.href;
+        }
+        function clearAhead(side) {
+            side.ahead?.control.abort();
+            side.ahead = null;
+        }
+        function release(side) {
+            side.video.pause();
+            side.video.removeAttribute('src');
+            side.video.load();
+            if (side.url) URL.revokeObjectURL(side.url);
+            side.url = side.key = null;
+        }
+        function preload(side) {
+            const next = base + segment;
+            if (next >= length - endTolerance || next + side.offset >= side.duration - endTolerance) return;
+            const key = urlFor(side, next);
+            if (side.ahead?.key === key) return;
+            clearAhead(side);
+            const control = new AbortController();
+            const data = media(key, 'video/mp4', control.signal).catch(() => null);
+            side.ahead = {key, control, data};
+        }
+        async function prepare(side, signal) {
+            const {video, overlay} = side;
+            if (!side.duration || position + side.offset >= side.duration ||
+                (base > 0 && base + side.offset >= side.duration - endTolerance)) {
+                clearAhead(side);
+                release(side);
+                overlay.hidden = false;
+                overlay.textContent = side.duration ? 'End of file' : 'Preview unavailable';
+                return;
+            }
+            const key = urlFor(side, base);
+            if (key !== side.key) {
+                overlay.hidden = false;
+                overlay.textContent = 'Preparing…';
+                const ahead = side.ahead;
+                if (ahead?.key !== key) clearAhead(side);
+                let blob = ahead?.key === key ? await ahead.data : null;
+                signal.throwIfAborted();
+                side.ahead = null;
+                if (!blob) blob = await media(key, 'video/mp4', signal);
+                signal.throwIfAborted();
+                release(side);
+                side.url = URL.createObjectURL(blob);
+                await ready(video, 'loadeddata', signal, () => { video.src = side.url; });
+                signal.throwIfAborted();
+                side.key = key;
+            }
+            const target = Math.min(position - base, Math.max(0, video.duration - 0.04));
+            if (Math.abs(video.currentTime - target) > 0.015 || video.seeking) {
+                await ready(video, 'seeked', signal, () => { video.currentTime = target; });
+            }
+            signal.throwIfAborted();
+            updateCues(side);
+            overlay.hidden = true;
+        }
+
+        function listen(side) {
+            audible = side;
+            for (const s of pair) {
+                const selected = audible === s && !s.listen.disabled;
+                s.video.muted = !selected || Number(volume.value) === 0;
+                s.video.volume = Number(volume.value);
+                s.listen.setAttribute('aria-pressed', String(selected));
+                s.listen.querySelector('span').textContent = selected ? 'Listening' : 'Listen';
+            }
+        }
+        function display(seconds) {
+            seek.value = seconds;
+            seek.setAttribute('aria-valuetext', clock(seconds) + ' of ' + clock(length));
+            find('[data-position]').textContent = clock(seconds);
+            for (const s of pair) s.time.textContent = clock(Math.min(s.duration, seconds + s.offset));
+        }
+        function setPlaying(value) {
+            playing = value;
+            play.querySelector('span').textContent = playing ? 'Pause' : 'Play';
+            play.querySelector('path').setAttribute('d', playing ? 'M3 1h4v14H3ZM10 1h4v14h-4Z' : 'M3 1L15 8L3 15Z');
+        }
+        function pauseBoth() {
+            cancelAnimationFrame(frame);
+            for (const side of pair) side.video.pause();
+        }
+        function stop() {
+            pauseBoth();
+            setPlaying(false);
+        }
+        function tick() {
+            if (!playing || pending || seeking) return;
+            const live = pair.filter(s => s.key && !s.video.ended);
+            if (!live.length || live[0].video.currentTime >= segment) {
+                if (base + segment >= length - endTolerance) {
+                    stop();
+                    position = length;
+                    display(position);
+                    message.textContent = 'End of comparison.';
+                } else {
+                    move(base + segment);
+                }
+                return;
+            }
+            const lead = live[0].video;
+            position = Math.min(base + lead.currentTime, length);
+            for (const s of pair) {
+                if (s.key && s.video.ended) {
+                    s.overlay.hidden = false;
+                    s.overlay.textContent = 'End of file';
+                } else if (live.includes(s) && s.video !== lead && !s.video.seeking
+                    && Math.abs(lead.currentTime - s.video.currentTime) > 0.12) {
+                    s.video.currentTime = lead.currentTime;
+                }
+                if (position >= base + segment / 2) preload(s);
+            }
+            if (Math.abs(Number(seek.value) - position) >= 0.1) display(position);
+            frame = requestAnimationFrame(tick);
+        }
+        async function move(to) {
+            seeking = false;
+            pauseBoth();
+            pending?.abort();
+            pending = new AbortController();
+            const {signal} = pending;
+            started = true;
+            position = Math.max(0, Math.min(to, Math.max(0, length - endTolerance)));
+            base = Math.floor(position / segment) * segment;
+            display(position);
+            message.textContent = 'Preparing comparison…';
+            try {
+                await Promise.all(pair.map(s => prepare(s, signal)));
+                signal.throwIfAborted();
+                if (playing) {
+                    listen(audible);
+                    await Promise.all(pair.filter(s => s.key).map(s => s.video.play()));
+                    signal.throwIfAborted();
+                }
+                pending = null;
+                message.textContent = align.checked ? 'Endings aligned. Each clock shows its file time.' : 'Both files follow the same timeline.';
+                if (playing) frame = requestAnimationFrame(tick);
+            } catch (error) {
+                if (signal.aborted) return;
+                pending.abort();
+                pending = null;
+                stop();
+                for (const s of pair) {
+                    if (!s.overlay.hidden && s.duration) s.overlay.textContent = 'Paused';
+                }
+                message.textContent = error.name === 'NotAllowedError' ? 'Press Play to continue.' :
+                    error.name === 'Error' ? error.message : 'Playback failed. Press Play to retry.';
+            }
+        }
+
+        function timeline() {
+            const durations = pair.map(s => s.duration);
+            align.disabled = durations.includes(0) || durations[0] === durations[1];
+            if (align.disabled) align.checked = false;
+            length = align.checked ? Math.min(...durations) : Math.max(...durations);
+            for (const s of pair) s.offset = align.checked ? s.duration - length : 0;
+            seek.max = length;
+            find('[data-length]').textContent = clock(length);
+            stage.hidden = length <= 0;
+            display(Math.min(position, length));
+        }
+        function choose(candidate) {
+            if (pair?.[1] === candidate) return;
+            if (pair) {
+                stop();
+                pending?.abort();
+                pending = null;
+                for (const s of pair) {
+                    s.loading?.abort();
+                    clearAhead(s);
+                    release(s);
+                }
+            }
+            pair = [screens[0], candidate];
+            for (const s of screens) {
+                s.el.hidden = s.file.hidden = !pair.includes(s);
+                const tracks = s.file.querySelector('.edition-tracks');
+                if (tracks) tracks.hidden = false;
+            }
+            for (const btn of root.querySelectorAll('[data-candidate]')) {
+                btn.setAttribute('aria-pressed', String(candidate.el.dataset.id === btn.dataset.candidate));
+            }
+            listen(pair.find(s => !s.listen.disabled));
+            timeline();
+            for (const s of pair) {
+                const input = s.file.querySelector('[data-subtitle]:checked');
+                if (input?.value) subtitles(s);
+            }
+            if (started && length) move(position);
+        }
+        for (const side of screens) {
+            on(side.listen, 'click', () => listen(side));
+            on(side.file, 'change', event => {
+                if (event.target.matches('[data-subtitle]')) {
+                    subtitles(side);
+                    const image = event.target.hasAttribute('data-image');
+                    if (!image && !side.image) return;
+                    side.image = image;
+                } else if (event.target.matches('[data-audio]')) {
+                    listen(side);
+                } else return;
+                clearAhead(side);
+                if (started) move(position);
             });
+        }
+        for (const btn of root.querySelectorAll('[data-candidate]')) {
+            on(btn, 'click', () => choose(screens.find(s => s.el.dataset.screen === 'candidate' && s.el.dataset.id === btn.dataset.candidate)));
+        }
+        if (find('.edition-choices')) find('.edition-choices').hidden = false;
+        choose(screens[1]);
+        on(play, 'click', () => {
+            if (playing) {
+                stop();
+                return;
+            }
+            setPlaying(true);
+            move(position >= length ? 0 : position);
+        });
+        on(seek, 'input', () => {
+            seeking = true;
+            pending?.abort();
+            pending = null;
+            pauseBoth();
+            display(Number(seek.value));
+        });
+        const commitSeek = () => {
+            if (seeking) move(Number(seek.value));
+        };
+        on(seek, 'change', commitSeek);
+        on(seek, 'blur', commitSeek);
+        on(seek, 'pointercancel', commitSeek);
+        on(align, 'change', () => {
+            const remaining = length - position;
+            timeline();
+            if (started) move(length - remaining);
+        });
+        on(volume, 'input', () => listen(audible));
+        for (const button of root.querySelectorAll('[data-skip]')) {
+            on(button, 'click', () => move(position + Number(button.dataset.skip)));
+        }
+        on(find('[data-end]'), 'click', () => {
+            align.checked = !align.disabled;
+            timeline();
+            move(length - 30);
+        });
+        on(root, 'submit', stop);
+        on(window, 'pagehide', stop);
+        return () => {
+            stop();
+            pending?.abort();
+            lifetime.abort();
+            for (const s of screens) {
+                s.loading?.abort();
+                clearAhead(s);
+                release(s);
+            }
+        };
+    }
+
+    // A boosted visit can replace one review directly with another.
+    const host = document.querySelector('.edition-review');
+    if (host) {
+        window.ryokanCloseComparison?.();
+        window.ryokanCloseComparison = mount(host);
+    }
+    ryokanRegisterPageInit('episode-edition-review', {
+        check: () => !!document.querySelector('.edition-review'),
+        unmount() {
+            window.ryokanCloseComparison?.();
+            delete window.ryokanCloseComparison;
         },
-    };
-})());
+    });
+})();
 
 // Native decision forms redirect immediately. Attach the existing progress
 // toast on the next page while the owned task applies the decision.
