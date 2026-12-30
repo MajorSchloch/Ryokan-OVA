@@ -11,10 +11,16 @@ public sealed record CounterRoute(string? Title, string[] OptionalBefore,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Missing = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OutsideGuide = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? GuideTitle = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Waiting = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Waiting = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? MissingReason = null);
 
 public sealed partial class FranchiseLibrary
 {
+    private static bool HasAttachment(NativeRegistration group, GuideRelease release) =>
+        release.SpecialSource is not null || group.Layout.Seasons.Any(s =>
+            s.IsSpecials && s.Videos.Any(v => v.SpecialAniListId == release.AniListId))
+        || group.Features?.Any(f => f.ReleaseId == release.AniListId) == true;
+
     // Match Jellyfin's GetEpisodes result before Companion applies its queue
     // filter. Folder order alone misses aired specials and late additions.
     private static Episode[] PlayAllEpisodes(Series series, User user) =>
@@ -110,10 +116,11 @@ public sealed partial class FranchiseLibrary
                 if (!attached.Contains(next.AniListId) && target.Video.Number > 1) title += $" · Episode {target.Video.Number}";
             }
 
-            var expected = route.SkipWhile(r => r.AniListId != id).Skip(1)
-                .FirstOrDefault(r => !r.Optional && (saved.ContainsKey(r.AniListId)
-                    || WatchRoute.Slots(r, [], availability).Any()));
+            var upcoming = route.SkipWhile(r => r.AniListId != id).Skip(1).Where(r => !r.Optional);
+            var expected = upcoming.FirstOrDefault(r => saved.ContainsKey(r.AniListId)
+                || WatchRoute.Slots(r, [], availability).Any());
             string? missing = null;
+            string? missingReason = null;
             string? waiting = null;
             string? guideTitle = null;
             if (expected is not null && next?.AniListId != expected.AniListId)
@@ -131,12 +138,16 @@ public sealed partial class FranchiseLibrary
                 {
                     // A hidden attachment can be identified on the video
                     // alone. Its absence from this viewer's query is not a gap.
-                    if (expected.SpecialSource is null && !group.Layout.Seasons.Any(s =>
-                            s.IsSpecials && s.Videos.Any(v => v.SpecialAniListId == expected.AniListId))
-                        && group.Features?.Any(f => f.ReleaseId == expected.AniListId) != true)
+                    if (!HasAttachment(group, expected))
                     {
-                        var number = availability.Monitored(expected.AniListId).FirstOrDefault(1);
-                        Gap(number, availability.Status(expected.AniListId, number));
+                        var reason = availability.AbsentReason(guide, expected);
+                        if (reason is { Missing: false }) waiting = $"{reason.Label} · {name}";
+                        else if (reason is not null)
+                        {
+                            missing = name;
+                            missingReason = reason.Label;
+                        }
+                        else Gap(1, availability.Status(expected.AniListId, 1));
                     }
                 }
                 else if (parents.ContainsKey(local.Number))
@@ -145,10 +156,16 @@ public sealed partial class FranchiseLibrary
                     else if (!local.Videos.Any(v => v.Number == 1)) Gap(1, availability.Status(expected.AniListId, 1));
                 }
             }
+            // An explicitly skipped release is informative, never a hold.
+            if (missing is null && waiting is null && guideTitle is null && upcoming.FirstOrDefault() is { } skipped
+                && skipped != expected && !HasAttachment(group, skipped)
+                && availability.AbsentReason(guide, skipped) is { } reasonSkipped)
+                waiting = $"{reasonSkipped.Label} · {names.Label(skipped)}";
             if (next is null && missing is null && waiting is null && guideTitle is null) continue;
             var optional = expected is null ? [] : Between(guide, current, expected)
                 .Where(r => r != next && Visible(r)).Select(names.Label).ToArray();
-            result[id] = new(title, optional, missing, next is { Optional: false } && !route.Contains(next), guideTitle, waiting);
+            result[id] = new(title, optional, missing, next is { Optional: false } && !route.Contains(next), guideTitle, waiting,
+                missingReason);
         }
         return result;
     }

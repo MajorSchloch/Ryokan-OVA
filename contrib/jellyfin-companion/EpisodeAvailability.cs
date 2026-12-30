@@ -148,6 +148,40 @@ internal sealed class EpisodeAvailability(Dictionary<int, IReadOnlyDictionary<in
             ? states.Where(pair => pair.Value != "unmonitored").Select(pair => pair.Key).Order()
             : [];
 
+    internal sealed record Absence(string Label, bool Missing = false);
+
+    // Only describe an absent release, never one hidden by the viewer's
+    // permissions. A catalog entry can exist without a Ryokan library row.
+    internal Absence? AbsentReason(FranchiseGuide guide, GuideRelease release)
+    {
+        if (release.SpecialSource is not null) return null;
+        if (release.SourceProviderId is null && release.Alias is null && guide.MetadataReleaseIds is not null
+            && guide.FranchiseId.StartsWith("ryokan:", StringComparison.Ordinal))
+            return new("Not added to Ryokan", Missing: true);
+        var total = release.Episodes ?? (release.Format == ReleaseFormat.Movie ? 1 : (int?)null);
+        for (var n = 1; n <= (total ?? 1) && n <= MaxEpisode; n++)
+        {
+            var status = Status(release.AniListId, n);
+            if (status == "unmonitored") continue;
+            // Stale transfer states still block the queue, but no longer
+            // establish why the file isn't available.
+            if (!fresh || status is null) return null;
+            var label = status switch
+            {
+                "upcoming" => "Upcoming",
+                "required" => "Monitored, no file yet",
+                _ => Reason(status).TrimEnd('.')
+            };
+            // A transfer for the first missing episode need not cover its
+            // neighbours. Scope the text to that episode for mixed seasons.
+            if (total is null or > MaxEpisode || n > 1 || Enumerable.Range(1, total.Value)
+                .Any(i => Status(release.AniListId, i) != status))
+                label = $"Episode {n} · {label}";
+            return new(label, Missing: status == "required");
+        }
+        return total is > 0 and <= MaxEpisode ? new("Unmonitored") : null;
+    }
+
     // A real grouped file wins over an in-flight upgrade. The downloader's
     // state, even "complete", is never evidence that a new file can play.
     internal static bool Playable(NativeRegistration group, Episode item) =>

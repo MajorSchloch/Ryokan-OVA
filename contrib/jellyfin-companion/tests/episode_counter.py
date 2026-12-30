@@ -136,6 +136,28 @@ def run(args, root, container, base):
     harbor = {e["IndexNumber"]: e["Id"] for e in app.items("Episode", ParentId=series["Harbor"])}
     counter(harbor[1], 204)
 
+    def publish_bridge(status, age=0, alias=missing["alias"]):
+        publish_availability(container, media, {
+            "schemaVersion": 1, "kind": "ryokan-availability", "generatedAt": int(time.time()) - age,
+            "releases": [dict(sourceProviderId=981010, alias=alias, episodes={"1": status})]})
+        guide = overview(tide)["guide"]
+        row, gap = guide["route"][:2]
+        assert counter(film_id)["afterSeason"] == row["afterSeason"]
+        assert row["afterSeason"]["title"] == "On the Horizon"
+        return gap.get("availability"), row["afterSeason"]
+
+    for status, reason in [("pending", "Download or import pending"),
+                           ("validating", "Awaiting verification or import"),
+                           ("held", "Import held for review"),
+                           ("unmonitored", "Unmonitored")]:
+        label, after = publish_bridge(status)
+        assert label == reason and after["waiting"] == reason + " · Low Tide · Special", after
+    label, after = publish_bridge("required")
+    assert label == after["missingReason"] == "Monitored, no file yet"
+    for bad in [dict(age=600), dict(alias="Unrelated")]:
+        label, after = publish_bridge("pending", **bad)
+        assert not label and "waiting" not in after and "missingReason" not in after
+
     publish_availability(container, media, {
         "schemaVersion": 1, "kind": "ryokan-availability", "generatedAt": int(time.time()),
         "releases": [dict(sourceProviderId=981010, alias=missing["alias"], episodes={"1": "upcoming"})],
@@ -144,7 +166,8 @@ def run(args, root, container, base):
     airing = dict(episode=3, at=None, date="2099-07-12")
     waiting = counter(film_id)["afterSeason"]
     assert waiting == dict(title="On the Horizon", optionalBefore=[],
-                           waiting="Low Tide · Special · This episode has not aired yet."), waiting
+                           waiting="Upcoming · Low Tide · Special"), waiting
+    assert overview(tide)["guide"]["route"][1]["availability"] == "Upcoming"
     assert waiting == overview(tide)["guide"]["route"][0]["afterSeason"]
     assert overview(north)["summary"] == dict(available=14, total=16, upcoming=2, label="Voyage",
                                                releases=2, nextAiring=airing)
