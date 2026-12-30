@@ -10,7 +10,14 @@ use tower::ServiceExt;
 
 fn generate(path: &Path, seconds: u32) {
     let captions = path.with_extension("txt");
-    std::fs::write(&captions, "1\n00:00:00,000 --> 00:00:16,000\nFirst dialogue\n\n2\n00:00:17,000 --> 00:00:21,000\nNext line\n").unwrap();
+    std::fs::write(
+        &captions,
+        "1\n00:00:00,000 --> 00:00:16,000\nFirst dialogue\n\n\
+         2\n00:00:17,000 --> 00:00:21,000\nNext line\n\n\
+         3\n00:00:31,940 --> 00:00:32,250\nBoundary\n\n\
+         4\n00:00:34,500 --> 00:00:35,900\nLate dialogue\n",
+    )
+    .unwrap();
     let result = std::process::Command::new("ffmpeg")
         .args([
             "-nostdin",
@@ -82,6 +89,92 @@ async fn get_url(router: &Router, cookie: &str, path: &str) -> Response {
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn caption_windows_respect_silence_container_time_and_format_restrictions() {
+    if !std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let video = base.join("Clip 'with spaces'.mkv");
+    let text = base.join("captions.srt");
+    std::fs::write(
+        &text,
+        "1\n00:00:02,000 --> 00:00:05,000\nHello\n\n2\n00:01:40,000 --> 00:01:44,000\nGoodbye\n",
+    )
+    .unwrap();
+    let result = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=64x64:r=2:d=120",
+            "-f",
+            "srt",
+            "-i",
+        ])
+        .arg(&text)
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:s",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-g",
+            "4",
+            "-c:s",
+            "ass",
+            "-output_ts_offset",
+            "5",
+        ])
+        .arg(&video)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    async fn extract(video: &Path, at: f64) -> std::process::Output {
+        let temp = tempfile::tempdir().unwrap();
+        caption_window(temp.path(), video, 5.0, at)
+            .await
+            .unwrap()
+            .args(["-map", "0:1", "-c:s", "webvtt", "-f", "webvtt", "pipe:1"])
+            .stdout(Stdio::piped())
+            .output()
+            .await
+            .unwrap()
+    }
+    let silent = extract(&video, 42.0).await;
+    assert!(silent.status.success());
+    assert_eq!(String::from_utf8(silent.stdout).unwrap().trim(), "WEBVTT");
+    let later = extract(&video, 101.0).await;
+    assert!(later.status.success());
+    let cues = String::from_utf8(later.stdout).unwrap();
+    assert!(
+        cues.contains("01:40.000 --> 01:44.000") && cues.contains("Goodbye"),
+        "{cues}"
+    );
+
+    // Only the generated outer manifest can use the concat demuxer.
+    let nested = base.join("nested.mkv");
+    std::fs::rename(video, base.join("source.mkv")).unwrap();
+    std::fs::write(&nested, "ffconcat version 1.0\nfile source.mkv\n").unwrap();
+    assert!(!extract(&nested, 101.0).await.status.success());
 }
 
 #[tokio::test]
@@ -230,6 +323,7 @@ async fn authenticated_preview_tracks_timeline_and_stale_reviews() {
         ("at=-1", StatusCode::RANGE_NOT_SATISFIABLE),
         ("at=NaN", StatusCode::RANGE_NOT_SATISFIABLE),
         ("at=38", StatusCode::RANGE_NOT_SATISFIABLE),
+        ("at=0&seconds=999", StatusCode::BAD_REQUEST),
         ("at=0&audio=3", StatusCode::BAD_REQUEST),
         ("at=0&subtitle=1", StatusCode::BAD_REQUEST),
     ] {
@@ -274,6 +368,52 @@ async fn authenticated_preview_tracks_timeline_and_stale_reviews() {
         "Expected second track (880 Hz), got {hz}"
     );
     let caption_url = format!("{page}/preview/current/captions?comparison={token}&subtitle=");
+    for (args, status) in [
+        ("3&at=-1", StatusCode::RANGE_NOT_SATISFIABLE),
+        ("3&at=NaN", StatusCode::RANGE_NOT_SATISFIABLE),
+        ("3&at=40", StatusCode::RANGE_NOT_SATISFIABLE),
+        ("2&at=8", StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            get_url(&app, &cookie, &format!("{caption_url}{args}"))
+                .await
+                .status(),
+            status
+        );
+    }
+    let response = get_url(&app, &cookie, &format!("{caption_url}3&at=0")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let text = to_bytes(response.into_body(), MAX_CLIP_BYTES as usize)
+        .await
+        .unwrap();
+    let first = std::str::from_utf8(&text).unwrap();
+    assert!(
+        first.contains("First dialogue")
+            && first.contains("Boundary")
+            && !first.contains("Late dialogue"),
+        "{first}"
+    );
+    let response = get_url(&app, &cookie, &format!("{caption_url}3&at=18.25")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = to_bytes(response.into_body(), MAX_CLIP_BYTES as usize)
+        .await
+        .unwrap();
+    let later = std::str::from_utf8(&text).unwrap();
+    // At 18.25 the cue that started at 17 is still on screen. Absolute
+    // timestamps must agree even if the demuxer sought to an earlier keyframe.
+    let next = |track: &str| {
+        track
+            .lines()
+            .find(|line| line.starts_with("00:17."))
+            .map(str::to_string)
+    };
+    assert!(
+        later.contains("Late dialogue") && later.contains("Next line"),
+        "{later}"
+    );
+    assert!(next(first).is_some());
+    assert_eq!(next(first), next(later));
     let external = sidecar_id(&current, &sidecar).await.unwrap();
     for (track, line) in [("3", "Next line"), (&external[..], "Guten Morgen")] {
         let response = get_url(&app, &cookie, &format!("{caption_url}{track}")).await;
@@ -294,6 +434,12 @@ async fn authenticated_preview_tracks_timeline_and_stale_reviews() {
         StatusCode::CONFLICT
     );
     std::fs::write(&review.source_path, b"different file").unwrap();
+    assert_eq!(
+        get_url(&app, &cookie, &format!("{caption_url}3&at=0"))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
     assert_eq!(
         get_url(&app, &cookie, &format!("{video}&at=0"))
             .await

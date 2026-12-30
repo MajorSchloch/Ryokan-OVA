@@ -1,6 +1,6 @@
 //! Read-only playback of a verified pair. The browser requests short MP4
-//! segments on a shared timeline and loads text cues once per track.
-use std::{path::Path, process::Stdio, time::Duration};
+//! segments on a shared timeline and overlapping windows of embedded text.
+use std::{os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration};
 
 use axum::{
     body::Body,
@@ -19,7 +19,9 @@ use crate::{
 };
 
 const MAX_CLIP_BYTES: u64 = 4 << 20;
-pub(super) const SEGMENT_SECONDS: u32 = 12;
+pub(super) const SEGMENT_SECONDS: u32 = 8;
+pub(super) const CAPTION_SECONDS: u32 = SEGMENT_SECONDS * 4;
+const VIDEO_FORMATS: &str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mpegts,avi,mpeg,flv,asf";
 static CLIP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 #[derive(Default)]
@@ -142,11 +144,12 @@ impl Tracks {
 pub struct PreviewComparison {
     comparison: Option<String>,
     at: Option<f64>,
+    seconds: Option<u32>,
     audio: Option<u32>,
     subtitle: Option<String>,
 }
 
-fn ffmpeg(input: &Path, offset: Option<f64>, sidecar: bool) -> Command {
+fn ffmpeg(formats: &str) -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
         "-nostdin",
@@ -155,22 +158,13 @@ fn ffmpeg(input: &Path, offset: Option<f64>, sidecar: bool) -> Command {
         "-protocol_whitelist",
         "file",
         "-format_whitelist",
-        if sidecar {
-            "srt,ass,webvtt"
-        } else {
-            "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mpegts,avi,mpeg,flv,asf"
-        },
+        formats,
         "-max_alloc",
         "134217728",
         "-threads",
         "1",
     ]);
-    if let Some(at) = offset {
-        cmd.arg("-ss").arg(format!("{at:.3}"));
-    }
-    cmd.arg("-i")
-        .arg(input)
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -181,6 +175,7 @@ fn segment(
     path: &Path,
     info: &MediaInfo,
     at: f64,
+    seconds: u32,
     audio: Option<u32>,
     image: Option<u32>,
 ) -> Result<Command, StatusCode> {
@@ -193,7 +188,8 @@ fn segment(
         .find(|v| v.default)
         .or_else(|| info.video.first())
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    let mut cmd = ffmpeg(path, Some(at), false);
+    let mut cmd = ffmpeg(VIDEO_FORMATS);
+    cmd.arg("-ss").arg(format!("{at:.3}")).arg("-i").arg(path);
     let scale = "scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2";
     if let Some(index) = image {
         if !info
@@ -240,7 +236,7 @@ fn segment(
         "-sn",
         "-dn",
         "-t",
-        &SEGMENT_SECONDS.to_string(),
+        &seconds.to_string(),
         "-map_metadata",
         "-1",
         "-map_chapters",
@@ -250,7 +246,7 @@ fn segment(
         "-threads",
         "1",
         "-preset",
-        "veryfast",
+        "superfast",
         "-pix_fmt",
         "yuv420p",
         "-b:v",
@@ -271,11 +267,56 @@ fn segment(
     Ok(cmd)
 }
 
+// Output -t can read all the way to the next subtitle packet on a sparse
+// track. A single input with an outpoint stops on video packets too. Only
+// the fixed filename below is parsed as ffconcat syntax. The inner demuxer
+// is restricted to regular media, even if the file itself is a playlist.
+async fn caption_window(
+    dir: &Path,
+    path: &Path,
+    origin: f64,
+    at: f64,
+) -> Result<Command, StatusCode> {
+    let from = (at - 12.0).max(0.0);
+    let start = origin + from;
+    // A video's DTS can cross the outpoint just before the final
+    // interleaved subtitle. Read a tail but only advertise the inner window.
+    let end = origin + at + f64::from(CAPTION_SECONDS) + 2.0;
+    let manifest = dir.join("window.ffconcat");
+    tokio::fs::symlink(path, dir.join("media"))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::fs::write(&manifest, format!(
+        "ffconcat version 1.0\nfile media\noption format_whitelist {VIDEO_FORMATS}\noption protocol_whitelist file\ninpoint {start:.6}\noutpoint {end:.6}\n"
+    )).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    // The concat demuxer subtracts its inpoint. Restore episode time, not
+    // the first keyframe's timestamp, including when playback is aligned.
+    let mut cmd = ffmpeg("concat");
+    cmd.args([
+        "-copyts",
+        "-itsoffset",
+        &format!("{from:.6}"),
+        "-f",
+        "concat",
+        // Required for the two fixed inner whitelist options.
+        "-safe",
+        "0",
+        "-i",
+    ])
+    .arg(manifest);
+    Ok(cmd)
+}
+
 async fn captions<'a>(
+    dir: &Path,
     path: &Path,
     info: &'a MediaInfo,
     id: &str,
+    at: Option<f64>,
 ) -> Result<(Command, Option<&'a Path>), StatusCode> {
+    if at.is_some_and(|t| !t.is_finite() || t < 0.0 || t >= duration(info)) {
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+    }
     for sub in info
         .subtitles
         .iter()
@@ -285,11 +326,21 @@ async fn captions<'a>(
             if index.to_string() != id {
                 continue;
             }
-            (ffmpeg(path, None, false), None, format!("0:{index}"))
+            let cmd = if let Some(at) = at {
+                caption_window(dir, path, info.start_seconds, at).await?
+            } else {
+                // Older clients expect the full text track.
+                let mut cmd = ffmpeg(VIDEO_FORMATS);
+                cmd.arg("-i").arg(path);
+                cmd
+            };
+            (cmd, None, format!("0:{index}"))
         } else if let Some(file) = sub.path.as_deref().map(Path::new)
             && sidecar_id(path, file).await.as_deref() == Some(id)
         {
-            (ffmpeg(file, None, true), Some(file), "0:s:0".to_string())
+            let mut cmd = ffmpeg("srt,ass,webvtt");
+            cmd.arg("-i").arg(file);
+            (cmd, Some(file), "0:s:0".to_string())
         } else {
             continue;
         };
@@ -379,10 +430,13 @@ pub async fn preview(
     } else {
         (&current_path, &current_info)
     };
-    let dir = tempfile::tempdir().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let (mut command, sidecar, mime, filename) = if sample == "captions" {
         let id = input.subtitle.as_deref().ok_or(StatusCode::BAD_REQUEST)?;
-        let (command, sidecar) = captions(path, info, id).await?;
+        let (command, sidecar) = captions(dir.path(), path, info, id, input.at).await?;
         (command, sidecar, "text/vtt", "subtitles.vtt")
     } else {
         // Keep old start/end bookmarks. The new timeline supplies an absolute offset.
@@ -401,8 +455,14 @@ pub async fn preview(
             .map(str::parse::<u32>)
             .transpose()
             .map_err(|_| StatusCode::BAD_REQUEST)?;
+        // Pages already open during an update still advance by 12 seconds.
+        let seconds = match input.seconds {
+            None | Some(12) => 12,
+            Some(SEGMENT_SECONDS) => SEGMENT_SECONDS,
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
         (
-            segment(path, info, at, input.audio, image)?,
+            segment(path, info, at, seconds, input.audio, image)?,
             None,
             "video/mp4",
             "preview.mp4",
