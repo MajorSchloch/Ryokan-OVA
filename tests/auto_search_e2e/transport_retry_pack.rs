@@ -60,6 +60,12 @@ fn pack_with_data(
 ) -> (Source, Vec<u8>) {
     let names: Vec<_> = (1..=count)
         .map(|n| match quality {
+            Some(label) if id == 2025 && count > 25 => {
+                format!(
+                    "[{group}]{}_-_{n:02}_(Dual Audio_10bit_BD{label}_x265).mkv",
+                    title.replace(' ', "_")
+                )
+            }
             Some(label) => format!("[{group}] {title} - {n:02} [{label}].mkv"),
             None => format!("[{group}]_{title}_Ep{n:02}_(1A2B3C4D).mkv"),
         })
@@ -404,6 +410,8 @@ async fn automatic_decision(
 #[case::stopped_priorities_changed(&[8], "priority")]
 #[case::parent_disappears(&[8], "gone")]
 #[case::changed_on_restart(&[8], "restart")]
+#[case::unmarked_with_redirected_special(&[1,2,8,10,12,20], "redirect")]
+#[case::unmarked_waits_for_exact_proof(&[1,2,8,10,12,20], "unmarked")]
 #[case::next_scheduled_window(&[1,2,8,10,12,20], "next")]
 #[case::previously_checked(&[1,2,8,10,12,20], "legacy")]
 #[case::rejected_selection(&[1,2,5,7,10,12], "retry")]
@@ -443,21 +451,25 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
             | "restart"
     );
     let _gate = ENV_LOCK.lock().await;
-    let id = 99_839;
+    // Curated source 2025 sends absolute episode 26 to entry 4182.
+    let id = if case == "redirect" { 2025 } else { 99_839 };
     let title = "Harbor Crossings";
     let count = if case.starts_with("measure")
         || case.starts_with("unsafe_path")
-        || matches!(case, "next" | "legacy")
+        || matches!(case, "next" | "legacy" | "unmarked" | "redirect")
     {
         25
     } else {
         12
     };
-    let (source, metainfo) = if case.starts_with("unsafe_path") {
+    let (mut source, metainfo) = if case.starts_with("unsafe_path") {
         pack_with_data(id, title, "Fixture", count, None, None, "Harbor: Crossings")
     } else {
         sized_torrent_fixture(id, title, "Fixture", count)
     };
+    if case == "redirect" {
+        source.entries.push((4182, "Harbor Extra".into(), 1, 25));
+    }
     let server = MockServer::start().await;
     serve(
         &server,
@@ -615,7 +627,6 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
         request
     );
     let original_hash = source.hash.clone();
-    let mut source = source;
     let mut dir = dir;
     let mut request = request;
     let mut grab = grab.clone();
@@ -817,6 +828,8 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
             || matches!(
                 case,
                 "subtitles"
+                    | "unmarked"
+                    | "redirect"
                     | "next"
                     | "legacy"
                     | "retry"
@@ -898,7 +911,15 @@ async fn stranded_pack_upgrade_only_receives_verified_slots(
     if case.starts_with("measure")
         || matches!(
             case,
-            "next" | "legacy" | "retry" | "historic" | "newer" | "cooldown" | "receipt"
+            "next"
+                | "legacy"
+                | "unmarked"
+                | "redirect"
+                | "retry"
+                | "historic"
+                | "newer"
+                | "cooldown"
+                | "receipt"
         )
     {
         Box::pin(rejected_retry(
@@ -983,18 +1004,47 @@ async fn rejected_retry(
         first.root,
         "Harbor Crossings",
         "Alternate",
-        count,
+        count + u8::from(case == "redirect"),
         (!measure).then_some("1080p"),
         early.then_some(&header),
         "Harbor Crossings",
     );
     second.view += 1;
     let mut rows = nyaa_row(&first.hash, first.view, &first.title, "40 GiB", 80);
-    let scheduled = matches!(case, "next" | "legacy");
+    if case == "unmarked" {
+        // This release needs a preliminary file-list check to recognize it as
+        // a pack, and a separate exact proof before a private transfer.
+        second.title = "[Alternate] Harbor Crossings (1080p)".into();
+    }
+    let extra = if case == "redirect" {
+        // Two titles but no explicit batch marker. A higher-seeded copy
+        // has one more file outside every known numbering domain.
+        let mut extra = sized_torrent_fixture(first.root, "Harbor Crossings", "Extra", count + 2).0;
+        extra.view += 2;
+        for (pack, group) in [(&mut second, "Alternate"), (&mut extra, "Extra")] {
+            pack.title = format!(
+                "[{group}] Harbor Crossings | Harbor Crossings [Dual Audio 10bit BD1080p][HEVC-x265]"
+            );
+        }
+        rows += &nyaa_row(&extra.hash, extra.view, &extra.title, "42 GiB", 85);
+        Mock::given(method("GET"))
+            .and(path(format!("/view/{}", extra.view)))
+            .respond_with(ResponseTemplate::new(200).set_body_string(published_page(
+                &extra,
+                &extra.hash,
+                &extra.files,
+            )))
+            .mount(server)
+            .await;
+        Some(extra)
+    } else {
+        None
+    };
+    let scheduled = matches!(case, "next" | "legacy" | "unmarked");
     if scheduled || early {
         rows += &unmapped_packs(server, first.root, count).await;
     }
-    if !scheduled {
+    if !scheduled && case != "redirect" {
         automatic_decision(state, &second, &server.uri()).await;
     }
     if measure {
@@ -1063,6 +1113,19 @@ async fn rejected_retry(
                 .iter()
                 .all(|r| !r.url.path().starts_with("/download/"))
         );
+        if case == "unmarked" {
+            let detail: String = sqlx::query_scalar("SELECT detail FROM library_activity WHERE series_id=? AND action='Upgrade packs checked' ORDER BY id DESC LIMIT 1")
+                .bind(sid).fetch_one(&state.db).await.unwrap();
+            let report: Value = serde_json::from_str(&detail).unwrap();
+            assert!(
+                report["packs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|pack| pack["group"] == "Alternate" && pack["reason"] == "budget"),
+                "{detail}"
+            );
+        }
         if case == "legacy" {
             sqlx::query("DELETE FROM upgrade_pack_discovery")
                 .execute(&state.db)
@@ -1091,6 +1154,25 @@ async fn rejected_retry(
     }
     let pending = grabbed_torrents::get_all_pending(&state.db).await.unwrap();
     let requests = server.received_requests().await.unwrap();
+    if let Some(extra) = extra {
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.url.path() == format!("/view/{}", extra.view))
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path() != format!("/download/{}.torrent", extra.view))
+        );
+        let saved: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM source_numbering_decisions WHERE info_hash=?")
+                .bind(&extra.hash)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(saved, 0);
+    }
     if matches!(case, "newer" | "cooldown" | "receipt") {
         assert!(
             pending.is_empty() && requests.is_empty(),

@@ -11,6 +11,7 @@ fn decision(code: &str) -> Option<&'static str> {
         "no_candidate" => "No eligible release",
         "numbering_hold" => "Unverified episode numbering",
         "source_hold" => "Unverified source or selection",
+        "pack_retry_checked" => "No alternate pack queued",
         "pack_occupied" => "Pack already in client",
         "source_metadata_retry" => "Waiting for pack metadata",
         "unavailable" => "Source unavailable",

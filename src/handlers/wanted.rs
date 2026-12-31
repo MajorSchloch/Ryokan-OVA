@@ -178,7 +178,7 @@ fn attach_upgrade_outcomes(
             } else if let Some(status) = status {
                 (
                     "Last automatic upgrade check",
-                    status.reason,
+                    status.reason.as_str(),
                     Some(status.checked_at),
                 )
             } else {

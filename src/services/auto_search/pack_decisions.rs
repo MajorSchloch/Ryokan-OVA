@@ -30,6 +30,12 @@ pub(crate) enum Reason {
     Identity,
     OtherRelease,
     Numbering,
+    FileTitle,
+    FileNumber,
+    Incomplete,
+    Overlap,
+    Competing,
+    MissingIdentity,
     Changed,
     Budget,
     Unavailable,
@@ -62,6 +68,14 @@ impl Reason {
             Self::Score => "Below the custom format score threshold.",
             Self::Identity => "Could not confirm the title, season or release date.",
             Self::OtherRelease => "Source evidence points to another release.",
+            Self::FileTitle => "A video filename could not be matched to the full release title.",
+            Self::FileNumber => {
+                "A video filename does not give a clear episode number for this release."
+            }
+            Self::Incomplete => "The file list does not cover every episode in this release.",
+            Self::Overlap => "Multiple files map to the same episode.",
+            Self::Competing => "More than one release or numbering scheme fits the files.",
+            Self::MissingIdentity => "No cached release matches the titles in the file list.",
             Self::Numbering => "Could not prove a unique episode mapping from the file list.",
             Self::Changed => "Saved source evidence changed. A new match is required.",
             Self::Budget => "Deferred to a later scan. This scan reached its file list limit.",
@@ -97,7 +111,25 @@ impl Reason {
             Self::Budget
         } else if error.contains("changed") {
             Self::Changed
-        } else if error.contains("another release")
+        } else if error.contains("source has no cached canonical identity") {
+            Self::MissingIdentity
+        } else if error.contains("multiple valid source roots")
+            || error.contains("relative/reset numbering also fits")
+        {
+            Self::Competing
+        } else if error.contains("overlap a canonical episode") {
+            Self::Overlap
+        } else if error.contains("no strict title/episode boundary")
+            || error.contains("file has no identifiable episode number")
+            || error.contains("conflicting episode evidence")
+        {
+            Self::FileNumber
+        } else if error.contains("does not name the full canonical source root")
+            || error.contains("full source title does not match the canonical root identity")
+        {
+            Self::FileTitle
+        } else if error.contains("another Part/Cour source")
+            || error.contains("another release")
             || error.contains("another entry")
             || error.contains("another source season")
             || error.contains("different entry")
@@ -184,6 +216,26 @@ impl BatchLookups {
         let key = listing_key(row).to_ascii_lowercase();
         let mut rows = audit.0.lock().unwrap();
         if let Some(record) = rows.get_mut(&key) {
+            // A promotion may supply a plain mapping even though exact proof
+            // was deferred or failed. Retain the actual cause for this retry.
+            if self.retry.is_some()
+                && matches!(reason, Reason::Waiting | Reason::PrivateProof)
+                && matches!(
+                    record.reason,
+                    Reason::Budget
+                        | Reason::FileTitle
+                        | Reason::FileNumber
+                        | Reason::Incomplete
+                        | Reason::Overlap
+                        | Reason::Competing
+                        | Reason::MissingIdentity
+                        | Reason::OtherRelease
+                        | Reason::Changed
+                        | Reason::Unavailable
+                )
+            {
+                return;
+            }
             // A repeated alias or a later slot must not turn a selected
             // source into a rejection. Other phases refine earlier holds.
             if !matches!(

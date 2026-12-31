@@ -19,7 +19,7 @@ pub(crate) struct Resolver {
     catalogue: OnceCell<Result<BTreeMap<i64, AnimeDetail>, String>>,
     evidence: Mutex<InterpretationCache>,
     publications: Mutex<PublicationCache>,
-    deferred: std::sync::atomic::AtomicBool,
+    deferred: std::sync::Mutex<BTreeSet<String>>,
 }
 
 async fn catalogue(db: &SqlitePool) -> Result<BTreeMap<i64, AnimeDetail>, String> {
@@ -202,6 +202,66 @@ pub(crate) async fn project(
 }
 
 impl Resolver {
+    /// A listing with no batch marker can include a complete season and
+    /// absolute numbers redirected to another entry. Use the same hash-checked
+    /// page as discovery. Never synthesize an entry-relative mapping by
+    /// dropping the extra files.
+    pub(crate) async fn prove_redirected_pack(
+        &self,
+        db: &SqlitePool,
+        detail: &AnimeDetail,
+        candidate: &nyaa::SearchResult,
+        published: nyaa::PublishedFiles,
+    ) -> Result<Option<ReleaseMapping>, String> {
+        let hash = normalized_hash(&candidate.info_hash)?;
+        let url = nyaa::view_page_url(&candidate.link)
+            .ok_or_else(|| fail("missing file list publication"))?;
+        let source = resolve_published(db, self.catalogue(db).await?, published, &hash).await?;
+        let owner = detail.id;
+        let count = detail.episodes.unwrap_or_default();
+        let domain = source.domain();
+        if domain.root_anilist_id != owner
+            || !domain
+                .entries
+                .iter()
+                .any(|entry| entry.anilist_id == owner && entry.episodes == Some(count))
+            || source
+                .excluded_files()
+                .iter()
+                .any(|f| f.kind == automatic::ExclusionKind::OutsideFiniteDomain)
+        {
+            return Ok(None);
+        }
+        let mut redirected = false;
+        for file in source.assignments() {
+            if file.source_first != file.source_last {
+                return Ok(None);
+            }
+            if file.target_anilist_id == owner {
+                if file.source_first != file.target_first {
+                    return Ok(None);
+                }
+            } else if file.source_first > count {
+                redirected = true;
+            } else {
+                return Ok(None);
+            }
+        }
+        if !redirected {
+            return Ok(None);
+        }
+        let Some(proof) = project(source, vec![owner], Vec::new(), url).await?.pop() else {
+            return Ok(None);
+        };
+        if proof.episodes().into_iter().ne(1..=count) {
+            return Ok(None);
+        }
+        // As with apply(), later scoring and dispatch revalidate the exact
+        // saved source. A conflicting review always wins over a fresh guess.
+        let saved = crate::models::source_numbering::save_automatic(db, &proof).await?;
+        ReleaseMapping::from_bound_source(&saved.proof).map(Some)
+    }
+
     pub(crate) async fn prove_named_pack(
         &self,
         db: &SqlitePool,
@@ -374,10 +434,14 @@ impl Resolver {
         ))
     }
 
+    pub(crate) fn deferred_publication(&self, hash: &str) -> bool {
+        self.deferred.lock().unwrap().contains(hash)
+    }
+
     // Only real publication attempts can move a candidate behind its peers.
     // Repeated visits to the same manifest and budget holds never count.
     pub(crate) async fn spent_window(&self, include_uncapped: bool) -> Vec<String> {
-        if !include_uncapped && !self.deferred.load(std::sync::atomic::Ordering::Relaxed) {
+        if !include_uncapped && self.deferred.lock().unwrap().is_empty() {
             return Vec::new();
         }
         let mut hashes: Vec<_> = self
@@ -399,8 +463,7 @@ impl Resolver {
             return result.clone();
         }
         if publications.len() >= MAX_PUBLICATIONS {
-            self.deferred
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.deferred.lock().unwrap().insert(hash.to_owned());
             return Err(fail(
                 "automatic source evidence budget reached; source remains on hold",
             ));
