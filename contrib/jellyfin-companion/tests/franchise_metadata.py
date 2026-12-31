@@ -31,8 +31,8 @@ def run(args, root, container, base):
 
     def png(color):
         docker("exec", container, "/usr/lib/jellyfin-ffmpeg/ffmpeg", "-hide_banner", "-loglevel", "error",
-               "-f", "lavfi", "-i", f"color=c={color}:s=200x300", "-frames:v", "1", "/media/image.png")
-        image = media / "image.png"
+               "-f", "lavfi", "-i", f"color=c={color}:s=200x300", "-frames:v", "1", f"/media/{color}.png")
+        image = media / f"{color}.png"
         data = image.read_bytes()
         image.unlink()
         return data

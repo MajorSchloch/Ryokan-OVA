@@ -121,7 +121,8 @@ public sealed partial class NativeFranchiseMigration
                 }
                 if (!indexChanged && series.HasImage(ImageType.Primary) && series.HasImage(ImageType.Backdrop)) continue;
                 if (Unchanged() is not { } target || ReadTitleFile(path) != text) continue;
-                var art = await ApplyOwner(target, season, owner, next, indexChanged, token).ConfigureAwait(false);
+                var art = await ApplyOwner(target, season, owner, next, indexChanged,
+                    BackdropSources(guide, layout, root, target, owner), token).ConfigureAwait(false);
                 if (indexChanged) pass.Record(guide, SyncAction.Metadata);
                 if (art) pass.Record(guide, SyncAction.Artwork);
             }
@@ -218,10 +219,27 @@ public sealed partial class NativeFranchiseMigration
         return FranchiseReconciliation.Plan(fields, file, live, source, locks);
     }
 
-    private static async Task<bool> ApplyOwner(Series series, Season season, NativeSeason owner, FranchiseMetadata metadata,
-        bool indexChanged, CancellationToken token)
+    // A backdrop can be missing even when the main release has a poster.
+    // Only consult the publisher's ordered metadata candidates on the main
+    // route. A different season never supplies the title, IDs or poster.
+    private IEnumerable<string> BackdropSources(FranchiseGuide guide, NativeLayout layout, string root,
+        Series series, NativeSeason owner)
     {
-        var images = FranchiseArtwork.Supply(series.Path, owner.SourceFolder, season, series);
+        foreach (var id in guide.MetadataReleaseIds ?? [])
+        {
+            if (id == owner.AniListId || !guide.Route.Any(r => r.AniListId == id && !r.Optional
+                && r.Relation is ReleaseRelation.Main or ReleaseRelation.Sequel or ReleaseRelation.Prequel)) continue;
+            if (layout.Seasons.Where(s => s.AniListId == id && !s.IsSpecials).ToArray() is not [var candidate]
+                || guide.MetadataSeason([candidate]) is null
+                || VerifiedSource(guide, candidate, root, series) is not { Season.IsLocked: false }) continue;
+            yield return candidate.SourceFolder;
+        }
+    }
+
+    private static async Task<bool> ApplyOwner(Series series, Season season, NativeSeason owner, FranchiseMetadata metadata,
+        bool indexChanged, IEnumerable<string> backdropSources, CancellationToken token)
+    {
+        var images = FranchiseArtwork.Supply(series.Path, owner.SourceFolder, season, series, backdropSources);
         if (!indexChanged && images.Count == 0) return false;
         var previous = (series.OriginalTitle, series.Overview, series.Genres, series.ProductionYear, series.CommunityRating,
             series.ImageInfos, series.ProviderIds);

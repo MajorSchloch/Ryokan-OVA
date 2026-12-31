@@ -133,6 +133,10 @@ pub fn title_for_preference(series: &Series, preference: &str) -> String {
     }
 }
 
+const SERIES_HEADER: &str =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<tvshow>\n";
+const RELATIVE_FANART: &str = "  <fanart>\n    <thumb>backdrop.jpg</thumb>\n  </fanart>\n";
+
 /// Write a `tvshow.nfo` file to `path` using data already stored in the DB.
 /// Jellyfin reads this instead of querying any external metadata provider.
 ///
@@ -158,9 +162,7 @@ pub async fn write_series_nfo(
     };
 
     let mut xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
-         <tvshow>\n\
-         \x20\x20<title>{title}</title>\n\
+        "{SERIES_HEADER}  <title>{title}</title>\n\
          \x20\x20<originaltitle>{orig}</originaltitle>\n\
          \x20\x20<status>{status}</status>\n",
         title = title,
@@ -223,13 +225,34 @@ pub async fn write_series_nfo(
         xml.push_str("  <genre>Animation</genre>\n");
     }
 
+    xml.push_str(&series_footer(
+        series.anilist_id,
+        series.mal_id,
+        has_poster,
+        has_banner,
+        has_backdrop,
+        publishes_jellyfin_view(),
+    ));
+    tokio::fs::write(path, xml).await
+}
+
+// Also used to recognize the exact provider and artwork section of older files.
+fn series_footer(
+    anilist_id: i64,
+    mal_id: Option<i64>,
+    has_poster: bool,
+    has_banner: bool,
+    has_backdrop: bool,
+    jellyfin_view: bool,
+) -> String {
+    let mut xml = String::new();
     // The AniList plugin uses this exact provider key when reading persisted IDs.
     xml.push_str(&format!(
         "  <uniqueid type=\"AniList\" default=\"true\">{}</uniqueid>\n",
-        series.anilist_id
+        anilist_id
     ));
 
-    if let Some(mal_id) = series.mal_id {
+    if let Some(mal_id) = mal_id {
         xml.push_str(&format!(
             "  <uniqueid type=\"myanimelist\">{}</uniqueid>\n",
             mal_id
@@ -261,24 +284,14 @@ pub async fn write_series_nfo(
         xml.push_str("  </art>\n");
     }
 
-    // <fanart> is a sibling of <art> in the standard Kodi/Jellyfin
-    // tvshow.nfo schema, not a child. Jellyfin's NFO reader maps
-    // <fanart><thumb> into `ImageType::Backdrop` (2), which is the
-    // slot the series detail page reads for the hero image behind
-    // the header. AniList's `bannerImage` is semantically a backdrop
-    // (wide hero, 1900×400 typical), not a Kodi-style banner, so
-    // copying the same blob into `backdrop.jpg` and pointing the NFO
-    // there is what gets it actually displayed — the `banner.jpg`
-    // reference above only surfaces in the "Banner" library layout.
-    if has_backdrop {
-        xml.push_str("  <fanart>\n");
-        xml.push_str("    <thumb>backdrop.jpg</thumb>\n");
-        xml.push_str("  </fanart>\n");
+    // Jellyfin discovers the local backdrop.jpg itself. Its NFO reader
+    // treats a bare fanart thumb as an invalid image location. Keep the
+    // legacy reference for installations that don't publish the view.
+    if has_backdrop && !jellyfin_view {
+        xml.push_str(RELATIVE_FANART);
     }
-
     xml.push_str("</tvshow>\n");
-
-    tokio::fs::write(path, xml).await
+    xml
 }
 
 /// Write a `Season NN/season.nfo` so Jellyfin treats the season as
@@ -597,18 +610,11 @@ mod tests {
     }
 
     fn unique_temp_path(suffix: &str) -> std::path::PathBuf {
-        let nonce = format!(
-            "ryokan_nfo_test_{}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-            suffix,
-        );
-        let dir = std::env::temp_dir().join(nonce);
-        std::fs::create_dir_all(&dir).expect("create tempdir");
-        dir.join(suffix)
+        // A shared timestamp can collide across parallel NFO tests.
+        tempfile::tempdir()
+            .expect("create tempdir")
+            .keep()
+            .join(suffix)
     }
 
     async fn render_series_nfo(detail: Option<&AnimeDetail>) -> String {
@@ -905,22 +911,14 @@ mod tests {
         assert!(!xml.contains("<fanart>"));
     }
 
-    #[tokio::test]
-    async fn series_nfo_emits_fanart_block_when_backdrop_landed() {
-        // <fanart><thumb>backdrop.jpg</thumb></fanart> is a sibling of
-        // <art>, not a child — that's what maps to Jellyfin's
-        // ImageType::Backdrop slot, which is what the series detail
-        // page actually renders behind the header.
-        let xml = render_series_nfo_full(None, "english", false, false, true).await;
-        assert!(xml.contains("<fanart>"));
-        assert!(xml.contains("<thumb>backdrop.jpg</thumb>"));
-        assert!(xml.contains("</fanart>"));
-        // Sibling, not child: the <fanart> block must not appear
-        // inside <art>.
-        assert!(
-            !xml.contains("<art>"),
-            "no poster or banner landed, so <art> should be skipped",
-        );
+    #[test]
+    fn only_jellyfin_view_omits_relative_backdrop_reference() {
+        let legacy = series_footer(42, None, true, true, true, false);
+        assert!(legacy.contains(RELATIVE_FANART));
+        let current = series_footer(42, None, true, true, true, true);
+        assert_eq!(current, legacy.replace(RELATIVE_FANART, ""));
+        assert!(current.contains("<poster>poster.jpg</poster>"));
+        assert!(current.contains("<banner>banner.jpg</banner>"));
     }
 
     #[tokio::test]

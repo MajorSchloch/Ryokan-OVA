@@ -26,23 +26,34 @@ struct Release {
 async fn load(db: &SqlitePool, id: i64, slot: Option<i32>) -> Result<Option<Release>, sqlx::Error> {
     // A changed identity or interrupted refresh can leave old episode rows
     // behind. Require the current provider snapshot and its completed mapping.
-    let rows = sqlx::query_as::<_, (String, String, i64, Option<i64>, i32, String)>(
+    // Keep verified release roots even without any eligible titles (films,
+    // for example). Only the original episode predicates enable a folder walk.
+    type Row = (
+        String,
+        String,
+        i64,
+        Option<i64>,
+        Option<i32>,
+        Option<String>,
+    );
+    let rows = sqlx::query_as::<_, Row>(
         "SELECT cfg.media_root, s.folder_name, s.anilist_id, s.mal_id, e.episode_number,
                 COALESCE(NULLIF(e.title_english,''), NULLIF(e.title,''), e.title_romaji)
          FROM series s JOIN config cfg ON cfg.id = 1
          JOIN series_metadata_cache c ON c.series_id=s.id AND c.provider_id=s.anilist_id
              AND c.mal_id IS s.mal_id
-         JOIN series_episode_metadata e ON e.series_id=s.id AND e.cached_at >= c.cached_at
-         WHERE s.id=? AND s.anilist_id!=0 AND s.format IN ('TV','TV_SHORT','ONA','OVA')
+         LEFT JOIN series_episode_metadata e ON e.series_id=s.id AND e.cached_at >= c.cached_at
+             AND s.format IN ('TV','TV_SHORT','ONA','OVA')
              AND (s.episodes > 1 OR (s.episodes IS NULL AND EXISTS (
                  SELECT 1 FROM series_episode_metadata WHERE series_id=s.id AND episode_number>1)))
              AND (s.episodes IS NULL OR e.episode_number<=s.episodes)
              AND e.source IN ('jikan','kitsu') AND (? IS NULL OR e.episode_number=?)
+         WHERE s.id=? AND s.anilist_id!=0
              AND NOT EXISTS (SELECT 1 FROM series_metadata_mapping_holds WHERE series_id=s.id)",
     )
+    .bind(slot)
+    .bind(slot)
     .bind(id)
-    .bind(slot)
-    .bind(slot)
     .fetch_all(db)
     .await?;
     let Some((root, folder, provider, mal, ..)) = rows.first() else {
@@ -59,6 +70,9 @@ async fn load(db: &SqlitePool, id: i64, slot: Option<i32>) -> Result<Option<Rele
         titles: HashMap::new(),
     };
     for (.., number, title) in rows {
+        let (Some(number), Some(title)) = (number, title) else {
+            continue;
+        };
         let title = title.trim();
         if anilist::plausible_episode_count(number.into()).is_some()
             && jikan::has_episode_title(number, title)
@@ -70,7 +84,7 @@ async fn load(db: &SqlitePool, id: i64, slot: Option<i32>) -> Result<Option<Rele
             release.titles.insert(number, title.to_owned());
         }
     }
-    Ok((!release.titles.is_empty()).then_some(release))
+    Ok((slot.is_none() || !release.titles.is_empty()).then_some(release))
 }
 
 fn read_nfo(path: &Path) -> Option<(fs::Metadata, String)> {
@@ -129,6 +143,51 @@ fn verified_show_title(xml: &str, release: &Release) -> Option<String> {
     (anilist == Some(release.provider)
         || (anilist.is_none() && mal.is_some_and(|id| id > 0 && -id == release.provider)))
     .then(|| title.to_owned())
+}
+
+// The NFO is already parsed and its identity checked by verified_show_title.
+// Accept only the old writer's exact header, plain fields in writer order and
+// complete provider/artwork footer. Ratings and titles may have changed since
+// import. Preserve their original bytes rather than re-rendering the document.
+fn without_relative_fanart(xml: &str, release: &Release) -> Option<String> {
+    fn field<'a>(rest: &mut &'a str, tag: &str) -> Option<&'a str> {
+        let (value, tail) = rest
+            .strip_prefix(&format!("  <{tag}>"))?
+            .split_once(&format!("</{tag}>\n"))?;
+        if value.contains(['<', '>']) {
+            return None;
+        }
+        *rest = tail;
+        Some(value)
+    }
+
+    let footer = super::series_footer(
+        release.provider,
+        release.mal,
+        xml.contains("<poster>"),
+        xml.contains("<banner>"),
+        true,
+        false,
+    );
+    let mut rest = xml
+        .strip_prefix(super::SERIES_HEADER)?
+        .strip_suffix(&footer)?;
+    field(&mut rest, "title")?;
+    field(&mut rest, "originaltitle")?;
+    if !matches!(
+        field(&mut rest, "status")?,
+        "Unknown" | "Continuing" | "Ended"
+    ) {
+        return None;
+    }
+    for tag in ["plot", "year", "premiered", "rating", "runtime"] {
+        let _ = field(&mut rest, tag);
+    }
+    let mut animation = false;
+    while let Some(genre) = field(&mut rest, "genre") {
+        animation |= genre.eq_ignore_ascii_case("Animation");
+    }
+    (rest.is_empty() && animation).then(|| xml.replacen(super::RELATIVE_FANART, "", 1))
 }
 
 fn mark_title(xml: &mut String, provider: i64, number: i32) {
@@ -262,25 +321,57 @@ fn replace(path: &Path, old: &fs::Metadata, xml: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-fn visit(release: Release, apply: bool, stopping: impl Fn() -> bool) -> io::Result<usize> {
+fn visit(release: Release, apply: bool, stopping: impl Fn() -> bool) -> io::Result<(usize, bool)> {
     if stopping() {
-        return Ok(0);
+        return Ok((0, false));
     }
     let dir = release.root.canonicalize()?.join(&release.folder);
     if dir.canonicalize().ok().as_deref() != Some(dir.as_path()) {
-        return Ok(0);
+        return Ok((0, false));
     }
-    let Some((_, show)) = read_nfo(&dir.join("tvshow.nfo")) else {
-        return Ok(0);
+    let path = dir.join("tvshow.nfo");
+    let Some((meta, xml)) = read_nfo(&path) else {
+        return Ok((0, false));
     };
-    let Some(show) = verified_show_title(&show, &release) else {
-        return Ok(0);
+    let Some(show) = verified_show_title(&xml, &release) else {
+        return Ok((0, false));
     };
+    let titles = if release.titles.is_empty() {
+        0
+    } else {
+        visit_titles(&release, &dir, &show, apply, &stopping)?
+    };
+    // Only the NFO is replaced. The backdrop itself may be hardlinked
+    // to banner.jpg by our artwork writer and must remain untouched.
+    let backdrop = if !stopping()
+        && !meta.permissions().readonly()
+        && meta.nlink() == 1
+        && xml.contains(super::RELATIVE_FANART)
+        && dir
+            .join("backdrop.jpg")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+        && let Some(updated) = without_relative_fanart(&xml, &release)
+    {
+        !apply || replace(&path, &meta, &updated)?
+    } else {
+        false
+    };
+    Ok((titles, backdrop))
+}
+
+fn visit_titles(
+    release: &Release,
+    dir: &Path,
+    show: &str,
+    apply: bool,
+    stopping: impl Fn() -> bool,
+) -> io::Result<usize> {
     let folder = media::LibraryFolder::from(&release.folder);
     let mut unique = HashMap::new();
     // A second file covering the same number makes the slot ambiguous,
     // even if that file is a stream stub or spans multiple episodes.
-    for (i, entry) in walkdir::WalkDir::new(&dir)
+    for (i, entry) in walkdir::WalkDir::new(dir)
         .follow_root_links(false)
         .into_iter()
         .enumerate()
@@ -296,7 +387,7 @@ fn visit(release: Release, apply: bool, stopping: impl Fn() -> bool) -> io::Resu
         let path = entry.path();
         if entry.file_type().is_file()
             && media::is_library_file(path)
-            && let Some(file) = media::parse_tracked_episode_file(path, &dir, &folder)
+            && let Some(file) = media::parse_tracked_episode_file(path, dir, &folder)
             && !file.is_special
             && file.is_own_season()
         {
@@ -330,7 +421,7 @@ fn visit(release: Release, apply: bool, stopping: impl Fn() -> bool) -> io::Resu
         }
         let Some(updated) = revised(
             &xml,
-            &show,
+            show,
             release.provider,
             number,
             &release.titles[&number],
@@ -351,13 +442,12 @@ pub async fn backfill(db: &SqlitePool) -> Result<(), String> {
     if shutdown::stopping() {
         return Ok(());
     }
-    let ids = sqlx::query_scalar::<_, i64>(
-        "SELECT DISTINCT series_id FROM series_episode_metadata WHERE source IN ('jikan','kitsu')",
-    )
-    .fetch_all(db)
-    .await
-    .map_err(|e| e.to_string())?;
+    let ids = sqlx::query_scalar::<_, i64>("SELECT series_id FROM series_metadata_cache")
+        .fetch_all(db)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut total = 0;
+    let mut backdrops = 0;
     'releases: for id in ids {
         // Most sweeps find nothing to do. Take the import and removal locks
         // only for affected releases, then recheck the complete mapping.
@@ -392,11 +482,14 @@ pub async fn backfill(db: &SqlitePool) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
             match result {
-                Ok(0) => break,
-                Ok(n) if apply => total += n,
+                Ok((0, false)) => break,
+                Ok((n, backdrop)) if apply => {
+                    total += n;
+                    backdrops += usize::from(backdrop);
+                }
                 Ok(_) => (),
                 Err(error) => {
-                    tracing::warn!(series_id=id,%error,"Could not update episode titles. The next refresh will retry.");
+                    tracing::warn!(series_id=id,%error,"Could not update Jellyfin sidecars. The next refresh will retry.");
                     break;
                 }
             }
@@ -407,6 +500,15 @@ pub async fn backfill(db: &SqlitePool) -> Result<(), String> {
             updated = total,
             "Leaving remaining episode title checks for the next refresh"
         );
+    }
+    if backdrops > 0 {
+        logger::info(
+            db,
+            LogCategory::Jellyfin,
+            &format!("Removed obsolete backdrop references from {backdrops} series NFOs"),
+            "",
+        )
+        .await;
     }
     if total > 0 {
         logger::info(
@@ -489,11 +591,117 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(visit(release(), true, || published() > 0).unwrap(), 1);
+        assert_eq!(
+            visit(release(), true, || published() > 0).unwrap(),
+            (1, false)
+        );
         assert_eq!(published(), 1);
-        assert_eq!(visit(release(), true, || false).unwrap(), 1);
+        assert_eq!(visit(release(), true, || false).unwrap(), (1, false));
         assert_eq!(published(), 2);
-        assert_eq!(visit(release(), true, || false).unwrap(), 0);
+        assert_eq!(visit(release(), true, || false).unwrap(), (0, false));
+    }
+
+    #[tokio::test]
+    async fn repairs_only_the_generated_backdrop_reference_once_even_without_episode_titles() {
+        let db = in_memory_pool().await;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("Film");
+        fs::create_dir(&dir).unwrap();
+        sqlx::query("INSERT INTO config(id,media_root) VALUES(1,?)")
+            .bind(temp.path().to_str().unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+        let id = seed_series(&db, 42, "Film").await;
+        sqlx::query("UPDATE series SET format='MOVIE', episodes=1, mal_id=43 WHERE id=?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO series_metadata_cache(series_id,provider_id,mal_id,detail_json) VALUES(?,42,43,'{}')")
+            .bind(id).execute(&db).await.unwrap();
+        let path = dir.join("tvshow.nfo");
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        super::super::write_series_nfo(&path, &row, None, "english", true, true, false)
+            .await
+            .unwrap();
+        let current = fs::read_to_string(&path)
+            .unwrap()
+            .replace("<title>Film</title>", "<title>Older title</title>")
+            .replace("  <genre>", "  <rating>7.5</rating>\n  <genre>");
+        let legacy = current.replace(
+            "</tvshow>",
+            "  <fanart>\n    <thumb>backdrop.jpg</thumb>\n  </fanart>\n</tvshow>",
+        );
+        fs::write(&path, &legacy).unwrap();
+        backfill(&db).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            legacy,
+            "no local backdrop"
+        );
+
+        let banner = dir.join("banner.jpg");
+        let art = dir.join("backdrop.jpg");
+        fs::write(&banner, b"artwork").unwrap();
+        symlink(&banner, &art).unwrap();
+        backfill(&db).await.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+        fs::remove_file(&art).unwrap();
+        fs::hard_link(&banner, &art).unwrap();
+        let other = seed_series(&db, 43, "Film/Other").await;
+        backfill(&db).await.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy, "shared folder");
+        series::update_folder(&db, other, "Other").await.unwrap();
+        let link = temp.path().join("saved.nfo");
+        fs::hard_link(&path, &link).unwrap();
+        backfill(&db).await.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+        fs::remove_file(&path).unwrap();
+        symlink(&link, &path).unwrap();
+        backfill(&db).await.unwrap();
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_to_string(&link).unwrap(), legacy);
+        fs::remove_file(&path).unwrap();
+        for custom in [
+            legacy.replace(">42<", ">84<"),
+            legacy.replace(
+                "  <art>",
+                "  <uniqueid type=\"AniList\">42</uniqueid>\n  <art>",
+            ),
+            legacy.replace("  <art>", "  <lockedfields>Images</lockedfields>\n  <art>"),
+            legacy.replace("  <art>", "  <custom>Keep</custom>\n  <art>"),
+            legacy.replace(
+                "  <fanart>",
+                "  <fanart><thumb>other.jpg</thumb></fanart>\n  <fanart>",
+            ),
+            legacy.replace("poster.jpg", "custom.png"),
+            legacy.replace("backdrop.jpg", "https://example.test/other.jpg"),
+        ] {
+            fs::write(&path, &custom).unwrap();
+            backfill(&db).await.unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+        }
+        fs::write(&path, &legacy).unwrap();
+        backfill(&db).await.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), current);
+        // The banner write may have failed independently of the backdrop.
+        let banner_field = "    <banner>banner.jpg</banner>\n";
+        assert!(legacy.contains(banner_field));
+        fs::write(&path, legacy.replace(banner_field, "")).unwrap();
+        backfill(&db).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            current.replace(banner_field, "")
+        );
+        assert_eq!(
+            art.metadata().unwrap().ino(),
+            banner.metadata().unwrap().ino()
+        );
+        assert_eq!(fs::read(art).unwrap(), b"artwork");
+        let inode = path.metadata().unwrap().ino();
+        backfill(&db).await.unwrap();
+        assert_eq!(path.metadata().unwrap().ino(), inode);
     }
 
     #[tokio::test]
