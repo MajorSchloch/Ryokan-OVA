@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.13.0",
+        "changelog": "A missing movie or season that arrives late takes its place in a verified watch sequence. Next Up keeps your place if you watched ahead. Play All includes the new release.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.13/Jellyfin.Plugin.RyokanCompanion-v0.18.13.zip",
+        "checksum": "a5145b3e39c46e66507cba3015693068",
+        "timestamp": "2026-12-31T10:38:26Z"
+      },
+      {
         "version": "0.18.12.0",
         "changelog": "The watch guide follows clear prequel and sequel links. Expand the guide or episode counter to see why a release is missing and where Play All goes next.",
         "targetAbi": "12.4.0.0",
