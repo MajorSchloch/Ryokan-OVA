@@ -177,14 +177,21 @@ async fn scheduled_scan_recovers_a_numbered_special_after_a_discarded_upgrade() 
     scheduled_repair(Installed::DiscardedUpgrade).await
 }
 
+#[tokio::test]
+async fn scheduled_scan_repairs_wrong_season_only_after_a_current_import_receipt() {
+    scheduled_repair(Installed::Season).await;
+}
+
 enum Installed {
+    Season,
     Duplicate,
     Special,
     DiscardedUpgrade,
 }
 
 async fn scheduled_repair(installed: Installed) {
-    let special = !matches!(installed, Installed::Duplicate);
+    let special = matches!(installed, Installed::Special | Installed::DiscardedUpgrade);
+    let season = matches!(installed, Installed::Season);
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         return;
     }
@@ -195,13 +202,17 @@ async fn scheduled_repair(installed: Installed) {
     let root = temp.path().join("Research Show/Season 01");
     let old = root.join("Research Show - S01E03 [1080p WEB].mkv");
     fs::rename(root.join("Research Show - S01E03 [720p WEB].mkv"), &old).unwrap();
-    if special {
-        movie(&source, 1800, 440);
+    if special || season {
+        movie(&source, if season { 600 } else { 1800 }, 440);
         fs::copy(&source, &reference).unwrap();
     }
     fs::copy(&source, &old).unwrap();
-    if special {
-        let listing = "Research Show S01E03 Special 3 [1080p WEB]";
+    if special || season {
+        let listing = if season {
+            "Research Show - Aftermath - 03 [1080p WEB]"
+        } else {
+            "Research Show S01E03 Special 3 [1080p WEB]"
+        };
         let downloaded = source.with_file_name(format!("{listing}.mkv"));
         let identity = |p: &Path| {
             ryokan::services::media_info::FileIdentity::from_metadata(&p.metadata().unwrap())
@@ -226,6 +237,67 @@ async fn scheduled_repair(installed: Installed) {
     .execute(&state.db)
     .await
     .unwrap();
+    if season {
+        let peer = seed_series_with_cache(&state, 99883, "Research Show: Aftermath").await;
+        sqlx::query("UPDATE series SET allow_upgrades=0 WHERE id=?")
+            .bind(peer)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        sqlx::raw_sql("INSERT INTO library_franchises(folder,owner_provider_id) VALUES('Research Show',99881);
+            INSERT INTO library_franchise_members(provider_id,folder) VALUES(99881,'Research Show'),(99883,'Research Show');")
+            .execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO series_episode_metadata(series_id,episode_number,title) VALUES(?,3,'The crossing')")
+            .bind(grab.series_id).execute(&state.db).await.unwrap();
+        let mapping = serde_json::json!({"version":1,"anilist_id":99881,"tv_series":true,"source_first":3,"source_last":3,"target_first":3,"source_season":1,"basis":"entry_relative"});
+        sqlx::query(
+            "UPDATE grabbed_torrents SET release_mapping=?,nzbget_cleanup_receipt=NULL WHERE id=?",
+        )
+        .bind(mapping.to_string())
+        .bind(grab.id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        // A release title alone cannot reopen a slot or move the file.
+        ryokan::services::upgrade::run_scheduled_once(&state)
+            .await
+            .unwrap();
+        assert!(client.add_calls().is_empty());
+        assert_eq!(fs::read(&old).unwrap(), fs::read(&source).unwrap());
+        let held = || {
+            sqlx::query_scalar::<_,i64>("SELECT count(*) FROM library_activity WHERE action='Held' AND operation_key LIKE 'season-review:%'").fetch_one(&state.db)
+        };
+        assert_eq!(held().await.unwrap(), 1);
+        let name = old.file_name().unwrap().to_str().unwrap();
+        let identity =
+            ryokan::services::media_info::FileIdentity::from_metadata(&old.metadata().unwrap())
+                .unwrap()
+                .cache_key();
+        let detail = serde_json::json!({"file":name,"release":"Research Show - Aftermath - 03 [1080p WEB]","episodes":[3],"installed_path":old.canonicalize().unwrap(),"installed_identity":identity});
+        sqlx::query("INSERT INTO library_activity(operation_key,action,provider_id,series_id,grab_id,title,reason,note,detail)
+            VALUES(?, 'Imported',99881,?,?,'Research Show','','',?)")
+            .bind(format!("import:{}:{}:{}:{}",grab.id,grab.grabbed_at,grab.series_id,name))
+            .bind(grab.series_id).bind(grab.id).bind(detail.to_string()).execute(&state.db).await.unwrap();
+        // Ambiguous episode titles and stale install receipts stay on hold.
+        for change in [
+            "UPDATE series_episode_metadata SET title='Aftermath' WHERE episode_number=3",
+            "UPDATE library_activity SET detail=json_set(detail,'$.installed_identity','stale') WHERE action='Imported'",
+            "UPDATE series_episode_metadata SET title='The crossing' WHERE episode_number=3",
+        ] {
+            sqlx::query(change).execute(&state.db).await.unwrap();
+            ryokan::services::upgrade::run_scheduled_once(&state)
+                .await
+                .unwrap();
+            assert!(client.add_calls().is_empty(), "{change}");
+            assert_eq!(held().await.unwrap(), 1);
+        }
+        sqlx::query("UPDATE library_activity SET detail=? WHERE grab_id=? AND action='Imported'")
+            .bind(detail.to_string())
+            .bind(grab.id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
     if matches!(installed, Installed::DiscardedUpgrade) {
         // A pinned incumbent is never a repair target, even with exact
         // import evidence. A discarded upgrade, on the other hand, can
@@ -376,19 +448,36 @@ async fn scheduled_repair(installed: Installed) {
 
 #[tokio::test]
 async fn conflicting_numbered_special_in_download_filename_keeps_installed_file() {
+    conflicting_filename(
+        "Research Show S01E03 Special 3 [1080p WEB].mkv",
+        "conflicts with a numbered special",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn correct_listing_with_a_different_season_in_the_video_name_is_held() {
+    conflicting_filename(
+        "[Group] Research Show - Aftermath - 03 [1080p WEB].mkv",
+        "names another release",
+    )
+    .await;
+}
+
+async fn conflicting_filename(filename: &str, reason: &str) {
     let _gate = ENV_LOCK.lock().await;
     let (temp, state, client, grab, source) = prepared_rejected_import().await;
     sqlx::query("UPDATE series SET format='TV'")
         .execute(&state.db)
         .await
         .unwrap();
-    let filename = "Research Show S01E03 Special 3 [1080p WEB].mkv";
+    seed_series_with_cache(&state, 99883, "Research Show: Aftermath").await;
     let conflicting = source.with_file_name(filename);
     fs::rename(&source, &conflicting).unwrap();
     client.completed_for_import.lock().unwrap()[0].1[0].name = filename.into();
     ryokan::services::post_processing::run_once(&state).await;
     let logs = dump_logs(&state.db).await;
-    assert!(logs.contains("conflicts with a numbered special"), "{logs}");
+    assert!(logs.contains(reason), "{logs}");
     assert!(conflicting.exists());
     assert_eq!(
         fs::read(

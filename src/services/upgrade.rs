@@ -572,7 +572,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             incoming: &ClassificationResult| {
                 if release_covers_multiple(result)
                     || skip_pack(result)
-                    || observed.is_installed_special(slot, result)
+                    || observed.rejects_repair_source(slot, result)
                 {
                     return false;
                 }
@@ -665,7 +665,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             return false;
                         };
                         if skip_pack(result)
-                            || observed.is_installed_special(ep, result)
+                            || observed.rejects_repair_source(ep, result)
                             || dispatched_slots.contains(&ep)
                             || matches!(results.get(&ep), Some(Outcome::Queued(_)))
                         {

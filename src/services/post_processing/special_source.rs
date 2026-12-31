@@ -1,4 +1,4 @@
-//! Filename and slot guards for special, OVA and movie imports without a source proof.
+//! Filename and slot guards for series, special, OVA and movie imports without a source proof.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -84,9 +84,23 @@ pub(super) async fn validate<'a>(
     for (&series_id, files) in &by_series {
         let row = series::get_by_id(db, series_id)
             .await
-            .map_err(|e| format!("Episode mapping: cannot check the special's owner: {e}"))?;
+            .map_err(|e| format!("Episode mapping: cannot check the episode's owner: {e}"))?;
         let Some(row) = row else { continue };
-        if row.format.eq_ignore_ascii_case("MOVIE") && row.episodes == Some(1) {
+        if crate::services::release_numbering::regular_episode_format(&row.format, row.episodes) {
+            let titles =
+                crate::services::release_numbering::SeasonTitles::load(db, row.anilist_id).await?;
+            for candidate in files {
+                if let Some(name) = Path::new(candidate.name)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                {
+                    titles.check(name)?;
+                }
+                if let Some(listing) = candidate.listing {
+                    titles.check(listing)?;
+                }
+            }
+        } else if row.format.eq_ignore_ascii_case("MOVIE") && row.episodes == Some(1) {
             for candidate in files {
                 candidate.validate_movie(&row, claimed)?;
             }

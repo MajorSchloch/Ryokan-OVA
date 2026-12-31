@@ -957,7 +957,7 @@ async fn run_auto_search_targets_with_upgrades(
                     || pack_timeouts.contains(&result.info_hash)
                     || upgrades
                         .observed
-                        .is_installed_special(target_episode, result)
+                        .rejects_repair_source(target_episode, result)
                 {
                     return false;
                 }

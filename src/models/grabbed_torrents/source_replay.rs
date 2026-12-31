@@ -30,7 +30,7 @@ impl<'a> From<&'a crate::services::nyaa::SearchResult> for SourceRef<'a> {
 
 /// Compare a listing with its recorded indexer identity. URL equality is
 /// only a fallback for older records or listings with no usable GUID.
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub(crate) struct IndexedSource {
     pub indexer_id: Option<i64>,
     indexer_kind: Option<String>,

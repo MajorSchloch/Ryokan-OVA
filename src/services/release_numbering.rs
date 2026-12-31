@@ -13,6 +13,10 @@ use crate::services::anilist::MAX_PLAUSIBLE_EPISODES;
 use crate::services::episode_mapping::{self, MappedFile, MappingRule};
 use crate::services::{auto_search, media};
 
+#[path = "season_titles.rs"]
+mod season_titles;
+pub(crate) use season_titles::{SeasonTitles, directors_cut};
+
 #[path = "release_numbering_movie.rs"]
 mod movie;
 
@@ -493,6 +497,16 @@ enum NumberingBasis {
 }
 
 impl ReleaseMapping {
+    pub(crate) fn plain_episode(&self, owner: i64, episode: i32) -> bool {
+        self.anilist_id == owner
+            && self.tv_series
+            && matches!(self.basis, NumberingBasis::EntryRelative)
+            && self.source_first == episode
+            && self.source_last == episode
+            && self.target_first == episode
+            && self.validate().is_ok()
+    }
+
     pub(crate) fn from_provider(
         anilist_id: i64,
         tv_series: bool,
@@ -1610,6 +1624,13 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
     let provider = ProviderNumbering::load(db, detail, target).await;
     let mut holds = CandidateHolds::default();
     let checks = SourceIdentityChecks::from_detail(detail);
+    let titles = match SeasonTitles::for_detail(db, detail).await {
+        Ok(titles) => titles,
+        Err(reason) => {
+            tracing::warn!(%reason,"Automatic selection held");
+            return Vec::new();
+        }
+    };
     for mut candidate in candidates {
         let deferred = upgrade_proofs.is_some()
             && candidate
@@ -1695,6 +1716,11 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
                 continue;
             }
             Ok(false) => {}
+        }
+        if let Err(reason) = titles.check_result(&candidate) {
+            note(&candidate, PackReason::mapping(&reason));
+            holds.record("Automatic grab held", reason, &candidate.title);
+            continue;
         }
         let saved_provider = candidate
             .release_mapping

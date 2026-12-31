@@ -152,6 +152,7 @@ impl Library {
             files: &self.files,
             episode,
             allow_repair: true,
+            replacement: None,
         };
         if slot
             .inspect(

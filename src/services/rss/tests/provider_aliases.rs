@@ -264,3 +264,33 @@ async fn provider_name_keeps_known_related_movie_identity_out_of_parent_rss() {
     assert_eq!(good.series.anilist_id, 1575);
     assert!(good.alias_score >= 1.0);
 }
+
+#[tokio::test]
+async fn rss_rejects_an_indirect_season_before_ranking_but_keeps_episode_titles() {
+    let db = in_memory_pool().await;
+    let original = target(&db, 99001, "A Long Journey").await;
+    let sequel = target(&db, 99002, "A Long Journey: Aftermath").await;
+    let parent = load_series_meta(&db, std::slice::from_ref(&original)).await;
+    let both = load_series_meta(&db, &[original, sequel.clone()]).await;
+    db.close().await;
+    assert!(
+        best_series_match(
+            &item("[Team] A Long Journey (Director's Cut) S01E03"),
+            &parent
+        )
+        .is_none()
+    );
+    let named = item("[Team] A Long Journey - Aftermath - 03 [1080p]");
+    assert!(best_series_match(&named, &parent).is_none());
+    assert_eq!(
+        best_series_match(&named, &both).unwrap().series.id,
+        sequel.id
+    );
+    assert!(
+        best_series_match(
+            &item("[Team] A Long Journey - 03 - Aftermath [1080p]"),
+            &parent
+        )
+        .is_some()
+    );
+}
