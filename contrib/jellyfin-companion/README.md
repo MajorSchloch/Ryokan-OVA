@@ -154,7 +154,7 @@ Bring up the video controls in the server-hosted Jellyfin Web player. Tap **7 le
 
 Companion 0.18.11 shows where the series **Play All** queue goes after this season. For a single film with a follow-up, tap **Watch order**. The expanded guide and player flag a missing release, a confirmed upcoming episode or an optional detour. **Outside the guide** means the local queue continues beyond the suggested route. Only explicitly marked extras count as optional.
 
-Companion 0.18.12 extends a release-order guide when the catalog links lead to a single sequence that agrees with the local seasons. It keeps missing steps in place. A film with another edition can connect two seasons only when both neighbours point to that edition and the other edition is untracked. Curated guides and Jellyfin’s native queues stay unchanged.
+Companion extends a release-order guide when the catalog links lead to a single sequence that agrees with the local seasons. It keeps missing steps in place. A film with another edition can connect two seasons only when both neighbours point to that edition and the other edition is untracked. Curated guides keep their own order.
 
 Expand **Watch order** or the episode counter to see why a release is unavailable. **Not added to Ryokan** means the release appears in the franchise but has no library entry. **Unmonitored** means monitoring is off for all its episodes. For monitored releases, Companion can show a future airing, a pending download or import, verification, or a review hold. A pending transfer never counts as playable.
 
@@ -203,6 +203,10 @@ With automatic updates enabled, Companion 0.18.10 checks the watch guide, season
 Companion can restore a misplaced season number when the saved group, provider, metadata files and indexed episodes confirm one free slot. It respects locks and waits for playback and scans to finish. If Jellyfin still returns an old queue after a repair, Companion puts the visible episodes in their verified order. It leaves explicit sorts, item IDs, files and viewing history alone.
 
 On an uncurated route, a movie outside the library can appear in the guide while Jellyfin offers the next local episode. Optional branches and unmonitored recaps can also differ. These cases need no action. A missing monitored episode inside a local season still stops automatic playback.
+
+Starting with Companion 0.18.13, when a movie or season fills a known gap between two releases, the shelf, guide, player and **Play All** put it in sequence. Companion checks both neighbours against the earlier library and requires one clear chain covering all local releases. An ambiguous route keeps Jellyfin’s existing order.
+
+If you finished the first season, **Next Up** offers the newly added movie. If you already watched the first episode of the following season, you can continue there. The movie stays unwatched and you can start it anytime. This also applies to a complete, untouched season that arrives late. Starting it creates a normal resume point. No files or season slots move.
 
 Companion 0.18.9 also recognizes numbered TV and online seasons that arrived out of order. When season 4 arrives before seasons 2 and 3, the season shelf and **Play All** can still show seasons 1, 2, 3 and 4 in order. **Next Up** offers season 2 after you finish season 1. If you already started season 4, your resume point stays there.
 
@@ -280,6 +284,7 @@ python3 tests/native_tv.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.d
 python3 tests/native_routes.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/sequel_order.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/late_releases.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/gap_recovery.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/watch_audit.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/watch_gaps.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/episode_counter.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll

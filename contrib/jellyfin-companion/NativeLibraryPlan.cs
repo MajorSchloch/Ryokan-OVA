@@ -123,7 +123,9 @@ internal sealed record NativeLibraryPlan(
 
                     NativeMove[] moves = !Directory.Exists(stage) ? []
                         : previous is null ? [new NativeMove("", true)] : GetMoves(stage, target, "").ToArray();
-                    changes.Add(new FranchiseChange(previous, new NativeRegistration(layout, guide, previous?.Features, previous?.CorrectedTitle), moves));
+                    var registration = new NativeRegistration(layout, guide, previous?.Features, previous?.CorrectedTitle,
+                        GapFill.Record(previous, layout));
+                    changes.Add(new FranchiseChange(previous, registration, moves));
                 }
                 catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException or ArgumentException)
                 {

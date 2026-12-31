@@ -22,7 +22,8 @@ internal sealed record NativeLayout(string FranchiseId, string LibraryName, stri
 
 internal sealed record NativeRegistration(NativeLayout Layout, FranchiseGuide? Guide,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] NativeFeature[]? Features = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CorrectedTitle = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CorrectedTitle = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GapFill[]? GapFills = null);
 internal sealed record NativeRegistry(Guid Revision, NativeRegistration[] Groups);
 
 public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)

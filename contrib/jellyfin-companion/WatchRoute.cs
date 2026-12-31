@@ -15,7 +15,7 @@ internal static class WatchRoute
         bool MissingRelease = false);
 
     internal static WatchPlan For(IReadOnlyList<GuideRelease> route, Func<GuideRelease, IReadOnlyList<WatchFile>> files,
-        EpisodeAvailability availability, Func<GuideRelease, string?>? absentReason = null)
+        EpisodeAvailability availability, Func<GuideRelease, string?>? absentReason = null, GapFill[]? fills = null)
     {
         IEnumerable<Slot> Steps(GuideRelease release)
         {
@@ -23,14 +23,34 @@ internal static class WatchRoute
                 yield return slot.MissingRelease && slot.Step.Episode is null && absentReason?.Invoke(release) is { } reason
                     ? slot with { Step = slot.Step with { Hold = reason + "." } } : slot;
         }
-        return For(route.SelectMany(Steps).ToArray(),
-            ContinuationIndex(route, files));
+        var slots = route.SelectMany(Steps).ToArray();
+        return For(slots, ContinuationIndex(route, files, slots, fills));
+    }
+
+    // A filled gap remains unwatched and part of Play All. For continuation
+    // only, stay with a viewer who has already crossed this specific gap.
+    internal static int ContinuationIndex(IReadOnlyList<GuideRelease> route, Func<GuideRelease, IReadOnlyList<WatchFile>> files,
+        Slot[] slots, GapFill[]? fills)
+    {
+        var index = PrequelIndex(route, files);
+        if (fills is null) return index;
+        for (var i = 1; i + 1 < route.Count; i++)
+        {
+            if (!fills.Any(fill => fill.Matches(route, i)) || route[i - 1].Optional || route[i].Optional
+                || route[i + 1].Optional || files(route[i + 1]).FirstOrDefault() is not { Number: 1, Played: true })
+                continue;
+            var added = files(route[i]);
+            var pending = Array.FindIndex(slots, index, s => !s.Played);
+            if (pending >= 0 && Untouched(route[i], added) && slots[pending].Step.ItemId == added[0].Id)
+                index = pending + added.Count;
+        }
+        return index;
     }
 
     // A prequel can arrive after this viewer started the original series.
     // Only pass a complete, untouched prefix explicitly linked to the next
     // release. The full route stays available for Play All and direct starts.
-    internal static int ContinuationIndex(IReadOnlyList<GuideRelease> route, Func<GuideRelease, IReadOnlyList<WatchFile>> files)
+    private static int PrequelIndex(IReadOnlyList<GuideRelease> route, Func<GuideRelease, IReadOnlyList<WatchFile>> files)
     {
         var index = 0;
         for (var i = 0; i + 1 < route.Count; i++)
@@ -39,19 +59,24 @@ internal static class WatchRoute
             var next = route[i + 1];
             if (before.Relation != ReleaseRelation.Prequel || before.RelatedTo != next.AniListId
                 || before.Optional || next.Optional) break;
-            var covered = 0;
-            foreach (var file in files(before))
-            {
-                if (file.Played || file.Position > 0 || file.Number != covered + 1 || file.End < file.Number)
-                    return 0;
-                covered = file.End;
-                index++;
-            }
-            if (covered == 0 || covered != (before.Episodes ?? (before.Format == ReleaseFormat.Movie ? 1 : 0)))
-                break;
+            var prefix = files(before);
+            if (!Untouched(before, prefix)) break;
+            index += prefix.Count;
             if (files(next).FirstOrDefault() is { Number: 1, Played: true }) return index;
         }
         return 0;
+    }
+
+    private static bool Untouched(GuideRelease release, IReadOnlyList<WatchFile> files)
+    {
+        var covered = 0;
+        foreach (var file in files)
+        {
+            if (file.Played || file.Position > 0 || file.Number != covered + 1 || file.End < file.Number)
+                return false;
+            covered = file.End;
+        }
+        return covered > 0 && covered == (release.Episodes ?? (release.Format == ReleaseFormat.Movie ? 1 : 0));
     }
 
     internal static WatchPlan For(Slot[] slots, int continuationIndex)

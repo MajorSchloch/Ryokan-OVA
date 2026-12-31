@@ -171,9 +171,24 @@ async function check(browser, width, height) {
             return rows.some(session => session.NowPlayingItem?.Id === id);
         };
         await page.waitForFunction(playing, fixture.resumeEpisodeId, { polling: 500 });
+        const filmCounter = page.waitForResponse(response =>
+            new URL(response.url()).pathname.endsWith('/RyokanCompanion/Counter/' + fixture.nextFilmId));
         await page.locator('video').first().evaluate(video => { video.currentTime = video.duration - 1; });
-        await page.waitForFunction(playing, fixture.nextFilmId, { polling: 500, timeout: 30000 });
-        assert.equal(await page.locator('.ryokan-counter').count(), 0, 'Films have no season counter');
+        const [response] = await Promise.all([filmCounter,
+            page.waitForFunction(playing, fixture.nextFilmId, { polling: 500, timeout: 30000 })]);
+        const { total, afterSeason } = await response.json();
+        assert.equal(total, 1);
+        assert.ok(afterSeason.title);
+        // The session and OSD update independently. Check the new film's
+        // transition, never a momentary absence between the two controls.
+        const button = page.locator('.ryokan-counter[aria-label="Watch order"]');
+        await button.waitFor({ state: 'attached' });
+        assert.equal(await button.textContent(), 'Watch order');
+        assert.equal(await button.locator('.ryokan-counter-ticks, .ryokan-counter-counts').count(), 0);
+        await button.evaluate(node => node.click());
+        const panel = page.locator('.ryokan-counter-info');
+        await panel.getByText(afterSeason.title, { exact: false }).first().waitFor();
+        assert.doesNotMatch(await panel.innerText(), /Season finale|Episode 1 of 1/);
     } else {
         await orderTab.click();
         await order.getByRole('link', { name: 'Kizumonogatari Part 1: Tekketsu', exact: true }).click();

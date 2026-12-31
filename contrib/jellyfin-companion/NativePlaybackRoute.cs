@@ -50,6 +50,7 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
 
     internal static bool Eligible(NativeRegistration group)
     {
+        if (GuideSequence.Recovered(group) is not null) return true;
         if (group.Guide is not { Route.Count: > 0 } guide || !HasOrder(group)
             || guide.Route.Any(release => release.Optional))
             return false;
@@ -67,8 +68,12 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
         var guide = group.Guide!;
         guide.Validate();
         var releases = guide.Releases.ToDictionary(release => release.AniListId);
-        var required = guide.Route.Select(release => release.AniListId).ToHashSet();
-        var prequels = guide.Route.TakeWhile(r => r.Relation == ReleaseRelation.Prequel).Select(r => r.AniListId).ToHashSet();
+        var recovered = GuideSequence.Recovered(group);
+        var route = recovered ?? guide.Route;
+        var fills = recovered is null ? null : group.GapFills;
+        var required = route.Select(release => release.AniListId).ToHashSet();
+        var checkFiles = route.TakeWhile(r => r.Relation == ReleaseRelation.Prequel).Select(r => r.AniListId).ToHashSet();
+        if (fills is not null) checkFiles.UnionWith(fills.Select(fill => fill.ReleaseId));
         var byPath = episodes.ToDictionary(item => item.Path, StringComparer.Ordinal);
         var files = new Dictionary<int, List<WatchFile>>();
         var matched = new HashSet<Guid>();
@@ -82,7 +87,7 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
                     || (item.IndexNumberEnd ?? video.Number) != end || end < video.Number
                     || item.PrimaryVersionId.HasValue || !matched.Add(item.Id)) return null;
 
-                if ((check == RouteCheck.PlayAll || (check == RouteCheck.NextUp && prequels.Contains(season.AniListId)))
+                if ((check == RouteCheck.PlayAll || (check == RouteCheck.NextUp && checkFiles.Contains(season.AniListId)))
                     && !EpisodeAvailability.Playable(video)) continue;
                 var data = playback(item);
                 var file = new WatchFile(video.Number, end, item.Id, item.Name,
@@ -109,10 +114,10 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
         if (matched.Count != episodes.Count) return null;
 
         IReadOnlyList<WatchFile> Files(GuideRelease release) => files.GetValueOrDefault(release.AniListId) ?? [];
-        var main = guide.Route.SelectMany(release => WatchRoute.Slots(release, Files(release), availability)).ToArray();
+        var main = route.SelectMany(release => WatchRoute.Slots(release, Files(release), availability)).ToArray();
         var extras = files.Where(pair => !required.Contains(pair.Key))
             .Select(pair => WatchRoute.Slots(releases[pair.Key], pair.Value, availability).ToArray()).ToArray();
-        return new NativePlaybackRoute(main, extras, WatchRoute.ContinuationIndex(guide.Route, Files));
+        return new NativePlaybackRoute(main, extras, WatchRoute.ContinuationIndex(route, Files, main, fills));
     }
 
     internal Guid? Next => WatchRoute.For(main, continuationIndex).Next?.ItemId;

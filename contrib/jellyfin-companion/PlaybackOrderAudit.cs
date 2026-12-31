@@ -15,7 +15,7 @@ internal static class PlaybackOrderAudit
         if (group.Guide is not { } guide) return OrderStatus.Waiting;
         var assignments = group.Layout.Seasons.Where(s => !s.IsSpecials).ToDictionary(s => s.AniListId, s => s.Number);
         var releases = guide.Releases.ToDictionary(r => r.AniListId);
-        var (route, _) = FranchiseLibrary.DisplayRoute(guide, assignments, releases);
+        var (route, _, _) = FranchiseLibrary.DisplayRoute(guide, assignments, releases, group);
         var slots = group.Layout.Seasons.Where(s => group.Features?.Any(f => f.ReleaseId == s.AniListId) != true)
             .ToDictionary(s => s.Number);
         if (slots.Count != seasons.Count || episodes.Count == 0) return OrderStatus.Waiting;

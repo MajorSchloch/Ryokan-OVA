@@ -60,7 +60,7 @@ public sealed partial class FranchiseLibrary
                 && stock.Any(item => item.ParentId == parent.Id && item.ParentIndexNumber == season.Number
                     && EpisodeAvailability.Playable(group, item));
         }
-        var (route, _) = DisplayRoute(guide, saved.ToDictionary(p => p.Key, p => p.Value.Number), releases, Visible);
+        var (route, _, _) = DisplayRoute(guide, saved.ToDictionary(p => p.Key, p => p.Value.Number), releases, group, Visible);
         bool VisibleExtra(GuideRelease release)
         {
             if (group.Features?.FirstOrDefault(f => f.ReleaseId == release.AniListId) is { } feature)

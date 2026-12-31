@@ -1,11 +1,51 @@
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-// Extend the fallback guide at its ends only. Never write the inferred order
-// back to the catalog, native shelf, Play All or Next Up.
+// Extend the fallback guide at its ends only. An out-of-order storage
+// slot needs independent evidence from the previous registration.
 internal static class GuideSequence
 {
+    // Only project a recovered sequence onto native playback if every local
+    // release belongs to the same unambiguous chain. Preserve future steps
+    // beyond the local prefix and the relative order of the older slots.
+    internal static GuideRelease[]? Recovered(NativeRegistration group, Func<int, bool>? visible = null)
+    {
+        if (group.GapFills is not { Length: > 0 } fills || group.Guide is not { } guide
+            || group.Features is { Length: > 0 }) return null;
+        try { guide.Validate(); }
+        catch (InvalidDataException) { return null; }
+        var seasons = group.Layout.Seasons;
+        if (seasons.Any(s => s.IsSpecials || s.Number <= 0 || s.Videos.Length == 0)
+            || seasons.DistinctBy(s => s.AniListId).Count() != seasons.Length
+            || seasons.DistinctBy(s => s.Number).Count() != seasons.Length
+            || seasons.DistinctBy(s => s.SourceFolder).Count() != seasons.Length) return null;
+        var byRelease = seasons.ToDictionary(s => s.AniListId);
+        var slots = seasons.ToDictionary(s => s.AniListId, s => s.Number);
+        var releases = guide.Releases.ToDictionary(r => r.AniListId);
+        var route = Extend(guide, slots, releases, visible, checkGapFill: true);
+        if (route is null || route.Length < slots.Count)
+            return null;
+        var previous = 0;
+        var recovered = false;
+        for (var i = 0; i < seasons.Length; i++)
+        {
+            var r = route[i];
+            if (!byRelease.TryGetValue(r.AniListId, out var season)
+                || r.Alias != Path.GetFileName(season.SourceFolder) || r.SourceProviderId != r.AniListId
+                || r.Episodes is null && r.Format != ReleaseFormat.Movie
+                || season.Videos.Any(v => (v.End ?? v.Number) > (r.Episodes ?? 1))) return null;
+            if (i + 1 < seasons.Length && fills.Any(fill => fill.Matches(route, i)))
+            {
+                recovered = true;
+                continue;
+            }
+            if (season.Number <= previous) return null;
+            previous = season.Number;
+        }
+        return recovered ? route : null;
+    }
+
     internal static GuideRelease[]? Extend(FranchiseGuide guide, IReadOnlyDictionary<int, int> slots,
-        IReadOnlyDictionary<int, GuideRelease> releases, Func<int, bool>? visible)
+        IReadOnlyDictionary<int, GuideRelease> releases, Func<int, bool>? visible, bool checkGapFill = false)
     {
         var route = guide.Route;
         if (route.Count == 0 || guide.RouteLabel != "Release order" || guide.CuratedReleaseOrder
@@ -76,12 +116,12 @@ internal static class GuideSequence
 
         var prefix = Walk(route[0].AniListId, before, after);
         var suffix = Walk(route[^1].AniListId, after, before);
-        if (prefix is null || suffix is null || prefix.Count + suffix.Count == 0) return null;
+        if (prefix is null || suffix is null || (!checkGapFill && prefix.Count + suffix.Count == 0)) return null;
         prefix.Reverse();
         var extended = prefix.Concat(route).Concat(suffix).ToArray();
         if (extended[0].Relation == ReleaseRelation.Alternate || extended[^1].Relation == ReleaseRelation.Alternate)
             return null;
         var local = extended.Where(r => slots.ContainsKey(r.AniListId)).Select(r => slots[r.AniListId]).ToArray();
-        return local.Length >= 2 && local.SequenceEqual(local.Order()) ? extended : null;
+        return local.Length >= 2 && (checkGapFill || local.SequenceEqual(local.Order())) ? extended : null;
     }
 }

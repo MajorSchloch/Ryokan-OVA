@@ -65,7 +65,10 @@ public sealed class SeasonDisplayOrder(NativeLayoutState state, ILibraryManager 
 
     internal static T[]? Order<T>(NativeRegistration group, IEnumerable<T> items, Func<T, int?> slot)
     {
-        if (group.Guide?.ReleaseOrder is not { } order || !NativePlaybackRoute.HasOrder(group)) return null;
+        if (group.Guide?.ReleaseOrder is not { } order) return null;
+        if (GuideSequence.Recovered(group) is { } route)
+            order = route.Select(r => r.AniListId).ToArray();
+        else if (!NativePlaybackRoute.HasOrder(group)) return null;
         var ranks = order.Select((releaseId, index) => (releaseId, index)).ToDictionary(pair => pair.releaseId, pair => pair.index);
         var bySlot = group.Layout.Seasons.ToDictionary(season => season.Number);
         if (items.Any(item => slot(item) is not int number || !bySlot.TryGetValue(number, out var season)
