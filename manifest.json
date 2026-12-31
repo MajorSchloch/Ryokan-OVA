@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.14.0",
+        "changelog": "Recover missing franchise backdrops, season poster caches and episode thumbnails from verified local artwork. Keep custom uploads and locks. The matching Ryokan update also fixes relative backdrop warnings.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.14/Jellyfin.Plugin.RyokanCompanion-v0.18.14.zip",
+        "checksum": "a445ad0eb119a0edd066fc648159da06",
+        "timestamp": "2026-12-31T13:28:48Z"
+      },
+      {
         "version": "0.18.13.0",
         "changelog": "A missing movie or season that arrives late takes its place in a verified watch sequence. Next Up keeps your place if you watched ahead. Play All includes the new release.",
         "targetAbi": "12.4.0.0",
