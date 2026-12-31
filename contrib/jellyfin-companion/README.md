@@ -71,6 +71,10 @@ In Companion settings, **Local metadata kept** lists preserved changes and locks
 
 Jellyfin stores uploaded and downloaded artwork together. Companion fills empty image slots and keeps existing images, including custom uploads. To change an existing poster, use **Edit images** on that series in Jellyfin.
 
+From 0.18.14, an empty backdrop can also come from another verified, non-optional release on the main route, in Ryokan’s metadata order. This does not change the main release, poster or watch order. Companion can rebuild its cached season posters and fill an empty grouped episode thumbnail from one matching local image (for example, `Episode 01-thumb.jpg`). Multiple candidates, missing uploads and locked items are left alone. These checks use the existing automatic updates and require no full library refresh.
+
+When publishing a Jellyfin view, Ryokan lets Jellyfin discover the local `backdrop.jpg` directly. Its metadata check removes redundant relative fanart references from matching generated series NFOs where the image is present. Other metadata and the images themselves stay in place.
+
 ### Late episode titles
 
 With Companion 0.14.0 and the matching Ryokan update, leave automatic updates enabled. Ryokan checks cached titles at startup and after its regular 12-hour metadata refresh. Episodes aired in the past 14 days with missing titles can get another provider check after 12 hours. Older episodes catch up as provider data becomes available.
@@ -297,6 +301,7 @@ python3 tests/single_release.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompan
 python3 tests/season_shelf.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/season_posters.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/franchise_metadata.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/artwork.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 ```
 
 The single-guide test accepts the 0.1.0 DLL with `--legacy` to rehearse removal of the old pilot collection. The library test uses 0.2.0 to verify the native pilot upgrade. It also replaces a scan during activation and cancels activation after Jellyfin removes the original items. Pass `--watchguard` with the WatchGuard DLL and `--playwright` with the installed Playwright package directory for the desktop, mobile and TV-layout checks in Jellyfin Web. The TV check opens and closes **Watch order**, then presses Down to reach a visible Jellyfin card. The browser tests also open the named season and start playback from the saved resume position.

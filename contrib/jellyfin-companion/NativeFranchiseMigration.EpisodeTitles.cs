@@ -16,7 +16,7 @@ public sealed partial class NativeFranchiseMigration
     private DateTime nextEpisodeCheck;
 
     // A guide can stay identical while an episode title arrives days later.
-    // Read sidecars only for indexed placeholders, never during a page request.
+    // Read title and artwork sidecars during catch-up, never during a page request.
     private async Task RefreshEpisodeDetails(Guid libraryId, string root, Series[] sources,
         HashSet<string> scope, Dictionary<string, SourceCursor> cursors, SyncPass pass, CancellationToken token)
     {
@@ -76,7 +76,12 @@ public sealed partial class NativeFranchiseMigration
                             || (episode.DateModified != default && sourceInfo.LastWriteTimeUtc - episode.DateModified > TimeSpan.FromSeconds(1)))
                         && cursors.TryGetValue(group.Layout.SeriesPath, out var cursor)
                         && cursor.Episodes.GetValueOrDefault(episode.Path) == episode.Id;
-                    if ((!changed && !placeholder) || library.GetItemById(episode.ParentId) is not Season parentSeason
+                    var thumb = due && !changed && FranchiseArtwork.NeedsThumbnail(episode) && sourceInfo.Exists
+                        && sourceInfo.LinkTarget is null && sourceInfo.Length > 0
+                        && cursors.TryGetValue(group.Layout.SeriesPath, out var saved)
+                        && saved.Episodes.GetValueOrDefault(episode.Path) == episode.Id
+                        ? FranchiseArtwork.Thumbnail(video) : null;
+                    if ((!changed && !placeholder && thumb is null) || library.GetItemById(episode.ParentId) is not Season parentSeason
                         || parentSeason.Path != Path.GetDirectoryName(video.TargetPath)
                         || !NativeViewBuilder.HasProvider(parentSeason, provider)) continue;
                     // A same-path upgrade changes neither the guide nor the link.
@@ -84,7 +89,7 @@ public sealed partial class NativeFranchiseMigration
                     title = placeholder && !season.IsSpecials && !video.SpecialAniListId.HasValue
                         && release.Format is not (ReleaseFormat.Movie or ReleaseFormat.Special) && release.Episodes != 1
                         ? PublishedTitle(video.SourcePath, n, id => id == provider) : null;
-                    if (!changed && title is null) continue;
+                    if (!changed && title is null && thumb is null) continue;
                     if (PlayingSeries(group.Layout) || ScanRunning())
                     {
                         deferred = true;
@@ -93,6 +98,16 @@ public sealed partial class NativeFranchiseMigration
                         continue;
                     }
                     if (changed) monitor.ReportFileSystemChanged(episode.Path);
+                    if (thumb is not null && !parentSeason.IsLocked && !season.IsSpecials
+                        && library.GetItemById(episode.SeriesId) is Series { IsLocked: false } series
+                        && series.Path == group.Layout.SeriesPath && parentSeason.ParentId == series.Id
+                        && CheckEpisodeEvidence(video.SourcePath, video, provider, indexed: true)
+                        && library.GetItemById(episode.Id) is Episode fresh && fresh.Path == episode.Path
+                        && await FranchiseArtwork.FillThumbnail(fresh, thumb, token).ConfigureAwait(false))
+                    {
+                        episode.ImageInfos = fresh.ImageInfos;
+                        pass.Record(guide, SyncAction.Artwork);
+                    }
                     if (title is null || !UpdateGeneratedTitle(episode, title)) continue;
                     ownerId = guide.FranchiseId;
                     ownerName = guide.Title;

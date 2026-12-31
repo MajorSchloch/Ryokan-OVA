@@ -19,6 +19,7 @@ public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSyste
     : ILocalImageProvider, IHasOrder
 {
     private NativeRegistry? refreshed;
+    private DateTime nextCacheCheck;
 
     public string Name => "Ryokan season posters";
     public int Order => -1; // Select our derived image before the standard local image provider.
@@ -34,7 +35,8 @@ public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSyste
     internal async Task RefreshRegistered(ILibraryManager library, Func<NativeLayout, bool> playing, CancellationToken token)
     {
         var registry = state.Registry();
-        if (ReferenceEquals(refreshed, registry)) return;
+        var checkCache = DateTime.UtcNow >= nextCacheCheck;
+        if (!checkCache && ReferenceEquals(refreshed, registry)) return;
         var deferred = false;
         foreach (var entry in registry.Groups)
         {
@@ -45,14 +47,20 @@ public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSyste
                 if (entry.Features?.Any(f => f.ReleaseId == saved.AniListId) == true) continue;
                 var path = saved.Videos.FirstOrDefault()?.TargetPath;
                 if (path is null || library.FindByPath(Path.GetDirectoryName(path)!, true) is not Season season) continue;
-                var image = Image(season);
+                var image = Image(season, checkCache);
                 if (image is null || image.FullName == season.GetImagePath(ImageType.Primary)) continue;
                 if (playing(entry.Layout)) { deferred = true; break; }
                 season.SetImagePath(ImageType.Primary, image);
                 await season.UpdateToRepositoryAsync(ItemUpdateType.ImageUpdate, token).ConfigureAwait(false);
             }
         }
-        if (!deferred) refreshed = registry; // A playback stop will retry deferred groups.
+        // A purged or damaged cache does not change the registry.
+        if (!deferred)
+        {
+            refreshed = registry;
+            if (checkCache) nextCacheCheck = DateTime.UtcNow + AutomaticFranchiseUpdates.CatchUpInterval;
+        }
+        else refreshed = null; // A playback stop will retry deferred groups.
     }
 
     internal static string? Original(string? path)
@@ -60,25 +68,37 @@ public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSyste
         if (path is null || !NativeViewBuilder.IsBelow(path, Plugin.Instance.PosterCache)) return path;
         // Only accept a receipt from our cache. A copied poster must start from clean artwork.
         var receipt = Path.ChangeExtension(path, ".source");
-        if (!File.Exists(receipt) || new FileInfo(receipt).Length > 8192) return null;
+        if (new FileInfo(receipt) is not { Exists: true, LinkTarget: null, Length: > 0 and <= 8192 }) return null;
         var original = File.ReadAllText(receipt);
         return Path.IsPathFullyQualified(original) && !NativeViewBuilder.IsBelow(original, Plugin.Instance.PosterCache)
             ? original : null;
     }
 
-    private FileSystemMetadata? Image(Season season)
+    private FileSystemMetadata? Image(Season season, bool checkCache = false)
     {
-        if (!Supports(season) || Path.GetDirectoryName(season.Path) is not { } seriesPath) return null;
+        if (season.IsLocked || !Supports(season) || Path.GetDirectoryName(season.Path) is not { } seriesPath) return null;
         try
         {
             var current = season.GetImagePath(ImageType.Primary);
+            var directory = Path.Combine(Plugin.Instance.PosterCache, season.Id.ToString("N"));
+            if (new DirectoryInfo(directory).LinkTarget is not null) return null;
             var source = Original(current);
+            // When the entire cache has been evicted, the prior path still
+            // identifies the exact source stamp. Never guess at a lost upload.
+            var evicted = current is not null && Path.GetDirectoryName(current) == directory
+                && !File.Exists(Path.ChangeExtension(current, ".source"));
+            if (current is not null && !evicted && !File.Exists(source)) return null;
             FileSystemMetadata? Fallback() => NativeViewBuilder.IsBelow(current, Plugin.Instance.PosterCache)
                 && File.Exists(source) ? fileSystem.GetFileInfo(source) : null;
             var group = state.Presentation().GetValueOrDefault(seriesPath);
             var saved = group?.Layout.Seasons.FirstOrDefault(s => s.Number == season.IndexNumber && s.Videos.Length > 0
                 && Path.GetDirectoryName(s.Videos[0].TargetPath) == season.Path);
             if (group is null || saved is null) return Fallback();
+            // An indexed upload in Jellyfin's metadata store takes priority
+            // over the generated label, even if a local poster also exists.
+            if (current is not null && Path.GetDirectoryName(current) != directory
+                && Path.GetDirectoryName(current) != season.Path && Path.GetDirectoryName(current) != saved.SourceFolder)
+                return null;
             var guide = group.Guide ?? FranchiseLibrary.ReadGuide();
             if (guide is null || (group.Guide is null && guide.FranchiseId != group.Layout.FranchiseId)) return Fallback();
             var release = SeasonLabels.Identify(guide, group.Layout, saved, season, services.GetRequiredService<ILibraryManager>());
@@ -95,9 +115,10 @@ public sealed class SeasonPosters(NativeLayoutState state, IFileSystem fileSyste
             var file = new FileInfo(source);
             var stamp = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
                 FormattableString.Invariant($"v2\n{source}\n{file.LastWriteTimeUtc.Ticks}\n{file.Length}\n{label}"))));
-            var directory = Path.Combine(Plugin.Instance.PosterCache, season.Id.ToString("N"));
             var image = Path.Combine(directory, stamp + ".jpg");
-            if (!File.Exists(image))
+            if ((evicted && current != image) || new FileInfo(image).LinkTarget is not null
+                || new FileInfo(Path.ChangeExtension(image, ".source")).LinkTarget is not null) return null;
+            if (evicted || !File.Exists(image) || (checkCache && !FranchiseArtwork.HealthyCacheFile(image)))
             {
                 Directory.CreateDirectory(directory);
                 if (!Render(file, image, label)) return Fallback();
