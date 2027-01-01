@@ -73,7 +73,11 @@ public sealed partial class NativeFranchiseMigration
                     var sourceInfo = new FileInfo(video.SourcePath);
                     var changed = episode.Size is > 0 && sourceInfo.Exists && sourceInfo.LinkTarget is null
                         && sourceInfo.Length > 0 && (sourceInfo.Length != episode.Size
-                            || (episode.DateModified != default && sourceInfo.LastWriteTimeUtc - episode.DateModified > TimeSpan.FromSeconds(1)))
+                            || (episode.DateModified != default && sourceInfo.LastWriteTimeUtc - episode.DateModified > TimeSpan.FromSeconds(1))
+                            // A staged file can carry an older source timestamp.
+                            || (pendingTracks.TryGetValue(episode.Path, out var handoff)
+                                && sourceInfo.LastWriteTimeUtc == handoff.Modified && sourceInfo.Length == handoff.Bytes
+                                && DifferentTime(episode.DateModified, handoff.Modified) && MatchesStage(sourceInfo, handoff)))
                         && cursors.TryGetValue(group.Layout.SeriesPath, out var cursor)
                         && cursor.Episodes.GetValueOrDefault(episode.Path) == episode.Id;
                     var thumb = due && !changed && FranchiseArtwork.NeedsThumbnail(episode) && sourceInfo.Exists

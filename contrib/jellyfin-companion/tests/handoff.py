@@ -162,6 +162,19 @@ def run(args, root, container, base):
         decline(sourceProviderId=story["sourceProviderId"])
         decline(staged=request["previous"])
         decline(staged="Season 01/../Season 01/" + staged.name)
+        # A readable link to the wrong file must fail readiness before
+        # Companion takes a snapshot or touches the viewer data.
+        # Change the link inside Docker so both readers see the same mount.
+        grouped_path = "/" + link.relative_to(root).as_posix()
+        other_path = "/" + staged.relative_to(root).as_posix()
+        docker("exec", container, "mv", grouped_path, grouped_path + ".held")
+        try:
+            docker("exec", container, "ln", "-s", other_path, grouped_path)
+            assert docker("exec", container, "readlink", grouped_path) == other_path
+            decline()
+            assert not list(native.glob("track-choice-*.json"))
+        finally:
+            docker("exec", container, "mv", "-fT", grouped_path + ".held", grouped_path)
         decline(nonce="invalid")
         decline(staged="Season 01/.bad.txt.ryokan-new")
         ambiguous = original.with_name("Winter alternate S01E01.mp4")
@@ -181,6 +194,18 @@ def run(args, root, container, base):
             assert link.lstat().st_ino == inode
             verify(original)
 
+        # A competing stage may not discard an outstanding receipt,
+        # even when this episode has history but no remembered tracks.
+        current, = native.glob("track-choice-*.json")
+        snapshot = current.read_bytes()
+        competing = staged.with_name(".competing.mp4.ryokan-new")
+        os.link(staged, competing)
+        try:
+            decline(staged=competing.relative_to(source).as_posix())
+            assert current.read_bytes() == snapshot
+        finally:
+            competing.unlink()
+        assert not app.call("/RyokanCompanion/Health")["replacementChecks"]
         staged.replace(original)
         assert original.read_bytes() == new_bytes and link.lstat().st_ino == inode
         verify(original)
@@ -198,9 +223,15 @@ def run(args, root, container, base):
         (gate / "release").touch()
     wait_for(lambda: (gate / "finished").exists())
     wait_for(lambda: all(t["State"] == "Idle" for t in app.call("/ScheduledTasks") if t["Key"] == "RefreshLibrary"))
+    # The slow scan can finish before the same-size video's timestamp is
+    # updated. Allow Jellyfin's delayed filesystem refresh to complete.
     wait_for(lambda: settled(0) and link.with_suffix(".en.ass").is_symlink()
-             and not os.path.lexists(link.with_suffix(".en.srt")))
+             and not os.path.lexists(link.with_suffix(".en.srt")), 150)
     verify(original, True, ".en.ass")
+    checks = wait_for(lambda: app.call("/RyokanCompanion/Health")["replacementChecks"])
+    check, = checks
+    assert check["sameItem"] and check["history"] == check["resume"] == "Kept", check
+    assert check["audio"] == check["subtitles"] == "None", check
     assert not custom.is_symlink() and "Custom subtitle" in custom.read_text()
     custom.unlink()
     original.with_suffix(".ja.srt").unlink()
