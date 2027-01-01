@@ -1025,6 +1025,7 @@ async fn collect_scored_batches_for_target_filtered(
         window,
         automatic_sources: window.map_or(&automatic_sources, |w| &w.early),
         source_checks,
+        season_titles: None,
         numbering_target: target,
         availability: require_verbatim.then_some(&availability),
         db,
@@ -1475,6 +1476,20 @@ async fn collect_scored_for_target_filtered(
     let automatic_sources = crate::services::source_numbering::loader::Resolver::default();
 
     let source_checks = SourceIdentityChecks::from_detail(detail);
+    let season_titles =
+        match crate::services::release_numbering::SeasonTitles::for_detail(db, detail).await {
+            Ok(titles) => titles,
+            Err(reason) => {
+                logger::warn(
+                    db,
+                    LogCategory::AutoSearch,
+                    "Automatic search held",
+                    &reason,
+                )
+                .await;
+                return (Vec::new(), Vec::new());
+            }
+        };
 
     // Seed with SeaDex-curated candidates fetched directly from their
     // view URLs — this is how the smol Kizumonogatari pack (titled
@@ -1533,6 +1548,10 @@ async fn collect_scored_for_target_filtered(
                 continue;
             }
         };
+        if let Err(reason) = season_titles.check_result(&result) {
+            holds.record("Automatic grab held", reason, &result.title);
+            continue;
+        }
         if is_single_episode_pack(&result) {
             continue;
         }
@@ -1609,6 +1628,7 @@ async fn collect_scored_for_target_filtered(
         window: None,
         automatic_sources: &automatic_sources,
         source_checks: Some(source_checks),
+        season_titles: Some(&season_titles),
         numbering_target: target,
         availability: Some(&availability),
         db,
@@ -2080,6 +2100,9 @@ impl AutoQueryCtx<'_> {
             }
             return Ok(true);
         }
+        if let Some(titles) = self.season_titles {
+            titles.check_result(result)?;
+        }
         if let Some(provider) = self.provider_numbering
             && let Some(mapping) = provider.choose(&result.title, result.is_batch)?
         {
@@ -2146,6 +2169,7 @@ struct AutoQueryCtx<'a> {
     window: Option<&'a pack_discovery::Window>,
     automatic_sources: &'a crate::services::source_numbering::loader::Resolver,
     source_checks: Option<SourceIdentityChecks>,
+    season_titles: Option<&'a crate::services::release_numbering::SeasonTitles>,
     numbering_target: &'a SearchTarget,
     availability: Option<&'a crate::services::release_availability::Policy>,
     minimum_resolution: Option<Resolution>,

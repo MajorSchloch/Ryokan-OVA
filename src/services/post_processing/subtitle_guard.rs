@@ -726,9 +726,9 @@ pub(super) async fn import_required_with_edition(
                     .inspect(db, cfg, old, &info.identity, before.duration_seconds)
                     .await?
             {
-                if !conflict.fits(source, after).await {
+                if !conflict.fits(source, after, slot).await {
                     return Err(format!(
-                        "{}. The replacement runtime is inconsistent with this release. {}. Existing media was kept.",
+                        "{}. The replacement title or runtime is inconsistent with this release. {}. Existing media was kept.",
                         super::content_guard::HOLD,
                         conflict.explanation()
                     ));

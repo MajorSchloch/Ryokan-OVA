@@ -82,6 +82,16 @@ async fn requirements_gate(
         premiere_bound: None,
     }
     .check(title, episodes.len() > 1, None)?;
+    if (episodes.len() == 1 || crate::services::release_numbering::directors_cut(title))
+        && crate::services::release_numbering::regular_episode_format(
+            &tracked.format,
+            tracked.episodes,
+        )
+    {
+        crate::services::release_numbering::SeasonTitles::load(db, tracked.anilist_id)
+            .await?
+            .check(title)?;
+    }
     if !cfg.media_requirements_enabled {
         return Ok(());
     }

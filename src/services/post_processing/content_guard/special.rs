@@ -11,7 +11,7 @@ pub(super) fn abnormally_long(seconds: f64, expected: f64) -> bool {
 
 // Retain the identity of this one proven import for the search only. A
 // renamed listing can otherwise win again when the provisional tag is gone.
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub(super) struct Source {
     hash: String,
     #[sqlx(flatten)]

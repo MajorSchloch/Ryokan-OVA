@@ -549,6 +549,7 @@ struct SeriesMeta {
     /// season/part numbers or the core aliases used for family mapping.
     provider_aliases: Vec<String>,
     related_identity: Option<auto_search::SiblingRejectPrecompute>,
+    season_titles: crate::services::release_numbering::SeasonTitles,
     premiere_bound: Option<crate::services::release_numbering::PremiereBound>,
     aliases: Vec<String>,
     core_aliases: Vec<String>,
@@ -669,6 +670,7 @@ impl SeriesMeta {
             original_aliases: aliases,
             provider_aliases: Vec::new(),
             related_identity: None,
+            season_titles: Default::default(),
             premiere_bound: crate::services::release_numbering::PremiereBound::from_year(
                 series.season_year,
             ),
@@ -730,6 +732,20 @@ async fn load_series_meta(db: &sqlx::SqlitePool, tracked: &[series::Series]) -> 
     let mut result = Vec::with_capacity(tracked.len());
     for series in tracked {
         let mut meta = SeriesMeta::from_series(series);
+        if crate::services::release_numbering::regular_episode_format(
+            &series.format,
+            series.episodes,
+        ) {
+            match crate::services::release_numbering::SeasonTitles::load(db, series.anilist_id)
+                .await
+            {
+                Ok(titles) => meta.season_titles = titles,
+                Err(reason) => {
+                    tracing::warn!(%reason,"Skipping RSS entry with missing season evidence");
+                    continue;
+                }
+            }
+        }
         if let Ok(Some(cached)) =
             crate::models::metadata_cache::get_by_series_id(db, series.id).await
             && cached.provider_id == series.anilist_id
@@ -3448,7 +3464,19 @@ fn best_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> Option<MatchRes
         collapsed_core: &parsed.collapsed_core_title,
     };
 
+    // Parse once per item, independent of how many releases are tracked.
+    let heading = (!item.is_batch)
+        .then(|| crate::services::release_numbering::source_identity_name(&item.title, true).ok())
+        .flatten();
+    let edited = crate::services::release_numbering::directors_cut(&item.title);
     for meta in all_meta {
+        if meta.season_titles.conflicts_cut(edited)
+            || heading
+                .as_deref()
+                .is_some_and(|s| meta.season_titles.conflicts_heading(s))
+        {
+            continue;
+        }
         if meta.related_identity.as_ref().is_some_and(|related| {
             auto_search::sibling_match_rejects(&parsed.normalized_title, &item_tokens, related)
         }) {

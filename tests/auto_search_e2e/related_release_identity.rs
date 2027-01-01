@@ -331,3 +331,38 @@ async fn related_identity_absolute_franchise_fallback_rejects_other_movie_keeps_
     );
     assert!(!mapping_holds.contains(&format!("Automatic grab held: {wrong}")));
 }
+
+#[tokio::test]
+async fn a_tracked_later_season_cannot_win_with_a_parent_prefix_and_no_direct_relation() {
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let state = build_state().await;
+    let sid = seed_detail(&state, &detail_for(99771, "A Long Journey")).await;
+    seed_detail(&state, &detail_for(99772, "A Long Journey: Aftermath")).await;
+    let client = install_recording_default_torrent_client(&state).await;
+    let correct = "[Group] A Long Journey - 01 [WEB 1080p]";
+    serve(
+        &server,
+        &state,
+        &[
+            (
+                AKITO_HASH,
+                "[Group] A Long Journey - Aftermath - 01 [WEB 1080p]",
+                500,
+            ),
+            (TV_HASH, correct, 2),
+        ],
+    )
+    .await;
+    let axum::response::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((sid, 1)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .unwrap();
+    unset_nyaa_base();
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(report.grabbed[0].release_title, correct);
+    assert_eq!(client.add_calls().len(), 1);
+}

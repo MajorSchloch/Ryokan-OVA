@@ -1,5 +1,5 @@
-//! Runtime anomalies trigger additional checks. Reopening a slot requires
-//! either a cross-series content match or proof of a mislabeled special.
+//! Reopening a slot requires a cross-series content match, a verified
+//! mislabeled special, or an identity-bound import from a different season.
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -18,6 +18,7 @@ use crate::services::{
 
 mod evidence;
 pub(super) use evidence::distributed;
+mod season;
 mod special;
 
 pub(super) const HOLD: &str = "Import protection: Episode identity check incomplete";
@@ -29,6 +30,8 @@ pub(super) struct Slot<'a> {
     pub files: &'a [EpisodeFile],
     pub episode: i32,
     pub allow_repair: bool,
+    // At replacement time require exact ownership of the new source too.
+    pub replacement: Option<(&'a str, bool)>,
 }
 
 fn regular(file: &EpisodeFile) -> bool {
@@ -231,6 +234,7 @@ async fn compare(
             files,
             episode,
             allow_repair: false,
+            replacement: None,
         };
         if !reference
             .baseline(db, root)
@@ -268,6 +272,7 @@ async fn compare(
 enum Evidence {
     CrossSeries(Reference),
     Special(special::Source),
+    Season(Box<season::Proof>),
 }
 
 pub(super) struct Conflict {
@@ -280,6 +285,7 @@ impl Conflict {
     pub(super) fn explanation(&self) -> String {
         match &self.evidence {
             Evidence::CrossSeries(peer) => format!("{MATCH} {} E{:02} in another series", peer.title, peer.episode),
+            Evidence::Season(p) => format!("The recorded release and original file name a different season ({})",p.name),
             Evidence::Special(_) => "The recorded import is a numbered special with video over twice the regular episode length".into(),
         }
     }
@@ -289,14 +295,30 @@ impl Conflict {
     }
 
     pub(super) fn recovery_reason(&self) -> &'static str {
-        if self.is_special() {
+        if matches!(self.evidence, Evidence::Season(_)) {
+            "Replaced a wrong-season episode. The import receipt, release and original file identified a different season."
+        } else if self.is_special() {
             "Replaced a numbered special imported as a regular episode. The source receipt and video length confirmed the conflict."
         } else {
             "Replaced a file whose audio, subtitles and video matched another series."
         }
     }
 
-    pub(super) async fn fits(&self, path: &Path, replacement: &Observed) -> bool {
+    pub(super) async fn fits(&self, path: &Path, replacement: &Observed, slot: &Slot<'_>) -> bool {
+        if let Evidence::Season(proof) = &self.evidence {
+            let Some((listing, bound)) = slot.replacement else {
+                return false;
+            };
+            if !bound
+                && (!proof.titles.owns_episode(listing, slot.episode)
+                    || !path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| proof.titles.owns_episode(n, slot.episode)))
+            {
+                return false;
+            }
+        }
         let Some(duration) = replacement.duration_seconds else {
             return false;
         };
@@ -308,7 +330,7 @@ impl Conflict {
         checked(incumbent).await.as_ref() == Some(&self.identity)
             && match &self.evidence {
                 Evidence::CrossSeries(peer) => peer.still_current().await,
-                Evidence::Special(_) => true,
+                Evidence::Special(_) | Evidence::Season(_) => true,
             }
     }
 }
@@ -322,6 +344,58 @@ impl Slot<'_> {
         identity: &FileIdentity,
         duration: Option<f64>,
     ) -> Result<Option<Conflict>, String> {
+        let finding = if self.allow_repair
+            && self.files.iter().any(|f| {
+                f.holds(self.episode)
+                    && Path::new(&cfg.media_root)
+                        .join(self.folder)
+                        .join(&f.filename)
+                        == path
+            }) {
+            season::findings(db, self.folder)
+                .await?
+                .remove(&self.episode)
+        } else {
+            None
+        };
+        self.inspect_with(db, cfg, path, identity, duration, finding.as_ref())
+            .await
+    }
+
+    async fn inspect_with(
+        &self,
+        db: &SqlitePool,
+        cfg: &Config,
+        path: &Path,
+        identity: &FileIdentity,
+        duration: Option<f64>,
+        finding: Option<&season::Finding>,
+    ) -> Result<Option<Conflict>, String> {
+        if let Some(finding) = finding {
+            let evidence = async {
+                let proof = finding.confirm(path, identity)?;
+                let root = tokio::fs::canonicalize(&cfg.media_root).await.ok()?;
+                let mut owners = self.files.iter().filter(|f| f.holds(self.episode));
+                let owner = owners.next()?;
+                if !regular(owner)
+                    || owners.next().is_some()
+                    || root.join(self.folder).join(&owner.filename) != path
+                    || checked(path).await.as_ref() != Some(identity)
+                {
+                    return None;
+                }
+                let expected = self.baseline(db, &root).await?;
+                near(duration?, expected).then(|| Conflict {
+                    evidence: Evidence::Season(Box::new(proof)),
+                    identity: identity.clone(),
+                    expected,
+                })
+            }
+            .await;
+            return evidence.map(Some).ok_or_else(|| {
+                format!("{HOLD}. Cannot prove the current season and file. Review this episode.")
+            });
+        }
         let Some(duration) = duration else {
             return Ok(None);
         };
@@ -373,7 +447,8 @@ impl Slot<'_> {
 #[derive(Default)]
 pub(crate) struct SearchObservations {
     pub files: HashMap<i32, Observed>,
-    specials: HashMap<i32, special::Source>,
+    excluded: HashMap<i32, special::Source>,
+    season_repairs: HashMap<i32, crate::services::release_numbering::SeasonTitles>,
 }
 
 impl SearchObservations {
@@ -383,12 +458,22 @@ impl SearchObservations {
             .is_some_and(|file| file.wrong_episode)
     }
 
-    pub(crate) fn is_installed_special(
+    pub(crate) fn rejects_repair_source(
         &self,
         episode: i32,
         result: &crate::services::nyaa::SearchResult,
     ) -> bool {
-        self.specials
+        if let Some(titles) = self.season_repairs.get(&episode)
+            && !result.is_batch
+            && result
+                .release_mapping
+                .as_ref()
+                .is_none_or(|m| m.bound_source().is_none())
+            && !titles.owns_episode(&result.title, episode)
+        {
+            return true;
+        }
+        self.excluded
             .get(&episode)
             .is_some_and(|source| source.matches(result))
     }
@@ -408,16 +493,27 @@ pub(crate) async fn observe_for_search(
         ..Default::default()
     };
     let facts = &mut observations.files;
-    if cfg.recycle_bin_path.trim().is_empty() || facts.len() < 4 {
-        return observations;
-    }
+    let mut findings = match season::findings(db, folder).await {
+        Ok(v) => v,
+        Err(reason) => {
+            tracing::warn!(%reason,folder,"Skipping upgrades without season ownership");
+            facts.clear();
+            return observations;
+        }
+    };
+    findings.retain(|ep, _| files.iter().any(|f| f.holds(*ep)));
     let Some(normal) = typical(
         files
             .iter()
             .filter(|f| regular(f))
             .filter_map(|f| facts.get(&f.episode_number)?.duration_seconds)
             .collect(),
-    ) else {
+    )
+    .filter(|_| !cfg.recycle_bin_path.trim().is_empty() && facts.len() >= 4) else {
+        for (ep, finding) in findings {
+            finding.review(db, ep).await;
+            facts.remove(&ep);
+        }
         return observations;
     };
     for file in files.iter().filter(|f| regular(f)) {
@@ -425,14 +521,20 @@ pub(crate) async fn observe_for_search(
         let Some(value) = facts.get_mut(&episode) else {
             continue;
         };
-        if !value
-            .duration_seconds
-            .is_some_and(|d| suspicious(d, normal) || special::abnormally_long(d, normal))
+        let finding = findings.remove(&episode);
+        if finding.is_none()
+            && !value
+                .duration_seconds
+                .is_some_and(|d| suspicious(d, normal) || special::abnormally_long(d, normal))
         {
             continue;
         }
         let path = Path::new(&cfg.media_root).join(folder).join(&file.filename);
         let Some(info) = cached(db, &path).await else {
+            if let Some(f) = finding {
+                f.review(db, episode).await;
+                facts.remove(&episode);
+            }
             continue;
         };
         let slot = Slot {
@@ -440,24 +542,43 @@ pub(crate) async fn observe_for_search(
             files,
             episode,
             allow_repair: true,
+            replacement: None,
         };
         match slot
-            .inspect(db, cfg, &path, &info.identity, value.duration_seconds)
+            .inspect_with(
+                db,
+                cfg,
+                &path,
+                &info.identity,
+                value.duration_seconds,
+                finding.as_ref(),
+            )
             .await
         {
             Ok(Some(conflict)) => {
                 tracing::warn!(episode, folder, reason = %conflict.explanation(), "Searching for a replacement for a mismatched episode");
                 value.wrong_episode = true;
                 if let Evidence::Special(listing) = conflict.evidence {
-                    observations.specials.insert(episode, listing);
+                    observations.excluded.insert(episode, listing);
+                } else if let Evidence::Season(proof) = conflict.evidence {
+                    observations.excluded.insert(episode, proof.listing);
+                    observations.season_repairs.insert(episode, proof.titles);
                 }
             }
             Err(reason) => {
                 tracing::warn!(episode, folder, %reason, "Skipping upgrade while content identity is unresolved");
+                if let Some(f) = finding {
+                    f.review(db, episode).await;
+                }
                 facts.remove(&episode);
             }
             Ok(None) => {}
         }
+    }
+    // A missing probe or an overlapping range cannot authorize a repair.
+    for (ep, finding) in findings {
+        finding.review(db, ep).await;
+        facts.remove(&ep);
     }
     observations
 }

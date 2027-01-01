@@ -3223,6 +3223,12 @@ async fn import_torrent(
                     folder: &ctx.folder_name,
                     files: &disk_files,
                     episode: ep_num,
+                    replacement: Some((
+                        &grab.torrent_name,
+                        release_mapping
+                            .as_ref()
+                            .is_some_and(|m| m.bound_source().is_some()),
+                    )),
                     allow_repair: (edition_scope || grouped_upgrade)
                         && !manual_override
                         && ctx.series.allow_upgrades,
@@ -3239,7 +3245,9 @@ async fn import_torrent(
                 }
                 Err(reason) if subtitle_retry.is_some() => return Err(reason),
                 Err(reason)
-                    if replacement.is_some() && reason.starts_with("Import protection:") =>
+                    if replacement.is_some()
+                        && reason.starts_with("Import protection:")
+                        && !reason.starts_with(content_guard::HOLD) =>
                 {
                     companion_wait = Some(reason);
                     break;

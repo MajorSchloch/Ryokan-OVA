@@ -267,7 +267,7 @@ async fn retry_candidates(
         if !availability.allows_result(result) {
             return reject(PackReason::Availability);
         }
-        if observed.is_installed_special(ep, result) {
+        if observed.rejects_repair_source(ep, result) {
             return reject(PackReason::Policy);
         }
         let installed = observed.files.get(&ep);
