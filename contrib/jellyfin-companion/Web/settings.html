@@ -24,6 +24,8 @@
         #RyokanSettings .ry-row strong { flex:1 1 14em; }
         #RyokanSettings .ry-row time { font-size:.86em; opacity:.8; }
         #RyokanSettings .ry-action { border-inline-start:.18em solid #e9a43c; padding-inline-start:.8em; }
+        #RyokanSettings #ryokanReplacements summary span { display:block; font-size:.87em; font-weight:400; margin:.4em 0 0; line-height:1.45; }
+        #RyokanSettings #ryokanReplacements details[open] summary span { display:none; }
         #RyokanSettings #ryokanChanges li { padding:.65em 0; }
         #RyokanSettings #ryokanChanges summary { margin:0; font-size:1em; min-height:1.5em; }
     </style>
@@ -38,6 +40,7 @@
         </div>
         <div id="ryokanReview"></div>
         <div id="ryokanRetry"></div>
+        <div id="ryokanReplacements"></div>
         <div id="ryokanChanges"></div>
         <div id="ryokanKept"></div>
         <div id="ryokanFacts" class="ry-muted"></div>
@@ -52,7 +55,7 @@
         const count = (n, name) => n + ' ' + name + (n === 1 ? '' : 's');
         const problems = {
             Playback: ['Playback is active or paused. Companion will retry when the last viewer stops.', ''],
-            Tracks: ['Waiting for the replacement file and its audio and subtitle tracks to finish indexing.', ''],
+            Tracks: ['Waiting for Jellyfin to index the replacement and confirm playback settings.', ''],
             Indexing: ['Jellyfin is still indexing the release.', 'Check the episode list in Jellyfin and scan the library if files are missing.'],
             Storage: ['The source folder or a linked file is unavailable.', 'Check that Jellyfin can read the original media and subtitles, then scan the library.'],
             Source: ['A source change could not be verified.', 'Compare the files with Ryokan’s import and removal history. Check the original links before changing the group.'],
@@ -72,7 +75,7 @@
         };
         const changes = {
             Added: n => 'Grouped ' + count(n, 'video'),
-            Replaced: n => 'Verified ' + count(n, 'replacement'),
+            Replaced: n => 'Verified ' + count(n, 'replacement') + ' in the library layout',
             Removed: n => 'Updated the group after ' + count(n, 'removal'),
             Position: n => 'Corrected ' + count(n, 'episode position'),
             SeasonPosition: n => 'Corrected ' + count(n, 'season position'),
@@ -98,13 +101,44 @@
             field('Summary').parentNode.dataset.tone = tone;
         }
         function clear() {
-            for (const id of ['Review','Retry','Changes','Kept','Facts']) field(id).replaceChildren();
+            for (const id of ['Review','Retry','Replacements','Changes','Kept','Facts']) field(id).replaceChildren();
+        }
+        function replacements(checks, expanded) {
+            if (!checks?.length) return;
+            const details = add(field('Replacements'), 'details', '');
+            details.open = Boolean(expanded);
+            const episode = row => row.title + ' · S' + row.season + ' E' + row.episode;
+            const summary = add(details, 'summary', 'Replacement checks (' + checks.length + ')');
+            const result = row => {
+                const outcomes = [row.history, row.resume, row.audio, row.subtitles];
+                if (outcomes.includes('Changed')) return 'Some saved settings or progress could not be confirmed';
+                if (outcomes.includes('Profile')) return 'Using profile defaults for some tracks';
+                return outcomes.includes('Kept') ? 'Saved data kept' : 'No saved data to compare';
+            };
+            add(summary, 'span', episode(checks[0]) + ' · ' + result(checks[0]), 'ry-muted');
+            const ul = add(details, 'ul', '');
+            for (const row of checks) {
+                const li = add(ul, 'li', '');
+                const head = add(li, 'div', '', 'ry-row');
+                add(head, 'strong', episode(row));
+                add(head, 'time', time(row.at)).dateTime = row.at;
+                add(li, 'p', 'File readable and indexed · ' + (row.sameItem ? 'Same Jellyfin item' : 'Transferred to a new Jellyfin item'));
+                const labels = { Kept: 'kept', None: 'none saved', Profile: 'profile default', Changed: 'unconfirmed' };
+                const label = key => labels[key] || 'unconfirmed';
+                add(li, 'p', 'Watch history ' + label(row.history) + ' · Resume points ' + label(row.resume), 'ry-muted');
+                add(li, 'p', 'Audio ' + label(row.audio) + ' · Subtitles ' + label(row.subtitles), 'ry-muted');
+                if (row.audio === 'Profile' || row.subtitles === 'Profile')
+                    add(li, 'p', 'A saved track had no unique match. Choose another track in the player if needed.', 'ry-muted');
+                if ([row.history, row.resume, row.audio, row.subtitles].includes('Changed'))
+                    add(li, 'p', 'Playback or settings may have changed during the update. Check the episode in Jellyfin.', 'ry-muted');
+            }
         }
         function render(data) {
             const review = data.issues.filter(row => row.review);
             const waiting = data.issues.filter(row => !row.review);
             const expanded = field('Retry').querySelector('details')?.open;
             const showKept = field('Kept').querySelector('details')?.open;
+            const showChecks = field('Replacements').querySelector('details')?.open;
             const showOlder = field('Changes').querySelector('details')?.open;
             clear();
             const timing = 'Checks run after library scans and every ' + data.intervalMinutes + ' minutes.';
@@ -140,6 +174,7 @@
                 add(details, 'summary', 'Waiting to retry (' + waiting.length + ')');
                 list(details, waiting);
             }
+            replacements(data.replacementChecks, showChecks);
             if (data.recentChanges?.length) {
                 const panel = field('Changes');
                 add(panel, 'h3', 'Automatic changes');

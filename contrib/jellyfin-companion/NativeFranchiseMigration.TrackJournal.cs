@@ -108,7 +108,8 @@ public sealed partial class NativeFranchiseMigration
                         if (change is null || receipt.Digest != Fingerprint(change)
                             || change.Staged?.EndsWith(".ryokan-new", StringComparison.Ordinal) != true
                             || string.IsNullOrEmpty(change.OriginalTarget) || change.Original == Guid.Empty
-                            || change.Before is null || change.Viewers is not { Length: > 0 })
+                            || change.Before is null || change.Viewers is null
+                            || (change.Viewers.Length == 0 && change.Baseline is null))
                             throw new InvalidDataException();
                         var target = TrackDestination(change.OriginalTarget, change.Staged);
                         if (path != TrackPath(target)) throw new InvalidDataException();

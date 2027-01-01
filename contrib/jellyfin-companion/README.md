@@ -83,13 +83,18 @@ Ryokan updates its own unedited `Episode N` metadata files in libraries configur
 
 ### Check synchronization
 
-Open **Dashboard → Plugins → Ryokan Companion → Settings** as a Jellyfin administrator. **Refresh status** reads the latest check without starting a scan. Companion 0.18.3 shows three sections when there is activity.
+Open **Dashboard → Plugins → Ryokan Companion → Settings** as a Jellyfin administrator. **Refresh status** reads the latest check without starting a scan. The sections appear when there is activity.
 
 - **Needs attention** gives you a next step for each conflict. For example, check the provider IDs and folders if a release appears to have changed identity. An older catalog that supports additions alone also appears here.
 - **Waiting to retry** identifies updates waiting for playback to end, track information, indexing or a temporary problem to clear. Companion checks again when playback stops, after a scan or every 15 minutes. Repeated failures can move to **Needs attention**. Playback and track waits stay automatic.
+- **Replacement checks** shows the latest result. Expand it to see up to 12 recent checks of grouped episodes replaced through Ryokan. Each entry shows whether the episode kept its Jellyfin item or transferred to a new one, and what happened to playback history, resume points, audio and subtitles.
 - **Automatic changes** lists the three most recent changes, including replacements, repaired episode positions, updated titles and adjusted track settings. Expand **Earlier changes** to see up to 12 entries in total. Companion groups similar changes to the same series during one check.
 
 An incomplete check keeps earlier findings visible until a full check confirms they cleared. Results start fresh after a server restart or a change to the update scope. The report excludes viewer records, media paths and raw errors. The Jellyfin server log has technical details if you need them.
+
+Starting with Companion 0.18.15, a replacement check reads the old grouped file before publication and matches samples of the new file to the staged copy after indexing. It compares saved viewer data, including watched status, play counts, dates and favorites. **None saved** means there was no previous value to compare. **Profile default** means at least one track could not be matched uniquely. **Unconfirmed** can mean someone changed playback or a selection during the update. The check never rewinds playback to make an older record match.
+
+These checks sample files at two points. They cannot guarantee continuous streaming between those reads. Direct changes by other tools, such as a transcode outside the Ryokan handoff, lack a before snapshot. They do not generate a playback verification result.
 
 ### Changes during playback
 

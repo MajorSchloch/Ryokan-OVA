@@ -19,6 +19,10 @@ internal enum SyncState { Starting, Busy, Scanning, Recovering, Disabled, Setup,
 internal enum SyncAction { Added, Replaced, Removed, Position, SeasonPosition, Title, Label, Metadata, Artwork, Subtitles, Tracks, Storyline, WatchOrder }
 internal sealed record AutomaticChange(string Title, string Kind, int Count, DateTimeOffset At);
 
+// Only aggregate outcomes from an indexed handoff reach the admin page.
+internal sealed record ReplacementCheck(string Title, int Season, int Episode, bool SameItem,
+    string History, string Resume, string Audio, string Subtitles, DateTimeOffset At);
+
 internal sealed record VerifiedChange(string Title, int Replaced, int Removed, DateTimeOffset At);
 internal sealed record MetadataStatus(string Title, string[] Kept, string[] Conflicts);
 
@@ -27,6 +31,7 @@ internal sealed class SyncPass
     internal Dictionary<string, OrderStatus>? Order { get; set; }
     internal bool LayoutChanged { get; set; }
     internal int? Registered { get; set; }
+    internal readonly List<ReplacementCheck> Replacements = [];
     internal VerifiedChange? Change { get; set; }
     internal readonly Dictionary<(string Id, SyncAction Action), AutomaticChange> Changes = new();
     internal void Record(string id, string title, SyncAction action, int count = 1)
@@ -77,6 +82,7 @@ internal sealed class SyncHealth
     private int? registered;
     private VerifiedChange? lastChange;
     private AutomaticChange[] recent = [];
+    private ReplacementCheck[] replacements = [];
     private string? scope;
 
     internal static string Scope(CompanionConfiguration config) =>
@@ -97,6 +103,7 @@ internal sealed class SyncHealth
                 registered = null;
                 lastChange = null;
                 recent = [];
+                replacements = [];
                 status = SyncState.Starting;
                 scope = next;
                 decisions = [];
@@ -124,6 +131,8 @@ internal sealed class SyncHealth
             lastChange = pass.Change ?? lastChange;
             // Only completed writes are reported. Bound the history and forget
             // titles on a scope change. No viewer or file details leave the worker.
+            if (pass.Replacements.Count != 0)
+                replacements = pass.Replacements.AsEnumerable().Reverse().Concat(replacements).Take(12).ToArray();
             if (pass.Changes.Count != 0)
                 recent = pass.Changes.Values.OrderByDescending(c => c.At).Concat(recent).Take(12).ToArray();
             // A busy worker, an interrupted pass or a single maintenance operation
@@ -238,6 +247,7 @@ internal sealed class SyncHealth
                 } : null,
                 lastChange = current ? lastChange : null,
                 recentChanges = current ? recent : [],
+                replacementChecks = current ? replacements : [],
                 protectedMetadata = metadata.Values.Where(m => current && m.Kept.Length > 0)
                     .OrderBy(m => m.Title).Select(m => new { m.Title, fields = m.Kept }).ToArray(),
                 issues = observations.Where(_ => current).Select(pair => new
