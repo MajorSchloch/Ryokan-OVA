@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.15.0",
+        "changelog": "Check recently replaced episodes in Companion settings. See whether Jellyfin kept watch history, resume points and remembered tracks, or used profile defaults. Checks wait for indexing and respect newer viewer choices.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.15/Jellyfin.Plugin.RyokanCompanion-v0.18.15.zip",
+        "checksum": "0e1de4439f190077be5e5ed4fd44caf6",
+        "timestamp": "2027-01-01T19:36:19Z"
+      },
+      {
         "version": "0.18.14.0",
         "changelog": "Recover missing franchise backdrops, season poster caches and episode thumbnails from verified local artwork. Keep custom uploads and locks. The matching Ryokan update also fixes relative backdrop warnings.",
         "targetAbi": "12.4.0.0",
