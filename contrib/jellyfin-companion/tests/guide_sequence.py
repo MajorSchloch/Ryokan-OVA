@@ -68,11 +68,42 @@ def run(args, root, container, base):
                           step(key + 3, "Exit", "sequel", key + 1, added=False)])
         catalog(case, parts, [a])["curatedReleaseOrder"] = case == "Curated"
 
+    # A local season beyond the curated list is insufficient on its own.
+    for i, case in enumerate(("Unseen fork", "Branch", "Side tale", "Loop", "Two leads", "Second edition",
+                              "Hidden loop", "Out of order", "Optional sequel")):
+        key = 913000 + 10 * i
+        start = step(key, case + " Start")
+        end = step(key + 1, case + " End", "side-story" if case == "Side tale" else "sequel", key)
+        parts = [start, end]
+        if case == "Unseen fork":
+            parts.append(step(key + 2, "Untracked sequel", "sequel", key, added=False))
+        if case == "Two leads":
+            parts.append(step(key + 2, "Earlier", "prequel", key + 1, added=False))
+        if case == "Second edition":
+            parts.append(step(key + 2, "Different cut", "alternate", key + 1, added=False))
+        if case == "Loop":
+            start.update(relation="sequel", relatedTo=key + 1)
+        if case == "Hidden loop":
+            start.update(relation="sequel", relatedTo=key + 2)
+            parts.append(step(key + 2, "Unseen return", "sequel", key + 1, added=False))
+        if case == "Out of order":
+            parts.reverse()
+        if case == "Optional sequel":
+            end["optional"] = True
+        row = catalog(case, parts, [start])
+        row.update(curatedReleaseOrder=True, routeLabel="First watch")
+        if case == "Branch":
+            row["optionalBranches"] = [{"title": "Also available", "releases": [end]}]
+
+    chain = [step(914000, "Solstice"), step(914001, "Sunset", "sequel", 914000),
+             step(914002, "Nightfall", "sequel", 914001)]
+    catalog("Long day", chain, chain[:1], chain).update(curatedReleaseOrder=True, routeLabel="First watch")
     write_media(root, container, files)
-    movie, = (media / "Bridge Film" / "Season 01").glob("*.mp4")
-    movie.with_suffix(".nfo").write_text(
-        "<episodedetails><title>Film</title><season>1</season><episode>1</episode>"
-        "<tag>restricted</tag></episodedetails>")
+    for folder, title in (("Bridge Film", "Film"), ("Nightfall", "Nightfall")):
+        video, = (media / folder / "Season 01").glob("*.mp4")
+        video.with_suffix(".nfo").write_text(
+            f"<episodedetails><title>{title}</title><season>1</season><episode>1</episode>"
+            "<tag>restricted</tag></episodedetails>")
     (media / ".ryokan-franchises.json").write_text(json.dumps({
         "schemaVersion": 1, "retirementRevision": 0, "retirements": [], "franchises": groups}))
     app.call("/Library/VirtualFolders?name=Anime&collectionType=tvshows&paths=/media&refreshLibrary=false", "POST",
@@ -115,6 +146,7 @@ def run(args, root, container, base):
     viewer = Jellyfin(base)
     viewer.token = viewer.call("/Users/AuthenticateByName", "POST",
                                {"Username": "Restricted", "Pw": secret})["AccessToken"]
+    assert [r["releaseId"] for r in view("Long day", viewer)["route"]] == [914000]
     hidden = view("Bridge", viewer)
     assert [r["releaseId"] for r in hidden["route"]] == [911000], hidden
     assert not hidden["optionalBranches"][0]["releases"][0].get("availability")

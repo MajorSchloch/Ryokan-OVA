@@ -1,9 +1,84 @@
 namespace Jellyfin.Plugin.RyokanCompanion;
 
-// Extend the fallback guide at its ends only. An out-of-order storage
+// Extend a guide at its ends only. An out-of-order storage
 // slot needs independent evidence from the previous registration.
 internal static class GuideSequence
 {
+    private static (int From, int To)[] Links(IEnumerable<GuideRelease> releases)
+    {
+        // A prequel and a sequel may describe the same edge. Count even
+        // unavailable competitors before deciding whether a step is unique.
+        return releases.Where(r => r.RelatedTo.HasValue
+                && r.Relation is ReleaseRelation.Prequel or ReleaseRelation.Sequel)
+            .Select(r => r.Relation == ReleaseRelation.Prequel
+                ? (From: r.AniListId, To: r.RelatedTo!.Value)
+                : (From: r.RelatedTo!.Value, To: r.AniListId)).Distinct().ToArray();
+    }
+
+    // Use the same evidence for native playback and for correcting stale
+    // Jellyfin sort order. Existing migrated extras have no numbered shelf.
+    internal static bool MatchesShelf(NativeRegistration group, FranchiseGuide guide) =>
+        group.Layout.Seasons.Where(s => group.Features?.Any(f => f.ReleaseId == s.AniListId) != true)
+            .OrderBy(s => s.Number).Select(s => s.AniListId).SequenceEqual(guide.Route.Select(r => r.AniListId))
+        || CuratedContinuation(group) is not null;
+
+    // The reviewed prefix may deliberately jump between editions or stories.
+    // Never reinterpret it. Only append local, numbered shelves that agree
+    // with the catalog order and a unique direct sequel at every new step.
+    internal static GuideRelease[]? CuratedContinuation(NativeRegistration group, Func<int, bool>? visible = null)
+    {
+        if (group.Guide is not { CuratedReleaseOrder: true, RouteLabel: "First watch", Route.Count: > 0,
+                ReleaseOrder: not null, ParentFranchiseId: null } guide
+            || guide.PlaybackStorylines is { Length: > 0 } || group.Features is { Length: > 0 }
+            || group.GapFills is { Length: > 0 } || group.Layout.Seasons.Length <= guide.Route.Count)
+            return null;
+        try { guide.Validate(); }
+        catch (InvalidDataException) { return null; }
+
+        var seasons = group.Layout.Seasons.OrderBy(s => s.Number).ToArray();
+        var ids = seasons.Select(s => s.AniListId).ToHashSet();
+        var releases = guide.Releases.ToArray();
+        var local = releases.Where(r => ids.Contains(r.AniListId)).ToArray();
+        if (local.Length != seasons.Length || !local.Take(guide.Route.Count).SequenceEqual(guide.Route)
+            || seasons.DistinctBy(s => s.SourceFolder).Count() != seasons.Length) return null;
+
+        var links = Links(releases);
+        var before = links.ToLookup(e => e.To, e => e.From);
+        var after = links.ToLookup(e => e.From, e => e.To);
+        var branches = guide.OptionalBranches.SelectMany(b => b.Releases).Select(r => r.AniListId).ToHashSet();
+        for (var i = 0; i < local.Length; i++)
+        {
+            var r = local[i];
+            var id = r.AniListId;
+            var season = seasons[i];
+            if (season.AniListId != id || season.IsSpecials || season.Number <= 0
+                || (i > 0 && season.Number == seasons[i - 1].Number) || season.Videos.Length == 0
+                || r.Optional || r.SpecialSource is not null || visible?.Invoke(id) == false
+                || r.SourceProviderId != id || r.Alias != Path.GetFileName(season.SourceFolder)
+                || (r.Episodes is null && r.Format != ReleaseFormat.Movie)
+                || season.Videos.Any(v => v.SpecialAniListId.HasValue || v.Number <= 0 || v.End < v.Number
+                    || (v.End ?? v.Number) > (r.Episodes ?? 1))) return null;
+
+            if (i < guide.Route.Count) continue;
+            var previous = local[i - 1].AniListId;
+            if (r.Relation != ReleaseRelation.Sequel || r.RelatedTo != previous || branches.Contains(id)
+                || !after[previous].SequenceEqual([id]) || !before[id].SequenceEqual([previous])
+                || releases.Any(peer => peer.Relation == ReleaseRelation.Alternate && peer.RelatedTo == id)) return null;
+        }
+
+        // Even a release outside the library can close a loop back into
+        // the shelf. Only the last local step can still have other links.
+        var pending = new Stack<int>(after[local[^1].AniListId]);
+        var seen = new HashSet<int>();
+        while (pending.TryPop(out var next))
+        {
+            if (ids.Contains(next)) return null;
+            if (seen.Add(next))
+                foreach (var child in after[next]) pending.Push(child);
+        }
+        return local;
+    }
+
     // Only project a recovered sequence onto native playback if every local
     // release belongs to the same unambiguous chain. Preserve future steps
     // beyond the local prefix and the relative order of the older slots.
@@ -53,13 +128,7 @@ internal static class GuideSequence
             || guide.MetadataReleaseIds is null || !guide.FranchiseId.StartsWith("ryokan:", StringComparison.Ordinal)
             || !route.Any(r => slots.ContainsKey(r.AniListId))) return null;
 
-        // A prequel and a sequel may describe the same edge. Count even
-        // unavailable competitors before deciding whether a step is unique.
-        var edges = releases.Values.Where(r => r.RelatedTo.HasValue
-                && r.Relation is ReleaseRelation.Prequel or ReleaseRelation.Sequel)
-            .Select(r => r.Relation == ReleaseRelation.Prequel
-                ? (From: r.AniListId, To: r.RelatedTo!.Value)
-                : (From: r.RelatedTo!.Value, To: r.AniListId)).Distinct().ToArray();
+        var edges = Links(releases.Values);
         var before = edges.ToLookup(e => e.To, e => e.From);
         var after = edges.ToLookup(e => e.From, e => e.To);
         var alternatives = releases.Values.Where(r => r.Relation == ReleaseRelation.Alternate && r.RelatedTo.HasValue)

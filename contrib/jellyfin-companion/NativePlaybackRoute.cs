@@ -57,9 +57,7 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
 
         // Avoid changing Jellyfin's progress rules for already aligned series
         // (including intentionally sparse episode numbering and migrated extras).
-        var physical = group.Layout.Seasons.Where(season => !(group.Features ?? [])
-            .Any(feature => feature.ReleaseId == season.AniListId)).OrderBy(season => season.Number);
-        return !physical.Select(season => season.AniListId).SequenceEqual(guide.Route.Select(release => release.AniListId));
+        return !GuideSequence.MatchesShelf(group, guide);
     }
 
     internal static NativePlaybackRoute? Resolve(NativeRegistration group, EpisodeAvailability availability, IReadOnlyList<Episode> episodes,

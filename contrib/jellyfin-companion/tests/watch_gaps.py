@@ -44,15 +44,27 @@ def run(args, root, container, base):
     story = release(640001, "Arrival")
     sequel = release(640002, "Departure", "tv", "sequel", 640001)
     story["episodes"], sequel["episodes"] = 7, 1
+    # The first-watch list ended before a new, directly linked special aired.
+    # An untracked recap in the catalog is not part of that list.
+    opening = dict(release(650001, "Equinox"), episodes=3)
+    middle = dict(release(650002, "Meridian", "ona", "side-story", 650001), episodes=1)
+    summary = dict(release(650003, "Look Back", "movie", "recap", 650002),
+                   alias=None, sourceProviderId=None, optional=True, episodes=1)
+    continuation = dict(release(650004, "Sunrise", "special", "sequel", 650002), episodes=2)
+    future = dict(release(650005, "Midday", "tv", "sequel", 650004), alias=None, sourceProviderId=None)
+    parts = [opening, middle, summary, continuation, future]
+    dawn = group(650001, "Dawn", [{"title": "Sequence", "releases": parts}], parts[:2])
+    dawn.update(franchiseId="ryokan:" + uuid.uuid4().hex, routeLabel="First watch", curatedReleaseOrder=True,
+                metadataReleaseIds=[650001], optionalBranches=[{"title": "Recaps", "releases": [summary]}])
     guides = [guide("Lights", first, route), guide("Coast", incomplete, [incomplete, finale]),
-              guide("River", aligned[0], aligned), guide("Islands", story, [story, sequel])]
+              guide("River", aligned[0], aligned), guide("Islands", story, [story, sequel]), dawn]
     media = root / "media"
-    available = [first, second, incomplete, finale, *aligned, story, sequel]
+    available = [first, second, incomplete, finale, *aligned, story, sequel, opening, middle, continuation]
     write_media(root, container, available)
     for part in available:
         video, = (media / part["alias"]).glob("Season 01/*.mp4")
         for number in range(2, part["episodes"] + 1):
-            if (part is incomplete and number == 2) or (part is story and number in (2, 4, 6)):
+            if (part in (incomplete, opening, continuation) and number == 2) or (part is story and number in (2, 4, 6)):
                 continue
             os.link(video, video.with_name(video.name.replace("E01", f"E{number:02}")))
     third, = (media / story["alias"]).glob("Season 01/*E03.mp4")
@@ -70,7 +82,7 @@ def run(args, root, container, base):
     app.run_task(PREPARE)
     app.run_task(ACTIVATE)
     shows = {s["Name"]: s["Id"] for s in app.items("Series")}
-    assert set(shows) == {"Lights", "Coast", "River", "Islands"}, list(shows)
+    assert set(shows) == {"Lights", "Coast", "River", "Islands", "Dawn"}, list(shows)
 
     def episodes(sid):
         return {(e["ParentIndexNumber"], e["IndexNumber"]): e["Id"] for e in app.items("Episode", ParentId=sid)}
@@ -162,6 +174,36 @@ def run(args, root, container, base):
             assert queue(sid, f"startItemId={item}&isMissing=false") == ordered[i:]
     assert queue(sid) == ordered and files == episodes(sid)
     print("Verified viewer-specific release gaps, episode holds and native boundaries.", lengths, flush=True)
+
+    sid = shows["Dawn"]
+    files = episodes(sid)
+    assert set(files) == {(1, 1), (1, 3), (2, 1), (3, 1)}
+    ordered = [files[k] for k in sorted(files)]
+
+    def recap_status(state):
+        publish_availability(container, media, {
+            "kind": "ryokan-availability", "schemaVersion": 1, "generatedAt": int(time.time()),
+            "releases": [dict(sourceProviderId=650001, alias=opening["alias"],
+                              episodes={"1": "required", "2": state, "3": "required"})]})
+
+    recap_status("validating")
+    wait_for(lambda: queue(sid) == ordered[:1], 10)
+    played(ordered[0])
+    check_next(sid, None)
+    recap_status("unmonitored")
+    wait_for(lambda: queue(sid) == ordered, 10)
+    check_next(sid, ordered[1])
+    page = watch(sid)
+    assert page["routeLabel"] == "Watch sequence"
+    assert [step["releaseId"] for step in page["route"]] == [650001, 650002, 650004]
+    assert [r["releaseId"] for r in page["optionalBranches"][0]["releases"]] == [650003]
+    after = counter(ordered[2])["afterSeason"]
+    assert after == page["route"][1]["afterSeason"] == dict(title="Sunrise · Special", optionalBefore=[]), after
+    for i in range(1, len(ordered)):
+        played(ordered[i])
+        check_next(sid, ordered[i + 1] if i + 1 < len(ordered) else None)
+    assert watch(sid)["playback"]["next"]["episode"] == 2
+    assert queue(sid) == ordered and files == episodes(sid)
 
     # An ordinary series in physical order. E2 is wanted, E4 and E6 are
     # deliberately unmonitored recaps. The pending E1 upgrade has a playable copy.
@@ -284,7 +326,14 @@ def run(args, root, container, base):
     # Establish the automatic worker's source watcher before the import.
     app.call(config, "POST", dict(app.call(config), EnableAutomaticUpdates=True), 204)
     app.run_task("RefreshLibrary")
-    wait_for(lambda: app.call("/RyokanCompanion/Health")["status"] == "Checked")
+
+    def order_audit():
+        health = app.call("/RyokanCompanion/Health")
+        audit = health.get("playbackOrder")
+        return audit if health["status"] == "Checked" and audit and not audit["waiting"] else None
+
+    audit = wait_for(order_audit)
+    assert audit["verified"] == len(guides) and audit["conflicts"] == 0, audit
     # E2 now arrives without another manual scan or change to the guide.
     source, = (media / story["alias"]).glob("Season 01/*E01.mp4")
     video = source.with_name(source.name.replace("E01", "E02"))
