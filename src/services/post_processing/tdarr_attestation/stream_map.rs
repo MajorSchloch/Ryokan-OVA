@@ -1,4 +1,4 @@
-//! An executed, single-input FFmpeg stream selection from a native Tdarr report.
+//! Confirm the executed stream selection and publication from a native Tdarr report.
 
 use std::{collections::BTreeSet, path::Path};
 
@@ -115,15 +115,24 @@ fn selected(args: &[String], library: &str, output: &str) -> Option<BTreeSet<u64
     Some(indices)
 }
 
-// These are the two supported native routes after cleanup. Other recipes may
-// legitimately select a different input, so their jobs use strict preservation.
+mod encode;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Route {
+    Cleanup,
+    SeasonCopy,
+    SeasonEncode,
+}
+
+type Stage<'a> = (usize, (&'a str, &'a str));
 fn published(
-    stages: &[(usize, (&str, &str))],
+    stages: &[Stage<'_>],
     events: &[&str],
     job: &str,
     footprint: &str,
     plan: &CleanupState,
     baseline: &str,
+    route: Route,
 ) -> Option<()> {
     let names: Vec<_> = stages.iter().map(|(_, (_, id))| *id).collect();
     let reduced = match names.as_slice() {
@@ -135,7 +144,7 @@ fn published(
             "health",
             "commit",
             "replace",
-        ] => false,
+        ] if route != Route::SeasonEncode => false,
         [
             "after-cleanup",
             "decision",
@@ -148,7 +157,15 @@ fn published(
             "health",
             "commit",
             "replace",
-        ] => true,
+        ] if route == Route::Cleanup => true,
+        [
+            "choose-result",
+            "finalize-mkv",
+            "validate-final",
+            "health",
+            "commit",
+            "replace",
+        ] if route == Route::SeasonEncode => true,
         _ => return None,
     };
     let workdir = Path::new(baseline).parent()?.parent()?;
@@ -168,8 +185,8 @@ fn published(
             serde_json::from_str(&result.variables.user.combined_state).ok()?;
         if state.source != plan.source
             || state.stat != plan.stat
-            || !state.cleanup
-            || state.baseline != baseline
+            || state.cleanup != plan.cleanup
+            || state.baseline != if plan.cleanup { baseline } else { &plan.source }
             || state.expected != plan.expected
             || !lines.contains(&"Plugin run complete")
         {
@@ -179,7 +196,29 @@ fn published(
             .iter()
             .filter_map(|s| s.strip_prefix("fileVfileVersionLogJSONString:"))
             .map(serde_json::from_str::<WorkerVersion>);
-        let input = scans.next().transpose().ok()?;
+        let mut input = scans.next().transpose().ok()?;
+        // Some workers emit only the final library snapshot in replace.
+        // Require an uninterrupted validate → health → commit chain and
+        // a post-result scan. Never use this variant to authorize cleanup.
+        let post_only = stage == "replace"
+            && route != Route::Cleanup
+            && input.as_ref()?.source_file.file == plan.source;
+        let output = if post_only {
+            let replaced = lines
+                .iter()
+                .position(|v| *v == "File has changed, replacing original file")?;
+            let done = lines.iter().position(|v| *v == "Plugin run complete")?;
+            let row = lines.iter().position(|v| v.starts_with("{\"_id\":"))?;
+            let scan = lines
+                .iter()
+                .position(|v| v.starts_with("fileVfileVersionLogJSONString:"))?;
+            if !(replaced < done && done < row && row < scan) || final_stamp.is_none() {
+                return None;
+            }
+            input.take()
+        } else {
+            None
+        };
         if let Some(scan) = &input {
             if scan.source_file.file != previous
                 || scan.source_file.id != previous
@@ -187,33 +226,42 @@ fn published(
             {
                 return None;
             }
-        } else if matches!(
-            stage,
-            "after-cleanup" | "validate-final" | "health" | "commit" | "replace"
-        ) {
+        } else if !post_only
+            && (matches!(
+                stage,
+                "after-cleanup" | "validate-final" | "health" | "commit" | "replace"
+            ) || (stage == "choose-result" && route == Route::SeasonEncode))
+        {
             return None;
         }
         if stage == "validate-final" {
             final_stamp = Some(input?.source_file.stat);
-        } else if matches!(stage, "health" | "commit" | "replace")
+        } else if !post_only
+            && matches!(stage, "health" | "commit" | "replace")
             && Some(input?.source_file.stat) != final_stamp
         {
             return None;
         }
-        if stage == "commit"
-            && !lines.iter().any(|e| {
-                matches!(
-                    *e,
-                    "Checks passed: replacing original once with cleaned / original-video MKV."
-                        | "Checks passed: replacing original once with cleaned and reduced MKV."
-                )
-            })
-        {
-            return None;
+        if stage == "commit" {
+            let copied = lines.contains(
+                &"Checks passed: replacing original once with cleaned / original-video MKV.",
+            );
+            let encoded = lines
+                .contains(&"Checks passed: replacing original once with cleaned and reduced MKV.");
+            let valid = match route {
+                Route::Cleanup => copied || encoded,
+                Route::SeasonCopy => copied && !encoded,
+                Route::SeasonEncode => encoded && !copied,
+            };
+            if !valid {
+                return None;
+            }
         }
         if stage == "replace" {
-            let final_scan = scans.next()?.ok()?;
+            let final_scan = output.or_else(|| scans.next()?.ok())?;
             if !lines.contains(&"File has changed, replacing original file")
+                || (route != Route::Cleanup
+                    && final_stamp.as_ref()?.size != final_scan.source_file.stat.size)
                 || final_scan.source_file.file != plan.source
                 || final_scan.source_file.id != plan.source
                 || final_scan.source_file.footprint != footprint
@@ -264,6 +312,37 @@ pub(super) fn executed(
     library: &str,
     footprint: &str,
     original: &str,
+) -> Option<BTreeSet<u64>> {
+    mapped(events, job, library, footprint, original, Route::Cleanup)
+}
+
+/// Only the season guard accepts a pure encode. It cannot provide a
+/// stream-omission receipt for deletion of a retained download.
+pub(super) fn verify_season(
+    events: &[&str],
+    job: &str,
+    library: &str,
+    footprint: &str,
+    original: &str,
+) -> Option<()> {
+    if events
+        .iter()
+        .filter_map(|s| step(s))
+        .any(|(_, id)| id == "cleanup")
+    {
+        mapped(events, job, library, footprint, original, Route::SeasonCopy).map(|_| ())
+    } else {
+        encode::verify(events, job, library, footprint, original)
+    }
+}
+
+fn mapped(
+    events: &[&str],
+    job: &str,
+    library: &str,
+    footprint: &str,
+    original: &str,
+    route: Route,
 ) -> Option<BTreeSet<u64>> {
     let stages: Vec<_> = events
         .iter()
@@ -358,6 +437,7 @@ pub(super) fn executed(
         footprint,
         &state,
         &actual.file,
+        route,
     )?;
     Some(kept)
 }
