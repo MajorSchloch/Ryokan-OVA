@@ -182,8 +182,33 @@ async fn scheduled_scan_repairs_wrong_season_only_after_a_current_import_receipt
     scheduled_repair(Installed::Season).await;
 }
 
+#[tokio::test]
+async fn scheduled_scan_repairs_wrong_season_after_verified_transcode() {
+    scheduled_repair(Installed::Transcoded).await;
+}
+
+#[tokio::test]
+async fn scheduled_repair_keeps_the_file_if_tdarr_evidence_expires_after_dispatch() {
+    scheduled_repair(Installed::Expired).await;
+}
+
+// The surrounding test holds ENV_LOCK throughout.
+struct TdarrDatabase(Option<std::ffi::OsString>);
+impl Drop for TdarrDatabase {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.0 {
+                Some(value) => std::env::set_var("RYOKAN_TDARR_DB", value),
+                None => std::env::remove_var("RYOKAN_TDARR_DB"),
+            }
+        }
+    }
+}
+
 enum Installed {
     Season,
+    Transcoded,
+    Expired,
     Duplicate,
     Special,
     DiscardedUpgrade,
@@ -191,11 +216,14 @@ enum Installed {
 
 async fn scheduled_repair(installed: Installed) {
     let special = matches!(installed, Installed::Special | Installed::DiscardedUpgrade);
-    let season = matches!(installed, Installed::Season);
+    let transcoded = matches!(installed, Installed::Transcoded | Installed::Expired);
+    let season = matches!(installed, Installed::Season) || transcoded;
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         return;
     }
     let _gate = ENV_LOCK.lock().await;
+    let _env = TdarrDatabase(std::env::var_os("RYOKAN_TDARR_DB"));
+    unsafe { std::env::remove_var("RYOKAN_TDARR_DB") };
     let _server = server().await;
     let (temp, state, client, grab, source) = prepared_rejected_import().await;
     let reference = surroundings(&state, temp.path(), &source).await;
@@ -297,6 +325,38 @@ async fn scheduled_repair(installed: Installed) {
             .execute(&state.db)
             .await
             .unwrap();
+        if transcoded {
+            use ryokan::services::media_info::FileIdentity;
+            let imported = FileIdentity::from_metadata(&old.metadata().unwrap()).unwrap();
+            let output = old.with_extension("tmp");
+            fs::copy(&old, &output).unwrap();
+            fs::rename(output, &old).unwrap();
+            let current = FileIdentity::from_metadata(&old.metadata().unwrap()).unwrap();
+            assert_ne!(current, imported);
+            // Same path and content, different inode. The receipt alone is stale.
+            ryokan::services::upgrade::run_scheduled_once(&state)
+                .await
+                .unwrap();
+            assert!(client.add_calls().is_empty());
+            assert_eq!(held().await.unwrap(), 1);
+            let start = sqlx::query_scalar(
+                "SELECT unixepoch(imported_at)*1000+1 FROM grabbed_torrents WHERE id=?",
+            )
+            .bind(grab.id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+            let path = ryokan::services::post_processing::write_mapped_test_job_at(
+                &temp.path().canonicalize().unwrap(),
+                &old.canonicalize().unwrap(),
+                &imported,
+                &current,
+                &[0, 1, 2],
+                start,
+            )
+            .await;
+            unsafe { std::env::set_var("RYOKAN_TDARR_DB", path) };
+        }
     }
     if matches!(installed, Installed::DiscardedUpgrade) {
         // A pinned incumbent is never a repair target, even with exact
@@ -403,11 +463,42 @@ async fn scheduled_repair(installed: Installed) {
     list[0].name = job.name.clone();
     list[0].size = job.size;
     *client.completed_for_import.lock().unwrap() = vec![(job, list)];
+    if matches!(installed, Installed::Expired) {
+        let db = sqlx::SqlitePool::connect(&format!(
+            "sqlite://{}",
+            temp.path().join("SQL/database.db").display()
+        ))
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO stagedjsondb VALUES ('active', json_object('file', ?))")
+            .bind(old.canonicalize().unwrap().to_str().unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+        db.close().await;
+    }
     ryokan::services::post_processing::run_once(&state).await;
     let imported = ryokan::models::grabbed_torrents::get_by_id(&state.db, pending[0].id)
         .await
         .unwrap()
         .unwrap();
+    if matches!(installed, Installed::Expired) {
+        assert_ne!(imported.state, "imported");
+        assert!(
+            dump_logs(&state.db)
+                .await
+                .contains("Cannot prove the current season")
+        );
+        assert_eq!(fs::read(old).unwrap(), fs::read(&source).unwrap());
+        assert!(
+            temp.path()
+                .join("recovery")
+                .read_dir()
+                .map_or(true, |mut d| d.next().is_none())
+        );
+        unset_nyaa_base();
+        return;
+    }
     assert_eq!(imported.state, "imported", "{}", dump_logs(&state.db).await);
     let found: Vec<_> = fs::read_dir(root)
         .unwrap()

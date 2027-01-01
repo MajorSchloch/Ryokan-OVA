@@ -4,6 +4,7 @@ use super::{FileIdentity, HashMap, Path, SqlitePool, special::Source};
 use crate::services::release_numbering::{
     ReleaseMapping, SeasonTitles, directors_cut, regular_episode_format,
 };
+use crate::services::{paths, post_processing::tdarr_attestation};
 
 const EDIT_REVIEW: &str = "The Director’s Cut may combine or renumber broadcast episodes. Compare the edition with this slot before replacing the file.";
 const REVIEW: &str = "The source names another season, but the episode or installed file cannot be verified. Review the current file.";
@@ -20,6 +21,7 @@ struct Record {
     mapping: Option<String>,
     allowed: bool,
     receipt: Option<String>,
+    imported_ms: Option<i64>,
     episode_titles: String,
     #[sqlx(flatten)]
     listing: Source,
@@ -32,11 +34,36 @@ pub(super) struct Proof {
     pub titles: SeasonTitles,
     path: String,
     identity: String,
+    imported_ms: Option<i64>,
 }
 
 impl Proof {
-    pub fn current(&self, path: &Path, identity: &FileIdentity) -> bool {
-        Path::new(&self.path) == path && self.identity == identity.cache_key()
+    pub async fn current(&self, path: &Path, identity: &FileIdentity) -> bool {
+        if Path::new(&self.path) != path {
+            return false;
+        }
+        if self.identity == identity.cache_key() {
+            return true;
+        }
+        let (Some(imported), Some(db)) = (self.imported_ms, paths::env_nonblank("RYOKAN_TDARR_DB"))
+        else {
+            return false;
+        };
+        // A transcode can bridge only the installed file's identity. It
+        // cannot establish a season, episode, owner or edition.
+        if let Err(reason) = tdarr_attestation::verify_season(
+            Path::new(&db),
+            path,
+            &self.identity,
+            identity,
+            imported,
+        )
+        .await
+        {
+            tracing::debug!(%reason, "Could not verify the Tdarr replacement for season repair");
+            return false;
+        }
+        true
     }
 }
 
@@ -48,11 +75,9 @@ pub(super) struct Finding {
 }
 
 impl Finding {
-    pub fn confirm(&self, path: &Path, identity: &FileIdentity) -> Option<Proof> {
-        self.proof
-            .as_ref()
-            .filter(|p| p.current(path, identity))
-            .cloned()
+    pub async fn confirm(&self, path: &Path, identity: &FileIdentity) -> Option<Proof> {
+        let proof = self.proof.as_ref()?;
+        proof.current(path, identity).await.then(|| proof.clone())
     }
 
     pub async fn review(&self, db: &SqlitePool, episode: i32) {
@@ -161,6 +186,7 @@ pub(super) async fn findings(
                 titles: titles.clone(),
                 path,
                 identity,
+                imported_ms: row.imported_ms,
             })
         });
         result
@@ -189,6 +215,7 @@ async fn load(db: &SqlitePool, folder: &str) -> Result<Vec<(i64, Record)>, Strin
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT h.id history,s.id series_id,s.anilist_id owner,s.format,s.episodes count,
                 h.episode_number episode,h.release_title,g.release_mapping mapping,
+                unixepoch(g.imported_at)*1000 imported_ms,
                 CASE WHEN json_valid(g.imported_source_paths) THEN json_extract(g.imported_source_paths,'$[0]') END original,
                 COALESCE(g.hash,'') hash,g.source_identity,g.source_url,g.indexer_id,i.url indexer_url,i.kind indexer_kind,
                 json_array(e.title,e.title_romaji,e.title_english,e.title_native) episode_titles,

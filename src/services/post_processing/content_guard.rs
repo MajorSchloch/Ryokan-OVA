@@ -327,11 +327,14 @@ impl Conflict {
     }
 
     pub(super) async fn still_current(&self, incumbent: &Path) -> bool {
-        checked(incumbent).await.as_ref() == Some(&self.identity)
-            && match &self.evidence {
-                Evidence::CrossSeries(peer) => peer.still_current().await,
-                Evidence::Special(_) | Evidence::Season(_) => true,
-            }
+        // Staging may outlive the worker evidence. Re-read it before
+        // retirement, then make the filesystem identity the final check.
+        let valid = match &self.evidence {
+            Evidence::CrossSeries(peer) => peer.still_current().await,
+            Evidence::Season(proof) => proof.current(incumbent, &self.identity).await,
+            Evidence::Special(_) => true,
+        };
+        valid && checked(incumbent).await.as_ref() == Some(&self.identity)
     }
 }
 
@@ -373,7 +376,7 @@ impl Slot<'_> {
     ) -> Result<Option<Conflict>, String> {
         if let Some(finding) = finding {
             let evidence = async {
-                let proof = finding.confirm(path, identity)?;
+                let proof = finding.confirm(path, identity).await?;
                 let root = tokio::fs::canonicalize(&cfg.media_root).await.ok()?;
                 let mut owners = self.files.iter().filter(|f| f.holds(self.episode));
                 let owner = owners.next()?;

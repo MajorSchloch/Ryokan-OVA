@@ -1,6 +1,9 @@
 //! Read native Tdarr records. A successful transcode must bind the exact pre-imported
 //! library inode to the exact replacement inode in a single completed worker report.
 
+mod publication;
+#[cfg(test)]
+mod season_tests;
 mod stream_map;
 
 use std::collections::BTreeSet;
@@ -157,6 +160,7 @@ fn check_report(
     original: &str,
     current: &str,
     published: &Stat,
+    season_record: Option<&str>,
 ) -> Result<Option<BTreeSet<u64>>, String> {
     const MAX_REPORT: u64 = 16 * 1024 * 1024;
     let meta =
@@ -218,11 +222,23 @@ fn check_report(
     if !version(input).is_some_and(|v| v.matches(path, footprint, original)) {
         return Err("Tdarr did not verify the original imported library file".into());
     }
-    // Both independent records must agree on the published timestamp itself,
-    // even if either representation could match the filesystem in isolation.
-    if !version(output).is_some_and(|v| v.stat == *published && v.matches(path, footprint, current))
+    let worker = version(output)
+        .filter(|v| v.matches(path, footprint, current))
+        .ok_or("Tdarr did not verify this library replacement")?;
+    // Cleanup requires identical published timestamps. Only season repair
+    // can separately prove a scanner's decimal conversion of both clocks.
+    if worker.stat != *published
+        && !season_record.is_some_and(|record| {
+            publication::scanner_pair(&worker.stat, published, output.unwrap_or_default(), record)
+        })
     {
-        return Err("Tdarr did not verify this library replacement".into());
+        return Err("The Tdarr publication records disagree".into());
+    }
+    if season_record.is_some() {
+        stream_map::verify_season(&events, &job.id, path, footprint, original)
+            .ok_or("Tdarr did not prove a supported single-source transformation")?;
+        // Never grant permission to omit tracks during download cleanup.
+        return Ok(None);
     }
     Ok(stream_map::executed(
         &events, &job.id, path, footprint, original,
@@ -238,13 +254,20 @@ fn checked_output(
     data: &str,
     library: &str,
     current: &str,
+    purpose: Purpose,
 ) -> Result<(FileRecord, Snapshot), String> {
     let record: FileRecord = serde_json::from_str(data)
         .map_err(|_| "Tdarr has no complete file identity or transcode record")?;
     let snapshot: Snapshot =
         serde_json::from_str(data).map_err(|_| "Tdarr has no complete output file identity")?;
     let footprint = snapshot.footprint.clone();
-    if !safe_id(&footprint) || !snapshot.matches(library, &footprint, current) {
+    // Season repair verifies the stat against the worker and the live
+    // identity together in check_report. Always reject a foreign path here.
+    if !safe_id(&footprint)
+        || snapshot.id != library
+        || snapshot.file != library
+        || (!matches!(purpose, Purpose::SeasonRepair) && !snapshot.stat.matches(current))
+    {
         return Err("The current library file differs from Tdarr’s verified output".into());
     }
     if record.decision != "Transcode success"
@@ -258,8 +281,9 @@ fn checked_output(
 }
 
 #[derive(Clone, Copy)]
-enum Clock {
-    Exact,
+enum Purpose {
+    Preservation,
+    SeasonRepair,
     FailedTransfer,
 }
 
@@ -269,15 +293,15 @@ async fn check_job(
     library: &str,
     footprint: &str,
     end: i64,
-    clock: Clock,
+    purpose: Purpose,
 ) -> Result<(), String> {
     // The report basename records creation, which can slightly precede
     // worker start. Only for a failed intermediate with an exact job ID,
     // report filename, input, output and finish time, accept that ordering
     // within 10 ms. Existing completed-source policies retain exact clocks.
-    let latest = match clock {
-        Clock::Exact => job.start,
-        Clock::FailedTransfer => job.start.saturating_add(10).min(end),
+    let latest = match purpose {
+        Purpose::Preservation | Purpose::SeasonRepair => job.start,
+        Purpose::FailedTransfer => job.start.saturating_add(10).min(end),
     };
     // Query one primary key. Searching json_data for every stored job would
     // scan the entire Tdarr history once per download.
@@ -326,15 +350,39 @@ pub(super) async fn verify_inner(
     current_library_identity: &FileIdentity,
     history: Option<HistoricalImport<'_>>,
 ) -> Result<Option<BTreeSet<u64>>, String> {
-    verify_with_clock(
+    verify_for(
         db_path,
         library,
         original_library_identity,
         current_library_identity,
         history,
-        Clock::Exact,
+        Purpose::Preservation,
     )
     .await
+}
+
+/// Prove a single transformation at the installed path, with no rename,
+/// clock skew or track-omission permissions.
+pub(super) async fn verify_season(
+    db_path: &Path,
+    library: &Path,
+    original: &str,
+    current: &FileIdentity,
+    imported_ms: i64,
+) -> Result<(), String> {
+    verify_for(
+        db_path,
+        library,
+        original,
+        current,
+        Some(HistoricalImport {
+            renamed: None,
+            imported_ms,
+        }),
+        Purpose::SeasonRepair,
+    )
+    .await
+    .map(|_| ())
 }
 
 pub(super) async fn verify_intermediate(
@@ -348,25 +396,25 @@ pub(super) async fn verify_intermediate(
         renamed: None,
         imported_ms,
     };
-    verify_with_clock(
+    verify_for(
         db_path,
         library,
         original,
         current,
         Some(history),
-        Clock::FailedTransfer,
+        Purpose::FailedTransfer,
     )
     .await
     .map(|_| ())
 }
 
-async fn verify_with_clock(
+async fn verify_for(
     db_path: &Path,
     library: &Path,
     original_library_identity: &str,
     current_library_identity: &FileIdentity,
     history: Option<HistoricalImport<'_>>,
-    clock: Clock,
+    purpose: Purpose,
 ) -> Result<Option<BTreeSet<u64>>, String> {
     let current = current_library_identity.cache_key();
     if original_library_identity == current {
@@ -396,7 +444,7 @@ async fn verify_with_clock(
         .await
         .map_err(|_| "Cannot open the read-only Tdarr database")?;
     let data = read_file(&mut db, library).await?;
-    let (record, snapshot) = checked_output(&data, library, &current)?;
+    let (record, snapshot) = checked_output(&data, library, &current, purpose)?;
     let footprint = snapshot.footprint.clone();
     let staged: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM stagedjsondb s, json_tree(s.json_data) j WHERE j.type='text' AND j.atom IN (?1,?2))")
         .bind(library).bind(&footprint).fetch_one(&mut db).await.map_err(|_| "Cannot check Tdarr’s active work")?;
@@ -446,7 +494,7 @@ async fn verify_with_clock(
             .await
             .map_err(|_| "Cannot open the pre-rename Tdarr snapshot")?;
             let old_data = read_file(&mut prior, path).await?;
-            let (before, old_snapshot) = checked_output(&old_data, path, &current)?;
+            let (before, old_snapshot) = checked_output(&old_data, path, &current, purpose)?;
             if old_snapshot.footprint != footprint
                 || old_snapshot.stat != snapshot.stat
                 || before.transcode_ms != end
@@ -458,11 +506,11 @@ async fn verify_with_clock(
             if busy {
                 return Err("The former path is in Tdarr's work queue".into());
             }
-            check_job(&mut prior, &job, path, &footprint, end, clock).await?;
+            check_job(&mut prior, &job, path, &footprint, end, purpose).await?;
             worker_path = path;
         }
     }
-    check_job(&mut db, &job, worker_path, &footprint, end, clock).await?;
+    check_job(&mut db, &job, worker_path, &footprint, end, purpose).await?;
     let library = worker_path.to_owned();
     let original = original_library_identity.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -473,6 +521,7 @@ async fn verify_with_clock(
             &original,
             &current,
             &snapshot.stat,
+            matches!(purpose, Purpose::SeasonRepair).then_some(data.as_str()),
         )
     })
     .await
@@ -480,19 +529,21 @@ async fn verify_with_clock(
 }
 
 #[cfg(test)]
-pub(crate) use tests::{write_historical_test_job, write_mapped_test_job};
+pub(crate) use fixtures::{write_historical_test_job, write_mapped_test_job};
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub(super) mod fixtures {
     use serde_json::json;
 
     use super::*;
 
-    const LIB: &str = "/data/anime/Example/Season 01/E01.mkv";
-    const FP: &str = "testA";
-    const REPORT: &str = "testA()3.08.00()transcode()job7()100.txt";
+    #[cfg(test)]
+    pub(super) const LIB: &str = "/data/anime/Example/Season 01/E01.mkv";
+    pub(super) const FP: &str = "testA";
+    pub(super) const REPORT: &str = "testA()3.08.00()transcode()job7()100.txt";
 
-    fn identity(ino: u64, size: u64) -> FileIdentity {
+    #[cfg(test)]
+    pub(super) fn identity(ino: u64, size: u64) -> FileIdentity {
         FileIdentity {
             device: Some(19),
             inode: Some(ino),
@@ -501,14 +552,18 @@ mod tests {
         }
     }
 
-    fn snapshot(library: &Path, id: &FileIdentity) -> serde_json::Value {
+    pub(super) fn snapshot(library: &Path, id: &FileIdentity) -> serde_json::Value {
         let ns: u64 = id.mtime_ns.parse().unwrap();
         let ms = (ns / 1_000_000_000) as f64 * 1000.0 + (ns % 1_000_000_000) as f64 / 1e6;
         json!({"_id":library, "file":library, "footprintId":FP,
             "statSync":{"dev":id.device,"ino":id.inode,"size":id.size,"mtimeMs":ms}})
     }
 
-    fn report(library: &Path, original: &FileIdentity, replacement: &FileIdentity) -> String {
+    pub(super) fn report(
+        library: &Path,
+        original: &FileIdentity,
+        replacement: &FileIdentity,
+    ) -> String {
         let start = json!({"sourceFile": snapshot(library,original)});
         let end = json!({"sourceFile": snapshot(library,replacement)});
         format!(
@@ -516,6 +571,7 @@ mod tests {
         )
     }
 
+    #[cfg(test)]
     pub(crate) async fn write_test_job(
         base: &Path,
         library: &Path,
@@ -577,6 +633,7 @@ mod tests {
         path
     }
 
+    #[cfg(test)]
     pub(crate) async fn write_mapped_test_job(
         base: &Path,
         library: &Path,
@@ -584,9 +641,21 @@ mod tests {
         new: &FileIdentity,
         kept: &[u64],
     ) -> PathBuf {
-        let path = write_test_job(base, library, old, new).await;
+        write_mapped_test_job_at(base, library, old, new, kept, 100).await
+    }
+
+    pub async fn write_mapped_test_job_at(
+        base: &Path,
+        library: &Path,
+        old: &FileIdentity,
+        new: &FileIdentity,
+        kept: &[u64],
+        start: i64,
+    ) -> PathBuf {
+        let path = write_historical_test_job(base, library, old, new, start).await;
+        let name = REPORT.replace("()100.txt", &format!("(){start}.txt"));
         std::fs::write(
-            base.join("JobReports").join(FP).join(REPORT),
+            base.join("JobReports").join(FP).join(name),
             mapped_report(library, old, new, kept),
         )
         .unwrap();
@@ -594,7 +663,7 @@ mod tests {
     }
 
     // Structure and option order taken from a completed native cleanup stage.
-    fn mapped_report(
+    pub(super) fn mapped_report(
         library: &Path,
         old: &FileIdentity,
         new: &FileIdentity,
@@ -681,6 +750,12 @@ mod tests {
         }
         lines
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fixtures::*, *};
+    use serde_json::json;
 
     #[tokio::test]
     async fn stream_selection_requires_the_same_input_command_and_successful_output() {

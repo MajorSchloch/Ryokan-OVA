@@ -36,6 +36,9 @@ mod single_source;
 mod special_source;
 mod stalled_downloads;
 mod tdarr_attestation;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use tdarr_attestation::fixtures::write_mapped_test_job_at;
 pub const POLL_SECONDS: u64 = 60;
 mod rejected_source;
 mod state;
