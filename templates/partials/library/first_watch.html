@@ -1,0 +1,99 @@
+{% import "partials/provider_rating.html" as ratings %}
+
+{% macro outline(group, route) %}
+<section class="first-watch" aria-label="First watch">
+    {% let remaining = group.main_to_add(route) %}
+    {% if route.all_tracked(group) %}
+    <p><strong>The main story is already in your library.</strong>{% if group.can_choose(self.order) %} Choose any extras you want to add.{% endif %}</p>
+    {% else if remaining == 0 && !route.has_gap(group) %}
+    <p>Only future or unconfirmed main releases remain. Choose any you want to track.</p>
+    {% else if select %}
+    <p>Check the releases you want. Extras start unchecked. Only the titles in the selection below will be added.</p>
+    {% else %}
+    <p>{% if remaining > 0 %}<strong>{{ remaining }} main release{% if remaining != 1 %}s{% endif %} to add.</strong> {% endif %}{{ route.tip }}</p>
+    {% endif %}
+    {% if route.has_gap(group) %}
+    <p class="first-watch-warning">Some main releases are missing from this listing. They can’t be added here. Check the gaps below before continuing.</p>
+    {% endif %}
+    <ol class="first-watch-steps">
+        {% for step in route.steps %}
+        {% if !step.main[0].announced || group.release(step.main[0].id).is_some() %}
+        <li class="first-watch-step">
+            <span class="first-watch-number" aria-hidden="true">{{ loop.index }}</span>
+            <h4>{{ step.title }}</h4>
+            <p>{{ step.reason }}</p>
+            {% if let Some(edition) = step.edition %}
+            <div class="first-watch-edition">
+                <strong>TV broadcast or Director’s Cut?</strong>
+                <p>{{ edition }}</p>
+                {% if group.tracked(step.main[0].id) %}
+                <p>Season 1 is in your library. Check its episodes before adding another copy.</p>
+                {% else %}
+                <p>Already have the complete Director’s Cut? {% if select %}Uncheck the TV broadcast below{% else %}Skip the TV broadcast{% endif %} and continue with Season 2.</p>
+                {% endif %}
+            </div>
+            {% endif %}
+            <ul class="first-watch-parts">
+                {% for part in step.main %}
+                {% call release(group, part, step.edition.is_some()) %}{% endcall %}
+                {% endfor %}
+            </ul>
+            {% if !step.extras.is_empty() %}
+            <details class="first-watch-extras"{% if step.show_extras(group, selected_releases) %} open{% endif %}>
+                <summary>Optional · {{ step.extra_heading }}</summary>
+                <ul class="first-watch-parts">
+                    {% for part in step.extras %}
+                    {% call release(group, part, false) %}{% endcall %}
+                    {% endfor %}
+                </ul>
+            </details>
+            {% endif %}
+        </li>
+        {% endif %}
+        {% endfor %}
+    </ol>
+    <footer>
+        <span>In library means tracked. Open a release to check its episodes. <a href="{{ route.source }}" target="_blank" rel="noopener noreferrer">Watch guide ↗</a></span>
+        {% if !select && group.can_choose(self.order) %}<a class="btn btn-primary" href="{{ self.select_releases_path() }}" hx-boost="false">Review additions</a>{% endif %}
+    </footer>
+</section>
+{% endmacro %}
+
+{% macro release(group, part, broadcast) %}
+{% if let Some(release) = group.release(part.id) %}
+<li class="anilist-result" id="discover-release-{{ part.id }}" data-review-facts="{% if broadcast %}TV broadcast listing · {% endif %}{{ release.row.facts }} · {{ release.date }}">
+    {% if select && !release.row.existing %}
+    <label class="discover-release-choice">
+        <input type="checkbox" name="release" value="{{ part.id }}" form="add-anime-selected" id="watch-choice-{{ part.id }}"{% if selected_releases.contains(&part.id) %} checked{% endif %}>
+        <span class="visually-hidden">Add {% if broadcast %}TV broadcast of {% endif %}</span>
+    </label>
+    {% endif %}
+    {% if !release.row.cover.is_empty() %}<img src="{{ release.row.cover }}" class="anilist-cover" alt="" width="44" height="64" loading="lazy">{% endif %}
+    <div class="anilist-info">
+        {% if select && !release.row.existing %}
+        <label class="anilist-title-link" for="watch-choice-{{ part.id }}">{{ release.row.title }}</label>
+        {% else %}
+        <a class="anilist-title-link" href="{{ release.row.href }}">{{ release.row.title }}</a>
+        {% endif %}
+        <div class="discover-release-facts">
+            <small>{% if broadcast %}TV broadcast listing · {% endif %}{% if !release.row.facts.is_empty() %}{{ release.row.facts }} · {% endif %}{{ release.date }}</small>
+            {% if let Some(score) = release.row.rating %}{% call ratings::badge(score) %}{% endcall %}{% endif %}
+            {% if release.row.existing %}<strong>In library</strong>{% endif %}
+            {% if release.upcoming %}<span>Upcoming</span>{% else if part.announced && !release.airing_confirmed %}<span>Air date unconfirmed</span>{% endif %}
+        </div>
+        {% if !part.note.is_empty() %}<p>{{ part.note }}</p>{% endif %}
+        {% if let Some((id, title)) = part.after %}
+        {% if !group.tracked(*id) %}
+        <p class="first-watch-warning" data-watch-after="{{ id }}"{% if !release.row.existing && !selected_releases.contains(&part.id) || selected_releases.contains(id) %} hidden{% endif %}>Watch {{ title }} first. It’s outside your library.</p>
+        {% endif %}
+        {% endif %}
+    </div>
+    {% if !select && !release.row.existing %}<a href="{{ release.row.href }}" class="btn btn-secondary">Set up</a>{% endif %}
+</li>
+{% else %}
+<li class="first-watch-gap">
+    <strong>{{ part.name }}</strong> · Not listed in this franchise
+    {% if !part.note.is_empty() %}<p>{{ part.note }}</p>{% endif %}
+</li>
+{% endif %}
+{% endmacro %}

@@ -73,11 +73,13 @@ enum Choice {
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum ReleaseOrder {
+    #[default]
+    Auto,
+    First,
     Premiere,
     Watch,
     Storylines,
     Branches,
-    #[default]
     #[serde(other)]
     Formats,
 }
@@ -85,6 +87,7 @@ enum ReleaseOrder {
 impl ReleaseOrder {
     fn from_param(order: &str) -> Self {
         match order {
+            "first" => Self::First,
             "premiere" => Self::Premiere,
             "watch" => Self::Watch,
             "storylines" => Self::Storylines,
@@ -95,7 +98,8 @@ impl ReleaseOrder {
 
     fn as_str(self) -> &'static str {
         match self {
-            Self::Formats => "formats",
+            Self::First => "first",
+            Self::Formats | Self::Auto => "formats",
             Self::Premiere => "premiere",
             Self::Watch => "watch",
             Self::Storylines => "storylines",
@@ -108,7 +112,7 @@ impl ReleaseOrder {
     }
 
     fn query(self) -> String {
-        if self == Self::Formats {
+        if self == Self::Auto {
             String::new()
         } else {
             format!("&order={}", self.as_str())
@@ -157,6 +161,7 @@ pub(super) mod branch_map;
 pub(super) mod bulk;
 pub(super) mod curated_guides;
 mod discovery;
+mod first_watch;
 pub(super) mod future;
 pub(super) mod graph_view;
 use graph_view::Timeline;
@@ -549,12 +554,39 @@ pub(super) async fn page(
         }
         match discovery::open(&state, &view, seed).await {
             Ok(franchise) => {
+                // Keep old selection links blank and explicit sort orders intact.
+                if query.order == ReleaseOrder::Auto
+                    && !query.select
+                    && storyline.is_none()
+                    && view.guide_input.is_none()
+                    && franchise
+                        .first_watch
+                        .is_some_and(|guide| guide.core().any(|part| part.id == seed))
+                {
+                    view.set_order(ReleaseOrder::First, None);
+                }
+                if view.order == ReleaseOrder::First && franchise.first_watch.is_none() {
+                    view.set_order(ReleaseOrder::Formats, None);
+                    view.selection_notice =
+                        "This guide is unavailable. Browse all releases instead.".into();
+                }
                 if let Some(map) = &franchise.branch_map {
                     view.branch = Some(map.focus);
                 }
                 view.select = (query.select || storyline.is_some())
-                    && franchise.can_select
+                    && franchise.can_choose(&view.order)
                     && view.guide_input.is_none();
+                if view.select
+                    && view.order == ReleaseOrder::First
+                    && let Some(guide) = franchise.first_watch
+                {
+                    view.selected_releases.extend(
+                        franchise
+                            .releases()
+                            .filter(|release| guide.recommends(release))
+                            .map(|release| release.id),
+                    );
+                }
                 if let Some(head) = storyline {
                     if let Some(section) = franchise
                         .sections

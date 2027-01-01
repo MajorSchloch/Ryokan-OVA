@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "partials/provider_rating.html" as provider_rating %}
+{% import "partials/library/first_watch.html" as watch %}
 
 {% block title %} - {% if setup.is_some() %}Add Anime{% else if let Some(group) = franchise %}{{ group.title }}{% else %}Discover{% endif %}{% endblock %}
 
@@ -183,14 +184,16 @@
         </form>
     </section>
     {% else if let Some(group) = franchise %}
+    {% let first = self.order.as_str() == "first" && guide_input.is_none() && group.first_watch.is_some() %}
     {% if !group.cover.is_empty() || !group.synopsis.is_empty() || !group.alternate_titles.is_empty() || group.rating.is_some() || group.library_url.is_some() %}
-    <div class="add-anime-franchise">
+    <div class="add-anime-franchise{% if first %} add-anime-franchise--guide{% endif %}">
         {% if !group.cover.is_empty() %}<img class="discover-franchise-art" src="{{ group.cover }}" alt="" width="320" height="480">{% endif %}
         <div class="discover-franchise-copy">
             {% if let Some(score) = group.rating %}<p class="discover-franchise-rating">{% if group.has_multiple %}Main release {% endif %}{% call provider_rating::badge(score) %}{% endcall %}</p>{% endif %}
             {% if !group.synopsis.is_empty() %}
-            <h3>Synopsis</h3>
+            {% if first %}<details class="discover-alternate-title-disclosure"><summary>Synopsis</summary>{% else %}<h3>Synopsis</h3>{% endif %}
             <div class="synopsis-body">{{ group.synopsis|safe }}</div>
+            {% if first %}</details>{% endif %}
             {% endif %}
             {% if !group.alternate_titles.is_empty() %}
             <details class="discover-alternate-title-disclosure">
@@ -206,14 +209,14 @@
     {% endif %}
     <section aria-labelledby="add-anime-releases-title">
         <div class="discover-shelf-heading">
-            <h3 id="add-anime-releases-title">{% if select %}Choose releases to add{% else %}Releases{% endif %}</h3>
+            <h3 id="add-anime-releases-title">{% if select %}Choose releases to add{% else if first %}What to watch first{% else %}Releases{% endif %}</h3>
             {% if select %}
             <a href="#discover-selection-review" data-discover-review-link hidden>Review selection</a>
             {% else if guide_input.is_none() %}
             <div class="discover-release-toolbar">
                 {% if let Some(path) = group.future_follow_url %}<a class="btn btn-secondary" href="{{ path }}" hx-boost="false">Franchise follow settings</a>{% endif %}
-                {% if self.can_preview_guide() %}<a class="btn btn-secondary" href="{{ self.guide_path() }}" hx-boost="false">Preview watch guide</a>{% endif %}
-                {% if group.can_select %}<a class="btn btn-primary" href="{{ self.select_releases_path() }}" hx-boost="false">Add releases</a>{% endif %}
+                {% if !first && self.can_preview_guide() %}<a class="btn btn-secondary" href="{{ self.guide_path() }}" hx-boost="false">Preview watch guide</a>{% endif %}
+                {% if group.can_choose(self.order) %}<a class="btn btn-primary" href="{{ self.select_releases_path() }}" hx-boost="false">{% if first %}Review additions{% else %}Add releases{% endif %}</a>{% endif %}
             </div>
             {% endif %}
         </div>
@@ -244,24 +247,31 @@
         {% if let Some(input) = guide_input %}
         {% call watch_guide_editor(input) %}{% endcall %}
         {% endif %}
-        {% if !select && guide_input.is_none() && group.has_multiple %}
+        {% if !select && guide_input.is_none() && (group.has_multiple || group.first_watch.is_some()) %}
         {% let order = self.order.as_str() %}
-        <nav class="discover-release-order" aria-label="Release order">
-            <a class="btn btn-secondary" href="{{ self.order_path("formats") }}"{% if order == "formats" %} aria-current="true"{% endif %} hx-boost="false">By format</a>
+        <nav class="discover-release-order{% if first %} discover-release-order--guide{% endif %}" aria-label="Release order">
+            {% if group.first_watch.is_some() %}<a class="btn btn-secondary" href="{{ self.order_path("first") }}"{% if first %} aria-current="true"{% endif %} hx-boost="false">First watch</a>{% endif %}
+            <a class="btn btn-secondary" href="{{ self.order_path("formats") }}"{% if order == "formats" %} aria-current="true"{% endif %} hx-boost="false">{% if group.first_watch.is_some() %}All releases{% else %}By format{% endif %}</a>
+            {% if !first %}
             <a class="btn btn-secondary" href="{{ self.order_path("premiere") }}"{% if order == "premiere" %} aria-current="true"{% endif %} hx-boost="false">Premiere date</a>
-            <a class="btn btn-secondary" href="{{ self.order_path("watch") }}"{% if order == "watch" %} aria-current="true"{% endif %} hx-boost="false">Watch order</a>
+            <a class="btn btn-secondary" href="{{ self.order_path("watch") }}"{% if order == "watch" %} aria-current="true"{% endif %} hx-boost="false">{% if group.first_watch.is_some() %}Sequel order{% else %}Watch order{% endif %}</a>
             <a class="btn btn-secondary" href="{{ self.order_path("storylines") }}"{% if order == "storylines" %} aria-current="true"{% endif %} hx-boost="false">Storylines</a>
+            {% endif %}
             {% if group.has_branch_map || order == "branches" %}<a class="btn btn-secondary" href="{{ self.order_path("branches") }}"{% if order == "branches" %} aria-current="true"{% endif %} hx-boost="false">Branch map</a>{% endif %}
         </nav>
         {% endif %}
         {% if !group.order_hint.is_empty() %}<p class="form-hint">{{ group.order_hint }}</p>{% endif %}
-        {% if select %}
+        {% if select && !first %}
         <p class="form-hint">{% if guide.is_some() %}Optional releases start unchecked. Review your choices before adding.{% else %}Select the releases you want to add to your library.{% endif %}</p>
         {% else if guide.is_some() %}
         <p class="form-hint">Every release in this guide is already in your library.</p>
         <a href="{{ self.back_to_setup_parent() }}#add-anime-releases-title" hx-boost="false">{% if self.order.as_str() == "branches" %}Back to branch map{% else %}Back to all releases{% endif %}</a>
         {% endif %}
-        {% if let Some(map) = self.visible_branch_map() %}
+        {% if first %}
+        {% if let Some(route) = group.first_watch %}
+        {% call watch::outline(group, route) %}{% endcall %}
+        {% endif %}
+        {% else if let Some(map) = self.visible_branch_map() %}
         {% include "partials/library/discover_branch_map.html" %}
         {% for section in group.sections %}
             {% if let Some(head) = section.storyline %}

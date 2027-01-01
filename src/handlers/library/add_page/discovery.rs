@@ -34,11 +34,43 @@ pub(super) struct Franchise {
     pub future_follow_url: Option<String>,
     pub rating: Option<i32>,
     pub can_select: bool,
+    pub first_watch: Option<&'static super::first_watch::Guide>,
     pub has_multiple: bool,
     pub has_branch_map: bool,
     pub branch_map: Option<branch_map::BranchMap>,
     pub order_hint: &'static str,
     pub sections: Vec<ReleaseSection>,
+}
+
+impl Franchise {
+    pub fn releases(&self) -> impl Iterator<Item = &FranchiseRelease> {
+        self.sections.iter().flat_map(|section| &section.releases)
+    }
+
+    pub fn release(&self, id: &i64) -> Option<&FranchiseRelease> {
+        self.releases().find(|row| row.id == *id)
+    }
+
+    pub fn tracked(&self, id: &i64) -> bool {
+        self.release(id).is_some_and(|release| release.row.existing)
+    }
+
+    pub fn main_to_add(&self, guide: &super::first_watch::Guide) -> usize {
+        self.releases()
+            .filter(|release| guide.recommends(release))
+            .count()
+    }
+
+    pub fn can_choose(&self, order: &ReleaseOrder) -> bool {
+        if *order == ReleaseOrder::First
+            && let Some(guide) = self.first_watch
+        {
+            return self
+                .releases()
+                .any(|row| !row.row.existing && guide.includes(row.id));
+        }
+        self.can_select
+    }
 }
 
 pub(super) struct ReleaseSection {
@@ -92,6 +124,8 @@ pub(super) struct FranchiseRelease {
     pub date: String,
     pub relationships: Vec<Relationship>,
     pub optional: bool,
+    pub upcoming: bool,
+    pub airing_confirmed: bool,
 }
 
 pub(super) struct Relationship {
@@ -407,6 +441,13 @@ fn release_sections(
             .or(entry.rating);
         FranchiseRelease {
             id: entry.provider_id,
+            upcoming: entry.related.as_ref().is_some_and(|rel| {
+                crate::handlers::library::availability::upcoming_status(&rel.status)
+            }),
+            airing_confirmed: entry
+                .related
+                .as_ref()
+                .is_some_and(|rel| matches!(rel.status.as_str(), "RELEASING" | "FINISHED")),
             row: ResultRow {
                 title: entry.title.clone(),
                 subtitle: subtitle(entry, &entry.title),
@@ -523,7 +564,7 @@ fn release_sections(
         }
         return (sections, "");
     }
-    if view.order != ReleaseOrder::Formats {
+    if matches!(view.order, ReleaseOrder::Premiere | ReleaseOrder::Watch) {
         let hint = if view.order == ReleaseOrder::Watch {
             "A single watch sequence is unavailable. Releases appear in premiere order."
         } else {
@@ -641,6 +682,7 @@ pub(super) async fn project(
         }
     }
     Franchise {
+        first_watch: super::first_watch::for_entries(&group.entries),
         synopsis: main_detail.as_ref().map_or_else(String::new, |detail| {
             sanitize_rich_description(&detail.description, true)
         }),
