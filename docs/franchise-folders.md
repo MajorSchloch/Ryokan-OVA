@@ -48,6 +48,10 @@ The eventual Jellyfin view should show one franchise entry with its releases and
 
 ## Browse releases before adding them
 
+In **Add Anime**, open a franchise to see **First watch** when a route is available. A **Suggested order** follows a single chain of matching prequel and sequel links. Each released title needs a confirmed premiere date in that order. Announced sequels can appear under **Coming up**. Curated guides take precedence, including guides in **Branch map**.
+
+Choose **Review additions** to check the list before adding anything. A suggested route checks only released or airing entries outside your library. Extras, future titles, previously skipped releases and sync exclusions stay unchecked. Use **All releases** to see everything, or **Branch map** to explore alternatives when the catalog is incomplete or has several possible paths. Suggestions do not change episode numbering, file matching or Jellyfin playback order.
+
 Release detail pages use provider identities: `/anime/anilist/130003` for an AniList release, or `/anime/mal/5680` for a MAL release. The same URL works before and after the release enters the library. Browsing can cache metadata, but does not create a library entry, follow, media folder, or download.
 
 Search result covers and titles open these Ryokan pages. Provider links remain available separately. Relation cards, franchise pages, and franchise previews also link to release details. A tracked release shows its library controls; an untracked release offers **Add to Library**. Releases with a saved parent link to its franchise page. Other releases offer **Explore franchise**.

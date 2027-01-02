@@ -83,7 +83,7 @@ async fn cache_route(db: &SqlitePool, seed: i64, omit: Option<i64>) {
         .unwrap();
 }
 
-fn picked(page: &str) -> Vec<i64> {
+pub(super) fn picked(page: &str) -> Vec<i64> {
     let document = scraper::Html::parse_document(page);
     let selector = scraper::Selector::parse("input[name=release][checked]").unwrap();
     document
@@ -185,6 +185,7 @@ async fn first_watch_browser() {
     let db = in_memory_pool().await;
     cache_route(&db, 11757, None).await;
     cache_route(&db, 21355, None).await;
+    super::suggested_order::cache_suggestion(&db).await;
     let router = detail::routes()
         .nest_service("/static", tower_http::services::ServeDir::new("static"))
         .with_state(build_test_app_state(db.clone(), None));

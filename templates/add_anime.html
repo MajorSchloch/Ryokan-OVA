@@ -268,7 +268,7 @@
         <a href="{{ self.back_to_setup_parent() }}#add-anime-releases-title" hx-boost="false">{% if self.order.as_str() == "branches" %}Back to branch map{% else %}Back to all releases{% endif %}</a>
         {% endif %}
         {% if first %}
-        {% if let Some(route) = group.first_watch %}
+        {% if let Some(route) = group.first_watch.as_ref() %}
         {% call watch::outline(group, route) %}{% endcall %}
         {% endif %}
         {% else if let Some(map) = self.visible_branch_map() %}

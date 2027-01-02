@@ -1,4 +1,5 @@
 mod first_watch_flow;
+mod suggested_order;
 
 use super::*;
 use crate::{

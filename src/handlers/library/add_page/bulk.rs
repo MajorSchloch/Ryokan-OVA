@@ -121,6 +121,15 @@ async fn selection_error(
     message: String,
 ) -> Response {
     let franchise = discovery::project(state, &view, seed, resolved).await;
+    if view.order == ReleaseOrder::First
+        && franchise.first_watch.is_none()
+        && view.guide_input.is_none()
+    {
+        // A changed catalogue may no longer support the submitted order.
+        // Match the visible fallback and require a fresh selection.
+        view.set_order(ReleaseOrder::Formats, None);
+        view.selected_releases.clear();
+    }
     view.select = if view.guide_input.is_some() {
         view.guide.is_some() && franchise.can_select
     } else {
@@ -206,7 +215,11 @@ pub(in crate::handlers::library) async fn save(
             .group
             .entries
             .iter()
-            .filter(|entry| guide.is_some_and(|g| g.includes(entry.provider_id)))
+            .filter(|entry| {
+                guide
+                    .as_ref()
+                    .is_some_and(|g| g.includes(entry.provider_id))
+            })
             .map(|entry| entry.provider_id)
             .collect()
     } else {

@@ -34,7 +34,7 @@ pub(super) struct Franchise {
     pub future_follow_url: Option<String>,
     pub rating: Option<i32>,
     pub can_select: bool,
-    pub first_watch: Option<&'static super::first_watch::Guide>,
+    pub first_watch: Option<super::first_watch::Route>,
     pub has_multiple: bool,
     pub has_branch_map: bool,
     pub branch_map: Option<branch_map::BranchMap>,
@@ -63,7 +63,7 @@ impl Franchise {
 
     pub fn can_choose(&self, order: &ReleaseOrder) -> bool {
         if *order == ReleaseOrder::First
-            && let Some(guide) = self.first_watch
+            && let Some(guide) = &self.first_watch
         {
             return self
                 .releases()
@@ -681,8 +681,28 @@ pub(super) async fn project(
             Err(error) => tracing::warn!(%error, "Could not read franchise follows"),
         }
     }
+    let first_watch = super::first_watch::for_entries(&group.entries);
+    let order_hint = if view.order == ReleaseOrder::Auto
+        && has_branch_map
+        && first_watch.is_none()
+        && view.guide_input.is_none()
+    {
+        if super::curated_guides::available(&group.entries).is_some() {
+            "Open Branch map for a curated first-watch guide."
+        } else if group
+            .entries
+            .iter()
+            .any(|e| !e.watch_predecessors.is_empty())
+        {
+            "The available links and dates don’t establish one clear starting order. Explore the branch map to choose a path."
+        } else {
+            order_hint
+        }
+    } else {
+        order_hint
+    };
     Franchise {
-        first_watch: super::first_watch::for_entries(&group.entries),
+        first_watch,
         synopsis: main_detail.as_ref().map_or_else(String::new, |detail| {
             sanitize_rich_description(&detail.description, true)
         }),
