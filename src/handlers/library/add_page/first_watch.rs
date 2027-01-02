@@ -272,6 +272,10 @@ impl Step {
     }
 }
 
+pub(super) fn editorial(id: i64) -> bool {
+    curated_guides::covers(id) || SWORD_ART.includes(id) || RE_ZERO.includes(id)
+}
+
 pub(super) fn for_entries(entries: &[Entry]) -> Option<Route> {
     // The branch map has its own editorial paths. Never replace one with a
     // best guess, even when only some of its releases are currently listed.
@@ -288,17 +292,13 @@ pub(super) fn for_entries(entries: &[Entry]) -> Option<Route> {
         return matched.next().is_none().then_some(Cow::Borrowed(guide));
     }
 
-    let sequence = suggested::order(entries)?;
-    if sequence
-        .iter()
-        .flat_map(|s| std::iter::once(s.release).chain(s.alternative))
-        .any(|entry| {
-            curated_guides::covers(entry.provider_id)
-                || guides.iter().any(|guide| guide.includes(entry.provider_id))
-        })
-    {
+    // A detached branch can contain an editorial title, even when the
+    // guide's anchor is absent. Check the original group before pruning.
+    if entries.iter().any(|entry| editorial(entry.provider_id)) {
         return None;
     }
+    let sequence = suggested::order(entries)?;
+    let branches = suggested::detours(entries);
     let mut steps = Vec::new();
     for item in sequence {
         let entry = item.release;
@@ -312,13 +312,34 @@ pub(super) fn for_entries(entries: &[Entry]) -> Option<Route> {
         } else {
             "Watch next"
         };
-        let extras = entries
+        let at_step = |parent| {
+            parent == id
+                || item
+                    .alternative
+                    .is_some_and(|film| film.provider_id == parent)
+        };
+        let mut extras: Vec<_> = entries
             .iter()
             .filter_map(|other| {
                 let (parent, note) = suggested::branch(other)?;
-                (parent == id).then(|| extra(other.provider_id, "", note))
+                at_step(parent).then(|| extra(other.provider_id, "", note))
             })
             .collect();
+        // Keep the entire optional sequence visible in its verified order.
+        // No release in it becomes a default selection.
+        for branch in branches.iter().filter(|branch| at_step(branch.parent)) {
+            for (index, &release) in branch.releases.iter().enumerate() {
+                let note = match (branch.label, index) {
+                    ("Summary of", _) => {
+                        "Recap. If you watched the full story, continue to the next step."
+                    }
+                    ("Spin-off of", 0) => "A separate spin-off starts here.",
+                    (_, 0) => "A separate side story starts here.",
+                    _ => "Continues the optional story above.",
+                };
+                extras.push(extra(release, "", note));
+            }
+        }
         let mut main = vec![suggested_part(entry)];
         if let Some(film) = item.alternative {
             let mut other = suggested_part(film);

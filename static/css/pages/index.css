@@ -1662,6 +1662,45 @@ html:has(.discover-preview-dialog[open]) { overflow: hidden; scrollbar-gutter: s
 .discover-release-order, .discover-release-toolbar { display: flex; flex-wrap: wrap; gap: 6px; }
 .discover-release-order [aria-current="true"] { border-color: var(--accent); color: var(--accent); }
 
+/* Each connected stretch has its own numbering. Other releases stay unnumbered. */
+.watch-path-intro { margin-block: 16px; max-width: 70ch; line-height: 1.5; }
+.watch-path .storyline-outline__summary { padding-block: 14px; }
+.watch-path .storyline-outline__heading small, .watch-path .storyline-outline__count small {
+    display: block;
+    font-weight: 400;
+    font-size: 13px;
+    margin-top: 3px;
+}
+.watch-path .storyline-outline__count small { color: var(--green); }
+.watch-path .storyline-outline__heading small, .watch-path .storyline-outline__kind,
+.watch-path .storyline-outline__count, .watch-path .anilist-meta, .watch-path .discover-release-relation {
+    color: var(--text);
+}
+.watch-path[open] > summary .storyline-outline__heading { color: var(--accent); }
+.watch-path .anilist-result { scroll-margin-block-start: 5rem; }
+.watch-path .anilist-result:target { outline: 2px solid var(--accent); }
+.watch-path-step { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; color: var(--accent); font-size: 13px; }
+.watch-path-step:not(:empty) { margin-bottom: 4px; }
+.watch-path-step strong { color: var(--green); font-weight: 600; }
+.watch-path-steps { counter-reset: path-step; }
+.watch-path-steps > li { counter-increment: path-step; }
+.watch-path-steps .watch-path-step span::before {
+    content: counter(path-step, decimal-leading-zero) " · ";
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+}
+@media (max-width: 620px) {
+    .watch-path .storyline-outline__body { padding: 8px; }
+    .watch-path .discover-release-actions { flex-wrap: wrap; }
+    .watch-path .add-anime-results--select .anilist-result {
+        grid-template-areas: "choice details" "choice actions";
+        grid-template-columns: 44px minmax(0, 1fr);
+        column-gap: 4px;
+        padding-inline: 4px 8px;
+    }
+    .watch-path .add-anime-results--select .anilist-cover { display: none; }
+}
+
 /* First watch follows the main story vertically. Extras stay beside their entry point. */
 .add-anime-franchise--guide .discover-franchise-art { width: 80px; }
 .discover-release-order--guide .btn { padding-inline: 10px; }

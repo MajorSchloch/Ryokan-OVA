@@ -720,6 +720,7 @@ pub(super) async fn load_groups(
 struct Discovery<'a> {
     hits: &'a [AnimeSearchHit],
     detail: Option<&'a AnimeDetail>,
+    additional: &'a [AnimeDetail],
 }
 
 /// Project provider results against the same franchise boundaries as the Library.
@@ -728,11 +729,22 @@ pub(super) async fn discover_groups(
     hits: &[AnimeSearchHit],
     detail: Option<&AnimeDetail>,
 ) -> Result<Vec<Group>, sqlx::Error> {
-    Ok(
-        load_catalog(db, false, None, Some(Discovery { hits, detail }))
-            .await?
-            .groups,
-    )
+    discover_with_details(db, hits, detail, &[]).await
+}
+
+/// Additional details can confirm relations without becoming discovery seeds.
+pub(super) async fn discover_with_details(
+    db: &SqlitePool,
+    hits: &[AnimeSearchHit],
+    detail: Option<&AnimeDetail>,
+    additional: &[AnimeDetail],
+) -> Result<Vec<Group>, sqlx::Error> {
+    let discovery = Discovery {
+        hits,
+        detail,
+        additional,
+    };
+    Ok(load_catalog(db, false, None, Some(discovery)).await?.groups)
 }
 
 async fn discovery_mal_owners(db: &SqlitePool) -> Result<HashMap<i64, i64>, sqlx::Error> {
@@ -762,7 +774,7 @@ async fn load_catalog(
         for hit in discovery.hits {
             catalog.remember_search_hit(hit, &cfg.title_language);
         }
-        if let Some(detail) = discovery.detail {
+        for detail in discovery.detail.into_iter().chain(discovery.additional) {
             catalog.remember_detail(detail, &cfg.title_language);
             for rel in &detail.relations {
                 catalog.relation(detail.id, rel, &cfg.title_language);

@@ -2,13 +2,35 @@
 //! show one-sided links, but we need both releases to name each other here.
 use super::{BTreeSet, Entry, HashSet, RelatedEntry, sequence_within};
 use chrono::NaiveDate;
+use std::collections::BTreeMap;
+
+mod detours;
+pub(in crate::handlers::library) use detours::{detours, linked, single_start, typed_parent};
+
+// Keep the direction as reported. The pair of browsing labels synthesized
+// from one report is not evidence that the peer agrees.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Prequel,
+    Sequel,
+    Alternative,
+    Parent,
+    FullStory,
+    SpinOff,
+    SideStory,
+    Summary,
+    Other,
+}
 
 #[derive(Default)]
 pub(super) struct Direct {
     before: BTreeSet<i64>,
     after: BTreeSet<i64>,
     alternatives: BTreeSet<i64>,
+    reports: BTreeMap<i64, Role>,
     ambiguous: bool,
+    outside: bool,
+    format_conflict: bool,
     edition_conflict: bool,
     branch: bool,
 }
@@ -26,8 +48,9 @@ impl Direct {
         let Some(saved) = saved else { return };
         // An ordinary season may be airing. Both editions of a choice
         // must agree with the available evidence that they are complete.
-        self.edition_conflict |= (!status.is_empty() && status != "FINISHED")
-            || (!format.is_empty() && format != saved.format);
+        self.format_conflict |= !format.is_empty() && format != saved.format;
+        self.edition_conflict |=
+            (!status.is_empty() && status != "FINISHED") || self.format_conflict;
         let aired = |status: &str| matches!(status, "FINISHED" | "RELEASING");
         if !status.is_empty() && saved.status != status && !(aired(&saved.status) && aired(status))
         {
@@ -42,25 +65,39 @@ impl Direct {
     }
 
     pub(super) fn record(&mut self, owner: i64, peer: &RelatedEntry) {
-        let slot = match peer.relation_type.as_str() {
-            "PREQUEL" => &mut self.before,
-            "SEQUEL" => &mut self.after,
-            "ALTERNATIVE" => &mut self.alternatives,
-            "PARENT" | "PARENT_STORY" | "FULL_STORY" => {
-                self.branch = true;
-                return;
+        if peer.id <= 0 || owner == peer.id {
+            self.ambiguous = true;
+            return;
+        }
+        let role = match peer.relation_type.as_str() {
+            "PREQUEL" => {
+                self.before.insert(peer.id);
+                Role::Prequel
             }
+            "SEQUEL" => {
+                self.after.insert(peer.id);
+                Role::Sequel
+            }
+            "ALTERNATIVE" => {
+                self.alternatives.insert(peer.id);
+                Role::Alternative
+            }
+            "PARENT" | "PARENT_STORY" => Role::Parent,
+            "FULL_STORY" => Role::FullStory,
+            "SIDE_STORY" => Role::SideStory,
+            "SPIN_OFF" => Role::SpinOff,
+            "SUMMARY" => Role::Summary,
             "CONTAINS" => {
                 self.ambiguous = true;
                 return;
             }
-            _ => return,
+            _ => Role::Other,
         };
-        if peer.id <= 0 || owner == peer.id {
-            self.ambiguous = true;
-        } else {
-            slot.insert(peer.id);
-        }
+        self.branch |= matches!(role, Role::Parent | Role::FullStory);
+        self.ambiguous |= self
+            .reports
+            .insert(peer.id, role)
+            .is_some_and(|old| old != role);
     }
 
     pub(super) fn validate(
@@ -68,6 +105,9 @@ impl Direct {
         neighbors: &BTreeSet<(i64, &'static str)>,
         members: &HashSet<i64>,
     ) {
+        self.outside |= neighbors
+            .iter()
+            .any(|&(peer, label)| !label.is_empty() && !members.contains(&peer));
         self.branch |= neighbors.iter().any(|&(_, label)| {
             matches!(
                 label,
@@ -131,9 +171,28 @@ pub(in crate::handlers::library) fn order(entries: &[Entry]) -> Option<Vec<Step<
         .filter(|e| !e.direct.branch)
         .map(|e| e.provider_id)
         .collect();
+    if main.len() == 1 {
+        return Some(vec![Step {
+            release: single_start(entries)?,
+            alternative: None,
+        }]);
+    }
+    // Project the order only. Keep the original links, including the recap
+    // prequel at a join, available to the branch map and the review page.
+    let optional = detours(entries);
+    for route in &optional {
+        for id in &route.releases {
+            main.remove(id);
+        }
+    }
+    if optional.iter().any(|route| {
+        !main.contains(&route.parent) || route.rejoin.is_some_and(|id| !main.contains(&id))
+    }) {
+        return None;
+    }
     let mut forks = entries
         .iter()
-        .filter(|e| !e.direct.branch && e.direct.after.len() > 1);
+        .filter(|e| main.contains(&e.provider_id) && e.direct.after.len() > 1);
     let pair = if let Some(fork) = forks.next() {
         if forks.next().is_some() {
             return None;
@@ -142,13 +201,18 @@ pub(in crate::handlers::library) fn order(entries: &[Entry]) -> Option<Vec<Step<
     } else {
         None
     };
-    for entry in entries.iter().filter(|e| !e.direct.branch) {
+    for entry in entries.iter().filter(|e| main.contains(&e.provider_id)) {
         let d = &entry.direct;
         if d.ambiguous
-            || d.before
-                .iter()
-                .chain(&d.after)
-                .any(|peer| !main.contains(peer))
+            || (!optional.is_empty() && !detours::reliable(entry))
+            || d.after.iter().any(|peer| !main.contains(peer))
+            || d.before.iter().any(|peer| {
+                !main.contains(peer)
+                    && !optional.iter().any(|route| {
+                        route.rejoin == Some(entry.provider_id)
+                            && route.releases.last() == Some(peer)
+                    })
+            })
             || entry.links.iter().any(|link| {
                 main.contains(&link.peer_id)
                     && !matches!(link.label.as_str(), "Sequel to" | "Prequel to")
@@ -187,43 +251,60 @@ fn path<'a>(entries: &'a [Entry], main: &HashSet<i64>) -> Option<Vec<&'a Entry>>
     if main.len() != ids.len() {
         return None;
     }
+    let path = ids
+        .into_iter()
+        .map(|id| entries.iter().find(|e| e.provider_id == id))
+        .collect::<Option<Vec<_>>>()?;
+    chronology(path.iter().copied())?;
+    Some(path)
+}
+
+fn release_date(entry: &Entry) -> Option<(&str, bool)> {
+    let release = entry.related.as_ref()?;
+    let date = entry.date.as_str();
+    if release
+        .release_date
+        .as_deref()
+        .is_some_and(|d| !date.starts_with(d))
+    {
+        return None;
+    }
+    let upcoming = match release.status.as_str() {
+        "NOT_YET_RELEASED" => true,
+        "RELEASING" | "FINISHED" => false,
+        _ => return None,
+    };
+    // Only announcements may lack a full date. Compare as much as is
+    // known without inventing a January 1 premiere for an unknown day.
+    match date.len() {
+        0 if upcoming => {}
+        4 | 7 if upcoming => {
+            let suffix = if date.len() == 4 { "-01-01" } else { "-01" };
+            NaiveDate::parse_from_str(&format!("{date}{suffix}"), "%Y-%m-%d").ok()?;
+        }
+        10 => {
+            NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+        }
+        _ => return None,
+    }
+    Some((date, upcoming))
+}
+
+fn chronology<'a>(path: impl IntoIterator<Item = &'a Entry>) -> Option<()> {
     let mut previous: &str = "";
     let mut upcoming = false;
-    let mut path = Vec::with_capacity(ids.len());
-    for id in &ids {
-        let entry = entries.iter().find(|e| e.provider_id == *id)?;
-        let release = entry.related.as_ref()?;
-        if let Some(date) = release.release_date.as_deref()
-            && !entry.date.starts_with(date)
-        {
+    for (index, entry) in path.into_iter().enumerate() {
+        let (date, announced) = release_date(entry)?;
+        if (announced && index == 0) || (upcoming && !announced) {
             return None;
         }
-        match release.status.as_str() {
-            "NOT_YET_RELEASED" if !path.is_empty() => upcoming = true,
-            "RELEASING" | "FINISHED" if !upcoming => {}
-            _ => return None,
-        }
-        // Only announcements may lack a full date. Compare as much as is
-        // known without inventing a January 1 premiere for an unknown day.
-        let date = entry.date.as_str();
-        match date.len() {
-            0 if upcoming => {}
-            4 | 7 if upcoming => {
-                let suffix = if date.len() == 4 { "-01-01" } else { "-01" };
-                NaiveDate::parse_from_str(&format!("{date}{suffix}"), "%Y-%m-%d").ok()?;
-            }
-            10 => {
-                NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-            }
-            _ => return None,
-        }
+        upcoming |= announced;
         if date < previous && !previous.starts_with(date) || date.len() == 10 && date == previous {
             return None;
         }
         previous = previous.max(date);
-        path.push(entry);
     }
-    Some(path)
+    Some(())
 }
 
 /// Only attach a branch to a step when its role and parent are unambiguous.
@@ -252,9 +333,14 @@ mod tests {
     use crate::services::anilist;
     use serde_json::json;
 
-    fn graph(edges: &[(i64, &str, i64)]) -> Catalog {
+    pub(super) fn graph(edges: &[(i64, &str, i64)]) -> Catalog {
         let mut catalog = Catalog::default();
-        for id in 1..=4 {
+        let ids: BTreeSet<_> = edges
+            .iter()
+            .flat_map(|&(from, _, to)| [from, to])
+            .chain([1])
+            .collect();
+        for id in ids {
             let node = json!({"id":id,"title":{"romaji":format!("Part {id}")},"type":"ANIME","status":"FINISHED","format":"TV","startDate":{"year":2000+id,"month":1,"day":1}});
             catalog.remember_detail(&anilist::parse_media_node(&node).unwrap(), "english");
         }
@@ -266,7 +352,7 @@ mod tests {
         catalog
     }
 
-    fn ids(catalog: Catalog) -> Option<Vec<i64>> {
+    pub(super) fn ids(catalog: Catalog) -> Option<Vec<i64>> {
         let group = catalog.group(Some(1)).pop()?;
         Some(
             order(&group.entries)?
