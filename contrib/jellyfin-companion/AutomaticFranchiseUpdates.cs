@@ -25,14 +25,14 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
         string? sourceRoot = null;
         var watcherFailed = 0;
         var handoff = new object();
-        void Protect()
+        void Protect(bool attaching = false)
         {
             lock (handoff)
             {
                 if (stoppingToken.IsCancellationRequested) return;
                 try
                 {
-                    migration.ProtectReplacements();
+                    migration.ProtectReplacements(attaching);
                 }
                 catch (Exception error)
                 {
@@ -96,7 +96,7 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
             };
             watcher = next;
             next.EnableRaisingEvents = true;
-            Protect();
+            Protect(attaching: true);
         }
 
         void ScanCompleted(object? sender, TaskCompletionEventArgs args)

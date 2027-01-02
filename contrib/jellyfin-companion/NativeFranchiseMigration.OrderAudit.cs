@@ -24,8 +24,8 @@ public sealed partial class NativeFranchiseMigration
         RecheckRequested?.Invoke();
     }
 
-    private static bool ReadyForOrderCheck(FranchiseGuide guide, HashSet<string> scope, SyncPass pass) =>
-        InScope(guide, scope) && !pass.DeferredMaintenance.Contains(guide.FranchiseId)
+    private static bool ReadyForOrderCheck(FranchiseGuide guide, SyncPass pass) =>
+        !pass.DeferredMaintenance.Contains(guide.FranchiseId)
         && !pass.Findings.Keys.Any(key => key.Id == guide.FranchiseId);
 
     // Check the coordinates Jellyfin actually indexed. Stable IDs alone miss
@@ -46,7 +46,7 @@ public sealed partial class NativeFranchiseMigration
             var layout = group.Layout;
             if (group.Guide is not { } guide || !InScope(guide, scope)) continue;
             pass.Order[guide.FranchiseId] = OrderStatus.Waiting;
-            if (!ReadyForOrderCheck(guide, scope, pass) || !cursors.TryGetValue(layout.SeriesPath, out var cursor)
+            if (!ReadyForOrderCheck(guide, pass) || !cursors.TryGetValue(layout.SeriesPath, out var cursor)
                 || cursor.Revision != catalog.RetirementRevision
                 || catalog.Franchises.FirstOrDefault(g => g.FranchiseId == guide.FranchiseId) is not { } published)
             {
@@ -98,7 +98,7 @@ public sealed partial class NativeFranchiseMigration
                         pass.Record(guide, SyncAction.Position);
                         indexed[Array.IndexOf(indexed, item)] = fresh;
                     }
-                    if (!ReadyForOrderCheck(guide, scope, pass)) continue;
+                    if (!ReadyForOrderCheck(guide, pass)) continue;
                     // This snapshot was sorted by Jellyfin before the edit.
                     // Read back its new order rather than asserting the write.
                     RecheckAfterWrite();

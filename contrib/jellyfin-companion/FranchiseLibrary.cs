@@ -131,7 +131,17 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             series.Id, byNumber, PlayAllEpisodes(series, user), r => featureItems.ContainsKey(r.AniListId)
                 && features.Any(f => f.ReleaseId == r.AniListId && File.Exists(f.ExtraPath))) : [];
 
+        // The route, branches and storylines can repeat the same release.
+        // Reuse only within this viewer's request. Editorial notes can differ.
+        var views = new Dictionary<int, ReleaseView>();
         ReleaseView View(GuideRelease release)
+        {
+            if (!views.TryGetValue(release.AniListId, out var view))
+                views.Add(release.AniListId, view = Describe(release));
+            return view.Note == release.Note ? view : view with { Note = release.Note };
+        }
+
+        ReleaseView Describe(GuideRelease release)
         {
             if (featureItems.TryGetValue(release.AniListId, out var feature))
                 return new ReleaseView(release.Title, FormatLabel(release.Format), RelationLabel(release, titles),

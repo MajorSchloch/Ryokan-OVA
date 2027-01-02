@@ -72,16 +72,15 @@ internal static class PlaybackOrderAudit
 
         // Finish each playable release in memory and compare the next item
         // across the boundary, including the stop at a missing episode.
-        var played = new HashSet<Guid>();
+        var completed = new HashSet<Guid>();
         foreach (var release in route)
         {
             var current = Files(release);
-            if (current.Count == 0 || !expected.Queue.Contains(current[^1].Id)) break;
-            played.UnionWith(current.Select(file => file.Id));
-            var progress = NativePlaybackRoute.Resolve(group, availability, episodes,
-                item => (played.Contains(item.Id), 0, null), RouteCheck.Index);
-            Guid? next = played.Count < expected.Queue.Length ? expected.Queue[played.Count] : null;
-            if (progress is null || progress.Next != next) return OrderStatus.Conflict;
+            if (current.Count == 0) continue;
+            if (current.Count > expected.Queue.Length - completed.Count) break;
+            completed.UnionWith(current.Select(file => file.Id));
+            Guid? next = completed.Count < expected.Queue.Length ? expected.Queue[completed.Count] : null;
+            if (native.NextAfter(completed) != next) return OrderStatus.Conflict;
         }
         return OrderStatus.Verified;
     }

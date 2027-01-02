@@ -42,10 +42,10 @@ public sealed partial class NativeFranchiseMigration
         foreach (var group in state.Registry().Groups.Where(group => group.Guide is not null))
         {
             var guide = group.Guide!;
-            if (!ReadyForOrderCheck(guide, scope, pass)) continue;
             var enrolled = NativeWatchOrder.Enrolled(guide.FranchiseId);
             var before = group.Features ?? [];
             if (!enrolled && before.Length == 0) continue;
+            if (!InScope(guide, scope) || !ReadyForOrderCheck(guide, pass)) continue;
             try
             {
                 if (catalog.Franchises.SingleOrDefault(item => item.FranchiseId == guide.FranchiseId) is not { } published

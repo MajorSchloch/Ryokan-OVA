@@ -194,6 +194,24 @@ def run(args, root, container, base):
     assert next_up(admin) == [two] and snapshot() == original
     assert app.call("/RyokanCompanion/Decisions", token=key) == []
     print("Verified simultaneous source addition and index repair.", flush=True)
+
+    # The catalog can learn an editorial order after both parts are on disk.
+    # No renumber or reimport is needed. The route and story can carry
+    # different descriptions of the same release.
+    previous_check = wait_for(verified)["playbackOrder"]["at"]
+    guide["routeLabel"] = "First watch"
+    guide["route"] = [dict(second, note="Begin with this arc."), first]
+    guide["releaseOrder"].reverse()
+    publish_order()
+    wait_for(lambda: queue() == after[2:] + after[:2], 90)
+    wait_for(lambda: verified(previous_check), 40)
+    view = app.call(f"/RyokanCompanion/Guide/{sid}")
+    assert view["route"][0]["note"] == "Begin with this arc."
+    assert not view["storylines"][0]["releases"][1].get("note")
+    assert view["playback"]["next"]["itemId"].replace("-", "") == three
+    assert next_up(admin) == next_up(admin, "&seriesId=" + sid) == [three]
+    assert snapshot() == original
+    assert app.call("/RyokanCompanion/Decisions", token=key) == []
     print("Verified native order repair, protected conflicts, automatic retry and both viewers' playback.", flush=True)
 
 

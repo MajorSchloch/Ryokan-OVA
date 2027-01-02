@@ -73,13 +73,10 @@ def run(args, root, container, base):
         publish(revision, dict(id=revision, alias=story["alias"], sourceProviderId=story["sourceProviderId"],
                                paths=[old.relative_to(source).as_posix()], replacement=target.relative_to(source).as_posix(),
                                replacementBytes=target.stat().st_size))
-        if revision == 1:
-            # A notification can beat Jellyfin's index. Companion must arrange
-            # the missing scan itself and never send this to Review.
-            session = {"ItemId": unchanged, "PlaySessionId": uuid.uuid4().hex, "PositionTicks": 0}
-            app.call("/Sessions/Playing", "POST", session, 204)
-            app.call("/Sessions/Playing/Stopped", "POST", session, 204)
-        else:
+        # The first receipt can land between the initial cursor write and
+        # watcher attachment. No scan or playback event should be needed to
+        # wake Companion. It must arrange indexing and retain both histories.
+        if revision != 1:
             app.run_task("RefreshLibrary")
 
     def finished(revision):
@@ -88,7 +85,12 @@ def run(args, root, container, base):
                 and app.call(endpoint, token=key) == [])
 
     def verify(revision, target, saved):
-        wait_for(lambda: finished(revision), 120)
+        try:
+            wait_for(lambda: finished(revision), 120)
+        except AssertionError as error:
+            cursor, = json.loads(cursors.read_text()).values()
+            health = app.call("/RyokanCompanion/Health")
+            raise AssertionError((revision, cursor["revision"], health["status"], health["issues"])) from error
         item = slots()[1]
         assert slots()[2] == unchanged and len(app.items("Episode")) == 2
         assert [s["Id"] for s in app.items("Series")] == [series]
