@@ -105,6 +105,7 @@
                     {% if release.optional %}<span class="chip">Optional in this guide</span>{% endif %}
                 </div>
                 {% if !focused %}
+                {% if let Some(note) = release.watch_note %}<p class="discover-watch-note">{{ note }}</p>{% endif %}
                 {% for relation in release.relationships %}{% if !numbered || relation.label != "Sequel to" || first_step %}<p class="discover-release-relation">{{ relation.label }} <a href="#discover-release-{{ relation.id }}">{{ relation.title }}</a></p>{% endif %}{% endfor %}
                 {% endif %}
             </div>
@@ -274,6 +275,25 @@
         </nav>
         {% endif %}
         {% if !group.order_hint.is_empty() %}<p class="form-hint">{{ group.order_hint }}</p>{% endif %}
+        {% if let Some(hint) = group.orientation %}
+        <section class="discover-start" aria-labelledby="discover-start-title">
+            {% if hint.starts.len() == 1 %}
+            <h4 id="discover-start-title">Start here</h4>
+            {% else %}
+            <h4 id="discover-start-title">Alternative versions</h4>
+            {% endif %}
+            <ul>
+            {% for id in hint.starts %}
+                {% if let Some(release) = group.release(id) %}
+                <li><a href="#discover-release-{{ id }}">{{ release.row.title }}</a>
+                    <span>{{ release.date }}{% if release.row.existing %} · In library{% endif %}</span></li>
+                {% endif %}
+            {% endfor %}
+            </ul>
+            <p>{{ hint.reason }}</p>
+        </section>
+        {% endif %}
+        {% if group.checking_format %}<p class="form-hint" role="status">Checking the short’s format. <a href="{{ self.back_to_setup_parent() }}#add-anime-releases-title" hx-boost="false">Check again</a></p>{% endif %}
         {% if group.refresh_pending %}<p class="form-hint" role="status">Checking missing sequel details. <a href="{{ self.back_to_setup_parent() }}#add-anime-releases-title" hx-boost="false">Check again</a></p>{% endif %}
         {% if group.show_paths() %}
         <p class="watch-path-intro">{% if select %}Select releases individually. Ryokan only numbers confirmed sequences within each path.{% else if group.first_watch.is_some() %}You opened a related release. See <a href="{{ self.order_path("first") }}" hx-boost="false">First watch</a> for the main story and what you can skip.{% else %}Follow the numbers within each path. A path can start mid-story. The order between paths is unclear.{% endif %}</p>

@@ -5,6 +5,7 @@ use chrono::NaiveDate;
 use std::collections::BTreeMap;
 
 mod detours;
+pub(in crate::handlers::library) mod orientation;
 pub(in crate::handlers::library) use detours::{detours, linked, single_start, typed_parent};
 
 // Keep the direction as reported. The pair of browsing labels synthesized
@@ -19,6 +20,7 @@ enum Role {
     SpinOff,
     SideStory,
     Summary,
+    Character,
     Other,
 }
 
@@ -32,6 +34,7 @@ pub(super) struct Direct {
     outside: bool,
     format_conflict: bool,
     edition_conflict: bool,
+    pub(super) hint_conflict: bool,
     branch: bool,
 }
 
@@ -91,13 +94,28 @@ impl Direct {
                 self.ambiguous = true;
                 return;
             }
-            _ => Role::Other,
+            "CHARACTER" => Role::Character,
+            "OTHER" => Role::Other,
+            _ => {
+                self.hint_conflict = true;
+                Role::Other
+            }
         };
         self.branch |= matches!(role, Role::Parent | Role::FullStory);
-        self.ambiguous |= self
-            .reports
-            .insert(peer.id, role)
-            .is_some_and(|old| old != role);
+        if let Some(old) = self.reports.insert(peer.id, role)
+            && old != role
+        {
+            // Existing orders treat neutral connections alike. Only the
+            // fallback distinguishes an explicit OTHER from a shared character.
+            if matches!(
+                (old, role),
+                (Role::Other, Role::Character) | (Role::Character, Role::Other)
+            ) {
+                self.hint_conflict = true;
+            } else {
+                self.ambiguous = true;
+            }
+        }
     }
 
     pub(super) fn validate(

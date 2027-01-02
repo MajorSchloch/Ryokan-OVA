@@ -191,6 +191,7 @@ async fn first_watch_browser() {
     super::suggested_order::cache_suggestion(&db).await;
     super::adaptations::cache_demon_slayer(&db).await;
     super::paths::cache_competing_paths(&db).await;
+    super::orientation::cache_starts(&db).await;
     let router = detail::routes()
         .nest_service("/static", tower_http::services::ServeDir::new("static"))
         .with_state(build_test_app_state(db.clone(), None));
