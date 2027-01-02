@@ -234,7 +234,8 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
             return (local, "In this library", null);
         if (GuideSequence.Recovered(group, visible) is { } recovered)
             return (recovered, "Watch sequence", group.GapFills);
-        if (GuideSequence.Extend(guide, assignments, releases, visible) is { } sequence)
+        if ((GuideSequence.CuratedContinuation(group, visible)
+            ?? GuideSequence.Extend(guide, assignments, releases, visible)) is { } sequence)
             return (sequence, "Watch sequence", null);
         return (route, guide.Route.Count > 0 ? guide.RouteLabel : "Release order", null);
     }

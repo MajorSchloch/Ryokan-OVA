@@ -165,6 +165,8 @@ Companion 0.18.11 shows where the series **Play All** queue goes after this seas
 
 Companion extends a release-order guide when the catalog links lead to a single sequence that agrees with the local seasons. It keeps missing steps in place. A film with another edition can connect two seasons only when both neighbours point to that edition and the other edition is untracked. Curated guides keep their own order.
 
+Starting with Companion 0.18.16, a **First watch** guide can continue into a new release before the curated list catches up. The full guide must already match the beginning of the season shelf. Each added release needs a unique direct sequel link and matching local files in catalog order. The combined guide is labeled **Watch sequence**. Optional branches stay separate. Jellyfin still skips absent unmonitored episodes and stops at monitored gaps.
+
 Expand **Watch order** or the episode counter to see why a release is unavailable. **Not added to Ryokan** means the release appears in the franchise but has no library entry. **Unmonitored** means monitoring is off for all its episodes. For monitored releases, Companion can show a future airing, a pending download or import, verification, or a review hold. A pending transfer never counts as playable.
 
 For example, if a film between two seasons is unavailable, **Watch next** can wait for the film while **Play All** goes straight to the second season. The preview uses the episodes visible to your profile and omits uncertain transitions. It leaves your current playlist, progress and playback controls alone.

@@ -55,8 +55,7 @@ internal sealed class NativeEpisodeGaps
     internal static bool Aligned(NativeRegistration group) =>
         group.Guide is { Route.Count: > 0 } guide && !guide.Route.Any(r => r.Optional)
         && group.Layout.Seasons.All(s => !s.IsSpecials && s.Number > 0)
-        && group.Layout.Seasons.Where(s => group.Features?.Any(f => f.ReleaseId == s.AniListId) != true)
-            .OrderBy(s => s.Number).Select(s => s.AniListId).SequenceEqual(guide.Route.Select(r => r.AniListId));
+        && GuideSequence.MatchesShelf(group, guide);
 
     internal IEnumerable<Guid> Queue(NativeRegistration group, IEnumerable<Guid> stock,
         IReadOnlyDictionary<Guid, Episode> items, Guid? anchor, bool series)
