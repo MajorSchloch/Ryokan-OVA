@@ -48,7 +48,9 @@ The eventual Jellyfin view should show one franchise entry with its releases and
 
 ## Browse releases before adding them
 
-In **Add Anime**, open a franchise to see **First watch** when a route is available. A **Suggested order** follows a single chain of matching prequel and sequel links. Each released title needs a confirmed premiere date in that order. Announced sequels can appear under **Coming up**. Curated guides take precedence, including guides in **Branch map**.
+In **Add Anime**, open a franchise to see **First watch** when a route is available. A **Suggested order** follows matching prequel and sequel links. Each released title needs a confirmed premiere date in that order. Announced sequels can appear under **Coming up**. Curated guides take precedence, including guides in **Branch map**.
+
+If one part has both a TV arc and a film, **Choose one version** groups them into a single step. Both must be finished, name each other as alternatives and connect the same two releases. For example, watch either version of Mugen Train before Entertainment District. The TV arc starts selected unless you already track, skipped or excluded either version. You can switch to the movie or skip the step. Use **All releases** if you want both.
 
 Choose **Review additions** to check the list before adding anything. A suggested route checks only released or airing entries outside your library. Extras, future titles, previously skipped releases and sync exclusions stay unchecked. Use **All releases** to see everything, or **Branch map** to explore alternatives when the catalog is incomplete or has several possible paths. Suggestions do not change episode numbering, file matching or Jellyfin playback order.
 

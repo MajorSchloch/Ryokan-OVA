@@ -32,6 +32,24 @@ async function checkLayout(name) {
 try {
     for (const width of [1366, 390]) {
         await page.setViewportSize({ width, height: 820 });
+        await page.goto(origin + '/discover?franchise_id=112151');
+        await page.getByText('Choose one version', { exact:true }).waitFor();
+        await navigate(page.getByRole('link', {name:'Review additions'}).first());
+        await review.waitFor();
+        const version = () => page.locator('#add-anime-selected').evaluate(form => new FormData(form).get('adaptation'));
+        assert.equal(await version(), '129874');
+        assert.equal(await review.locator('li').count(), 6);
+        await page.locator('#watch-choice-112151').check();
+        assert.equal(await version(), '112151');
+        assert.equal(await review.locator('li').count(), 6);
+        assert.equal(await review.locator('li').nth(1).locator('a').textContent(), 'Mugen Train');
+        await page.locator('#discover-release-112151').evaluate(row => Promise.all(row.getAnimations().map(anim => anim.finished)));
+        await checkLayout('adaptations');
+        await page.getByLabel('Skip this step for now').check();
+        assert.equal(await version(), '');
+        assert.equal(await review.locator('li').count(), 5);
+        assert.doesNotMatch(await review.innerText(), /Mugen Train/);
+        await navigate(page.getByRole('link', {name:'Cancel'}));
         await page.goto(origin + '/discover?franchise_id=70102');
         await page.getByText('Suggested order', {exact:true}).waitFor();
         assert.equal(await page.locator('.first-watch-step').count(), 3);

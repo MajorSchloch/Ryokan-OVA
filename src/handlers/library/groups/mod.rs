@@ -430,8 +430,12 @@ impl Catalog {
         let e = &hit.entry;
         let display_title = pick_title(lang, &e.title_english, &e.title_romaji, &e.title_native);
         let own = self.entries.entry(e.id).or_default();
-        own.direct
-            .check_metadata(own.related.as_ref(), &e.status, hit.release_date.as_deref());
+        own.direct.check_metadata(
+            own.related.as_ref(),
+            &e.status,
+            &e.format,
+            hit.release_date.as_deref(),
+        );
         // Library names and metadata already attached to a library release win.
         if own.title.is_empty() {
             own.title = display_title.into();
@@ -801,7 +805,8 @@ async fn load_catalog(
         let e = catalog.entries.entry(id).or_default();
         e.mal_id = s.mal_id.or(e.mal_id);
         e.series_id = Some(s.id);
-        e.direct.check_metadata(e.related.as_ref(), &s.status, None);
+        e.direct
+            .check_metadata(e.related.as_ref(), &s.status, &s.format, None);
         e.upcoming = super::availability::upcoming_status(&s.status)
             || (s.status.is_empty()
                 && e.related
