@@ -16,6 +16,7 @@ use crate::services::{
     media_requirements::{self, Observed},
 };
 
+mod edition;
 mod evidence;
 pub(super) use evidence::distributed;
 mod season;
@@ -77,6 +78,15 @@ impl Slot<'_> {
     // Limit filesystem work on the import path. Missing probes and duplicate
     // slots cannot supply a vote. Never substitute the calendar default.
     async fn baseline(&self, db: &SqlitePool, root: &Path) -> Option<f64> {
+        self.baseline_from(db, root, None).await
+    }
+
+    async fn baseline_from(
+        &self,
+        db: &SqlitePool,
+        root: &Path,
+        references: Option<&HashMap<i32, season::Installed>>,
+    ) -> Option<f64> {
         let folder = root.join(self.folder);
         if !folder.starts_with(root) || folder == root {
             return None;
@@ -85,11 +95,19 @@ impl Slot<'_> {
             .files
             .iter()
             .filter(|f| regular(f) && f.episode_number != self.episode)
+            .filter(|f| references.is_none_or(|r| r.contains_key(&f.episode_number)))
             .collect();
         if neighbors.len() < 3 {
             return None;
         }
-        neighbors.sort_by_key(|f| f.episode_number.abs_diff(self.episode));
+        // Every edited slot in this pass uses the same independent sample.
+        neighbors.sort_by_key(|f| {
+            f.episode_number.abs_diff(if references.is_some() {
+                0
+            } else {
+                self.episode
+            })
+        });
         let mut seen = HashSet::new();
         let mut times = Vec::new();
         for f in neighbors.into_iter().take(8) {
@@ -103,9 +121,18 @@ impl Slot<'_> {
                     == 1
                 && let Some(info) = cached(db, &path).await
                 && let Some(time) = info.duration_seconds
-                && seen.insert(info.identity.cache_key())
             {
-                times.push(time);
+                if let Some(receipts) = references
+                    && !receipts
+                        .get(&f.episode_number)?
+                        .current(&path, &info.identity)
+                        .await
+                {
+                    continue;
+                }
+                if seen.insert(info.identity.cache_key()) {
+                    times.push(time);
+                }
             }
         }
         typical(times)
@@ -285,19 +312,23 @@ impl Conflict {
     pub(super) fn explanation(&self) -> String {
         match &self.evidence {
             Evidence::CrossSeries(peer) => format!("{MATCH} {} E{:02} in another series", peer.title, peer.episode),
+            Evidence::Season(p) if p.broadcast.is_some() => format!("The Director’s Cut has title cards for {} in a double-length file",p.name),
             Evidence::Season(p) => format!("The recorded release and original file name a different season ({})",p.name),
             Evidence::Special(_) => "The recorded import is a numbered special with video over twice the regular episode length".into(),
         }
     }
 
-    pub(super) fn is_special(&self) -> bool {
+    pub(super) fn different_runtime(&self) -> bool {
         matches!(self.evidence, Evidence::Special(_))
+            || matches!(&self.evidence, Evidence::Season(p) if p.broadcast.is_some())
     }
 
     pub(super) fn recovery_reason(&self) -> &'static str {
-        if matches!(self.evidence, Evidence::Season(_)) {
+        if matches!(&self.evidence, Evidence::Season(p) if p.broadcast.is_some()) {
+            "Replaced a Director’s Cut with a broadcast episode. The verified source and two timed title cards identified different episodes."
+        } else if matches!(self.evidence, Evidence::Season(_)) {
             "Replaced a wrong-season episode. The import receipt, release and original file identified a different season."
-        } else if self.is_special() {
+        } else if self.different_runtime() {
             "Replaced a numbered special imported as a regular episode. The source receipt and video length confirmed the conflict."
         } else {
             "Replaced a file whose audio, subtitles and video matched another series."
@@ -309,7 +340,21 @@ impl Conflict {
             let Some((listing, bound)) = slot.replacement else {
                 return false;
             };
-            if !bound
+            if let Some(broadcast) = &proof.broadcast {
+                if bound
+                    || crate::services::release_numbering::directors_cut(&path.to_string_lossy())
+                    || !proof
+                        .titles
+                        .edition_episode(listing, slot.episode, broadcast.season, false)
+                    || !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        proof
+                            .titles
+                            .edition_episode(n, slot.episode, broadcast.season, false)
+                    })
+                {
+                    return false;
+                }
+            } else if !bound
                 && (!proof.titles.owns_episode(listing, slot.episode)
                     || !path
                         .file_name()
@@ -323,7 +368,7 @@ impl Conflict {
             return false;
         };
         near(duration, self.expected)
-            && (!self.is_special() || special::has_picture(path, duration).await)
+            && (!self.different_runtime() || special::has_picture(path, duration).await)
     }
 
     pub(super) async fn still_current(&self, incumbent: &Path) -> bool {
@@ -331,7 +376,7 @@ impl Conflict {
         // retirement, then make the filesystem identity the final check.
         let valid = match &self.evidence {
             Evidence::CrossSeries(peer) => peer.still_current().await,
-            Evidence::Season(proof) => proof.current(incumbent, &self.identity).await,
+            Evidence::Season(proof) => proof.installed.current(incumbent, &self.identity).await,
             Evidence::Special(_) => true,
         };
         valid && checked(incumbent).await.as_ref() == Some(&self.identity)
@@ -376,7 +421,7 @@ impl Slot<'_> {
     ) -> Result<Option<Conflict>, String> {
         if let Some(finding) = finding {
             let evidence = async {
-                let proof = finding.confirm(path, identity).await?;
+                let mut proof = finding.confirm(path, identity).await?;
                 let root = tokio::fs::canonicalize(&cfg.media_root).await.ok()?;
                 let mut owners = self.files.iter().filter(|f| f.holds(self.episode));
                 let owner = owners.next()?;
@@ -387,8 +432,21 @@ impl Slot<'_> {
                 {
                     return None;
                 }
-                let expected = self.baseline(db, &root).await?;
-                near(duration?, expected).then(|| Conflict {
+                let expected = if let Some(catalog) = &proof.broadcast {
+                    let expected = (*catalog
+                        .baseline
+                        .get_or_init(|| self.baseline_from(db, &root, Some(&catalog.references)))
+                        .await)?;
+                    let (a, b) = catalog
+                        .verify(db, path, identity, expected, self.episode)
+                        .await?;
+                    proof.name = format!("broadcast E{a:02} and E{b:02}");
+                    expected
+                } else {
+                    let expected = self.baseline(db, &root).await?;
+                    near(duration?, expected).then_some(expected)?
+                };
+                Some(Conflict {
                     evidence: Evidence::Season(Box::new(proof)),
                     identity: identity.clone(),
                     expected,
@@ -451,7 +509,13 @@ impl Slot<'_> {
 pub(crate) struct SearchObservations {
     pub files: HashMap<i32, Observed>,
     excluded: HashMap<i32, special::Source>,
-    season_repairs: HashMap<i32, crate::services::release_numbering::SeasonTitles>,
+    season_repairs: HashMap<
+        i32,
+        (
+            crate::services::release_numbering::SeasonTitles,
+            Option<i32>,
+        ),
+    >,
 }
 
 impl SearchObservations {
@@ -466,15 +530,21 @@ impl SearchObservations {
         episode: i32,
         result: &crate::services::nyaa::SearchResult,
     ) -> bool {
-        if let Some(titles) = self.season_repairs.get(&episode)
-            && !result.is_batch
-            && result
-                .release_mapping
-                .as_ref()
-                .is_none_or(|m| m.bound_source().is_none())
-            && !titles.owns_episode(&result.title, episode)
-        {
-            return true;
+        if let Some((titles, broadcast)) = self.season_repairs.get(&episode) {
+            let pack = result.is_batch
+                || result
+                    .release_mapping
+                    .as_ref()
+                    .is_some_and(|m| m.bound_source().is_some());
+            let eligible = match broadcast {
+                Some(season) => {
+                    !pack && titles.edition_episode(&result.title, episode, *season, false)
+                }
+                None => pack || titles.owns_episode(&result.title, episode),
+            };
+            if !eligible {
+                return true;
+            }
         }
         self.excluded
             .get(&episode)
@@ -490,6 +560,7 @@ pub(crate) async fn observe_for_search(
     cfg: &Config,
     folder: &str,
     files: &[EpisodeFile],
+    requested: &[i32],
 ) -> SearchObservations {
     let mut observations = SearchObservations {
         files: media_requirements::observe_files(db, cfg, folder, files).await,
@@ -505,14 +576,14 @@ pub(crate) async fn observe_for_search(
         }
     };
     findings.retain(|ep, _| files.iter().any(|f| f.holds(*ep)));
-    let Some(normal) = typical(
+    let normal = typical(
         files
             .iter()
             .filter(|f| regular(f))
             .filter_map(|f| facts.get(&f.episode_number)?.duration_seconds)
             .collect(),
-    )
-    .filter(|_| !cfg.recycle_bin_path.trim().is_empty() && facts.len() >= 4) else {
+    );
+    if cfg.recycle_bin_path.trim().is_empty() || facts.len() < 4 {
         for (ep, finding) in findings {
             finding.review(db, ep).await;
             facts.remove(&ep);
@@ -525,10 +596,24 @@ pub(crate) async fn observe_for_search(
             continue;
         };
         let finding = findings.remove(&episode);
+        let edition = finding
+            .as_ref()
+            .is_some_and(season::Finding::edition_candidate);
+        if edition && !requested.contains(&episode) {
+            facts.remove(&episode);
+            continue;
+        }
+        if normal.is_none() && !edition {
+            if let Some(f) = finding {
+                f.review(db, episode).await;
+                facts.remove(&episode);
+            }
+            continue;
+        }
         if finding.is_none()
-            && !value
-                .duration_seconds
-                .is_some_and(|d| suspicious(d, normal) || special::abnormally_long(d, normal))
+            && !value.duration_seconds.is_some_and(|d| {
+                normal.is_some_and(|n| suspicious(d, n) || special::abnormally_long(d, n))
+            })
         {
             continue;
         }
@@ -564,8 +649,11 @@ pub(crate) async fn observe_for_search(
                 if let Evidence::Special(listing) = conflict.evidence {
                     observations.excluded.insert(episode, listing);
                 } else if let Evidence::Season(proof) = conflict.evidence {
+                    let season = proof.broadcast.map(|catalog| catalog.season);
                     observations.excluded.insert(episode, proof.listing);
-                    observations.season_repairs.insert(episode, proof.titles);
+                    observations
+                        .season_repairs
+                        .insert(episode, (proof.titles, season));
                 }
             }
             Err(reason) => {

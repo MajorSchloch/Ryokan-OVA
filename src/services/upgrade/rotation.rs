@@ -187,6 +187,7 @@ async fn retry_candidates(
         &cfg,
         &row.folder_name,
         &files,
+        &grab.episode_numbers,
     )
     .await;
     let tags = episode_tags::get_for_series(db, sid)

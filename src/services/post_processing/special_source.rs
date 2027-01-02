@@ -90,6 +90,10 @@ pub(super) async fn validate<'a>(
             let titles =
                 crate::services::release_numbering::SeasonTitles::load(db, row.anilist_id).await?;
             for candidate in files {
+                // In ordinary packs the edition may only appear on the directory.
+                if crate::services::release_numbering::directors_cut(candidate.name) {
+                    titles.check(candidate.name)?;
+                }
                 if let Some(name) = Path::new(candidate.name)
                     .file_name()
                     .and_then(|n| n.to_str())

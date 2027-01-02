@@ -397,6 +397,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             &cfg,
             &row.folder_name,
             &disk_files,
+            &on_disk_eps,
         )
         .await;
         let mut upgrade_targets = if requirements.enabled {

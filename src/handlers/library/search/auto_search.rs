@@ -622,6 +622,13 @@ async fn run_auto_search_targets_with_upgrades(
                     &cfg,
                     &tracked.folder_name,
                     &upgrades.disk_files,
+                    &targets
+                        .iter()
+                        .filter_map(|t| match t {
+                            auto_search::SearchTarget::Episode(ep) => Some(*ep),
+                            auto_search::SearchTarget::Single => None,
+                        })
+                        .collect::<Vec<_>>(),
                 )
                 .await;
         }
@@ -2593,6 +2600,7 @@ async fn search_series(
             &cfg,
             folder_name,
             &existing_files,
+            upgrade_candidates,
         )
         .await
     } else {

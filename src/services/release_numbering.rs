@@ -497,6 +497,17 @@ enum NumberingBasis {
 }
 
 impl ReleaseMapping {
+    pub(crate) fn edition_season(&self, owner: i64, episode: i32) -> Option<i32> {
+        (self.anilist_id == owner
+            && self.tv_series
+            && self.basis == NumberingBasis::SeasonRelative
+            && self.source_first == episode
+            && self.source_last == episode
+            && self.target_first == episode
+            && self.validate().is_ok())
+        .then_some(self.source_season)?
+    }
+
     pub(crate) fn plain_episode(&self, owner: i64, episode: i32) -> bool {
         self.anilist_id == owner
             && self.tv_series
@@ -1921,6 +1932,17 @@ pub(crate) async fn filter_automatic_candidates_with_pack_mappings(
     }
     let mut compatible = Vec::with_capacity(accepted.len());
     for candidate in accepted {
+        // Both restored and newly built proofs now have their file selection.
+        if candidate
+            .release_mapping
+            .as_ref()
+            .is_some_and(|m| m.bound_source().is_some())
+            && let Err(reason) = titles.check_result(&candidate)
+        {
+            note(&candidate, PackReason::mapping(&reason));
+            holds.record("Automatic grab held", reason, &candidate.title);
+            continue;
+        }
         match crate::models::grabbed_torrents::ensure_automatic_compatibility(
             db,
             &candidate.info_hash,

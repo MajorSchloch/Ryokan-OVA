@@ -194,6 +194,17 @@ fn ffmpeg() -> Command {
     command
 }
 
+// Keep style and timestamps for edition checks. Do not retain subtitle text.
+pub(in crate::services::post_processing) async fn extract_ass(
+    source: &Path,
+    index: u32,
+) -> Option<String> {
+    let data = extract_track(source, index, "copy", "ass", MAX_BYTES)
+        .await
+        .ok()?;
+    String::from_utf8(data).ok()
+}
+
 async fn extract_track(
     source: &Path,
     index: u32,
