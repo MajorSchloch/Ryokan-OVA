@@ -81,9 +81,9 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
             {
                 AncestorIds = scan.ToArray(),
                 IncludeItemTypes = [BaseItemKind.Episode], IsVirtualItem = false,
-                // Only routed candidates can replace Jellyfin's response item.
-                // Keep its requested fields, including attached resume data.
-                DtoOptions = routedIds.Count == 0 ? DtoOptions.StoredColumnsOnly : filter.DtoOptions
+                // Resolve order from slots and the viewer's batched history.
+                // Only the final suggestions need the client's complete fields.
+                DtoOptions = DtoOptions.StoredColumnsOnly
             });
             var progress = items.OfType<Episode>().Where(item => routedIds.Contains(item.SeriesId)).Cast<BaseItem>()
                 .Concat(candidates.Where(c => !c.Routed && scan.Contains(c.SeriesId))
@@ -91,6 +91,7 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
                     .OfType<Episode>()).DistinctBy(item => item.Id).ToArray();
             var data = services.GetRequiredService<IUserDataManager>().GetUserDataBatch(progress, user);
             var episodes = items.OfType<Episode>().ToLookup(item => item.SeriesId);
+            var choices = new List<(string Key, NativeRegistration Group, Episode? Next, Episode? Replay)>();
             foreach (var (key, seriesId, group, availability, routed) in candidates)
             {
                 var visible = episodes[seriesId].ToArray();
@@ -139,13 +140,38 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
                 var rewatch = row.LastWatchedForRewatching?.Id;
                 var replay = rewatch.HasValue ? route.Segment(rewatch).SkipWhile(id => id != rewatch)
                     .Skip(1).FirstOrDefault(id => data.GetValueOrDefault(id)?.Played == true) : Guid.Empty;
-                Episode? Playable(Guid? id) => visible.FirstOrDefault(item =>
-                    item.Id == id && EpisodeAvailability.Playable(group, item));
+                // Never expose a partial item or fall back across a gap if
+                // the viewer loses access or an import changes the selection.
                 output[key] = new NextUpEpisodeBatchResult
                 {
                     LastWatched = row.LastWatched,
-                    NextUp = Playable(target),
-                    LastWatchedForRewatching = row.LastWatchedForRewatching,
+                    LastWatchedForRewatching = row.LastWatchedForRewatching
+                };
+                choices.Add((key, group, visible.FirstOrDefault(e => e.Id == target),
+                    visible.FirstOrDefault(e => e.Id == replay)));
+            }
+
+            var ids = choices.SelectMany(c => new[] { c.Next, c.Replay }).OfType<Episode>()
+                .Select(e => e.Id).Distinct().ToArray();
+            if (ids.Length == 0) return output;
+            var selected = library.GetItemList(new InternalItemsQuery(user)
+            {
+                ItemIds = ids, IncludeItemTypes = [BaseItemKind.Episode], IsVirtualItem = false,
+                DtoOptions = filter.DtoOptions
+            }).OfType<Episode>().ToDictionary(e => e.Id);
+            foreach (var (key, group, next, replay) in choices)
+            {
+                Episode? Playable(Episode? slot) =>
+                    slot is not null && selected.TryGetValue(slot.Id, out var item)
+                    && item.SeriesId == slot.SeriesId && item.SeriesPresentationUniqueKey == key
+                    && item.Path == slot.Path && item.ParentIndexNumber == slot.ParentIndexNumber
+                    && item.IndexNumber == slot.IndexNumber && item.IndexNumberEnd == slot.IndexNumberEnd
+                    && !item.PrimaryVersionId.HasValue && EpisodeAvailability.Playable(group, item) ? item : null;
+                output[key] = new NextUpEpisodeBatchResult
+                {
+                    LastWatched = stock[key].LastWatched,
+                    NextUp = Playable(next),
+                    LastWatchedForRewatching = stock[key].LastWatchedForRewatching,
                     NextPlayedForRewatching = Playable(replay)
                 };
             }

@@ -232,6 +232,11 @@ def run(args, root, container, base):
     # A resume on the main route takes priority only for the viewer who set it.
     viewer.call(f"/UserItems/{sequence[3]}/UserData?userId={user}", "POST", {"PlaybackPositionTicks": 230000000})
     check_next(sequence[3])
+    # Even though the order check uses only stored columns, the episode
+    # returned to Home must include the requesting viewer's playback data.
+    home = viewer.call(f"/Shows/NextUp?userId={user}&enableUserData=true&limit=100")["Items"]
+    resumed, = [e for e in home if e.get("SeriesId") == sid]
+    assert resumed["Id"] == sequence[3] and resumed["UserData"]["PlaybackPositionTicks"] == 230000000
     assert next_up(enableResumable="false") == []
     admin_next = app.call(f"/Shows/NextUp?seriesId={sid}&userId={admin}")["Items"]
     assert [item["Id"] for item in admin_next] == [sequence[1]]
