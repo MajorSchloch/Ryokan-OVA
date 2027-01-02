@@ -186,7 +186,12 @@ fn published(
         if state.source != plan.source
             || state.stat != plan.stat
             || state.cleanup != plan.cleanup
-            || state.baseline != if plan.cleanup { baseline } else { &plan.source }
+            || state.baseline
+                != if route == Route::SeasonEncode {
+                    &plan.baseline
+                } else {
+                    baseline
+                }
             || state.expected != plan.expected
             || !lines.contains(&"Plugin run complete")
         {
@@ -430,8 +435,20 @@ fn mapped(
     {
         return None;
     }
+    // Cleanup alone does not establish how a later video was produced.
+    // The compound path is for season identity only, never track omissions.
+    let remaining = &stages[matched + 1..];
+    if route == Route::SeasonCopy && remaining.iter().any(|(_, (_, id))| *id == "encode") {
+        if !events[plan..begin].contains(&"Plugin run complete")
+            || stages.iter().filter(|(_, (_, id))| *id == "plan").count() != 1
+        {
+            return None;
+        }
+        encode::after_cleanup(remaining, events, job, footprint, selection)?;
+        return Some(kept);
+    }
     published(
-        &stages[matched + 1..],
+        remaining,
         events,
         job,
         footprint,
