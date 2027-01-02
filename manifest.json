@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.18.17.0",
+        "changelog": "Speed up Next Up, Play All and watch guides. Recheck viewer access and episode identity before showing a suggestion. Keep saved resumes and stop at monitored gaps.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/MajorSchloch/Ryokan-OVA/releases/download/jellyfin-companion-v0.18.17/Jellyfin.Plugin.RyokanCompanion-v0.18.17.zip",
+        "checksum": "c8649b2eac1716c4d5c9a3587c5fe723",
+        "timestamp": "2027-01-02T13:41:49Z"
+      },
+      {
         "version": "0.18.16.0",
         "changelog": "Continue a curated watch guide through confirmed new sequels. Keep optional branches separate, skip unmonitored recap gaps and stop automatic playback at monitored gaps.",
         "targetAbi": "12.4.0.0",
