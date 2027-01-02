@@ -229,7 +229,13 @@ fn check_report(
     // can separately prove a scanner's decimal conversion of both clocks.
     if worker.stat != *published
         && !season_record.is_some_and(|record| {
-            publication::scanner_pair(&worker.stat, published, output.unwrap_or_default(), record)
+            publication::scanner_pair(
+                &worker.stat,
+                published,
+                output.unwrap_or_default(),
+                record,
+                current,
+            )
         })
     {
         return Err("The Tdarr publication records disagree".into());
@@ -296,12 +302,12 @@ async fn check_job(
     purpose: Purpose,
 ) -> Result<(), String> {
     // The report basename records creation, which can slightly precede
-    // worker start. Only for a failed intermediate with an exact job ID,
-    // report filename, input, output and finish time, accept that ordering
-    // within 10 ms. Existing completed-source policies retain exact clocks.
+    // worker start. Both repair paths bind the exact job, report filename,
+    // input, output and finish time and check import before report creation.
+    // Never apply this window to media timestamps or source preservation.
     let latest = match purpose {
-        Purpose::Preservation | Purpose::SeasonRepair => job.start,
-        Purpose::FailedTransfer => job.start.saturating_add(10).min(end),
+        Purpose::Preservation => job.start,
+        Purpose::SeasonRepair | Purpose::FailedTransfer => job.start.saturating_add(10).min(end),
     };
     // Query one primary key. Searching json_data for every stored job would
     // scan the entire Tdarr history once per download.
@@ -361,8 +367,8 @@ pub(super) async fn verify_inner(
     .await
 }
 
-/// Prove a single transformation at the installed path, with no rename,
-/// clock skew or track-omission permissions.
+/// Prove a single worker job at the installed path. No rename, media
+/// timestamp tolerance or track-omission permissions.
 pub(super) async fn verify_season(
     db_path: &Path,
     library: &Path,
@@ -662,13 +668,22 @@ pub(super) mod fixtures {
         path
     }
 
+    fn returned(path: &str, branch: u8, user: &serde_json::Value) -> String {
+        let prefix = "2026-01-01T10:00:00Z job7:Node[n]:Worker[w]:";
+        let variables = json!({"user":user});
+        format!(
+            "{prefix}{{\"_id\":{},\"outputNumber\":{branch},\"variables\":{variables}}}\n",
+            json!(path)
+        )
+    }
+
     // Structure and option order taken from a completed native cleanup stage.
-    pub(super) fn mapped_report(
+    pub(super) fn cleanup_plan(
         library: &Path,
         old: &FileIdentity,
-        new: &FileIdentity,
         kept: &[u64],
-    ) -> String {
+        reduce: bool,
+    ) -> (String, serde_json::Value, serde_json::Value) {
         let prefix = "2026-01-01T10:00:00Z job7:Node[n]:Worker[w]:";
         let lib = library.to_str().unwrap();
         let temp = Path::new("/temp/tdarr-workDir2-job7/combined-cleanup-X")
@@ -699,24 +714,38 @@ pub(super) mod fixtures {
             .map(str::to_owned),
         );
         let mut state = json!({"source":lib, "baseline":lib, "expected":[["audio","aac","jpn",2]],"stat":snapshot(library,old)["statSync"],"cleanup":true});
-        let mut user = json!({"combinedState":state.to_string(),"combinedOutput":target,
+        if reduce {
+            state["destination"] = json!(library);
+            state["encode"] = true.into();
+            state["reduced"] = false.into();
+            state["chapters"] = 2.into();
+            state["baselineSize"] = old.size.into();
+        }
+        let user = json!({"combinedState":state.to_string(),"combinedOutput":target,
             "combinedArgs":args.iter().map(|a|serde_json::to_string(a).unwrap()).collect::<Vec<_>>().join(" ")});
-        let returned = |path: &str, branch: u8, user: &serde_json::Value| {
-            let variables = json!({"user":user});
-            format!(
-                "{prefix}{{\"_id\":{},\"outputNumber\":{branch},\"variables\":{variables}}}\n",
-                serde_json::to_string(path).unwrap()
-            )
-        };
         let before = json!({"sourceFile":snapshot(library,old)});
-        let baseline = json!({"sourceFile":snapshot(&temp,new)});
-        let after = json!({"sourceFile":snapshot(library,new)});
-        let mut lines = format!(
+        let lines = format!(
             "{prefix}fileVersionOriginalLogJSONString:{before}\n{prefix}Found next plugin: Example::plan Plan cleanup\n{prefix}Plugin run complete\n{}{prefix}Found next plugin: Example::cleanup Cleanup: copy video, keep languages, add missing stereo\n{prefix}fileVfileVersionLogJSONString:{before}\n{prefix}Running tdarr-ffmpeg {}\n{prefix}CLI tdarr-ffmpeg exited with code: 0\n{prefix}Plugin run complete\n{}",
             returned(lib, 1, &user),
             args.join(" "),
             returned(target, 1, &user)
         );
+        (lines, user, state)
+    }
+
+    pub(super) fn mapped_report(
+        library: &Path,
+        old: &FileIdentity,
+        new: &FileIdentity,
+        kept: &[u64],
+    ) -> String {
+        let prefix = "2026-01-01T10:00:00Z job7:Node[n]:Worker[w]:";
+        let (mut lines, mut user, mut state) = cleanup_plan(library, old, kept, false);
+        let lib = library.to_str().unwrap();
+        let temp = std::path::PathBuf::from(user["combinedOutput"].as_str().unwrap());
+        let target = temp.to_str().unwrap();
+        let baseline = json!({"sourceFile":snapshot(&temp,new)});
+        let after = json!({"sourceFile":snapshot(library,new)});
         state["baseline"] = json!(target);
         user["combinedState"] = json!(state.to_string());
         for stage in [

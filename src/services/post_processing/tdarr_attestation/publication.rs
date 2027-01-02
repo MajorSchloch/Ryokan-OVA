@@ -37,7 +37,13 @@ fn converted(worker: f64, scanner: f64) -> bool {
         .is_ok_and(|n| n as f64 / 10_000.0 == scanner)
 }
 
-pub(super) fn scanner_pair(worker: &Stat, scanner: &Stat, output: &str, record: &str) -> bool {
+pub(super) fn scanner_pair(
+    worker: &Stat,
+    scanner: &Stat,
+    output: &str,
+    record: &str,
+    current: &str,
+) -> bool {
     if worker.dev != scanner.dev
         || worker.ino != scanner.ino
         || worker.size != scanner.size
@@ -51,7 +57,16 @@ pub(super) fn scanner_pair(worker: &Stat, scanner: &Stat, output: &str, record: 
     ) else {
         return false;
     };
-    version.source.stat.ms != worker.mtime_ms
-        && file.stat.ms != scanner.mtime_ms
-        && converted(version.source.stat.ms, file.stat.ms)
+    if version.source.stat.ms == worker.mtime_ms || file.stat.ms == scanner.mtime_ms {
+        return false;
+    }
+    // Both mtime values can independently match the same live nanoseconds
+    // via the two native conversions in Stat::matches. In this case only,
+    // an identical change time corroborates the publication too.
+    converted(version.source.stat.ms, file.stat.ms)
+        || (version.source.stat.ms == file.stat.ms
+            && version.source.stat.ms.is_finite()
+            && version.source.stat.ms > worker.mtime_ms.max(scanner.mtime_ms)
+            && worker.matches(current)
+            && scanner.matches(current))
 }
