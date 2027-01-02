@@ -63,13 +63,14 @@ public sealed partial class NativeFranchiseMigration
                 var target = Path.Combine(NativeLayoutState.LibraryPath, child.FranchiseId.Replace(':', '-'));
                 if (Exists(target)) throw new InvalidOperationException("The storyline folder is already in use.");
                 CheckWatchSources(before.Layout);
-                var indexed = VerifyNative(before.Layout);
+                var sourceSeries = RequireGroup(before.Layout);
+                var indexed = VerifyNative(before.Layout, sourceSeries);
                 var id = Guid.NewGuid();
                 var stage = Path.Combine(Work(id), "staging");
                 NativeLayout layout;
                 try
                 {
-                    layout = NativeViewBuilder.StageStoryline(child, before.Layout, stage, target, FindGroup(before.Layout)!, indexed);
+                    layout = NativeViewBuilder.StageStoryline(child, before.Layout, stage, target, sourceSeries, indexed);
                     File.WriteAllText(Path.Combine(stage, ".ryokan-storyline"), id.ToString("N"));
                 }
                 catch
@@ -113,10 +114,10 @@ public sealed partial class NativeFranchiseMigration
         CheckPlayback(before);
         Directory.Move(stage, child.SeriesPath);
         await ScanLibrary(token).ConfigureAwait(false);
-        var indexed = VerifyNative(before);
-        var newItems = VerifyNative(child);
-        var sourceSeries = FindGroup(before)!;
-        var newSeries = FindGroup(child)!;
+        var sourceSeries = RequireGroup(before);
+        var newSeries = RequireGroup(child);
+        var indexed = VerifyNative(before, sourceSeries);
+        var newItems = VerifyNative(child, newSeries);
         var identities = new Dictionary<Guid, BaseItem>();
         foreach (var season in child.Seasons)
         {
@@ -169,8 +170,7 @@ public sealed partial class NativeFranchiseMigration
         state.SaveRegistry(new NativeRegistry(change.Id, current.Groups.Where(g => g.Layout.SeriesPath != before.SeriesPath)
             .Concat([change.Remaining, change.Child]).ToArray()));
         await ScanLibrary(token).ConfigureAwait(false);
-        VerifyCutover(change.Remaining.Layout);
-        VerifyCutover(child);
+        VerifyCutover(change.Remaining.Layout, child);
         VerifyProgress(records);
         File.Move(StorylineJournal, Path.Combine(Work(change.Id), "completed.json"));
         log.LogInformation("Split {Storyline} into its own series and verified {Episodes} playable files and {Count} playback records",
@@ -220,7 +220,7 @@ public sealed partial class NativeFranchiseMigration
         CheckPlayback(before);
         CheckPlayback(child);
         var receipt = PlaybackPath(change.Id);
-        var records = File.Exists(receipt) ? FranchiseGuide.ReadJson<PlaybackRecord[]>(receipt, 64 * 1024 * 1024) : [];
+        var records = File.Exists(receipt) ? ReadReceipt(receipt) : [];
         CheckStorylineRollback(change, records);
         if (Directory.Exists(child.SeriesPath))
         {

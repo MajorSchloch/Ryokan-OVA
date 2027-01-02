@@ -171,6 +171,8 @@ Starting with Companion 0.18.16, a **First watch** guide can continue into a new
 
 With Companion 0.18.19 and the matching Ryokan update, **First watch** also uses complete editorial guides from Add Anime. A guide can put a movie between seasons, keep split seasons together and leave side stories out of Play All. A starting hint or a choice between editions never sets playback order. Existing episode IDs and season folders stay in place.
 
+When a missing episode joins the library, **Next Up** can offer it to viewers who stopped at the gap. A viewer who already started a later episode keeps their resume point. Starting **Play All** again includes the new episode and stops at the next required gap. An open player may still have its earlier queue.
+
 Expand **Watch order** or the episode counter to see why a release is unavailable. **Not added to Ryokan** means the release appears in the franchise but has no library entry. **Unmonitored** means monitoring is off for all its episodes. For monitored releases, Companion can show a future airing, a pending download or import, verification, or a review hold. A pending transfer never counts as playable.
 
 For example, if a film between two seasons is unavailable, **Watch next** can wait for the film while **Play All** goes straight to the second season. The preview uses the episodes visible to your profile and omits uncertain transitions. It leaves your current playlist, progress and playback controls alone.
@@ -300,6 +302,7 @@ python3 tests/native_routes.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompani
 python3 tests/sequel_order.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/late_releases.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/gap_recovery.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
+python3 tests/episode_recovery.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/watch_audit.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/watch_gaps.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll
 python3 tests/episode_counter.py bin/Release/net10.0/Jellyfin.Plugin.RyokanCompanion.dll

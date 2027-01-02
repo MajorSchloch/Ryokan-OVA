@@ -23,19 +23,43 @@ def run(args, root, container, base):
     exercise(root, container, base, cases, check_conflict=True)
 
 
-def exercise(root, container, base, cases, check_conflict=False):
+def viewers(base, names):
     app = Jellyfin(base)
     wait_for(lambda: app.call("/health", raw=True) == "Healthy")
     app.setup("Admin", uuid.uuid4().hex)
     users = {}
-    for name in ("Finished", "Resuming", "Between", "Ahead", "Fresh"):
+    for name in names:
         password = uuid.uuid4().hex
         user = app.call("/Users/New", "POST", {"Name": name, "Password": password})["Id"]
-        viewer = Jellyfin(base, "Jellyfin Web")
+        viewer = Jellyfin(base, "Jellyfin Web", name)
         viewer.token = viewer.call("/Users/AuthenticateByName", "POST",
                                    {"Username": name, "Pw": password})["AccessToken"]
         users[name] = (user, viewer)
+    return app, users
 
+
+def activate(app):
+    config = f"/Plugins/{GUID}/Configuration"
+    app.call(config, "POST", dict(app.call(config), EnableAutomaticUpdates=False), 204)
+    app.call("/Library/VirtualFolders?name=Anime&collectionType=tvshows&paths=/media&refreshLibrary=false", "POST",
+             {"LibraryOptions": {"EnableRealtimeMonitor": False, "EnableAutomaticSeriesGrouping": False,
+              "TypeOptions": [{"Type": k, "MetadataFetchers": [], "ImageFetchers": []}
+                              for k in ("Series", "Season", "Episode")]}}, 204)
+    for task in ("RefreshLibrary", PREPARE, ACTIVATE):
+        app.run_task(task, seconds=150)
+    return config
+
+
+def snapshot(users, sid):
+    # Jellyfin can replace its initial lookup Key with a season-based
+    # lookup after restart. Compare every other field by viewer and item.
+    return {(name, row["Id"]): {k: v for k, v in row["UserData"].items() if k != "Key"}
+            for name, (uid, viewer) in users.items()
+            for row in viewer.items("Episode", ParentId=sid, userId=uid)}
+
+
+def exercise(root, container, base, cases, check_conflict=False):
+    app, users = viewers(base, ("Finished", "Resuming", "Between", "Ahead", "Fresh"))
     media = root / "media"
     parts = [dict(p, alias=p["alias"] or p["title"]) for _, pieces, _ in cases for p in pieces]
     write_media(root, container, parts)
@@ -53,26 +77,12 @@ def exercise(root, container, base, cases, check_conflict=False):
         temporary.replace(media / ".ryokan-franchises.json")
 
     publish()
-    config = f"/Plugins/{GUID}/Configuration"
-    app.call(config, "POST", dict(app.call(config), EnableAutomaticUpdates=False), 204)
-    app.call("/Library/VirtualFolders?name=Anime&collectionType=tvshows&paths=/media&refreshLibrary=false", "POST",
-             {"LibraryOptions": {"EnableRealtimeMonitor": False, "EnableAutomaticSeriesGrouping": False,
-              "TypeOptions": [{"Type": k, "MetadataFetchers": [], "ImageFetchers": []}
-                              for k in ("Series", "Season", "Episode")]}}, 204)
-    for task in ("RefreshLibrary", PREPARE, ACTIVATE):
-        app.run_task(task, seconds=150)
+    config = activate(app)
     shows = {row["Name"]: row["Id"] for row in app.items("Series")}
 
     def episodes(sid):
         return {(e["ParentIndexNumber"], e["IndexNumber"]): e["Id"]
                 for e in app.items("Episode", ParentId=sid)}
-
-    def snapshot(sid):
-        # Jellyfin can replace its initial lookup Key with a season-based
-        # lookup after restart. Compare every other field by viewer and item.
-        return {(name, row["Id"]): {k: v for k, v in row["UserData"].items() if k != "Key"}
-                for name, (uid, viewer) in users.items()
-                for row in viewer.items("Episode", ParentId=sid, userId=uid)}
 
     before = {}
     for g, pieces, middle in cases:
@@ -91,7 +101,7 @@ def exercise(root, container, base, cases, check_conflict=False):
             if name == "Resuming":
                 viewer.call(f"/UserItems/{ids[boundary + 1, 1]}/UserData?userId={uid}", "POST",
                             {"PlaybackPositionTicks": 370000000, "IsFavorite": True})
-        saved = snapshot(sid)
+        saved = snapshot(users, sid)
         assert saved["Finished", prior]["Played"] and saved["Finished", prior]["LastPlayedDate"]
         resume = saved["Resuming", ids[boundary + 1, 1]]
         assert resume["PlaybackPositionTicks"] == 370000000 and resume["IsFavorite"]
@@ -131,7 +141,7 @@ def exercise(root, container, base, cases, check_conflict=False):
         ids = episodes(sid)
         old, progress = before[sid]
         assert old.items() <= ids.items()
-        current = snapshot(sid)
+        current = snapshot(users, sid)
         differences = [(k, v, current.get(k)) for k, v in progress.items() if v != current.get(k)]
         assert not differences, differences[:2]
         assert len(current) == len(users) * len(ids)
@@ -172,7 +182,7 @@ def exercise(root, container, base, cases, check_conflict=False):
                 assert found == ([target] if target and (scope or name != "Fresh") else []), (name, scope, found, target)
             resume = viewer.call(f"/UserItems/Resume?userId={uid}&mediaTypes=Video")["Items"]
             assert [e["Id"] for e in resume if e["SeriesId"] == sid] == ([target] if name == "Resuming" else [])
-        assert current == snapshot(sid)
+        assert current == snapshot(users, sid)
         print(g["title"], "verified playback order and progress for five viewers", flush=True)
 
         # A viewer can deliberately start the newly arrived release.
