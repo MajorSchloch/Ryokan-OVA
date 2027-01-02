@@ -49,6 +49,8 @@ Companion waits while someone plays the affected franchise and checks again when
 
 Starting in 0.18.5, Companion also checks the modification times of up to 256 registered video folders every 12 seconds while idle. When a file is replaced at the same path, Companion verifies its grouped link and episode identity before asking Jellyfin to refresh that item. Playback, scans and Jellyfin’s indexing queue can delay the refresh. In-place writes and filesystems with unreliable timestamps still rely on the regular inventory check.
 
+In 0.18.18, a folder change can trigger a check of just the affected franchises once the library is caught up. Companion verifies their source files, links and indexed episode IDs first. A changed mapping, a pending track restore or an overdue audit triggers the usual full check. A folder check leaves the last full check time and the next scheduled check unchanged.
+
 If you use Tdarr, the [optional Linux publishing step](tdarr/README.md) keeps the original path readable while a verified encode is copied from the cache. Install it separately in the transcoding flow. Companion alone cannot keep a path available if another program removes the old file before publishing its replacement.
 
 For replacements at the same path, Companion checks the size and modification time against the indexed episode during its periodic episode checks. It asks Jellyfin to refresh the verified grouped path if the size differs or the file is newer by more than one second. A replacement that preserves both values can escape detection. Jellyfin handles the refresh asynchronously.

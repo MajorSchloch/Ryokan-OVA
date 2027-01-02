@@ -134,6 +134,18 @@ def run(args, root, container, base):
                 and all(progress(user, item) == snapshot for item in expected.values() if item in saved
                         for user, snapshot in saved[item].items()))
 
+    # A timestamp-only hint must check the folder without claiming
+    # another full audit. No scan or catalog event accompanies this edit.
+    def local_check():
+        report = complete()
+        return report and report["lastAttempt"] != report["lastFullCheck"] and report
+
+    (episode.parent / "notes.txt").write_text("sidecar")
+    checked = wait_for(local_check, 60)
+    assert checked["playbackOrder"]["verified"] == 1
+    assert verified(ids) and registry.read_bytes() == baseline
+    print("Verified a local source check with the previous full audit and viewer progress intact.", flush=True)
+
     # A catalog-only correction must also reach native clients and survive
     # every replacement and retirement below without changing the inventory.
     cursor = native / "maintenance-cursors.json"

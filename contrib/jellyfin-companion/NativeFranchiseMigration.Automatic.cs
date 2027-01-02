@@ -19,13 +19,13 @@ public sealed partial class NativeFranchiseMigration
 
     internal SyncHealth Health { get; } = new();
 
-    internal async Task UpdateAutomatic(CancellationToken token)
+    internal async Task<bool> UpdateAutomatic(bool foldersOnly, CancellationToken token)
     {
         Health.Begin(Plugin.Instance.Configuration);
         var pass = new SyncPass();
         try
         {
-            var result = await CheckAutomatic(pass, token).ConfigureAwait(false);
+            var result = await CheckAutomatic(pass, foldersOnly, token).ConfigureAwait(false);
             retryFolderCheck = result == SyncState.Busy && changedFolders.Count > 0;
             Health.Finish(pass, result);
         }
@@ -40,9 +40,10 @@ public sealed partial class NativeFranchiseMigration
             Health.Finish(pass, SyncState.Failed);
             throw;
         }
+        return pass.FoldersOnly;
     }
 
-    private async Task<SyncState> CheckAutomatic(SyncPass pass, CancellationToken token)
+    private async Task<SyncState> CheckAutomatic(SyncPass pass, bool foldersOnly, CancellationToken token)
     {
         if (!await operation.WaitAsync(0, token).ConfigureAwait(false))
         {
@@ -148,8 +149,10 @@ public sealed partial class NativeFranchiseMigration
             var catalog = FranchiseCatalog.Read(Path.Combine(root, FranchiseCatalog.FileName), current);
             if (catalog.RetirementRevision is null or < 0) pass.Report("", name, SyncProblem.Export);
             var scope = Plugin.Instance.Configuration.AutomaticFranchiseIds.ToHashSet(StringComparer.Ordinal);
-            var candidates = SourceSeries(id, root);
-            var indexed = candidates.ToLookup(item => item.Path, StringComparer.Ordinal);
+            // An unchanged group needs no query for the original series.
+            var candidates = new Lazy<Series[]>(() => SourceSeries(id, root));
+            var indexed = new Lazy<ILookup<string, Series>>(() =>
+                candidates.Value.ToLookup(item => item.Path, StringComparer.Ordinal));
             var ready = new List<string>();
             var needsScan = new Dictionary<string, string>(StringComparer.Ordinal);
             var held = new List<string>();
@@ -159,6 +162,12 @@ public sealed partial class NativeFranchiseMigration
                 pass.Report("", "Watch order recovery", SyncProblem.Recovery);
             }
             var cursors = Cursors();
+            if (foldersOnly && pending is null && pendingWatch is null && held.Count == 0
+                && TryCheckFolders(id, current, catalog, root, scope, indexed, cursors, pass, token))
+            {
+                await RefreshEpisodeDetails(id, root, candidates, scope, cursors, pass, token).ConfigureAwait(false);
+                return SyncState.Checked;
+            }
             if (pendingWatch is null && await MaintainSources(catalog, root, scope, indexed, cursors, held, needsScan, pass, token).ConfigureAwait(false))
             {
                 RecordAutomaticHolds(held);
@@ -254,7 +263,7 @@ public sealed partial class NativeFranchiseMigration
             bool scanned = false;
             if (ready.Count > 0)
             {
-                var plan = NativeLibraryPlan.Build(name, root, catalog, current, ready.ToArray(), candidates, library, log, automatic: true, pass: pass);
+                var plan = NativeLibraryPlan.Build(name, root, catalog, current, ready.ToArray(), candidates.Value, library, log, automatic: true, pass: pass);
                 held.AddRange(plan.Held);
                 if (plan.Changes.Length == 0)
                 {
@@ -288,7 +297,13 @@ public sealed partial class NativeFranchiseMigration
             {
                 await RefreshSeriesTitles(catalog, root, scope, pass, token).ConfigureAwait(false);
                 await RefreshFranchiseMetadata(catalog, root, scope, pass, token).ConfigureAwait(false);
-                await RefreshEpisodeDetails(id, root, candidates, scope, cursors, pass, token).ConfigureAwait(false);
+                // Reuse only this pass's physical episode index on a quiet
+                // audit. A scan, write or registry change needs a fresh read.
+                var reuse = episodes.IsValueCreated && ready.Count == 0 && needsScan.Count == 0
+                    && pass.Changes.Count == 0 && !scanned && current.Revision == state.Registry().Revision
+                    && Volatile.Read(ref orderCheckRequested) == 0;
+                await RefreshEpisodeDetails(id, root, candidates, scope, cursors, pass, token,
+                    reuse ? episodes.Value : null).ConfigureAwait(false);
             }
             RecordAutomaticHolds(held);
             pass.Registered = state.Registry().Groups.Length;
@@ -310,7 +325,7 @@ public sealed partial class NativeFranchiseMigration
     }
 
     private Availability CheckAvailability(FranchiseGuide guide, NativeRegistration? previous, string root,
-        ILookup<string, Series> indexed, Dictionary<string, SourceCursor> cursors,
+        Lazy<ILookup<string, Series>> indexed, Dictionary<string, SourceCursor> cursors,
         Lazy<HashSet<Guid>> episodeIds, out string inventory)
     {
         inventory = "";
@@ -351,7 +366,7 @@ public sealed partial class NativeFranchiseMigration
                 continue;
             }
             newFiles = true;
-            var sources = indexed[folder].ToArray();
+            var sources = indexed.Value[folder].ToArray();
             if (sources.Length > 1)
             {
                 throw new MappingConflict("Jellyfin returned multiple original series for the same release folder.");

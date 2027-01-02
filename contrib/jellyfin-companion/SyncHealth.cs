@@ -30,6 +30,7 @@ internal sealed class SyncPass
 {
     internal Dictionary<string, OrderStatus>? Order { get; set; }
     internal bool LayoutChanged { get; set; }
+    internal bool FoldersOnly { get; set; }
     internal int? Registered { get; set; }
     internal readonly List<ReplacementCheck> Replacements = [];
     internal VerifiedChange? Change { get; set; }
@@ -89,6 +90,16 @@ internal sealed class SyncHealth
         System.Text.Json.JsonSerializer.Serialize(new { config.LibraryName, config.AutomaticFranchiseIds,
             config.PreviewFranchiseIds, config.NativeWatchOrderFranchiseIds, config.EnableAutomaticUpdates });
 
+    internal bool IsCaughtUp()
+    {
+        lock (gate)
+        {
+            return status == SyncState.Checked && lastFull.HasValue
+                && DateTimeOffset.UtcNow - lastFull < AutomaticFranchiseUpdates.CatchUpInterval
+                && observations.Count == 0 && decisions.Length == 0;
+        }
+    }
+
     internal void Begin(CompanionConfiguration config)
     {
         lock (gate)
@@ -137,7 +148,7 @@ internal sealed class SyncHealth
                 recent = pass.Changes.Values.OrderByDescending(c => c.At).Concat(recent).Take(12).ToArray();
             // A busy worker, an interrupted pass or a single maintenance operation
             // cannot prove an earlier hold elsewhere in the library has cleared.
-            if (result == SyncState.Checked)
+            if (result == SyncState.Checked && !pass.FoldersOnly)
             {
                 // Publish only after episode updates. A local metadata edit
                 // cannot block unrelated episode work or request a playback decision.

@@ -284,6 +284,16 @@ def run(args, root, container, base):
     assert before[0]["Played"] and before[1]["IsFavorite"]
     assert watch(sid, app)["playback"]["next"]["positionTicks"] == 370000000
 
+    # Stock Next Up can cross an unmonitored slot, but the next
+    # availability publication can turn that very same gap into a hold.
+    publish("unmonitored")
+    wait_for(lambda: queue(sid) == original, 10)
+    check_next(sid, three)
+    publish("pending")
+    wait_for(lambda: queue(sid) == [one], 10)
+    check_next(sid, None)
+    assert before == (viewer.call(watched), app.call(progress))
+
     # A saved position can resume across an earlier gap, never into
     # a dangling link. No Jellyfin scan, playback edits or fake episodes.
     moved = third.with_suffix(".offline")

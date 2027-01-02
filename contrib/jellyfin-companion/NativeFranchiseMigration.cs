@@ -678,9 +678,9 @@ public sealed partial class NativeFranchiseMigration(
         }
     }
 
-    private Dictionary<string, BaseItem> VerifyNative(NativeLayout layout)
+    private Dictionary<string, BaseItem> VerifyNative(NativeLayout layout, Series? group = null)
     {
-        var group = FindGroup(layout);
+        group ??= FindGroup(layout);
         var registration = state.Find(layout.SeriesPath);
         if (group is null || (group.Name != layout.Title && (registration?.Layout.FranchiseId != layout.FranchiseId
             || registration.CorrectedTitle is null || group.Name != registration.CorrectedTitle)))

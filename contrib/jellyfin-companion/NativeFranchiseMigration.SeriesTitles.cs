@@ -71,7 +71,7 @@ public sealed partial class NativeFranchiseMigration
                 var path = Path.Combine(layout.SeriesPath, "tvshow.nfo");
                 if (ReadTitleFile(path) is not { } text || GeneratedSeriesTitle(text, layout) is not { } currentTitle
                     || (currentTitle != old && currentTitle != guide.Title)) continue;
-                var indexed = VerifyNative(layout);
+                var indexed = VerifyNative(layout, series);
                 if (!indexed.Values.OfType<Season>().Any(s => s.ParentId == series.Id && s.IndexNumber == source.Number
                     && NativeViewBuilder.HasProvider(s, source.AniListId))) continue;
                 if (PlayingSeries(layout))
