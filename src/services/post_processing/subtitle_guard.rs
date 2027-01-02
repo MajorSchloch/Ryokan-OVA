@@ -733,8 +733,8 @@ pub(super) async fn import_required_with_edition(
                         conflict.explanation()
                     ));
                 }
-                let validation = if conflict.is_special() {
-                    policy.validate_special_repair(&before, after)
+                let validation = if conflict.different_runtime() {
+                    policy.validate_runtime_repair(&before, after)
                 } else {
                     policy.validate_pack_replacement(&before, after)
                 };

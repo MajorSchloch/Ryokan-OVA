@@ -2095,6 +2095,9 @@ impl AutoQueryCtx<'_> {
         )
         .await?
         {
+            if let Some(titles) = self.season_titles {
+                titles.check_result(result)?;
+            }
             if is_single_episode_pack(result) && !self.allow_single_episode_pack {
                 return Err("Episode mapping: this partial pack is available only to a single-episode fallback or an explicit file selection".into());
             }
@@ -2118,9 +2121,14 @@ impl AutoQueryCtx<'_> {
             ) {
                 return Ok(false);
             }
-            self.automatic_sources
+            let resolved = self
+                .automatic_sources
                 .apply(self.db, self.anilist_id, self.numbering_target, result)
-                .await
+                .await?;
+            if resolved && let Some(titles) = self.season_titles {
+                titles.check_result(result)?;
+            }
+            Ok(resolved)
         } else {
             Ok(false)
         }

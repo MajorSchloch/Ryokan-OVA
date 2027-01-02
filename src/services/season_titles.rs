@@ -33,12 +33,16 @@ impl Title {
 
 // Re-edits may combine several broadcast episodes into a single local number.
 // A cut label is a veto, never positive evidence for a different episode.
-pub(crate) fn directors_cut(title: &str) -> bool {
+fn cut_label() -> &'static regex_lite::Regex {
     static CUT: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
-        regex_lite::Regex::new(r"(?i)(?:^|[^a-z0-9])director[.’' _-]*s?[. _-]+cut(?:$|[^a-z0-9])")
+        regex_lite::Regex::new(r"(?i)(^|[^a-z0-9])director[.’' _-]*s?[. _-]+cut($|[^a-z0-9])")
             .unwrap()
     });
-    CUT.is_match(title)
+    &CUT
+}
+
+pub(crate) fn directors_cut(title: &str) -> bool {
+    cut_label().is_match(title)
 }
 
 impl SeasonTitles {
@@ -176,17 +180,43 @@ impl SeasonTitles {
         &self,
         result: &crate::services::nyaa::SearchResult,
     ) -> Result<(), String> {
-        if result
+        if let Some(proof) = result
             .release_mapping
             .as_ref()
-            .is_some_and(|m| m.bound_source().is_some())
+            .and_then(|m| m.bound_source())
         {
+            // A numbering proof does not establish which edit was selected.
+            if self.conflicts_cut(
+                directors_cut(&result.title)
+                    || proof.selected_files.iter().any(|f| directors_cut(&f.name)),
+            ) {
+                return Err(
+                    "Episode mapping: check the Director’s Cut edition before importing.".into(),
+                );
+            }
             return Ok(());
         }
         if result.is_batch && !self.conflicts_cut(directors_cut(&result.title)) {
             return Ok(());
         }
         self.check(&result.title)
+    }
+
+    // Removing the edition marker is only for cross-checking a recorded
+    // conflict. Never use the shortened name to admit a new acquisition.
+    pub(crate) fn edition_episode(&self, name: &str, episode: i32, season: i32, cut: bool) -> bool {
+        if !self.check_cut || directors_cut(name) != cut {
+            return false;
+        }
+        let cleaned = cut_label().replace(name, "$1 $2");
+        !super::conflicting_numbered_special(name)
+            && source_identity_name(&cleaned, true).is_ok_and(|heading| self.own.contains(&heading))
+            && super::validated_source_file_span(&cleaned).is_ok_and(|(span, number)| {
+                !span.special
+                    && span.first == episode
+                    && span.last == episode
+                    && (number == Some(season) || (!cut && season == 1 && number.is_none()))
+            })
     }
 
     // A replacement without a separate file mapping must independently
@@ -232,6 +262,34 @@ mod tests {
         assert!(titles.check("Journey - Director's Chair - 03").is_ok());
         titles.check_cut = false;
         assert!(titles.check("Journey - Director's Cut - 03").is_ok());
+    }
+
+    #[test]
+    fn edition_sources_require_the_same_single_slot_and_season_in_each_name() {
+        let titles = SeasonTitles {
+            own: HashSet::from(["the journey".to_owned()]),
+            check_cut: true,
+            ..Default::default()
+        };
+        for cut in [
+            "[Group] The Journey - Director's Cut S01E03.mkv",
+            "The.Journey.S01E03.DIRECTORS.CUT.German.Subbed.1080p.mkv",
+            "[Group] The Journey (Director’s Cut) S01E03.mkv [00000228]",
+        ] {
+            assert!(titles.edition_episode(cut, 3, 1, true), "{cut}");
+            assert!(!titles.edition_episode(cut, 3, 1, false));
+            assert!(!titles.edition_episode(cut, 3, 2, true));
+        }
+        assert!(titles.edition_episode("The Journey - 03 [1080p]", 3, 1, false));
+        for other in [
+            "The Journey S02E03",
+            "The Journey S01E03-04",
+            "The Journey S01E03 Special 3",
+            "The Journey S01E04",
+            "The Journey Aftermath S01E03",
+        ] {
+            assert!(!titles.edition_episode(other, 3, 1, false), "{other}");
+        }
     }
 
     #[test]

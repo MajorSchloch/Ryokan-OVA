@@ -1,10 +1,12 @@
 //! Same-length episodes from a later season evade runtime anomaly checks.
 //! Use the *last completed* source, not a pending replacement's quality tag.
+use super::edition::Broadcast;
 use super::{FileIdentity, HashMap, Path, SqlitePool, special::Source};
 use crate::services::release_numbering::{
     ReleaseMapping, SeasonTitles, directors_cut, regular_episode_format,
 };
 use crate::services::{paths, post_processing::tdarr_attestation};
+use std::sync::Arc;
 
 const EDIT_REVIEW: &str = "The Director’s Cut may combine or renumber broadcast episodes. Compare the edition with this slot before replacing the file.";
 const REVIEW: &str = "The source names another season, but the episode or installed file cannot be verified. Review the current file.";
@@ -30,14 +32,20 @@ struct Record {
 #[derive(Clone)]
 pub(super) struct Proof {
     pub name: String,
+    pub broadcast: Option<Arc<Broadcast>>,
     pub listing: Source,
     pub titles: SeasonTitles,
+    pub installed: Installed,
+}
+
+#[derive(Clone)]
+pub(super) struct Installed {
     path: String,
     identity: String,
     imported_ms: Option<i64>,
 }
 
-impl Proof {
+impl Installed {
     pub async fn current(&self, path: &Path, identity: &FileIdentity) -> bool {
         if Path::new(&self.path) != path {
             return false;
@@ -75,9 +83,17 @@ pub(super) struct Finding {
 }
 
 impl Finding {
+    pub fn edition_candidate(&self) -> bool {
+        self.proof.as_ref().is_some_and(|p| p.broadcast.is_some())
+    }
+
     pub async fn confirm(&self, path: &Path, identity: &FileIdentity) -> Option<Proof> {
         let proof = self.proof.as_ref()?;
-        proof.current(path, identity).await.then(|| proof.clone())
+        proof
+            .installed
+            .current(path, identity)
+            .await
+            .then(|| proof.clone())
     }
 
     pub async fn review(&self, db: &SqlitePool, episode: i32) {
@@ -98,6 +114,27 @@ impl Finding {
 }
 
 impl Record {
+    fn cut(&self) -> bool {
+        directors_cut(&self.release_title) || self.original.as_deref().is_some_and(directors_cut)
+    }
+
+    fn edition_receipt(&self, titles: &SeasonTitles, season: i32, cut: bool) -> Option<Installed> {
+        let media = Path::new(self.original.as_ref()?).file_name()?.to_str()?;
+        let mapping: ReleaseMapping = serde_json::from_str(self.mapping.as_ref()?).ok()?;
+        if !self.allowed
+            || self.episode < 1
+            || self.episode > self.count?
+            || mapping.edition_season(self.owner, self.episode) != Some(season)
+            || self.cut() != cut
+            || ![&self.release_title[..], media]
+                .into_iter()
+                .all(|n| titles.edition_episode(n, self.episode, season, cut))
+        {
+            return None;
+        }
+        self.installed()
+    }
+
     // A verified, narrowed pack is stored as a single. Its parent listing
     // need not name the target, but the approved file and slot must agree.
     fn covered_by_proof(&self) -> bool {
@@ -116,7 +153,7 @@ impl Record {
             && self.original.as_deref().is_some_and(|p| Path::new(p).ends_with(&f.name)) && mapping.validate().is_ok())
     }
 
-    fn proof(&self, titles: &SeasonTitles, heading: &str) -> Option<(String, String)> {
+    fn proof(&self, titles: &SeasonTitles, heading: &str) -> Option<Installed> {
         let media = Path::new(self.original.as_ref()?).file_name()?.to_str()?;
         let mapping: ReleaseMapping = serde_json::from_str(self.mapping.as_ref()?).ok()?;
         let episode_titles: Vec<Option<String>> =
@@ -142,11 +179,16 @@ impl Record {
                 return None;
             }
         }
+        self.installed()
+    }
+
+    fn installed(&self) -> Option<Installed> {
         let receipt: serde_json::Value = serde_json::from_str(self.receipt.as_ref()?).ok()?;
-        Some((
-            receipt["installed_path"].as_str()?.into(),
-            receipt["installed_identity"].as_str()?.into(),
-        ))
+        Some(Installed {
+            path: receipt["installed_path"].as_str()?.into(),
+            identity: receipt["installed_identity"].as_str()?.into(),
+            imported_ms: self.imported_ms,
+        })
     }
 }
 
@@ -159,6 +201,25 @@ pub(super) async fn findings(
         return Ok(HashMap::new());
     };
     let titles = SeasonTitles::load(db, first.owner).await?;
+    // Exclude every suspect slot before sampling runtimes. Adjacent edits
+    // can otherwise outvote the broadcast files, even across a whole season.
+    let broadcast = if titles.conflicts_cut(rows.iter().any(|(_, r)| r.cut()))
+        && let Some(count) = first.count
+        && rows.iter().all(|(_, r)| r.series_id == first.series_id)
+        && let Some(mut catalog) = Broadcast::load(db, first.series_id, count).await
+    {
+        let mut seen = std::collections::HashSet::new();
+        for (_, r) in &rows {
+            if !seen.insert(r.episode) {
+                catalog.references.remove(&r.episode);
+            } else if let Some(installed) = r.edition_receipt(&titles, catalog.season, false) {
+                catalog.references.insert(r.episode, installed);
+            }
+        }
+        Some(Arc::new(catalog))
+    } else {
+        None
+    };
     let mut result = HashMap::<i32, Finding>::new();
     for (history, row) in rows {
         if !regular_episode_format(&row.format, row.count) {
@@ -170,25 +231,34 @@ pub(super) async fn findings(
             .as_deref()
             .and_then(|p| Path::new(p).file_name()?.to_str());
         let source = media.and_then(|name| titles.conflict(name));
-        let edited = titles
-            .conflicts_cut(directors_cut(&row.release_title) || media.is_some_and(directors_cut));
+        let edited = titles.conflicts_cut(row.cut());
         if !edited && heading.is_none() && source.is_none() {
             continue;
         }
-        if row.covered_by_proof() {
+        if !edited && row.covered_by_proof() {
             continue;
         }
-        let proof = heading.filter(|_| !edited).and_then(|name| {
-            let (path, identity) = row.proof(&titles, &name)?;
+        let proof = (|| {
+            let (name, broadcast, installed) = if edited {
+                let context = broadcast.as_ref()?;
+                (
+                    String::new(),
+                    Some(context.clone()),
+                    row.edition_receipt(&titles, context.season, true)?,
+                )
+            } else {
+                let name = heading?;
+                let receipt = row.proof(&titles, &name)?;
+                (name, None, receipt)
+            };
             Some(Proof {
                 name,
+                broadcast,
                 listing: row.listing.clone(),
                 titles: titles.clone(),
-                path,
-                identity,
-                imported_ms: row.imported_ms,
+                installed,
             })
-        });
+        })();
         result
             .entry(row.episode)
             .and_modify(|f| f.proof = None)

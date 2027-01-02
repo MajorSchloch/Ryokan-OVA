@@ -205,7 +205,95 @@ impl Drop for TdarrDatabase {
     }
 }
 
+#[tokio::test]
+async fn scheduled_scan_rechecks_combined_edition_before_recycling_it() {
+    scheduled_repair(Installed::Combined).await;
+}
+
+async fn broadcast_neighbors(db: &sqlx::SqlitePool, root: &Path, series: i64) {
+    sqlx::query("UPDATE series SET episodes=6,tvdb_season=1 WHERE id=?")
+        .bind(series)
+        .execute(db)
+        .await
+        .unwrap();
+    for (episode, title) in [
+        (1, "The invitation"),
+        (2, "The journey begins"),
+        (3, "The crossing"),
+        (4, "A visitor in the night"),
+        (5, "Voices in the morning"),
+        (6, "An unexpected arrival"),
+    ] {
+        sqlx::query("INSERT INTO series_episode_metadata(series_id,episode_number,title,title_english) VALUES(?,?,?,?)")
+            .bind(series).bind(episode).bind(title).bind(title).execute(db).await.unwrap();
+        if episode == 2 || episode == 3 {
+            continue;
+        }
+        let listing = format!("Research Show S01E{episode:02} [1080p WEB]");
+        let path = root.join(format!("Research Show - S01E{episode:02} [1080p WEB].mkv"));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let mapping = serde_json::json!({"version":1,"anilist_id":99881,"tv_series":true,"source_first":episode,
+            "source_last":episode,"target_first":episode,"source_season":1,"basis":"season_relative"});
+        let id=sqlx::query("INSERT INTO grabbed_torrents(series_id,state,hash,torrent_name,episode_numbers,imported_source_paths,imported_episode_coverage,release_mapping,imported_at)
+        VALUES(?1,'imported',?2,?2,json_array(?3),json_array(?4),json_object(CAST(?1 AS TEXT),json_array(?3)),?5,CURRENT_TIMESTAMP)")
+            .bind(series).bind(&listing).bind(episode).bind(format!("{listing}.mkv")).bind(mapping.to_string())
+            .execute(db).await.unwrap().last_insert_rowid();
+        sqlx::query("INSERT INTO episode_grab_history(series_id,episode_number,state,release_title,file_name)
+            VALUES(?,?,'completed',?,?)").bind(series).bind(episode).bind(&listing).bind(name).execute(db).await.unwrap();
+        let identity =
+            ryokan::services::media_info::FileIdentity::from_metadata(&path.metadata().unwrap())
+                .unwrap();
+        let detail = serde_json::json!({"file":name,"release":listing,"episodes":[episode],"installed_path":path.canonicalize().unwrap(),"installed_identity":identity.cache_key()});
+        sqlx::query("INSERT INTO library_activity(operation_key,action,provider_id,series_id,grab_id,title,reason,note,detail)
+            SELECT 'import:'||id||':'||grabbed_at||':'||series_id||':'||?, 'Imported',99881,series_id,id,'Research Show','','',? FROM grabbed_torrents WHERE id=?")
+            .bind(name).bind(detail.to_string()).bind(id).execute(db).await.unwrap();
+    }
+}
+
+fn combined_movie(source: &Path) {
+    let temp = source.with_extension("input.mkv");
+    movie(&temp, 1200, 440);
+    let cards = source.with_extension("ass");
+    fs::write(
+        &cards,
+        r#"[Script Info]
+ScriptType: v4.00+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:09:38.00,0:09:41.00,Default,,0,0,0,,A visitor in the night
+Dialogue: 0,0:19:20.00,0:19:24.00,Episode Title,,0,0,0,,Voices in the morning
+"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y", "-i"])
+            .arg(&temp)
+            .arg("-i")
+            .arg(&cards)
+            .args([
+                "-map",
+                "0:v",
+                "-map",
+                "0:a",
+                "-map",
+                "1:s",
+                "-c",
+                "copy",
+                "-metadata:s:s:0",
+                "language=eng"
+            ])
+            .arg(source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_file(temp).unwrap();
+    fs::remove_file(cards).unwrap();
+}
+
 enum Installed {
+    Combined,
     Season,
     Transcoded,
     Expired,
@@ -217,7 +305,15 @@ enum Installed {
 async fn scheduled_repair(installed: Installed) {
     let special = matches!(installed, Installed::Special | Installed::DiscardedUpgrade);
     let transcoded = matches!(installed, Installed::Transcoded | Installed::Expired);
-    let season = matches!(installed, Installed::Season) || transcoded;
+    let combined = matches!(installed, Installed::Combined);
+    let season = matches!(installed, Installed::Season) || transcoded || combined;
+    let listing = if combined {
+        "Research Show (Director's Cut) S01E03 [1080p WEB]"
+    } else if season {
+        "Research Show - Aftermath - 03 [1080p WEB]"
+    } else {
+        "Research Show S01E03 Special 3 [1080p WEB]"
+    };
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         return;
     }
@@ -231,16 +327,15 @@ async fn scheduled_repair(installed: Installed) {
     let old = root.join("Research Show - S01E03 [1080p WEB].mkv");
     fs::rename(root.join("Research Show - S01E03 [720p WEB].mkv"), &old).unwrap();
     if special || season {
-        movie(&source, if season { 600 } else { 1800 }, 440);
+        if combined {
+            combined_movie(&source);
+        } else {
+            movie(&source, if season { 600 } else { 1800 }, 440);
+        }
         fs::copy(&source, &reference).unwrap();
     }
     fs::copy(&source, &old).unwrap();
     if special || season {
-        let listing = if season {
-            "Research Show - Aftermath - 03 [1080p WEB]"
-        } else {
-            "Research Show S01E03 Special 3 [1080p WEB]"
-        };
         let downloaded = source.with_file_name(format!("{listing}.mkv"));
         let identity = |p: &Path| {
             ryokan::services::media_info::FileIdentity::from_metadata(&p.metadata().unwrap())
@@ -275,9 +370,13 @@ async fn scheduled_repair(installed: Installed) {
         sqlx::raw_sql("INSERT INTO library_franchises(folder,owner_provider_id) VALUES('Research Show',99881);
             INSERT INTO library_franchise_members(provider_id,folder) VALUES(99881,'Research Show'),(99883,'Research Show');")
             .execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO series_episode_metadata(series_id,episode_number,title) VALUES(?,3,'The crossing')")
+        if combined {
+            broadcast_neighbors(&state.db, &root, grab.series_id).await;
+        } else {
+            sqlx::query("INSERT INTO series_episode_metadata(series_id,episode_number,title) VALUES(?,3,'The crossing')")
             .bind(grab.series_id).execute(&state.db).await.unwrap();
-        let mapping = serde_json::json!({"version":1,"anilist_id":99881,"tv_series":true,"source_first":3,"source_last":3,"target_first":3,"source_season":1,"basis":"entry_relative"});
+        }
+        let mapping = serde_json::json!({"version":1,"anilist_id":99881,"tv_series":true,"source_first":3,"source_last":3,"target_first":3,"source_season":1,"basis":if combined {"season_relative"} else {"entry_relative"}});
         sqlx::query(
             "UPDATE grabbed_torrents SET release_mapping=?,nzbget_cleanup_receipt=NULL WHERE id=?",
         )
@@ -301,16 +400,20 @@ async fn scheduled_repair(installed: Installed) {
             ryokan::services::media_info::FileIdentity::from_metadata(&old.metadata().unwrap())
                 .unwrap()
                 .cache_key();
-        let detail = serde_json::json!({"file":name,"release":"Research Show - Aftermath - 03 [1080p WEB]","episodes":[3],"installed_path":old.canonicalize().unwrap(),"installed_identity":identity});
+        let detail = serde_json::json!({"file":name,"release":listing,"episodes":[3],"installed_path":old.canonicalize().unwrap(),"installed_identity":identity});
         sqlx::query("INSERT INTO library_activity(operation_key,action,provider_id,series_id,grab_id,title,reason,note,detail)
             VALUES(?, 'Imported',99881,?,?,'Research Show','','',?)")
             .bind(format!("import:{}:{}:{}:{}",grab.id,grab.grabbed_at,grab.series_id,name))
             .bind(grab.series_id).bind(grab.id).bind(detail.to_string()).execute(&state.db).await.unwrap();
         // Ambiguous episode titles and stale install receipts stay on hold.
         for change in [
-            "UPDATE series_episode_metadata SET title='Aftermath' WHERE episode_number=3",
-            "UPDATE library_activity SET detail=json_set(detail,'$.installed_identity','stale') WHERE action='Imported'",
-            "UPDATE series_episode_metadata SET title='The crossing' WHERE episode_number=3",
+            if combined {
+                "UPDATE series_episode_metadata SET title_english='A visitor in the night' WHERE episode_number=3"
+            } else {
+                "UPDATE series_episode_metadata SET title='Aftermath' WHERE episode_number=3"
+            },
+            "UPDATE library_activity SET detail=json_set(detail,'$.installed_identity','stale') WHERE action='Imported' AND json_extract(detail,'$.episodes[0]')=3",
+            "UPDATE series_episode_metadata SET title='The crossing',title_english='The crossing' WHERE episode_number=3",
         ] {
             sqlx::query(change).execute(&state.db).await.unwrap();
             ryokan::services::upgrade::run_scheduled_once(&state)
@@ -325,6 +428,18 @@ async fn scheduled_repair(installed: Installed) {
             .execute(&state.db)
             .await
             .unwrap();
+        if combined {
+            // The current files still probe correctly but their receipts
+            // belong to different installations. Only two voters remain.
+            sqlx::query("UPDATE library_activity SET detail=json_set(detail,'$.installed_path','/stale'||json_extract(detail,'$.installed_path'))
+                WHERE action='Imported' AND json_extract(detail,'$.episodes[0]') IN (4,5)").execute(&state.db).await.unwrap();
+            ryokan::services::upgrade::run_scheduled_once(&state)
+                .await
+                .unwrap();
+            assert!(client.add_calls().is_empty());
+            sqlx::query("UPDATE library_activity SET detail=json_set(detail,'$.installed_path',substr(json_extract(detail,'$.installed_path'),7))
+                WHERE action='Imported' AND json_extract(detail,'$.episodes[0]') IN (4,5)").execute(&state.db).await.unwrap();
+        }
         if transcoded {
             use ryokan::services::media_info::FileIdentity;
             let imported = FileIdentity::from_metadata(&old.metadata().unwrap()).unwrap();
@@ -542,6 +657,15 @@ async fn conflicting_numbered_special_in_download_filename_keeps_installed_file(
     conflicting_filename(
         "Research Show S01E03 Special 3 [1080p WEB].mkv",
         "conflicts with a numbered special",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn correct_listing_with_a_combined_edition_filename_is_held() {
+    conflicting_filename(
+        "Research Show S01E03 Director's Cut [1080p WEB].mkv",
+        "Director’s Cut",
     )
     .await;
 }

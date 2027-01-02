@@ -1493,6 +1493,22 @@ async fn import_torrent(
             )
         };
 
+    // A verified pack may still contain a different edit of the same
+    // series. Only selected files can veto this import.
+    if let Some(mapping) = &release_mapping
+        && let Some(proof) = mapping.bound_source()
+        && mapping.tv_series
+        && (crate::services::release_numbering::directors_cut(&grab.torrent_name)
+            || proof
+                .selected_files
+                .iter()
+                .any(|f| crate::services::release_numbering::directors_cut(&f.name)))
+        && crate::services::release_numbering::SeasonTitles::load(&state.db, mapping.anilist_id)
+            .await?
+            .conflicts_cut(true)
+    {
+        return Err("Episode mapping: check the Director’s Cut edition before importing.".into());
+    }
     let mirror = release_mapping.as_ref().and_then(|m| m.usenet_mirror());
     if mirror.is_some()
         && (client.sonarr_impl_name() != "Nzbget"
