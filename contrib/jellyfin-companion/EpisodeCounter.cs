@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
+using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
@@ -49,7 +50,8 @@ public sealed partial class FranchiseLibrary
         var releases = guide.Releases.ToDictionary(r => r.AniListId);
         var seasons = library.GetItemList(new InternalItemsQuery(user)
         {
-            ParentId = series.Id, IncludeItemTypes = [BaseItemKind.Season], IsVirtualItem = false
+            ParentId = series.Id, IncludeItemTypes = [BaseItemKind.Season], IsVirtualItem = false,
+            DtoOptions = PresentationRegistry.IdentityFields()
         }).OfType<Season>().Where(s => s.ParentId == series.Id && s.IndexNumber.HasValue)
             .ToDictionary(s => s.IndexNumber!.Value);
         var stock = PlayAllEpisodes(series, user);
@@ -154,7 +156,7 @@ public sealed partial class FranchiseLibrary
         var files = library.GetItemList(new InternalItemsQuery(user)
         {
             ParentId = season.Id, IncludeItemTypes = [BaseItemKind.Episode], IsVirtualItem = false,
-            GroupByPresentationUniqueKey = false
+            GroupByPresentationUniqueKey = false, DtoOptions = DtoOptions.StoredColumnsOnly
         }).OfType<Episode>().ToDictionary(e => e.Path, StringComparer.Ordinal);
         if (saved is not null) availability.Restrict(saved, true, files);
         var videos = saved?.Videos.ToDictionary(v => v.TargetPath, StringComparer.Ordinal);

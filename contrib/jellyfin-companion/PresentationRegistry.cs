@@ -1,7 +1,9 @@
 using Jellyfin.Data.Enums;
+using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Querying;
 
 namespace Jellyfin.Plugin.RyokanCompanion;
 
@@ -9,6 +11,14 @@ namespace Jellyfin.Plugin.RyokanCompanion;
 // playback identities, maintenance cursors and rollback checkpoints.
 internal static class PresentationRegistry
 {
+    // Display checks need the provider IDs in addition to the stored columns.
+    // Avoid joining every image and user row for every episode. Never save a
+    // partially loaded entity or reuse these options for a client response.
+    internal static DtoOptions IdentityFields() => new(false)
+    {
+        Fields = [ItemFields.ProviderIds], EnableImages = false, EnableUserData = false
+    };
+
     internal static IReadOnlyDictionary<string, NativeRegistration> Build(NativeRegistry registry)
     {
         var result = new Dictionary<string, NativeRegistration>(StringComparer.Ordinal);
@@ -32,7 +42,8 @@ internal static class PresentationRegistry
         if (group.Guide is null || group.Layout.FranchiseId == group.Guide.FranchiseId) return true;
         indexed ??= library.GetItemList(new InternalItemsQuery
         {
-            ParentId = seriesId, IncludeItemTypes = [BaseItemKind.Season], IsVirtualItem = false
+            ParentId = seriesId, IncludeItemTypes = [BaseItemKind.Season], IsVirtualItem = false,
+            DtoOptions = IdentityFields()
         }).OfType<Season>();
         var remaining = group.Layout.Seasons.ToDictionary(s => s.Number);
         foreach (var season in indexed)

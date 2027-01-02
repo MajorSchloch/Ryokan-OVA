@@ -1,3 +1,4 @@
+using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
@@ -75,7 +76,8 @@ public sealed class NativeEpisodeQueue(NativeLayoutState state, ILibraryManager 
         {
             var episodes = library.GetItemList(new InternalItemsQuery
             {
-                ItemIds = items.Select(item => item.Id).ToArray()
+                ItemIds = items.Select(item => item.Id).ToArray(),
+                DtoOptions = DtoOptions.StoredColumnsOnly
             }).OfType<Episode>().ToArray();
             if (episodes.Length == items.Length && episodes.All(item => item.SeriesId == seriesId))
             {

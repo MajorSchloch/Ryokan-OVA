@@ -1,4 +1,5 @@
 using Jellyfin.Data.Enums;
+using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
@@ -61,28 +62,36 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
             }
             if (candidates.Count == 0) return output;
 
-            // The common case is a stock suggestion immediately after the
-            // previous episode. It can only be blocked by its own file.
-            static bool NeedsIndex(Episode? previous, Episode? next) =>
-                next is not null && !(previous is not null && previous.ParentIndexNumber == next.ParentIndexNumber
-                    && next.IndexNumber == (previous.IndexNumberEnd ?? previous.IndexNumber) + 1);
+            // On a stock route there cannot be a monitored gap before the
+            // first slot or between adjacent slots. Still check the candidate's
+            // file below. A routed series always needs the viewer's full order.
+            static bool NeedsIndex(Episode? previous, Episode? next)
+            {
+                if (next is null) return false;
+                if (previous is null) return next is not { ParentIndexNumber: 1, IndexNumber: 1 };
+                return previous.ParentIndexNumber != next.ParentIndexNumber
+                    || next.IndexNumber != (previous.IndexNumberEnd ?? previous.IndexNumber) + 1;
+            }
             var scan = candidates.Where(c => c.Routed ||
                 NeedsIndex(stock[c.Key].LastWatched as Episode, stock[c.Key].NextUp as Episode) ||
                 NeedsIndex(stock[c.Key].LastWatchedForRewatching as Episode, stock[c.Key].NextPlayedForRewatching as Episode))
                 .Select(c => c.SeriesId).ToHashSet();
+            var routedIds = candidates.Where(c => c.Routed).Select(c => c.SeriesId).ToHashSet();
             IReadOnlyList<BaseItem> items = scan.Count == 0 ? [] : library.GetItemList(new InternalItemsQuery(user)
             {
                 AncestorIds = scan.ToArray(),
                 IncludeItemTypes = [BaseItemKind.Episode], IsVirtualItem = false,
-                DtoOptions = filter.DtoOptions
+                // Resolve order from slots and the viewer's batched history.
+                // Only the final suggestions need the client's complete fields.
+                DtoOptions = DtoOptions.StoredColumnsOnly
             });
-            var routedIds = candidates.Where(c => c.Routed).Select(c => c.SeriesId).ToHashSet();
             var progress = items.OfType<Episode>().Where(item => routedIds.Contains(item.SeriesId)).Cast<BaseItem>()
                 .Concat(candidates.Where(c => !c.Routed && scan.Contains(c.SeriesId))
                     .SelectMany(c => new[] { stock[c.Key].NextUp, stock[c.Key].NextPlayedForRewatching })
                     .OfType<Episode>()).DistinctBy(item => item.Id).ToArray();
             var data = services.GetRequiredService<IUserDataManager>().GetUserDataBatch(progress, user);
             var episodes = items.OfType<Episode>().ToLookup(item => item.SeriesId);
+            var choices = new List<(string Key, NativeRegistration Group, Episode? Next, Episode? Replay)>();
             foreach (var (key, seriesId, group, availability, routed) in candidates)
             {
                 var visible = episodes[seriesId].ToArray();
@@ -131,13 +140,38 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
                 var rewatch = row.LastWatchedForRewatching?.Id;
                 var replay = rewatch.HasValue ? route.Segment(rewatch).SkipWhile(id => id != rewatch)
                     .Skip(1).FirstOrDefault(id => data.GetValueOrDefault(id)?.Played == true) : Guid.Empty;
-                Episode? Playable(Guid? id) => visible.FirstOrDefault(item =>
-                    item.Id == id && EpisodeAvailability.Playable(group, item));
+                // Never expose a partial item or fall back across a gap if
+                // the viewer loses access or an import changes the selection.
                 output[key] = new NextUpEpisodeBatchResult
                 {
                     LastWatched = row.LastWatched,
-                    NextUp = Playable(target),
-                    LastWatchedForRewatching = row.LastWatchedForRewatching,
+                    LastWatchedForRewatching = row.LastWatchedForRewatching
+                };
+                choices.Add((key, group, visible.FirstOrDefault(e => e.Id == target),
+                    visible.FirstOrDefault(e => e.Id == replay)));
+            }
+
+            var ids = choices.SelectMany(c => new[] { c.Next, c.Replay }).OfType<Episode>()
+                .Select(e => e.Id).Distinct().ToArray();
+            if (ids.Length == 0) return output;
+            var selected = library.GetItemList(new InternalItemsQuery(user)
+            {
+                ItemIds = ids, IncludeItemTypes = [BaseItemKind.Episode], IsVirtualItem = false,
+                DtoOptions = filter.DtoOptions
+            }).OfType<Episode>().ToDictionary(e => e.Id);
+            foreach (var (key, group, next, replay) in choices)
+            {
+                Episode? Playable(Episode? slot) =>
+                    slot is not null && selected.TryGetValue(slot.Id, out var item)
+                    && item.SeriesId == slot.SeriesId && item.SeriesPresentationUniqueKey == key
+                    && item.Path == slot.Path && item.ParentIndexNumber == slot.ParentIndexNumber
+                    && item.IndexNumber == slot.IndexNumber && item.IndexNumberEnd == slot.IndexNumberEnd
+                    && !item.PrimaryVersionId.HasValue && EpisodeAvailability.Playable(group, item) ? item : null;
+                output[key] = new NextUpEpisodeBatchResult
+                {
+                    LastWatched = stock[key].LastWatched,
+                    NextUp = Playable(next),
+                    LastWatchedForRewatching = stock[key].LastWatchedForRewatching,
                     NextPlayedForRewatching = Playable(replay)
                 };
             }

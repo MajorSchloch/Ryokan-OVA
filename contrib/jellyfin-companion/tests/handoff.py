@@ -223,12 +223,20 @@ def run(args, root, container, base):
         (gate / "release").touch()
     wait_for(lambda: (gate / "finished").exists())
     wait_for(lambda: all(t["State"] == "Idle" for t in app.call("/ScheduledTasks") if t["Key"] == "RefreshLibrary"))
-    # The slow scan can finish before the same-size video's timestamp is
-    # updated. Allow Jellyfin's delayed filesystem refresh to complete.
-    wait_for(lambda: settled(0) and link.with_suffix(".en.ass").is_symlink()
-             and not os.path.lexists(link.with_suffix(".en.srt")), 150)
+    # Sidecar publication can precede the same-size video's timestamp
+    # refresh. Wait for the actual verification in the same scan deadline.
+    def verified_handoff():
+        if (settled(0) and link.with_suffix(".en.ass").is_symlink()
+                and not os.path.lexists(link.with_suffix(".en.srt"))):
+            return app.call("/RyokanCompanion/Health")["replacementChecks"]
+
+    try:
+        checks = wait_for(verified_handoff, 150)
+    except AssertionError as error:
+        health = app.call("/RyokanCompanion/Health")
+        raise AssertionError((health["status"], health["issues"], health["replacementChecks"],
+                              {"receiptPending": current.exists()})) from error
     verify(original, True, ".en.ass")
-    checks = wait_for(lambda: app.call("/RyokanCompanion/Health")["replacementChecks"])
     check, = checks
     assert check["sameItem"] and check["history"] == check["resume"] == "Kept", check
     assert check["audio"] == check["subtitles"] == "None", check

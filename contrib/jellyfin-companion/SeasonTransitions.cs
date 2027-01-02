@@ -24,7 +24,7 @@ public sealed partial class FranchiseLibrary
     // Match Jellyfin's GetEpisodes result before Companion applies its queue
     // filter. Folder order alone misses aired specials and late additions.
     private static Episode[] PlayAllEpisodes(Series series, User user) =>
-        series.GetEpisodes(user, new DtoOptions(), user.DisplayMissingEpisodes)
+        series.GetEpisodes(user, DtoOptions.StoredColumnsOnly, user.DisplayMissingEpisodes)
             .OfType<Episode>().Where(e => !e.IsMissingEpisode).ToArray();
 
     internal static Dictionary<int, CounterRoute> SeasonTransitions(NativeRegistration group, FranchiseGuide guide,

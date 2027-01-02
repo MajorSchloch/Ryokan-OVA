@@ -56,7 +56,7 @@ public sealed partial class FranchiseLibrary(ILibraryManager library, IDtoServic
         {
             ParentId = series.Id, Recursive = true,
             IncludeItemTypes = [BaseItemKind.Season, BaseItemKind.Episode],
-            IsVirtualItem = false
+            IsVirtualItem = false, DtoOptions = PresentationRegistry.IdentityFields()
         });
         if (!PresentationRegistry.IndexMatches(entry, series.Id, library, visible.OfType<Season>())) return null;
         var byNumber = visible.OfType<Season>().Where(season => season.IndexNumber.HasValue)

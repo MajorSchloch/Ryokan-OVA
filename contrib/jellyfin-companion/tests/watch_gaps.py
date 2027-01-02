@@ -242,6 +242,21 @@ def run(args, root, container, base):
     assert [r["Id"] for r in restricted.call(f"/Shows/{sid}/Episodes?startItemId={one}")["Items"]] == [one]
     publish("pending")
     wait_for(lambda: queue(sid) == [one], 10)
+    # A new viewer may start at S01E01 without reading the whole series.
+    # An unindexed source outage must still stop that first suggestion.
+    def first_suggestion():
+        rows = viewer.call(f"/Shows/NextUp?seriesId={sid}&userId={user}")["Items"]
+        return [r["Id"] for r in rows]
+
+    assert first_suggestion() == [one]
+    first_source, = (media / story["alias"]).glob("Season 01/*E01.mp4")
+    offline = first_source.with_suffix(".offline")
+    first_source.rename(offline)
+    try:
+        wait_for(lambda: first_suggestion() == [], 10)
+    finally:
+        offline.rename(first_source)
+    wait_for(lambda: first_suggestion() == [one], 10)
     info = counter(one)
     assert info == {"first": 1, "last": 1, "total": 7, "remaining": 6, "nextGap": "pending",
                     "available": 3, "upcoming": 0, "compactSeriesName": None,
@@ -287,6 +302,15 @@ def run(args, root, container, base):
         moved.rename(third)
     publish("pending")
     wait_for(lambda: watch(sid, app)["playback"]["next"]["positionTicks"] == 370000000, 10)
+
+    # In a stock series a viewer who already started a later episode can
+    # resume it across a gap, unless the client explicitly excludes resumes.
+    resumed = app.call("/Users/New", "POST", {"Name": "Returning", "Password": uuid.uuid4().hex})["Id"]
+    app.call(f"/UserPlayedItems/{one}?userId={resumed}", "POST")
+    app.call(f"/UserItems/{three}/UserData?userId={resumed}", "POST", {"PlaybackPositionTicks": 370000000})
+    upcoming = f"/Shows/NextUp?seriesId={sid}&userId={resumed}"
+    assert [r["Id"] for r in app.call(upcoming)["Items"]] == [three]
+    assert not app.call(upcoming + "&enableResumable=false")["Items"]
 
     def held(*terms):
         step = watch(sid)["playback"]["next"]

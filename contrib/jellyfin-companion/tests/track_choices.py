@@ -252,6 +252,17 @@ def run(args, root, container, base):
     wait_for(lambda: check(original))
     wait_for(consumed)
     assert state() == saved
+    # The guide must see the same attached progress as the player even
+    # after Jellyfin assigns an episode a new ID during the format change.
+    series, = admin.items("Series")
+    for (_, client), history in zip(viewers, saved):
+        page = client.call(f"/RyokanCompanion/Overview/{series['Id']}")["guide"]
+        guide_row, = [r for r in page["route"] if r["releaseId"] == sequel["aniListId"]]
+        assert guide_row["watched"] == history["Played"]
+        if history["PlaybackPositionTicks"]:
+            resume = page["playback"]["next"]
+            assert resume["itemId"].replace("-", "") == item
+            assert resume["positionTicks"] == history["PlaybackPositionTicks"]
     outcome(same=False)
     print("A restart before indexing a container change kept languages, subtitles off and all progress.", flush=True)
 
