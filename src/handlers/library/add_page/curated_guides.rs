@@ -273,25 +273,30 @@ pub(in crate::handlers::library) fn for_entries(
 }
 
 /// Even ambiguous or incomplete editorial matches rule out inferred playback.
+const GUIDES: &[(i64, &CuratedGuide)] = &[
+    (UNLIMITED_BLADE_WORKS, &FATE),
+    (BAKEMONOGATARI, &MONOGATARI),
+    (DARKER_THAN_BLACK, &DARKER),
+    (KONOSUBA_SEASON_1, &KONOSUBA),
+    (EVANGELION_TV, &EVANGELION),
+];
+
+pub(super) fn covers(id: i64) -> bool {
+    GUIDES.iter().any(|(_, guide)| guide.step(id).is_some())
+}
+
 pub(in crate::handlers::library) fn matching(
     entries: &[Entry],
 ) -> impl Iterator<Item = &'static CuratedGuide> + '_ {
-    let contains = move |id| entries.iter().any(|entry| entry.provider_id == id);
-    let monogatari = if contains(BAKEMONOGATARI) && verified_route(entries, &MONOGATARI.first_watch)
-    {
-        &MONOGATARI
-    } else {
-        &MONOGATARI_OPENING
-    };
-    [
-        (UNLIMITED_BLADE_WORKS, &FATE),
-        (BAKEMONOGATARI, monogatari),
-        (DARKER_THAN_BLACK, &DARKER),
-        (KONOSUBA_SEASON_1, &KONOSUBA),
-        (EVANGELION_TV, &EVANGELION),
-    ]
-    .into_iter()
-    .filter_map(move |(id, guide)| contains(id).then_some(guide))
+    GUIDES.iter().filter_map(move |&(id, guide)| {
+        if !entries.iter().any(|entry| entry.provider_id == id) {
+            return None;
+        }
+        if id == BAKEMONOGATARI && !verified_route(entries, &guide.first_watch) {
+            return Some(&MONOGATARI_OPENING);
+        }
+        Some(guide)
+    })
 }
 
 /// A franchise label can be known before every recommended release is cached.

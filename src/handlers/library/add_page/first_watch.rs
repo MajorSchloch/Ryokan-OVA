@@ -1,31 +1,38 @@
-//! Editorial advice for Add Anime. IDs refer only to releases in the resolved
+//! First-watch advice for Add Anime. IDs refer only to releases in the resolved
 //! franchise. An edition mentioned in prose never creates a mapping or a grab.
 use super::{
     curated_guides,
     discovery::{Franchise, FranchiseRelease},
 };
-use crate::handlers::library::groups::Entry;
+use crate::handlers::library::groups::{Entry, suggested};
+use std::{borrow::Cow, sync::LazyLock};
 
+pub(super) type Route = Cow<'static, Guide>;
+
+#[derive(Clone)]
 pub(super) struct Guide {
-    pub steps: &'static [Step],
+    pub steps: Vec<Step>,
     pub tip: &'static str,
-    pub source: &'static str,
+    pub source: Option<&'static str>,
 }
 
+#[derive(Clone)]
 pub(super) struct Step {
     pub title: &'static str,
     pub reason: &'static str,
-    pub main: &'static [Part],
-    pub extras: &'static [Part],
+    pub main: Vec<Part>,
+    pub extras: Vec<Part>,
     pub extra_heading: &'static str,
     pub edition: Option<&'static str>,
 }
 
+#[derive(Clone)]
 pub(super) struct Part {
     pub id: i64,
     pub name: &'static str,
     pub note: &'static str,
     pub after: Option<(i64, &'static str)>,
+    manual_only: bool,
     // An announced entry may be missing altogether from older catalogues.
     pub announced: bool,
 }
@@ -36,6 +43,7 @@ const fn part(id: i64, name: &'static str) -> Part {
         name,
         note: "",
         after: None,
+        manual_only: false,
         announced: false,
     }
 }
@@ -54,24 +62,24 @@ const fn announced(id: i64, name: &'static str) -> Part {
     }
 }
 
-const fn step(title: &'static str, reason: &'static str, main: &'static [Part]) -> Step {
+fn step(title: &'static str, reason: &'static str, main: Vec<Part>) -> Step {
     Step {
         title,
         reason,
         main,
-        extras: &[],
+        extras: vec![],
         extra_heading: "",
         edition: None,
     }
 }
 
-static SWORD_ART: Guide = Guide {
+static SWORD_ART: LazyLock<Guide> = LazyLock::new(|| Guide {
     tip: "Keep Ordinal Scale between Season 2 and Alicization. The Progressive films and Gun Gale spin-off are optional.",
-    source: "https://www.crunchyroll.com/news/guides/2026/11/29/sword-art-online-watch-order",
-    steps: &[
+    source: Some("https://www.crunchyroll.com/news/guides/2026/11/29/sword-art-online-watch-order"),
+    steps: vec![
         Step {
             extra_heading: "Extra Edition and the Progressive films",
-            extras: &[
+            extras: vec![
                 extra(
                     20021,
                     "Extra Edition",
@@ -94,12 +102,12 @@ static SWORD_ART: Guide = Guide {
             ..step(
                 "Season 1",
                 "Start here for Kirito and Asuna’s story in Aincrad and Fairy Dance.",
-                &[part(11757, "Sword Art Online")],
+                vec![part(11757, "Sword Art Online")],
             )
         },
         Step {
             extra_heading: "Alternative Gun Gale Online",
-            extras: &[
+            extras: vec![
                 extra(
                     100183,
                     "Gun Gale Online",
@@ -117,23 +125,23 @@ static SWORD_ART: Guide = Guide {
             ..step(
                 "Season 2",
                 "Continue with Sword Art Online II. It introduces Gun Gale Online in the main story.",
-                &[part(20594, "Sword Art Online II")],
+                vec![part(20594, "Sword Art Online II")],
             )
         },
         step(
             "Ordinal Scale",
             "Watch this movie before Alicization. Characters and technology from the film return later.",
-            &[part(21403, "Ordinal Scale")],
+            vec![part(21403, "Ordinal Scale")],
         ),
         step(
             "Alicization",
             "Start the Underworld story here, before either War of Underworld part.",
-            &[part(100182, "Alicization")],
+            vec![part(100182, "Alicization")],
         ),
         step(
             "War of Underworld",
             "Add both parts in order to finish Alicization.",
-            &[
+            vec![
                 part(108759, "War of Underworld"),
                 Part {
                     after: Some((108759, "War of Underworld Part 1")),
@@ -145,21 +153,21 @@ static SWORD_ART: Guide = Guide {
         step(
             "Integral Domain",
             "This film follows the end of Alicization.",
-            &[announced(156631, "Integral Domain")],
+            vec![announced(156631, "Integral Domain")],
         ),
     ],
-};
+});
 
-static RE_ZERO: Guide = Guide {
+static RE_ZERO: LazyLock<Guide> = LazyLock::new(|| Guide {
     tip: "Pick one Season 1 edition and both halves of Season 2. You can skip the Break Time shorts and Isekai Quartet crossover without losing the main plot.",
-    source: "https://www.animeinorder.com/re-zero-watch-order",
-    steps: &[
+    source: Some("https://www.animeinorder.com/re-zero-watch-order"),
+    steps: vec![
         Step {
             extra_heading: "Memory Snow and The Frozen Bond",
             edition: Some(
                 "The 25 broadcast episodes and the 13 longer episodes of the Director’s Cut tell the same story. Their episode numbers don’t line up.",
             ),
-            extras: &[extra(
+            extras: vec![extra(
                 100049,
                 "Re:Zero OVAs",
                 "One listing covers both films. Memory Snow is a light side story after broadcast episode 11. The Frozen Bond is worth watching after Season 1 for Emilia and Puck’s backstory. You can go straight to Season 2.",
@@ -167,13 +175,13 @@ static RE_ZERO: Guide = Guide {
             ..step(
                 "Season 1",
                 "Start with the TV broadcast if you’re new to Re:Zero.",
-                &[part(21355, "Season 1 broadcast")],
+                vec![part(21355, "Season 1 broadcast")],
             )
         },
         step(
             "Season 2",
             "Add both parts. The first 13 episodes lead directly into the next 12.",
-            &[
+            vec![
                 part(108632, "Season 2 Part 1"),
                 Part {
                     after: Some((108632, "Season 2 Part 1")),
@@ -184,29 +192,29 @@ static RE_ZERO: Guide = Guide {
         step(
             "Season 3",
             "One release covers both the Attack and Counterattack arcs.",
-            &[part(163134, "Season 3")],
+            vec![part(163134, "Season 3")],
         ),
         step(
             "Season 4",
             "Continue after the Counterattack arc. Both chapters share this listing.",
-            &[part(189046, "Season 4")],
+            vec![part(189046, "Season 4")],
         ),
         step(
             "Season 5",
             "Continue here after finishing Season 4.",
-            &[announced(219904, "Season 5")],
+            vec![announced(219904, "Season 5")],
         ),
     ],
-};
+});
 
 impl Guide {
     pub fn core(&self) -> impl Iterator<Item = &Part> {
-        self.steps.iter().flat_map(|step| step.main)
+        self.steps.iter().flat_map(|step| &step.main)
     }
 
     pub fn includes(&self, id: i64) -> bool {
         self.core()
-            .chain(self.steps.iter().flat_map(|step| step.extras))
+            .chain(self.steps.iter().flat_map(|step| &step.extras))
             .any(|part| part.id == id)
     }
 
@@ -224,9 +232,11 @@ impl Guide {
     pub fn recommends(&self, release: &FranchiseRelease) -> bool {
         !release.row.existing
             && !release.upcoming
-            && self
-                .core()
-                .any(|part| part.id == release.id && (!part.announced || release.airing_confirmed))
+            && self.core().any(|part| {
+                part.id == release.id
+                    && !part.manual_only
+                    && (!part.announced || release.airing_confirmed)
+            })
     }
 }
 
@@ -244,15 +254,65 @@ impl Step {
     }
 }
 
-pub(super) fn for_entries(entries: &[Entry]) -> Option<&'static Guide> {
-    let mut matched = [&SWORD_ART, &RE_ZERO].into_iter().filter(|guide| {
+pub(super) fn for_entries(entries: &[Entry]) -> Option<Route> {
+    // The branch map has its own editorial paths. Never replace one with a
+    // best guess, even when only some of its releases are currently listed.
+    if curated_guides::matching(entries).next().is_some() {
+        return None;
+    }
+    let guides = [&*SWORD_ART, &*RE_ZERO];
+    let mut matched = guides.into_iter().filter(|guide| {
         entries
             .iter()
             .any(|entry| entry.provider_id == guide.steps[0].main[0].id)
     });
-    let guide = matched.next()?;
-    if matched.next().is_some() || curated_guides::matching(entries).next().is_some() {
+    if let Some(guide) = matched.next() {
+        return matched.next().is_none().then_some(Cow::Borrowed(guide));
+    }
+
+    let sequence = suggested::order(entries)?;
+    if sequence.iter().any(|entry| {
+        curated_guides::covers(entry.provider_id)
+            || guides.iter().any(|guide| guide.includes(entry.provider_id))
+    }) {
         return None;
     }
-    Some(guide)
+    let mut steps = Vec::new();
+    for entry in sequence {
+        let id = entry.provider_id;
+        let title = if steps.is_empty() {
+            "Start here"
+        } else if entry.related.as_ref()?.status == "NOT_YET_RELEASED" {
+            "Coming up"
+        } else {
+            "Watch next"
+        };
+        let extras = entries
+            .iter()
+            .filter_map(|other| {
+                let (parent, note) = suggested::branch(other)?;
+                (parent == id).then(|| extra(other.provider_id, "", note))
+            })
+            .collect();
+        // A release can be useful for context even when a previous decision
+        // says it should stay outside the library.
+        let mut main = part(id, "");
+        if entry.series_id.is_none() && (entry.excluded || entry.choice == Some(false)) {
+            main.manual_only = true;
+            main.note = if entry.excluded {
+                "Excluded from sync. Select this release manually to add it."
+            } else {
+                "Previously skipped. Select this release manually to add it."
+            };
+        }
+        steps.push(Step {
+            extras,
+            ..step(title, "", vec![main])
+        });
+    }
+    Some(Cow::Owned(Guide {
+        steps,
+        tip: "",
+        source: None,
+    }))
 }

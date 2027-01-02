@@ -561,6 +561,7 @@ pub(super) async fn page(
                     && view.guide_input.is_none()
                     && franchise
                         .first_watch
+                        .as_ref()
                         .is_some_and(|guide| guide.core().any(|part| part.id == seed))
                 {
                     view.set_order(ReleaseOrder::First, None);
@@ -578,7 +579,7 @@ pub(super) async fn page(
                     && view.guide_input.is_none();
                 if view.select
                     && view.order == ReleaseOrder::First
-                    && let Some(guide) = franchise.first_watch
+                    && let Some(guide) = &franchise.first_watch
                 {
                     view.selected_releases.extend(
                         franchise

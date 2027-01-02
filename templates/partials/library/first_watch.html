@@ -3,7 +3,13 @@
 {% macro outline(group, route) %}
 <section class="first-watch" aria-label="First watch">
     {% let remaining = group.main_to_add(route) %}
-    {% if route.all_tracked(group) %}
+    {% if route.source.is_none() %}
+    <p><strong>Suggested order</strong> · Based on matching sequel links and premiere dates.</p>
+    {% if select %}<p>Only released or airing titles outside your library start checked.</p>
+    {% else if route.all_tracked(group) %}<p>All releases in this order are in your library.</p>
+    {% else if remaining == 0 %}<p>No suggested additions right now. You can still choose releases individually.</p>
+    {% else %}<p>{{ remaining }} release{% if remaining != 1 %}s{% endif %} to add now.</p>{% endif %}
+    {% else if route.all_tracked(group) %}
     <p><strong>The main story is already in your library.</strong>{% if group.can_choose(self.order) %} Choose any extras you want to add.{% endif %}</p>
     {% else if remaining == 0 && !route.has_gap(group) %}
     <p>Only future or unconfirmed main releases remain. Choose any you want to track.</p>
@@ -21,7 +27,7 @@
         <li class="first-watch-step">
             <span class="first-watch-number" aria-hidden="true">{{ loop.index }}</span>
             <h4>{{ step.title }}</h4>
-            <p>{{ step.reason }}</p>
+            {% if !step.reason.is_empty() %}<p>{{ step.reason }}</p>{% endif %}
             {% if let Some(edition) = step.edition %}
             <div class="first-watch-edition">
                 <strong>TV broadcast or Director’s Cut?</strong>
@@ -40,7 +46,7 @@
             </ul>
             {% if !step.extras.is_empty() %}
             <details class="first-watch-extras"{% if step.show_extras(group, selected_releases) %} open{% endif %}>
-                <summary>Optional · {{ step.extra_heading }}</summary>
+                <summary>Optional · {% if route.source.is_none() %}{{ step.extras.len() }} related release{% if step.extras.len() != 1 %}s{% endif %}{% else %}{{ step.extra_heading }}{% endif %}</summary>
                 <ul class="first-watch-parts">
                     {% for part in step.extras %}
                     {% call release(group, part, false) %}{% endcall %}
@@ -53,7 +59,7 @@
         {% endfor %}
     </ol>
     <footer>
-        <span>In library means tracked. Open a release to check its episodes. <a href="{{ route.source }}" target="_blank" rel="noopener noreferrer">Watch guide ↗</a></span>
+        <span>In library means tracked. Open a release to check its episodes.{% if let Some(source) = route.source %} <a href="{{ source }}" target="_blank" rel="noopener noreferrer">Watch guide ↗</a>{% endif %}</span>
         {% if !select && group.can_choose(self.order) %}<a class="btn btn-primary" href="{{ self.select_releases_path() }}" hx-boost="false">Review additions</a>{% endif %}
     </footer>
 </section>

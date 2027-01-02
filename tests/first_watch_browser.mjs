@@ -32,6 +32,19 @@ async function checkLayout(name) {
 try {
     for (const width of [1366, 390]) {
         await page.setViewportSize({ width, height: 820 });
+        await page.goto(origin + '/discover?franchise_id=70102');
+        await page.getByText('Suggested order', {exact:true}).waitFor();
+        assert.equal(await page.locator('.first-watch-step').count(), 3);
+        await checkLayout('suggested');
+        await navigate(page.getByRole('link', {name:'Review additions'}).first());
+        await review.waitFor();
+        assert.deepEqual(await selected(), ['70103', '70102']);
+        await page.locator('.first-watch-extras summary').press('Enter');
+        await choice(70104).check();
+        assert.deepEqual(await selected(), ['70103', '70104', '70102']);
+        await checkLayout('suggested-review');
+        await navigate(page.getByRole('link', {name:'Cancel'}));
+        await page.getByText('Suggested order', {exact:true}).waitFor();
         await page.goto(origin + '/discover?franchise_id=11757');
         assert.equal(await page.locator('.first-watch-step').count(), 5);
         assert.equal(await page.locator('.first-watch-extras[open]').count(), 0);

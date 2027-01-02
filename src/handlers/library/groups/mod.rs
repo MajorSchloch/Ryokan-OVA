@@ -7,6 +7,7 @@ pub(super) mod playback_storylines;
 pub mod preview;
 mod sequence;
 pub(super) mod storylines;
+pub(super) mod suggested;
 pub(super) mod titles;
 
 #[derive(Default)]
@@ -176,6 +177,7 @@ pub(super) struct Entry {
     pub(super) watch_predecessors: Vec<i64>,
     links: Vec<RelationLabel>,
     sequence: Option<sequence::Evidence>,
+    direct: suggested::Direct,
 }
 
 struct RelationLabel {
@@ -325,6 +327,12 @@ impl Catalog {
     }
 
     fn relation(&mut self, owner: i64, rel: &RelatedEntry, lang: &str) {
+        // Preserve the actual reports before adding inverse labels for browsing.
+        if rel.media_type == "ANIME"
+            && let Some(entry) = self.entries.get_mut(&owner)
+        {
+            entry.direct.record(owner, rel);
+        }
         if owner <= 0 || rel.id <= 0 || owner == rel.id || rel.media_type != "ANIME" {
             return;
         }
@@ -422,6 +430,8 @@ impl Catalog {
         let e = &hit.entry;
         let display_title = pick_title(lang, &e.title_english, &e.title_romaji, &e.title_native);
         let own = self.entries.entry(e.id).or_default();
+        own.direct
+            .check_metadata(own.related.as_ref(), &e.status, hit.release_date.as_deref());
         // Library names and metadata already attached to a library release win.
         if own.title.is_empty() {
             own.title = display_title.into();
@@ -563,6 +573,11 @@ impl Catalog {
                 links.sort_by(|a, b| (&a.label, &a.peer).cmp(&(&b.label, &b.peer)));
                 let entry = self.entries.get_mut(&id).unwrap();
                 entry.provider_id = id;
+                // Even a peer already assigned to a different saved franchise
+                // can contradict this sequence. Check before dropping its link.
+                if let Some(neighbors) = self.neighbors.get(&id) {
+                    entry.direct.validate(neighbors, &member_ids);
+                }
                 entry.watch_predecessors = self
                     .neighbors
                     .get(&id)
@@ -786,6 +801,7 @@ async fn load_catalog(
         let e = catalog.entries.entry(id).or_default();
         e.mal_id = s.mal_id.or(e.mal_id);
         e.series_id = Some(s.id);
+        e.direct.check_metadata(e.related.as_ref(), &s.status, None);
         e.upcoming = super::availability::upcoming_status(&s.status)
             || (s.status.is_empty()
                 && e.related
