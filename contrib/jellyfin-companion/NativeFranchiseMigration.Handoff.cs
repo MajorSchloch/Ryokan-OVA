@@ -20,10 +20,14 @@ public sealed partial class NativeFranchiseMigration
     // The scan will prune a dangling episode *before* our usual completion event.
     // Keep the existing registration until Jellyfin can verify the new original:
     // Hides must let that original through this scan, even across a restart.
-    internal void ProtectReplacements()
+    internal void ProtectReplacements(bool attaching)
     {
         // Never wait on a migration that may itself be waiting for this scan.
-        if (!operation.Wait(0)) return;
+        if (!operation.Wait(0))
+        {
+            if (attaching) RecheckAfterWrite();
+            return;
+        }
         try
         {
             var config = Plugin.Instance.Configuration;
@@ -45,7 +49,16 @@ public sealed partial class NativeFranchiseMigration
                     || !cursors.TryGetValue(layout.SeriesPath, out var cursor) || cursor.Revision >= revision)
                     continue;
                 var relevant = RelevantReceipts(layout, receipts, cursor);
-                if (relevant.Length == 0 || relevant.Any(r => r.Replacement is null)
+                if (relevant.Length == 0) continue;
+                // The first pass writes its cursors before the watcher can attach.
+                // A receipt in that window needs the indexed pass too, even when
+                // a format change or removal cannot be protected by a link swap.
+                if (attaching)
+                {
+                    RecheckAfterWrite();
+                    attaching = false;
+                }
+                if (relevant.Any(r => r.Replacement is null)
                     || cursor.Inventory != Inventory(layout) || PlayingSeries(layout)) continue;
                 try
                 {
