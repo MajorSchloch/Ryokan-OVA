@@ -17,23 +17,24 @@ public sealed partial class NativeFranchiseMigration
 
     // A guide can stay identical while an episode title arrives days later.
     // Read title and artwork sidecars during catch-up, never during a page request.
-    private async Task RefreshEpisodeDetails(Guid libraryId, string root, Series[] sources,
-        HashSet<string> scope, Dictionary<string, SourceCursor> cursors, SyncPass pass, CancellationToken token)
+    private async Task RefreshEpisodeDetails(Guid libraryId, string root, Lazy<Series[]> sources,
+        HashSet<string> scope, Dictionary<string, SourceCursor> cursors, SyncPass pass, CancellationToken token,
+        Episode[]? inventory = null)
     {
         // Playback stops and scan completions can arrive in bursts. The
         // ordinary 15-minute inventory pass also checks for late titles.
         var registered = state.Registry().Groups;
-        TrackSourceFolders(registered, root, scope, token);
-        var due = DateTime.UtcNow >= nextEpisodeCheck;
+        if (!pass.FoldersOnly) TrackSourceFolders(registered, root, scope, token);
+        var due = !pass.FoldersOnly && DateTime.UtcNow >= nextEpisodeCheck;
         if (!due && changedFolders.Count == 0) return;
         var owners = registered.SelectMany(group => group.Layout.Seasons
             .SelectMany(season => season.Videos.Select(video => (group, season, video))))
             .ToLookup(item => item.video.TargetPath, StringComparer.Ordinal);
-        var originals = sources.ToLookup(series => series.Id);
-        var indexed = due ? library.GetItemList(new InternalItemsQuery
+        var originals = new Lazy<ILookup<Guid, Series>>(() => sources.Value.ToLookup(series => series.Id));
+        var indexed = due ? inventory ?? library.GetItemList(new InternalItemsQuery
         {
-            ParentId = libraryId,
-            Recursive = true,
+            AncestorIds = [libraryId],
+            IsVirtualItem = false,
             CollapseBoxSetItems = false,
             GroupByPresentationUniqueKey = false,
             IncludeItemTypes = [BaseItemKind.Episode]
@@ -45,14 +46,26 @@ public sealed partial class NativeFranchiseMigration
             .Select(id => library.GetItemById(id)).OfType<Episode>();
         var updated = 0;
         var deferred = false;
-        foreach (var episode in indexed)
+        foreach (var item in indexed)
         {
             token.ThrowIfCancellationRequested();
+            var episode = item;
             if (episode.IndexNumber is not int n || n <= 0 || episode.IsLocked || string.IsNullOrEmpty(episode.Path)) continue;
             var placeholder = due && (episode.IndexNumberEnd ?? n) == n && episode.Name == $"Episode {n}"
                 && !episode.LockedFields.Contains(MetadataField.Name);
             try
             {
+                // An audit can precede a manual edit. Never persist an old
+                // episode object over a new title, lock or series label.
+                if (placeholder && inventory is not null)
+                {
+                    if (library.GetItemById(item.Id) is not Episode current || current.IsLocked
+                        || current.LockedFields.Contains(MetadataField.Name) || current.Name != $"Episode {n}"
+                        || current.Path != item.Path || current.SeriesId != item.SeriesId || current.ParentId != item.ParentId
+                        || current.IndexNumber != n || current.IndexNumberEnd != item.IndexNumberEnd
+                        || current.ParentIndexNumber != item.ParentIndexNumber) continue;
+                    episode = current;
+                }
                 string? title;
                 string ownerId, ownerName;
                 if (NativeViewBuilder.IsBelow(episode.Path, NativeLayoutState.LibraryPath))
@@ -121,7 +134,7 @@ public sealed partial class NativeFranchiseMigration
                     // A standalone release has no native registration. Require the exact
                     // indexed series and the signed provider ID in Ryokan's title marker.
                     if (!placeholder || scope.Count != 0 || episode.ParentIndexNumber != 1
-                        || originals[episode.SeriesId].ToArray() is not [var source]
+                        || originals.Value[episode.SeriesId].ToArray() is not [var source]
                         || !NativeViewBuilder.IsBelow(episode.Path, source.Path)
                         || registered.Any(g => g.Layout.Seasons.Any(s => s.SourceFolder == source.Path))) continue;
                     title = PublishedTitle(episode.Path, n, id => NativeViewBuilder.HasProvider(source, id));

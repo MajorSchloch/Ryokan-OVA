@@ -62,19 +62,23 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
             }
             if (candidates.Count == 0) return output;
 
-            // On a stock route there cannot be a monitored gap before the
-            // first slot or between adjacent slots. Still check the candidate's
-            // file below. A routed series always needs the viewer's full order.
-            static bool NeedsIndex(Episode? previous, Episode? next)
+            // On the stock route first assume every episode except the
+            // candidate is absent. If even that cannot put a monitored gap
+            // between the two slots, loading more visible episodes cannot
+            // introduce one. Still check the actual file before returning it.
+            static bool NeedsIndex(NativeRegistration group, EpisodeAvailability availability,
+                Episode? previous, Episode? next)
             {
-                if (next is null) return false;
-                if (previous is null) return next is not { ParentIndexNumber: 1, IndexNumber: 1 };
-                return previous.ParentIndexNumber != next.ParentIndexNumber
-                    || next.IndexNumber != (previous.IndexNumberEnd ?? previous.IndexNumber) + 1;
+                if (next is null || string.IsNullOrEmpty(next.Path)) return false;
+                if (previous is null ? next is { ParentIndexNumber: 1, IndexNumber: 1 }
+                    : previous.ParentIndexNumber == next.ParentIndexNumber
+                        && next.IndexNumber == (previous.IndexNumberEnd ?? previous.IndexNumber) + 1)
+                    return false;
+                return !new NativeEpisodeGaps(group, availability, [next], _ => false).Allows(previous, next);
             }
             var scan = candidates.Where(c => c.Routed ||
-                NeedsIndex(stock[c.Key].LastWatched as Episode, stock[c.Key].NextUp as Episode) ||
-                NeedsIndex(stock[c.Key].LastWatchedForRewatching as Episode, stock[c.Key].NextPlayedForRewatching as Episode))
+                NeedsIndex(c.Group, c.Availability, stock[c.Key].LastWatched as Episode, stock[c.Key].NextUp as Episode) ||
+                NeedsIndex(c.Group, c.Availability, stock[c.Key].LastWatchedForRewatching as Episode, stock[c.Key].NextPlayedForRewatching as Episode))
                 .Select(c => c.SeriesId).ToHashSet();
             var routedIds = candidates.Where(c => c.Routed).Select(c => c.SeriesId).ToHashSet();
             IReadOnlyList<BaseItem> items = scan.Count == 0 ? [] : library.GetItemList(new InternalItemsQuery(user)

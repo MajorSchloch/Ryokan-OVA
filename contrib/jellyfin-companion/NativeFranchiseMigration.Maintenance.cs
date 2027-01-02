@@ -108,7 +108,7 @@ public sealed partial class NativeFranchiseMigration
     }
 
     private async Task<bool> MaintainSources(FranchiseCatalog catalog, string root, HashSet<string> scope,
-        ILookup<string, Series> indexed, Dictionary<string, SourceCursor> cursors, List<string> held, Dictionary<string, string> needsScan,
+        Lazy<ILookup<string, Series>> indexed, Dictionary<string, SourceCursor> cursors, List<string> held, Dictionary<string, string> needsScan,
         SyncPass pass, CancellationToken token)
     {
         if (catalog.RetirementRevision is not long revision || revision < 0) return false;
@@ -161,7 +161,7 @@ public sealed partial class NativeFranchiseMigration
                     pass.DeferPlayback(guide, "Source file changes");
                     continue;
                 }
-                var change = PlanMaintenance(group, catalog, root, indexed, relevant, revision, cursor);
+                var change = PlanMaintenance(group, catalog, root, indexed.Value, relevant, revision, cursor);
                 if (change is null) continue;
                 var playback = PlanPlayback(change, cursor, pass);
                 if (playback is null)

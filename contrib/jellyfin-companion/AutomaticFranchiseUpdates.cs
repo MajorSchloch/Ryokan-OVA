@@ -109,7 +109,13 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
             }
         }
 
-        void PlaybackStopped(object? sender, EventArgs args) => changes.Writer.TryWrite(true);
+        // Stops during a pass always wake the worker. Between passes a
+        // stop matters only if there was playback to defer work for.
+        var retryOnStop = true;
+        void PlaybackStopped(object? sender, EventArgs args)
+        {
+            if (Volatile.Read(ref retryOnStop)) changes.Writer.TryWrite(true);
+        }
         void Wake() => changes.Writer.TryWrite(true);
         migration.Health.DecisionSubmitted += Wake;
         migration.RecheckRequested += Wake;
@@ -122,14 +128,23 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
         tasks.TaskCompleted += ScanCompleted;
         try
         {
+            var folderWake = false;
+            long until = 0;
             while (!stoppingToken.IsCancellationRequested)
             {
                 await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken).ConfigureAwait(false);
-                changes.Reader.TryRead(out _);
+                Volatile.Write(ref retryOnStop, true);
+                // A scan, publication or recovery request in the debounce
+                // window always takes precedence over a timestamp hint.
+                var foldersOnly = !changes.Reader.TryRead(out _) && folderWake && Environment.TickCount64 < until;
+                folderWake = false;
+                var partial = false;
                 try
                 {
-                    await migration.UpdateAutomatic(stoppingToken).ConfigureAwait(false);
+                    partial = await migration.UpdateAutomatic(foldersOnly, stoppingToken).ConfigureAwait(false);
                     await migration.RefreshSeasonPosters(posters, stoppingToken).ConfigureAwait(false);
+                    Volatile.Write(ref retryOnStop, !migration.Health.IsCaughtUp()
+                        || sessions.Sessions.Any(s => s.NowPlayingItem is not null));
                 }
                 catch (Exception error) when (!stoppingToken.IsCancellationRequested)
                 {
@@ -149,11 +164,12 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
 
                 // Atomic replacements by external tools do not publish a catalog.
                 // Keep one reader and an independent deadline for missed notifications.
-                var until = Environment.TickCount64 + (long)CatchUpInterval.TotalMilliseconds;
+                // A local check must never postpone the whole-library pass.
+                if (!partial) until = Environment.TickCount64 + (long)CatchUpInterval.TotalMilliseconds;
                 while (Environment.TickCount64 < until)
                 {
                     using var next = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                    next.CancelAfter(TimeSpan.FromSeconds(12));
+                    next.CancelAfter((int)Math.Clamp(until - Environment.TickCount64, 1, 12000));
                     try
                     {
                         await changes.Reader.ReadAsync(next.Token).ConfigureAwait(false);
@@ -161,7 +177,11 @@ public sealed class AutomaticFranchiseUpdates(ITaskManager tasks, ISessionManage
                     }
                     catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
                     {
-                        if (migration.SourceFoldersChanged(stoppingToken)) break;
+                        if (Environment.TickCount64 < until && migration.SourceFoldersChanged(stoppingToken))
+                        {
+                            folderWake = true;
+                            break;
+                        }
                     }
                 }
             }
