@@ -13,6 +13,17 @@ public sealed partial class NativeFranchiseMigration
     private sealed record PlaybackPlan(PlaybackRecord[] Before, PlaybackRecord[] After,
         Dictionary<Guid, Dictionary<Guid, string>> Departed);
 
+    private static PlaybackRecord[] ReadReceipt(string path) =>
+        FranchiseGuide.ReadJson<PlaybackRecord[]>(path, 64 * 1024 * 1024);
+
+    private static void SaveReceipt(PlaybackRecord[] records, string? path = null)
+    {
+        path ??= Path.Combine(NativeLayoutState.Folder, "playback-migration.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        // Keep the original PascalCase playback format across upgrades and rollbacks.
+        NativeLayoutState.WriteJson(path, records, JsonSerializerOptions.Default);
+    }
+
     private static string Fingerprint(object value) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value, FranchiseGuide.JsonOptions)));
 
@@ -164,9 +175,9 @@ public sealed partial class NativeFranchiseMigration
     {
         var path = PendingPlayback(change);
         if (!File.Exists(path) || change.ChangedTargets is not { Count: > 0 } targets) return;
-        var prior = FranchiseGuide.ReadJson<PlaybackRecord[]>(PlaybackPath(change.Id), 64 * 1024 * 1024)
+        var prior = ReadReceipt(PlaybackPath(change.Id))
             .ToDictionary(r => (r.UserId, r.NativeId));
-        var intended = FranchiseGuide.ReadJson<PlaybackRecord[]>(path, 64 * 1024 * 1024);
+        var intended = ReadReceipt(path);
         foreach (var record in intended)
         {
             if (users.GetUserById(record.UserId) is not { } viewer

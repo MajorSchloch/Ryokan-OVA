@@ -339,7 +339,7 @@ public sealed partial class NativeFranchiseMigration
         ILookup<string, Series> indexed)
     {
         var series = indexed[season.SourceFolder].SingleOrDefault();
-        var episode = series is null ? null : RegularEpisodes(series).Values.SingleOrDefault(e => e.Path == path);
+        var episode = series is null ? null : RegularEpisodes(series).GetValueOrDefault(path);
         if (episode is null) throw new AwaitingReplacementIndex(path);
         if (!NativeViewBuilder.HasProvider(series!, provider)
             || episode.ParentId != season.SourceSeasonId || episode.IndexNumber != video.Number
@@ -524,7 +524,7 @@ public sealed partial class NativeFranchiseMigration
     {
         var records = new List<PlaybackRecord>();
         var items = new List<BaseItem>();
-        var series = FindGroup(change.Before.Layout);
+        Guid? seriesId = null;
         foreach (var season in change.After.Layout.Seasons)
         foreach (var video in season.Videos)
         {
@@ -532,11 +532,12 @@ public sealed partial class NativeFranchiseMigration
             // Jellyfin can have already dropped the broken link from the index.
             // Look up that saved native ID even then. The temporary descriptor
             // is only used to read user data and is never added to the library.
-            var item = library.GetItemById(id) ?? new Episode
+            BaseItem Lookup(Guid itemId, string path) => library.GetItemById(itemId) ?? new Episode
             {
-                Id = id, SeriesId = series?.Id ?? Guid.Empty, Path = video.TargetPath, IndexNumber = video.Number,
-                IndexNumberEnd = video.End, ParentIndexNumber = season.Number
+                Id = itemId, SeriesId = seriesId ??= FindGroup(change.Before.Layout)?.Id ?? Guid.Empty,
+                Path = path, IndexNumber = video.Number, IndexNumberEnd = video.End, ParentIndexNumber = season.Number
             };
+            var item = Lookup(id, video.TargetPath);
             var feature = change.After.Features?.SingleOrDefault(f => f.EpisodePath == video.TargetPath);
             if (feature is null ? item.Path != video.TargetPath || item is not Episode
                 : item.Path != feature.ExtraPath || item is not Video { ExtraType: not null })
@@ -544,11 +545,7 @@ public sealed partial class NativeFranchiseMigration
             items.Add(item);
             if (change.ChangedTargets?.TryGetValue(video.TargetPath, out var old) == true)
             {
-                var previous = library.GetItemById(old.PreviousId) ?? new Episode
-                {
-                    Id = old.PreviousId, SeriesId = series?.Id ?? Guid.Empty, Path = old.PreviousPath,
-                    IndexNumber = video.Number, IndexNumberEnd = video.End, ParentIndexNumber = season.Number
-                };
+                var previous = Lookup(old.PreviousId, old.PreviousPath);
                 if (previous is not Episode || previous.Path != old.PreviousPath)
                     throw new MappingConflict("The previous playback item no longer identifies this episode.");
                 items.Add(previous);
@@ -618,7 +615,7 @@ public sealed partial class NativeFranchiseMigration
                 CheckInstalledLinks(change);
                 items = VerifyNative(layout);
                 var covered = layout.Seasons.Where(s => !change.PendingImports.ContainsKey(s.SourceFolder));
-                if (HasOriginalReleases(layout, covered) || change.Stable.Any(p => items.GetValueOrDefault(p.Key)?.Id != p.Value))
+                if (HasOriginalReleases(covered) || change.Stable.Any(p => items.GetValueOrDefault(p.Key)?.Id != p.Value))
                     throw new InvalidOperationException("Jellyfin changed a retained identity or kept a duplicate release.");
             }
             var cursors = Cursors();

@@ -1,4 +1,3 @@
-using System.Text.Json;
 using System.Threading.Channels;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
@@ -74,7 +73,7 @@ public sealed partial class NativeFranchiseMigration(
             if (state.IsActive)
             {
                 VerifyNative(layout);
-                if (HasOriginalReleases(layout))
+                if (HasOriginalReleases(layout.Seasons))
                 {
                     await ScanLibrary(cancellationToken).ConfigureAwait(false);
                     VerifyCutover(layout);
@@ -459,7 +458,7 @@ public sealed partial class NativeFranchiseMigration(
         if (rollback.RestorePlayback)
         {
             CheckPlayback(plan.Changes);
-            var records = FranchiseGuide.ReadJson<PlaybackRecord[]>(PlaybackPath(plan.Id), 64 * 1024 * 1024);
+            var records = ReadReceipt(PlaybackPath(plan.Id));
             RestoreProgress(records);
         }
 
@@ -521,14 +520,10 @@ public sealed partial class NativeFranchiseMigration(
 
     private void VerifyLibraryCutover(IEnumerable<FranchiseChange> changes)
     {
-        foreach (var change in changes.Where(change => change.Moves.Length > 0))
-        {
-            VerifyNative(change.Next.Layout);
-            if (HasOriginalReleases(change.Next.Layout, ChangedSeasons(change.Next.Layout, change.Previous?.Layout)))
-            {
-                throw new InvalidOperationException("The Anime library still lists an original release.");
-            }
-        }
+        var moved = changes.Where(change => change.Moves.Length > 0).ToArray();
+        foreach (var change in moved) VerifyNative(change.Next.Layout);
+        // One duplicate check per cutover. Deferred and unchanged sources may still be visible.
+        VerifyOriginalsHidden(moved.SelectMany(change => ChangedSeasons(change.Next.Layout, change.Previous?.Layout)));
     }
 
     private PlaybackRecord[] TransferSnapshot(Dictionary<Guid, BaseItem> identities, CancellationToken cancellationToken, Guid? batch = null,
@@ -678,12 +673,15 @@ public sealed partial class NativeFranchiseMigration(
         }
     }
 
+    private Series RequireGroup(NativeLayout layout) =>
+        FindGroup(layout) ?? throw new InvalidOperationException("The native series is unavailable.");
+
     private Dictionary<string, BaseItem> VerifyNative(NativeLayout layout, Series? group = null)
     {
-        group ??= FindGroup(layout);
+        group ??= RequireGroup(layout);
         var registration = state.Find(layout.SeriesPath);
-        if (group is null || (group.Name != layout.Title && (registration?.Layout.FranchiseId != layout.FranchiseId
-            || registration.CorrectedTitle is null || group.Name != registration.CorrectedTitle)))
+        if (group.Name != layout.Title && (registration?.Layout.FranchiseId != layout.FranchiseId
+            || registration.CorrectedTitle is null || group.Name != registration.CorrectedTitle))
         {
             throw new InvalidOperationException("Jellyfin did not scan the franchise as a native series with the expected title.");
         }
@@ -696,7 +694,7 @@ public sealed partial class NativeFranchiseMigration(
             IsVirtualItem = false
         });
         var indexed = children.ToDictionary(item => item.Path, StringComparer.Ordinal);
-        var features = (state.Find(layout.SeriesPath)?.Features ?? []).ToDictionary(feature => feature.ReleaseId);
+        var features = (registration?.Features ?? []).ToDictionary(feature => feature.ReleaseId);
         var normal = layout.Seasons.Where(season => !features.ContainsKey(season.AniListId)).ToArray();
         var expected = normal.Sum(season => season.Videos.Length + 1);
         if (indexed.Count != expected)
@@ -734,9 +732,10 @@ public sealed partial class NativeFranchiseMigration(
         return indexed;
     }
 
-    private bool HasOriginalReleases(NativeLayout layout, IEnumerable<NativeSeason>? seasons = null)
+    private bool HasOriginalReleases(IEnumerable<NativeSeason> seasons)
     {
-        var originals = (seasons ?? layout.Seasons).Select(season => season.SourceFolder).ToHashSet(StringComparer.Ordinal);
+        var originals = seasons.Select(season => season.SourceFolder).ToHashSet(StringComparer.Ordinal);
+        if (originals.Count == 0) return false;
         return library.GetItemList(new InternalItemsQuery
         {
             ParentId = Library().Id,
@@ -747,10 +746,15 @@ public sealed partial class NativeFranchiseMigration(
         }).Any(item => originals.Contains(item.Path));
     }
 
-    private void VerifyCutover(NativeLayout layout)
+    private void VerifyCutover(params NativeLayout[] layouts)
     {
-        VerifyNative(layout);
-        if (HasOriginalReleases(layout))
+        foreach (var layout in layouts) VerifyNative(layout);
+        VerifyOriginalsHidden(layouts.SelectMany(layout => layout.Seasons));
+    }
+
+    private void VerifyOriginalsHidden(IEnumerable<NativeSeason> seasons)
+    {
+        if (HasOriginalReleases(seasons))
         {
             throw new InvalidOperationException("The Anime library still lists an original release.");
         }
@@ -890,23 +894,6 @@ public sealed partial class NativeFranchiseMigration(
     private static bool EqualProgress(UpdateUserItemDataDto left, UpdateUserItemDataDto right) =>
         left.Played == right.Played && left.PlaybackPositionTicks == right.PlaybackPositionTicks
         && left.PlayCount == right.PlayCount && left.LastPlayedDate == right.LastPlayedDate && left.IsFavorite == right.IsFavorite;
-
-    private static void SaveReceipt(PlaybackRecord[] records, string? path = null)
-    {
-        path ??= Path.Combine(NativeLayoutState.Folder, "playback-migration.json");
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var pending = path + ".tmp";
-        using (var stream = File.Create(pending))
-        {
-            if (!OperatingSystem.IsWindows())
-            {
-                File.SetUnixFileMode(pending, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            }
-            JsonSerializer.Serialize(stream, records);
-            stream.Flush(flushToDisk: true);
-        }
-        File.Move(pending, path, true);
-    }
 
     private async Task RemoveLegacyCollection(string franchiseId)
     {

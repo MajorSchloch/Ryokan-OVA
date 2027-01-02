@@ -66,18 +66,18 @@ public sealed partial class NativeFranchiseMigration
                 }
                 if (PlayingSeries(group.Layout)) { pass.DeferPlayback(guide, "Watch order"); continue; }
                 CheckWatchSources(group.Layout);
-                var series = FindGroup(group.Layout) ?? throw new InvalidOperationException("The native series is unavailable.");
-                VerifyNative(group.Layout);
-                var regular = RegularEpisodes(series);
+                var series = RequireGroup(group.Layout);
+                var indexed = VerifyNative(group.Layout, series);
                 foreach (var feature in after.Except(before))
                 {
-                    var episode = regular[feature.EpisodePath];
-                    if (library.GetItemById(episode.ParentId) is not Season season
+                    if (indexed.GetValueOrDefault(feature.EpisodePath) is not Episode episode
+                        || episode.Path != feature.EpisodePath
+                        || library.GetItemById(episode.ParentId) is not Season season
                         || users.GetUsers().Any(user => series.IsVisible(user) && !(season.IsVisible(user) && episode.IsVisible(user))))
                         throw new InvalidOperationException("The bonus has a narrower audience than the series and needs a separate access review.");
                 }
                 var affected = before.Union(after).Select(feature => feature.EpisodePath).ToHashSet(StringComparer.Ordinal);
-                var stable = regular.Where(pair => !affected.Contains(pair.Key))
+                var stable = indexed.Where(pair => pair.Value is Episode && !affected.Contains(pair.Key))
                     .ToDictionary(pair => pair.Key, pair => pair.Value.Id, StringComparer.Ordinal);
                 var change = new NativeWatchChange(Guid.NewGuid(), group.Layout.SeriesPath, before, after, stable, WatchChangePhase.Staging);
                 CheckFeaturePaths(group.Layout, change);
@@ -199,7 +199,7 @@ public sealed partial class NativeFranchiseMigration
         var result = new Dictionary<(Guid, Guid), UpdateUserItemDataDto>();
         foreach (var batch in changed.Select(feature => baselines.GetValueOrDefault(feature.EpisodePath)).Where(id => id != Guid.Empty).Distinct())
         {
-            foreach (var record in FranchiseGuide.ReadJson<PlaybackRecord[]>(PlaybackPath(batch), 64 * 1024 * 1024))
+            foreach (var record in ReadReceipt(PlaybackPath(batch)))
             {
                 if (identities.TryGetValue(record.NativeId, out var reverse) && reverse.Id == record.OriginalId)
                     result[(record.UserId, reverse.Id)] = record.Data;
@@ -253,7 +253,7 @@ public sealed partial class NativeFranchiseMigration
             {
                 CheckPlayback(group.Layout);
                 VerifyWatchIntent(group, change);
-                var records = FranchiseGuide.ReadJson<PlaybackRecord[]>(PlaybackPath(change.Id), 64 * 1024 * 1024);
+                var records = ReadReceipt(PlaybackPath(change.Id));
                 foreach (var record in records)
                 {
                     var viewer = users.GetUserById(record.UserId);
@@ -267,9 +267,9 @@ public sealed partial class NativeFranchiseMigration
                 SetFeatureLinks(removed, false);
                 await ScanLibrary(token).ConfigureAwait(false);
                 CheckPlayback(group.Layout);
-                VerifyNative(group.Layout);
-                var current = RegularEpisodes(FindGroup(group.Layout)!);
-                if (change.StableEpisodes.Any(pair => current.GetValueOrDefault(pair.Key)?.Id != pair.Value))
+                var current = VerifyNative(group.Layout);
+                if (change.StableEpisodes.Any(pair => current.GetValueOrDefault(pair.Key) is not Episode episode
+                    || episode.Id != pair.Value || episode.Path != pair.Key))
                     throw new InvalidOperationException("A main-route episode changed its Jellyfin item ID.");
                 VerifyProgress(records);
                 var baselines = Baselines(group.Layout);
@@ -328,7 +328,7 @@ public sealed partial class NativeFranchiseMigration
     private async Task RestoreWatchChange(NativeWatchChange change, NativeLayout layout)
     {
         var path = PlaybackPath(change.Id);
-        var records = File.Exists(path) ? FranchiseGuide.ReadJson<PlaybackRecord[]>(path, 64 * 1024 * 1024) : [];
+        var records = File.Exists(path) ? ReadReceipt(path) : [];
         if (change.MissingOriginals is null)
         {
             change = change with { MissingOriginals = records.Select(record => record.OriginalId).Distinct()

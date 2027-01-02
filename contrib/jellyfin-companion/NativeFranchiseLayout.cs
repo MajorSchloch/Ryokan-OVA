@@ -91,7 +91,7 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
         }
     }
 
-    internal static void WriteJson<T>(string path, T value)
+    internal static void WriteJson<T>(string path, T value, JsonSerializerOptions? options = null)
     {
         var pending = path + ".tmp";
         using (var stream = File.Create(pending))
@@ -100,7 +100,7 @@ public sealed class NativeLayoutState(ILogger<NativeLayoutState> log)
             {
                 File.SetUnixFileMode(pending, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             }
-            JsonSerializer.Serialize(stream, value, FranchiseGuide.JsonOptions);
+            JsonSerializer.Serialize(stream, value, options ?? FranchiseGuide.JsonOptions);
             stream.Flush(flushToDisk: true);
         }
         File.Move(pending, path, true);
