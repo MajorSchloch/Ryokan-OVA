@@ -1,3 +1,5 @@
+mod first_watch_flow;
+
 use super::*;
 use crate::{
     models::monitoring,

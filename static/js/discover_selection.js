@@ -8,6 +8,11 @@
         if (!form || !review) return;
 
         const picks = [...form.elements].filter(input => input.name === 'release' && input.checked);
+        const selected = new Set(picks.map(input => input.value));
+        for (const warning of document.querySelectorAll('.first-watch [data-watch-after]')) {
+            const choice = warning.closest('.anilist-result').querySelector('[name="release"]');
+            warning.hidden = (choice && !choice.checked) || selected.has(warning.dataset.watchAfter);
+        }
         const items = picks.map(input => {
             const row = input.closest('.anilist-result');
             const item = document.createElement('li');
@@ -17,14 +22,16 @@
             const facts = document.createElement('small');
             facts.textContent = row.dataset.reviewFacts;
             item.append(title, facts);
+            const warning = row.querySelector('[data-watch-after]:not([hidden])');
+            if (warning) item.append(warning.cloneNode(true));
             return item;
         });
         const count = picks.length;
         const afterAdd = form.querySelector('[data-discover-follow-after-add]');
         if (afterAdd && document.getElementById('discover-future-follow')) {
             afterAdd.hidden = count === 0;
-            form.querySelector('button[type="submit"]').disabled = count === 0;
         }
+        form.querySelector('button[type="submit"]').disabled = count === 0;
         review.querySelector('[data-discover-selection-count]').textContent = `${count} release${count === 1 ? '' : 's'} selected`;
         const list = review.querySelector('ul');
         list.replaceChildren(...items);
@@ -41,7 +48,7 @@
     function revealRelease(hash) {
         if (hash.startsWith('#discover-release-')) {
             const target = document.getElementById(hash.slice(1));
-            const details = target?.closest('.discover-storyline-releases');
+            const details = target?.closest('.discover-storyline-releases, .first-watch-extras');
             if (details) details.open = true;
         }
     }

@@ -1661,6 +1661,62 @@ html:has(.discover-preview-dialog[open]) { overflow: hidden; scrollbar-gutter: s
 .release-follow { scroll-margin-top: 5rem; }
 .discover-release-order, .discover-release-toolbar { display: flex; flex-wrap: wrap; gap: 6px; }
 .discover-release-order [aria-current="true"] { border-color: var(--accent); color: var(--accent); }
+
+/* First watch follows the main story vertically. Extras stay beside their entry point. */
+.add-anime-franchise--guide .discover-franchise-art { width: 80px; }
+.discover-release-order--guide .btn { padding-inline: 10px; }
+.first-watch { margin-block: 20px; overflow-wrap: anywhere; }
+.first-watch p { margin: 4px 0 0; line-height: 1.55; }
+.first-watch-steps, .first-watch-parts { list-style: none; padding: 0; margin: 0; }
+.first-watch-steps { margin-top: 20px; }
+.first-watch-step { position: relative; padding-inline-start: 48px; }
+.first-watch-step:not(:last-child) { padding-bottom: 24px; }
+.first-watch-step:not(:last-child)::before {
+    content: "";
+    position: absolute;
+    inset: 32px auto 0 15px;
+    border-left: 2px solid var(--border-accent);
+}
+.first-watch-number {
+    position: absolute;
+    inset: 0 auto auto 0;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: var(--purple-bg);
+    color: var(--accent);
+    font-weight: 700;
+}
+.first-watch-step h4 { margin: 0; line-height: 32px; font-size: 17px; color: var(--text-bright); }
+.first-watch-step > p { margin: 0; }
+.first-watch-parts { display: grid; gap: 6px; margin-top: 10px; }
+.first-watch .anilist-result { gap: 10px; padding: 10px 12px; scroll-margin-top: 6rem; }
+.first-watch .anilist-result:target, .first-watch .anilist-result:has(input:checked) { border-color: var(--accent); }
+.first-watch .anilist-cover { width: 36px; height: 52px; }
+.first-watch .anilist-title-link { font-weight: 600; }
+.first-watch label.anilist-title-link { cursor: pointer; }
+.first-watch .discover-release-facts { margin-top: 3px; font-size: 13px; }
+.first-watch .discover-release-facts small { font-size: inherit; }
+.first-watch .discover-release-facts strong { color: var(--green); }
+.first-watch .discover-release-choice { align-self: stretch; min-width: 44px; margin-left: -10px; }
+.first-watch-extras { margin-top: 4px; font-size: 14px; }
+.first-watch-extras summary { padding-block: 11px; color: var(--accent); cursor: pointer; }
+.first-watch-extras .first-watch-parts { margin-top: 0; border-left: 2px solid var(--border-accent); padding-left: 12px; }
+.first-watch-edition { margin-top: 10px; padding: 12px 16px; border-left: 3px solid var(--accent); background: var(--purple-bg); }
+.first-watch-edition strong { color: var(--accent); }
+.first-watch-gap, .first-watch-warning { color: var(--orange); font-size: 14px; }
+.first-watch footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 20px; font-size: 13px; }
+@media (max-width: 600px) {
+    .first-watch-step { padding-inline-start: 32px; }
+    .first-watch-number { width: 24px; height: 24px; top: 4px; font-size: 13px; }
+    .first-watch-step:not(:last-child)::before { top: 28px; left: 11px; bottom: -4px; }
+    .first-watch .anilist-result { flex-wrap: wrap; gap: 6px; padding: 8px; }
+    .first-watch .anilist-info { flex: 1 1 55%; }
+    .first-watch .anilist-result > .btn { flex: 1 0 100%; text-align: center; }
+    .first-watch-edition { padding: 10px; }
+}
 .discover-branch-map {
     display: grid;
     gap: 18px;

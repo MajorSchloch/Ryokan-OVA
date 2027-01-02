@@ -194,10 +194,19 @@ async fn add_completed_split_season_imports_the_next_verified_pack(
         .await
         .unwrap()
         .expect("Add Anime created the split-season entry");
+    let season = library.join(&owner.folder_name).join("Season 01");
+    let existing_name = "Example Walls - E01.mkv";
     if existing_series {
-        let season = library.join(&owner.folder_name).join("Season 01");
         std::fs::create_dir_all(&season).unwrap();
-        std::fs::write(season.join("Example Walls - E01.mkv"), b"existing copy").unwrap();
+        std::fs::write(season.join(existing_name), b"existing copy").unwrap();
+        // Add Anime's background scan may run either side of the write.
+        // Establish the existing episode's own tag before searching for 2–10.
+        ryokan::services::post_processing::scan_series_for_unclassified(&state, owner.id).await;
+        let before = episode_tags::get_for_series(&state.db, owner.id)
+            .await
+            .unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[&1].release_title, existing_name);
         let report = auto_search_series(
             axum::extract::State(state.clone()),
             axum::extract::Path(owner.id),
@@ -280,7 +289,15 @@ async fn add_completed_split_season_imports_the_next_verified_pack(
     let tags = episode_tags::get_for_series(&state.db, owner.id)
         .await
         .unwrap();
-    assert_eq!(tags.len(), wanted.len());
+    assert_eq!(tags.len(), 10);
+    if existing_series {
+        assert_eq!(tags[&1].release_title, existing_name);
+        assert_eq!(tags[&1].state, "completed");
+        assert_eq!(
+            std::fs::read(season.join(existing_name)).unwrap(),
+            b"existing copy"
+        );
+    }
     for episode in &wanted {
         assert_eq!(tags[episode].state, "completed");
     }

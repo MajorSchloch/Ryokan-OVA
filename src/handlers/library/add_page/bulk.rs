@@ -121,7 +121,11 @@ async fn selection_error(
     message: String,
 ) -> Response {
     let franchise = discovery::project(state, &view, seed, resolved).await;
-    view.select = franchise.can_select && (view.guide_input.is_none() || view.guide.is_some());
+    view.select = if view.guide_input.is_some() {
+        view.guide.is_some() && franchise.can_select
+    } else {
+        franchise.can_choose(&view.order)
+    };
     view.franchise = Some(franchise);
     view.selection_notice = message;
     let mut response = view.into_response();
@@ -195,6 +199,16 @@ pub(in crate::handlers::library) async fn save(
     }
     let known: HashSet<_> = if let Some(guide) = &view.guide {
         guide.releases.iter().map(|release| release.id).collect()
+    } else if view.order == ReleaseOrder::First {
+        // A cropped or changed catalogue must never add a hidden selection.
+        let guide = super::first_watch::for_entries(&resolved.group.entries);
+        resolved
+            .group
+            .entries
+            .iter()
+            .filter(|entry| guide.is_some_and(|g| g.includes(entry.provider_id)))
+            .map(|entry| entry.provider_id)
+            .collect()
     } else {
         resolved
             .group
