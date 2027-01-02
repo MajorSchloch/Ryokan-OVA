@@ -62,6 +62,7 @@ public sealed class SeasonLabels(NativeLayoutState state, ILibraryManager librar
             var indexed = library.GetItemList(new InternalItemsQuery
             {
                 ItemIds = ids.Distinct().ToArray(),
+                DtoOptions = PresentationRegistry.IdentityFields(),
                 IncludeItemTypes = latest ? [BaseItemKind.Series, BaseItemKind.Season, BaseItemKind.Episode]
                     : cards ? [BaseItemKind.Season, BaseItemKind.Episode] : [BaseItemKind.Season]
             });

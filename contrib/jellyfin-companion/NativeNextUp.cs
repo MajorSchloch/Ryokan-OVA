@@ -1,4 +1,5 @@
 using Jellyfin.Data.Enums;
+using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
@@ -61,22 +62,29 @@ internal sealed class NativeNextUp(INextUpService inner, IServiceProvider servic
             }
             if (candidates.Count == 0) return output;
 
-            // The common case is a stock suggestion immediately after the
-            // previous episode. It can only be blocked by its own file.
-            static bool NeedsIndex(Episode? previous, Episode? next) =>
-                next is not null && !(previous is not null && previous.ParentIndexNumber == next.ParentIndexNumber
-                    && next.IndexNumber == (previous.IndexNumberEnd ?? previous.IndexNumber) + 1);
+            // On a stock route there cannot be a monitored gap before the
+            // first slot or between adjacent slots. Still check the candidate's
+            // file below. A routed series always needs the viewer's full order.
+            static bool NeedsIndex(Episode? previous, Episode? next)
+            {
+                if (next is null) return false;
+                if (previous is null) return next is not { ParentIndexNumber: 1, IndexNumber: 1 };
+                return previous.ParentIndexNumber != next.ParentIndexNumber
+                    || next.IndexNumber != (previous.IndexNumberEnd ?? previous.IndexNumber) + 1;
+            }
             var scan = candidates.Where(c => c.Routed ||
                 NeedsIndex(stock[c.Key].LastWatched as Episode, stock[c.Key].NextUp as Episode) ||
                 NeedsIndex(stock[c.Key].LastWatchedForRewatching as Episode, stock[c.Key].NextPlayedForRewatching as Episode))
                 .Select(c => c.SeriesId).ToHashSet();
+            var routedIds = candidates.Where(c => c.Routed).Select(c => c.SeriesId).ToHashSet();
             IReadOnlyList<BaseItem> items = scan.Count == 0 ? [] : library.GetItemList(new InternalItemsQuery(user)
             {
                 AncestorIds = scan.ToArray(),
                 IncludeItemTypes = [BaseItemKind.Episode], IsVirtualItem = false,
-                DtoOptions = filter.DtoOptions
+                // Only routed candidates can replace Jellyfin's response item.
+                // Keep its requested fields, including attached resume data.
+                DtoOptions = routedIds.Count == 0 ? DtoOptions.StoredColumnsOnly : filter.DtoOptions
             });
-            var routedIds = candidates.Where(c => c.Routed).Select(c => c.SeriesId).ToHashSet();
             var progress = items.OfType<Episode>().Where(item => routedIds.Contains(item.SeriesId)).Cast<BaseItem>()
                 .Concat(candidates.Where(c => !c.Routed && scan.Contains(c.SeriesId))
                     .SelectMany(c => new[] { stock[c.Key].NextUp, stock[c.Key].NextPlayedForRewatching })
