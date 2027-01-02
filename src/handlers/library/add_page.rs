@@ -166,6 +166,7 @@ pub(super) mod future;
 pub(super) mod graph_view;
 use graph_view::Timeline;
 mod guide;
+mod paths;
 pub(super) mod preview;
 mod upcoming;
 
@@ -552,10 +553,15 @@ pub(super) async fn page(
         if storyline.is_some() && !view.order.grouped() {
             view.set_order(ReleaseOrder::Storylines, None);
         }
+        // Discovery may fill in missing metadata while browsing. Review must
+        // only read evidence that is already available.
+        view.select = query.select || storyline.is_some();
         match discovery::open(&state, &view, seed).await {
             Ok(franchise) => {
                 // Keep old selection links blank and explicit sort orders intact.
-                if query.order == ReleaseOrder::Auto
+                if franchise.show_paths() {
+                    view.set_order(ReleaseOrder::Storylines, None);
+                } else if query.order == ReleaseOrder::Auto
                     && !query.select
                     && storyline.is_none()
                     && view.guide_input.is_none()
@@ -645,27 +651,26 @@ pub(super) async fn preview_guide(
     view.set_order(form.order, form.branch);
     view.timeline = form.timeline;
     view.relations = graph_view::relation_filters(&form.relations);
-    let input = GuideInput {
+    // Custom guides use only the original group at preview and submission.
+    view.guide_input = Some(GuideInput {
         name: form.guide_name,
         entries: form.guide_entries,
-    };
+    });
     let resolved = match discovery::resolve_group(&state, &view, seed).await {
         Ok(resolved) => resolved,
         Err(error) => {
             tracing::warn!(%error, seed, "Could not load franchise for watch guide");
-            view.guide_input = Some(input);
             view.error = "Could not load this franchise. Try the preview again.";
             return (StatusCode::BAD_GATEWAY, view.into_response()).into_response();
         }
     };
-    match input.resolve(&resolved.group) {
+    match view.guide_input.as_ref().unwrap().resolve(&resolved.group) {
         Ok(guide) => {
             view.selected_releases.clone_from(&guide.selected);
             view.guide = Some(guide);
         }
         Err(message) => view.selection_notice = message,
     }
-    view.guide_input = Some(input);
     let franchise = discovery::project(&state, &view, seed, resolved).await;
     view.select = view.guide.is_some() && franchise.can_select;
     view.franchise = Some(franchise);

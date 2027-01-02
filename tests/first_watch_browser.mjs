@@ -32,6 +32,20 @@ async function checkLayout(name) {
 try {
     for (const width of [1366, 390]) {
         await page.setViewportSize({ width, height: 820 });
+        await page.goto(origin + '/discover?franchise_id=80104');
+        const opened = page.locator('.watch-path[open]');
+        await opened.getByText('Opened release').waitFor();
+        assert.match(await opened.innerText(), /Reboot Finale/);
+        await checkLayout('storylines');
+        await navigate(page.locator('.discover-release-toolbar a[href*="select=true"]'));
+        assert.deepEqual(await selected(), []);
+        await choice(80104).check();
+        await page.locator('.watch-path:not([open]) > summary').first().press('Enter');
+        await choice(80101).check();
+        assert.deepEqual(await selected(), ['80104', '80101']);
+        await checkLayout('storyline-review');
+        await navigate(page.getByRole('link', {name:'Cancel'}));
+        await opened.getByText('Opened release').waitFor();
         await page.goto(origin + '/discover?franchise_id=112151');
         await page.getByText('Choose one version', { exact:true }).waitFor();
         await navigate(page.getByRole('link', {name:'Review additions'}).first());

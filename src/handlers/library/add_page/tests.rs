@@ -1,5 +1,6 @@
 mod adaptations;
 mod first_watch_flow;
+mod paths;
 mod suggested_order;
 
 use super::*;

@@ -36,11 +36,14 @@
 
 {% macro release_section(section, choosing, compact, focused) %}
 {% if compact %}
-<details class="storyline-outline discover-storyline-section discover-storyline-releases"{% if choosing && section.has_selected(&selected_releases) %} open{% endif %}>
+<details class="storyline-outline discover-storyline-section discover-storyline-releases{% if section.path.is_some() %} watch-path{% endif %}"{% if section.path_open() || (choosing && section.has_selected(&selected_releases)) %} open{% endif %}>
     <summary class="storyline-outline__summary" id="discover-releases-{{ section.id }}">
-        <span class="storyline-outline__heading">{{ section.outline_title() }}</span>
+        <span class="storyline-outline__heading">{{ section.outline_title() }}{% if section.numbered() %}<small>{% if !section.releases[0].row.facts.is_empty() %}{{ section.releases[0].row.facts }} · {% endif %}{{ section.releases[0].date }}</small>{% endif %}</span>
+        {% if let Some(path) = section.path %}
+        {% if path.label != section.title %}<span class="storyline-outline__kind">{{ path.label }}</span>{% endif %}
+        {% endif %}
         {% if let Some(kind) = section.kind %}{% if kind.label() != section.outline_title() %}<span class="storyline-outline__kind">{{ kind.label() }}</span>{% endif %}{% endif %}
-        <span class="storyline-outline__count">{{ section.releases.len() }} release{% if section.releases.len() != 1 %}s{% endif %}</span>
+        <span class="storyline-outline__count">{{ section.releases.len() }} release{% if section.releases.len() != 1 %}s{% endif %}{% if section.path.is_some() && section.in_library() > 0 %}<small>{{ section.in_library() }} in library</small>{% endif %}</span>
     </summary>
     <div class="storyline-outline__body">
 {% else %}
@@ -72,8 +75,10 @@
         {% endif %}
     </ul>
     {% endif %}
-    <ul class="add-anime-results{% if choosing %} add-anime-results--select{% endif %}">
+    {% let numbered = section.numbered() %}
+    <ul class="add-anime-results{% if numbered %} watch-path-steps{% endif %}{% if choosing %} add-anime-results--select{% endif %}">
         {% for release in section.releases %}
+        {% let first_step = loop.first %}
         <li class="anilist-result" id="discover-release-{{ release.id }}"{% if choosing && !release.row.existing %} data-review-facts="{% if !release.row.facts.is_empty() %}{{ release.row.facts }} · {% endif %}{{ release.date }}"{% endif %}>
             {% if choosing && !release.row.existing %}
             <label class="discover-release-choice">
@@ -83,6 +88,14 @@
             {% endif %}
             {% if !release.row.cover.is_empty() %}<img src="{{ release.row.cover }}" class="anilist-cover" alt="" width="44" height="64" loading="lazy">{% endif %}
             <div class="anilist-info">
+                {% if let Some(path) = section.path %}
+                {% if numbered || path.focused(release.id) %}
+                <div class="watch-path-step">
+                    {% if numbered %}<span>{% if release.upcoming %}Coming up{% else if loop.first %}First in this path{% else %}Watch next{% endif %}</span>{% endif %}
+                    {% if path.focused(release.id) %}<strong>Opened release</strong>{% endif %}
+                </div>
+                {% endif %}
+                {% endif %}
                 <a class="anilist-title-link" href="{{ release.row.href }}">{{ release.row.title }}</a>
                 {% if !release.row.subtitle.is_empty() %}<p class="anilist-subtitle" title="{{ release.row.subtitle }}">{{ release.row.subtitle }}</p>{% endif %}
                 <div class="discover-release-facts">
@@ -92,7 +105,7 @@
                     {% if release.optional %}<span class="chip">Optional in this guide</span>{% endif %}
                 </div>
                 {% if !focused %}
-                {% for relation in release.relationships %}<p class="discover-release-relation">{{ relation.label }} <a href="#discover-release-{{ relation.id }}">{{ relation.title }}</a></p>{% endfor %}
+                {% for relation in release.relationships %}{% if !numbered || relation.label != "Sequel to" || first_step %}<p class="discover-release-relation">{{ relation.label }} <a href="#discover-release-{{ relation.id }}">{{ relation.title }}</a></p>{% endif %}{% endfor %}
                 {% endif %}
             </div>
             <div class="discover-release-actions">
@@ -186,14 +199,14 @@
     {% else if let Some(group) = franchise %}
     {% let first = self.order.as_str() == "first" && guide_input.is_none() && group.first_watch.is_some() %}
     {% if !group.cover.is_empty() || !group.synopsis.is_empty() || !group.alternate_titles.is_empty() || group.rating.is_some() || group.library_url.is_some() %}
-    <div class="add-anime-franchise{% if first %} add-anime-franchise--guide{% endif %}">
+    <div class="add-anime-franchise{% if first || group.show_paths() %} add-anime-franchise--guide{% endif %}">
         {% if !group.cover.is_empty() %}<img class="discover-franchise-art" src="{{ group.cover }}" alt="" width="320" height="480">{% endif %}
         <div class="discover-franchise-copy">
             {% if let Some(score) = group.rating %}<p class="discover-franchise-rating">{% if group.has_multiple %}Main release {% endif %}{% call provider_rating::badge(score) %}{% endcall %}</p>{% endif %}
             {% if !group.synopsis.is_empty() %}
-            {% if first %}<details class="discover-alternate-title-disclosure"><summary>Synopsis</summary>{% else %}<h3>Synopsis</h3>{% endif %}
+            {% if first || group.show_paths() %}<details class="discover-alternate-title-disclosure"><summary>Synopsis</summary>{% else %}<h3>Synopsis</h3>{% endif %}
             <div class="synopsis-body">{{ group.synopsis|safe }}</div>
-            {% if first %}</details>{% endif %}
+            {% if first || group.show_paths() %}</details>{% endif %}
             {% endif %}
             {% if !group.alternate_titles.is_empty() %}
             <details class="discover-alternate-title-disclosure">
@@ -209,7 +222,7 @@
     {% endif %}
     <section aria-labelledby="add-anime-releases-title">
         <div class="discover-shelf-heading">
-            <h3 id="add-anime-releases-title">{% if select %}Choose releases to add{% else if first %}What to watch first{% else %}Releases{% endif %}</h3>
+            <h3 id="add-anime-releases-title">{% if select %}Choose releases to add{% else if first %}What to watch first{% else if group.show_paths() %}Choose a storyline{% else %}Releases{% endif %}</h3>
             {% if select %}
             <a href="#discover-selection-review" data-discover-review-link hidden>Review selection</a>
             {% else if guide_input.is_none() %}
@@ -261,6 +274,10 @@
         </nav>
         {% endif %}
         {% if !group.order_hint.is_empty() %}<p class="form-hint">{{ group.order_hint }}</p>{% endif %}
+        {% if group.refresh_pending %}<p class="form-hint" role="status">Checking missing sequel details. <a href="{{ self.back_to_setup_parent() }}#add-anime-releases-title" hx-boost="false">Check again</a></p>{% endif %}
+        {% if group.show_paths() %}
+        <p class="watch-path-intro">{% if select %}Select releases individually. Ryokan only numbers confirmed sequences within each path.{% else if group.first_watch.is_some() %}You opened a related release. See <a href="{{ self.order_path("first") }}" hx-boost="false">First watch</a> for the main story and what you can skip.{% else %}Follow the numbers within each path. A path can start mid-story. The order between paths is unclear.{% endif %}</p>
+        {% endif %}
         {% if select && !first %}
         <p class="form-hint">{% if guide.is_some() %}Optional releases start unchecked. Review your choices before adding.{% else %}Select the releases you want to add to your library.{% endif %}</p>
         {% else if guide.is_some() %}

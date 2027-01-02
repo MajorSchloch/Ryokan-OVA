@@ -1,4 +1,6 @@
 //! Read-only franchise results and release choices for Add Anime.
+mod refresh;
+
 use std::{
     collections::{HashMap, HashSet},
     time::Duration,
@@ -34,6 +36,7 @@ pub(super) struct Franchise {
     pub future_follow_url: Option<String>,
     pub rating: Option<i32>,
     pub can_select: bool,
+    pub refresh_pending: bool,
     pub first_watch: Option<super::first_watch::Route>,
     pub has_multiple: bool,
     pub has_branch_map: bool,
@@ -43,6 +46,10 @@ pub(super) struct Franchise {
 }
 
 impl Franchise {
+    pub fn show_paths(&self) -> bool {
+        self.sections.first().is_some_and(|s| s.path.is_some())
+    }
+
     pub fn releases(&self) -> impl Iterator<Item = &FranchiseRelease> {
         self.sections.iter().flat_map(|section| &section.releases)
     }
@@ -74,6 +81,7 @@ impl Franchise {
 }
 
 pub(super) struct ReleaseSection {
+    pub path: Option<super::paths::Context>,
     pub id: String,
     pub title: String,
     pub releases: Vec<FranchiseRelease>,
@@ -85,12 +93,25 @@ pub(super) struct ReleaseSection {
 }
 
 impl ReleaseSection {
-    fn new(
+    pub fn numbered(&self) -> bool {
+        self.path.as_ref().is_some_and(|p| p.ordered)
+    }
+
+    pub fn path_open(&self) -> bool {
+        self.path.as_ref().is_some_and(|p| p.focus.is_some())
+    }
+
+    pub fn in_library(&self) -> usize {
+        self.releases.iter().filter(|r| r.row.existing).count()
+    }
+
+    pub(super) fn new(
         id: impl Into<String>,
         title: impl Into<String>,
         releases: Vec<FranchiseRelease>,
     ) -> Self {
         Self {
+            path: None,
             id: id.into(),
             title: title.into(),
             releases,
@@ -136,6 +157,8 @@ pub(super) struct Relationship {
 
 pub(super) struct ResolvedFranchise {
     pub(super) group: Group,
+    // Future-only follow validates the original catalog, without watch hints.
+    follow_group: Option<Group>,
     tracked: Option<series::Series>,
     detail: Option<AnimeDetail>,
     fetch_overview: bool,
@@ -375,6 +398,26 @@ pub(super) async fn resolve_group(
     view: &AddPage,
     seed: i64,
 ) -> Result<ResolvedFranchise, String> {
+    resolve(state, view, seed, false)
+        .await
+        .map(|(group, _)| group)
+}
+
+fn containing(groups: Vec<Group>, id: i64) -> Option<Group> {
+    groups.into_iter().find(|group| {
+        group
+            .entries
+            .iter()
+            .any(|e| e.provider_id == id || e.library_provider_id == Some(id))
+    })
+}
+
+async fn resolve(
+    state: &AppState,
+    view: &AddPage,
+    seed: i64,
+    opening: bool,
+) -> Result<(ResolvedFranchise, bool), String> {
     let mut hits = if view.q.is_empty() {
         Vec::new()
     } else {
@@ -407,22 +450,34 @@ pub(super) async fn resolve_group(
     } else {
         None
     };
-    let group = groups::discover_groups(&state.db, &hits, detail.as_ref())
+    let groups = groups::discover_groups(&state.db, &hits, detail.as_ref())
         .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|g| {
-            g.entries
-                .iter()
-                .any(|e| e.provider_id == id || e.library_provider_id == Some(id))
-        })
-        .ok_or_else(|| "Franchise unavailable".to_string())?;
-    Ok(ResolvedFranchise {
+        .map_err(|error| error.to_string())?;
+    let group = containing(groups, id).ok_or_else(|| "Franchise unavailable".to_string())?;
+    let mut resolved = ResolvedFranchise {
         group,
+        follow_group: None,
         tracked,
         detail,
         fetch_overview,
-    })
+    };
+    // Future-follow setup and custom guide previews keep their original inputs.
+    let pending = if id > 0
+        && fetch_overview
+        && view.guide_input.is_none()
+        && (opening || view.order != ReleaseOrder::Auto)
+    {
+        let fetch = opening
+            && !view.select
+            && matches!(
+                view.order,
+                ReleaseOrder::Auto | ReleaseOrder::First | ReleaseOrder::Storylines
+            );
+        refresh::resolve(&state.db, id, hits, &mut resolved, fetch).await
+    } else {
+        false
+    };
+    Ok((resolved, pending))
 }
 
 fn release_sections(
@@ -431,6 +486,7 @@ fn release_sections(
     seed: i64,
     overview: Option<&AnimeDetail>,
     storylines: Vec<groups::storylines::Storyline>,
+    first_watch: Option<&super::first_watch::Guide>,
 ) -> (Vec<ReleaseSection>, &'static str) {
     let reviewed = super::curated_guides::for_entries(&group.entries);
     let rows = group.entries.iter().map(|entry| {
@@ -494,6 +550,9 @@ fn release_sections(
             "",
         );
     }
+    if let Some(paths) = super::paths::outline(&group.entries, seed, view, first_watch) {
+        return (paths.sections(rows), "");
+    }
     if view.order.grouped() {
         let mut rows: HashMap<_, _> = rows.map(|row| (row.id, row)).collect();
         let path = view.franchise_path(seed);
@@ -513,6 +572,7 @@ fn release_sections(
                     .filter(|release| !release.row.existing)
                     .count();
                 ReleaseSection {
+                    path: None,
                     id: format!("{}-{index}", section.kind.slug()),
                     title: section.title,
                     releases,
@@ -605,8 +665,10 @@ fn release_sections(
 }
 
 pub(super) async fn open(state: &AppState, view: &AddPage, seed: i64) -> Result<Franchise, String> {
-    let resolved = resolve_group(state, view, seed).await?;
-    Ok(project(state, view, seed, resolved).await)
+    let (resolved, pending) = resolve(state, view, seed, true).await?;
+    let mut franchise = project(state, view, seed, resolved).await;
+    franchise.refresh_pending = pending;
+    Ok(franchise)
 }
 
 pub(super) async fn project(
@@ -617,6 +679,7 @@ pub(super) async fn project(
 ) -> Franchise {
     let ResolvedFranchise {
         mut group,
+        follow_group,
         tracked,
         detail,
         fetch_overview,
@@ -646,8 +709,15 @@ pub(super) async fn project(
     } else {
         None
     };
-    let (sections, order_hint) =
-        release_sections(&group, view, seed, main_detail.as_ref(), storylines);
+    let first_watch = super::first_watch::for_entries(&group.entries);
+    let (sections, order_hint) = release_sections(
+        &group,
+        view,
+        seed,
+        main_detail.as_ref(),
+        storylines,
+        first_watch.as_deref(),
+    );
     let main_row = if let Some(id) = main.series_id {
         match tracked.filter(|row| row.id == id) {
             Some(row) => Some(row),
@@ -656,20 +726,22 @@ pub(super) async fn project(
     } else {
         None
     };
-    let mut future_follow_url = group
+    let follow_group = follow_group.as_ref().unwrap_or(&group);
+    let follow_owner = representative(follow_group).provider_id;
+    let mut future_follow_url = follow_group
         .entries
         .iter()
         .find(|entry| entry.provider_id > 0 && entry.series_id.is_some())
         .map(|entry| {
-            let page_id = group
+            let page_id = follow_group
                 .page_id
                 .as_deref()
-                .filter(|_| group.owner.unwrap_or(entry.provider_id) > 0);
+                .filter(|_| follow_group.owner.unwrap_or(entry.provider_id) > 0);
             follow_setup_path(entry.provider_id, page_id)
         });
     let mut future_owner = None;
-    if future_follow_url.is_none() && seed > 0 && main.provider_id > 0 {
-        let ids = group
+    if future_follow_url.is_none() && seed > 0 && follow_owner > 0 {
+        let ids = follow_group
             .entries
             .iter()
             .map(|e| e.provider_id)
@@ -677,14 +749,14 @@ pub(super) async fn project(
             .collect();
         match crate::models::release_follows::for_known_releases(&state.db, &ids).await {
             Ok(Some(id)) => future_follow_url = Some(format!("/library/follows#follow-{id}")),
-            Ok(None) => future_owner = Some(main.provider_id),
+            Ok(None) => future_owner = Some(follow_owner),
             Err(error) => tracing::warn!(%error, "Could not read franchise follows"),
         }
     }
-    let first_watch = super::first_watch::for_entries(&group.entries);
     let order_hint = if view.order == ReleaseOrder::Auto
         && has_branch_map
         && first_watch.is_none()
+        && !sections.iter().any(|s| s.path.is_some())
         && view.guide_input.is_none()
     {
         if super::curated_guides::available(&group.entries).is_some() {
@@ -702,6 +774,7 @@ pub(super) async fn project(
         order_hint
     };
     Franchise {
+        refresh_pending: false,
         first_watch,
         synopsis: main_detail.as_ref().map_or_else(String::new, |detail| {
             sanitize_rich_description(&detail.description, true)

@@ -4,7 +4,7 @@
 <section class="first-watch" aria-label="First watch">
     {% let remaining = group.main_to_add(route) %}
     {% if route.source.is_none() %}
-    <p><strong>Suggested order</strong> · Based on matching sequel links and premiere dates.</p>
+    <p><strong>Suggested order</strong> · {% if route.steps.len() == 1 %}The main release and its extras identify each other. You can start with the main release alone.{% else %}Based on matching sequel links and premiere dates.{% endif %}</p>
     {% if select %}<p>Only released or airing titles outside your library start checked.</p>
     {% else if route.all_tracked(group) %}<p>Every step in this order is in your library.</p>
     {% else if remaining == 0 %}<p>No suggested additions right now. You can still choose releases individually.</p>
