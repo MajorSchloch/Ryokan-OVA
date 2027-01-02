@@ -70,8 +70,12 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
         var route = recovered ?? guide.Route;
         var fills = recovered is null ? null : group.GapFills;
         var required = route.Select(release => release.AniListId).ToHashSet();
-        var checkFiles = route.TakeWhile(r => r.Relation == ReleaseRelation.Prequel).Select(r => r.AniListId).ToHashSet();
-        if (fills is not null) checkFiles.UnionWith(fills.Select(fill => fill.ReleaseId));
+        // Play All checks every file and the index audit reads no files.
+        // Only Next Up needs the additional prequel and gap-fill set.
+        var checkFiles = check == RouteCheck.NextUp
+            ? route.TakeWhile(r => r.Relation == ReleaseRelation.Prequel).Select(r => r.AniListId).ToHashSet()
+            : null;
+        if (fills is not null) checkFiles?.UnionWith(fills.Select(fill => fill.ReleaseId));
         var byPath = episodes.ToDictionary(item => item.Path, StringComparer.Ordinal);
         var files = new Dictionary<int, List<WatchFile>>();
         var matched = new HashSet<Guid>();
@@ -85,7 +89,7 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
                     || (item.IndexNumberEnd ?? video.Number) != end || end < video.Number
                     || item.PrimaryVersionId.HasValue || !matched.Add(item.Id)) return null;
 
-                if ((check == RouteCheck.PlayAll || (check == RouteCheck.NextUp && checkFiles.Contains(season.AniListId)))
+                if ((check == RouteCheck.PlayAll || checkFiles?.Contains(season.AniListId) == true)
                     && !EpisodeAvailability.Playable(video)) continue;
                 var data = playback(item);
                 var file = new WatchFile(video.Number, end, item.Id, item.Name,
@@ -119,6 +123,16 @@ internal sealed class NativePlaybackRoute(WatchRoute.Slot[] main, WatchRoute.Slo
     }
 
     internal Guid? Next => WatchRoute.For(main, continuationIndex).Next?.ItemId;
+
+    // The audit completes releases in order, so a viewer has never watched
+    // ahead of a late prequel or gap fill. Reuse the validated slots for this
+    // snapshot but still run the normal Next Up decision on simulated history.
+    internal Guid? NextAfter(IReadOnlySet<Guid> completed)
+    {
+        var progress = main.Select(slot => slot.Step.ItemId is Guid id && completed.Contains(id)
+            ? slot with { Played = true } : slot).ToArray();
+        return WatchRoute.For(progress, continuationIndex).Next?.ItemId;
+    }
 
     // Explicit starts (including replays) may enter a later segment. Never cross
     // a required gap, or carry an explicit bonus selection into a different arc.

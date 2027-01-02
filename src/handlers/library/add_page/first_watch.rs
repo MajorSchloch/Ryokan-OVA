@@ -272,8 +272,20 @@ impl Step {
     }
 }
 
+fn editorial_guides() -> [&'static Guide; 2] {
+    [&SWORD_ART, &RE_ZERO]
+}
+
+pub(super) fn matching(entries: &[Entry]) -> impl Iterator<Item = &'static Guide> + '_ {
+    editorial_guides().into_iter().filter(|guide| {
+        entries
+            .iter()
+            .any(|entry| entry.provider_id == guide.steps[0].main[0].id)
+    })
+}
+
 pub(super) fn editorial(id: i64) -> bool {
-    curated_guides::covers(id) || SWORD_ART.includes(id) || RE_ZERO.includes(id)
+    curated_guides::covers(id) || editorial_guides().iter().any(|guide| guide.includes(id))
 }
 
 pub(super) fn for_entries(entries: &[Entry]) -> Option<Route> {
@@ -282,12 +294,7 @@ pub(super) fn for_entries(entries: &[Entry]) -> Option<Route> {
     if curated_guides::matching(entries).next().is_some() {
         return None;
     }
-    let guides = [&*SWORD_ART, &*RE_ZERO];
-    let mut matched = guides.into_iter().filter(|guide| {
-        entries
-            .iter()
-            .any(|entry| entry.provider_id == guide.steps[0].main[0].id)
-    });
+    let mut matched = matching(entries);
     if let Some(guide) = matched.next() {
         return matched.next().is_none().then_some(Cow::Borrowed(guide));
     }

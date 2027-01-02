@@ -142,14 +142,25 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         None => format!("mal:{}", owner_id.unsigned_abs()),
     };
     let matched = curated_guides::for_entries(&entries);
+    let additional = curated_guides::additional_playback(&entries);
+    let extra_route = additional
+        .as_ref()
+        .map(|(note, steps)| curated_guides::CuratedRoute { note, steps })
+        .filter(|route| curated_guides::verified_route(&entries, route));
     let curated =
         matched.filter(|guide| curated_guides::verified_route(&entries, &guide.first_watch));
+    let playback = curated
+        .map(|guide| &guide.first_watch)
+        .or(extra_route.as_ref());
+    // An existing branch guide can identify known bonuses even if some of
+    // its main entries are missing. Additional guides require full coverage.
+    let labels = matched.map(|guide| &guide.first_watch).or(playback);
     let releases: Vec<_> = entries
         .iter()
         .map(|entry| {
             let mut release = release(entry, aliases, &members);
-            release.optional = matched
-                .and_then(|guide| guide.step(entry.provider_id))
+            release.optional = labels
+                .and_then(|route| route.step(entry.provider_id))
                 .is_some_and(|step| step.optional);
             release.special_source = curated.and_then(|guide| {
                 guide
@@ -195,11 +206,11 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
     let mut saved_sequence = false;
     let mut route_note = None;
     let mut optional_branches = Vec::new();
-    if let Some(curated) = curated {
+    if let Some(curated) = playback {
         route_label = Some("First watch");
-        route_note = Some(curated.first_watch.note);
+        route_note = Some(curated.note);
         let mut optional = Vec::new();
-        for step in curated.first_watch.playback_steps(&entries) {
+        for step in curated.playback_steps(&entries) {
             if let Some(&release) = by_id.get(&step.id) {
                 let mut release = release.clone();
                 release.note = (!step.note.is_empty()).then_some(step.note);
@@ -276,9 +287,8 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
     let mut placed = HashSet::new();
     // The ordered shelf includes bonus releases where the guide places them.
     // The playback route above contains only recommended steps.
-    let editorial_order = curated.into_iter().flat_map(|guide| {
+    let editorial_order = playback.into_iter().flat_map(|guide| {
         guide
-            .first_watch
             .steps
             .iter()
             .filter_map(|step| by_id.get(&step.id).copied())
@@ -310,7 +320,7 @@ fn guide(group: Group, aliases: &HashMap<i64, String>) -> Option<Guide> {
         optional_branches,
         storylines: sections,
         release_order,
-        curated_release_order: curated.is_some(),
+        curated_release_order: playback.is_some(),
         playback_storylines: super::playback_storylines::groups(&entries, owner_id),
     })
 }
@@ -358,6 +368,72 @@ mod tests {
                     ..Entry::default()
                 })
                 .collect(),
+        }
+    }
+
+    fn tracked(ids: &[i64]) -> Group {
+        let mut group = sample(ids);
+        for entry in &mut group.entries {
+            entry.library_provider_id = Some(entry.provider_id);
+        }
+        group
+    }
+
+    #[test]
+    fn authored_first_watch_orders_parts_and_keeps_side_films_optional() {
+        let projected = guide(
+            tracked(&[11757, 100182, 140999, 114308, 21403, 108759, 20594, 156631]),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(projected.curated_release_order);
+        assert_eq!(projected.route_label, Some("First watch"));
+        assert_eq!(
+            projected
+                .route
+                .iter()
+                .map(|r| r.ani_list_id)
+                .collect::<Vec<_>>(),
+            [11757, 20594, 21403, 100182, 108759, 114308]
+        );
+        assert!(
+            projected.optional_branches[0]
+                .releases
+                .iter()
+                .any(|r| r.ani_list_id == 140999 && r.optional)
+        );
+        assert_eq!(
+            projected.release_order,
+            [11757, 20594, 21403, 100182, 108759, 114308, 156631, 140999]
+        );
+        let projected = guide(
+            tracked(&[21355, 189046, 119661, 163134, 108632]),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(projected.curated_release_order);
+        assert_eq!(
+            projected.release_order,
+            [21355, 108632, 119661, 163134, 189046]
+        );
+    }
+
+    #[test]
+    fn starting_hints_missing_parts_and_unclassified_shelves_are_not_playback_orders() {
+        let full = [21355, 108632, 119661, 163134, 189046];
+        let mut mixed = tracked(&full);
+        mixed.entries[1].library_provider_id = Some(-42);
+        let mut later_only = tracked(&full);
+        later_only.entries[0].series_id = None;
+        for group in [
+            mixed,
+            later_only,
+            tracked(&full[..4]),
+            tracked(&[21355, 108632, 119661, 163134, 189046, 11757]),
+            tracked(&[21355, 108632, 119661, 163134, 189046, 999999]),
+        ] {
+            let projected = guide(group, &HashMap::new()).unwrap();
+            assert!(!projected.curated_release_order);
         }
     }
 

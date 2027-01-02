@@ -19,30 +19,34 @@ pub(in crate::handlers::library) struct SpecialSource {
 }
 
 pub(in crate::handlers::library) struct CuratedGuide {
-    pub first_watch: CuratedRoute,
+    pub first_watch: CuratedRoute<'static>,
     display_title: Option<&'static str>,
     pub special_sources: &'static [(i64, SpecialSource)],
-    pub chronology: Option<CuratedRoute>,
+    pub chronology: Option<CuratedRoute<'static>>,
     pub source_name: &'static str,
     pub source_url: &'static str,
 }
 
 impl CuratedGuide {
     pub(in crate::handlers::library) fn step(&self, id: i64) -> Option<&CuratedStep> {
-        self.first_watch.steps.iter().find(|step| step.id == id)
+        self.first_watch.step(id)
     }
 }
 
-pub(in crate::handlers::library) struct CuratedRoute {
+pub(in crate::handlers::library) struct CuratedRoute<'a> {
     pub note: &'static str,
-    pub steps: &'static [CuratedStep],
+    pub steps: &'a [CuratedStep],
 }
 
-impl CuratedRoute {
+impl CuratedRoute<'_> {
+    pub(in crate::handlers::library) fn step(&self, id: i64) -> Option<&CuratedStep> {
+        self.steps.iter().find(|step| step.id == id)
+    }
+
     pub(in crate::handlers::library) fn playback_steps<'a>(
         &'a self,
         entries: &'a [Entry],
-    ) -> impl Iterator<Item = &'static CuratedStep> + 'a {
+    ) -> impl Iterator<Item = &'a CuratedStep> + 'a {
         self.steps.iter().filter(move |step| {
             !step.when_aired
                 || entries.iter().any(|entry| {
@@ -270,6 +274,43 @@ pub(in crate::handlers::library) fn for_entries(
     let mut guides = matching(entries);
     let guide = guides.next()?;
     guides.next().is_none().then_some(guide)
+}
+
+/// Add Anime also has authored, multi-part guides. Project their exact
+/// release IDs for playback, never inferred suggestions or edition choices.
+pub(in crate::handlers::library) fn additional_playback(
+    entries: &[Entry],
+) -> Option<(&'static str, Vec<CuratedStep>)> {
+    let mut matches = super::first_watch::matching(entries);
+    let guide = matches.next()?;
+    if matches.next().is_some()
+        || matching(entries).next().is_some()
+        || guide.steps.iter().any(|s| s.choose_one)
+        || !entries
+            .iter()
+            .any(|e| e.provider_id == guide.steps[0].main[0].id && e.series_id.is_some())
+        || entries
+            .iter()
+            .filter(|e| e.series_id.is_some())
+            .any(|e| e.library_provider_id != Some(e.provider_id) || !guide.includes(e.provider_id))
+    {
+        return None;
+    }
+    let main = guide.core().map(|part| {
+        if part.announced {
+            once_aired(part.id, part.note)
+        } else {
+            step(part.id, part.note)
+        }
+    });
+    // These are separate branches, some with their own prerequisites.
+    // Interleaving them would offer a later film as a standalone bonus.
+    let extras = guide
+        .steps
+        .iter()
+        .flat_map(|s| &s.extras)
+        .map(|p| optional(p.id, p.note));
+    Some((guide.tip, main.chain(extras).collect()))
 }
 
 /// Even ambiguous or incomplete editorial matches rule out inferred playback.
