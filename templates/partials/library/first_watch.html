@@ -6,7 +6,7 @@
     {% if route.source.is_none() %}
     <p><strong>Suggested order</strong> · Based on matching sequel links and premiere dates.</p>
     {% if select %}<p>Only released or airing titles outside your library start checked.</p>
-    {% else if route.all_tracked(group) %}<p>All releases in this order are in your library.</p>
+    {% else if route.all_tracked(group) %}<p>Every step in this order is in your library.</p>
     {% else if remaining == 0 %}<p>No suggested additions right now. You can still choose releases individually.</p>
     {% else %}<p>{{ remaining }} release{% if remaining != 1 %}s{% endif %} to add now.</p>{% endif %}
     {% else if route.all_tracked(group) %}
@@ -39,17 +39,26 @@
                 {% endif %}
             </div>
             {% endif %}
-            <ul class="first-watch-parts">
+            {% let choose = step.choose_one && !step.has_version(group) %}
+            {% if step.choose_one %}
+            <p>The TV arc and movie cover the same part of the story. Scenes may differ.
+                {% if !choose %}You already track this step. Check your episodes before adding another version.
+                {% else %}Watch either one, then continue with the next step.{% endif %}</p>
+            {% endif %}
+            <ul class="first-watch-parts"{% if choose && select %} aria-label="Choose a version to add"{% endif %}>
                 {% for part in step.main %}
-                {% call release(group, part, step.edition.is_some()) %}{% endcall %}
+                {% call release(group, part, step.edition.is_some(), choose) %}{% endcall %}
                 {% endfor %}
+                {% if choose && select %}
+                <li><label class="first-watch-skip"><input type="radio" name="adaptation" value="" form="add-anime-selected"{% if step.selected_versions(selected_releases) == 0 %} checked{% endif %}> Skip this step for now</label></li>
+                {% endif %}
             </ul>
             {% if !step.extras.is_empty() %}
             <details class="first-watch-extras"{% if step.show_extras(group, selected_releases) %} open{% endif %}>
                 <summary>Optional · {% if route.source.is_none() %}{{ step.extras.len() }} related release{% if step.extras.len() != 1 %}s{% endif %}{% else %}{{ step.extra_heading }}{% endif %}</summary>
                 <ul class="first-watch-parts">
                     {% for part in step.extras %}
-                    {% call release(group, part, false) %}{% endcall %}
+                    {% call release(group, part, false, false) %}{% endcall %}
                     {% endfor %}
                 </ul>
             </details>
@@ -65,12 +74,12 @@
 </section>
 {% endmacro %}
 
-{% macro release(group, part, broadcast) %}
+{% macro release(group, part, broadcast, choose) %}
 {% if let Some(release) = group.release(part.id) %}
 <li class="anilist-result" id="discover-release-{{ part.id }}" data-review-facts="{% if broadcast %}TV broadcast listing · {% endif %}{{ release.row.facts }} · {{ release.date }}">
     {% if select && !release.row.existing %}
     <label class="discover-release-choice">
-        <input type="checkbox" name="release" value="{{ part.id }}" form="add-anime-selected" id="watch-choice-{{ part.id }}"{% if selected_releases.contains(&part.id) %} checked{% endif %}>
+        <input {% if choose %}type="radio" name="adaptation"{% else %}type="checkbox" name="release"{% endif %} value="{{ part.id }}" form="add-anime-selected" id="watch-choice-{{ part.id }}"{% if selected_releases.contains(&part.id) %} checked{% endif %}>
         <span class="visually-hidden">Add {% if broadcast %}TV broadcast of {% endif %}</span>
     </label>
     {% endif %}

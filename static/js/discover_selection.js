@@ -2,12 +2,14 @@
 (() => {
     const formId = 'add-anime-selected';
 
+    const isPick = input => input.name === 'release' || input.name === 'adaptation';
+
     function refresh() {
         const form = document.getElementById(formId);
         const review = document.getElementById('discover-selection-review');
         if (!form || !review) return;
 
-        const picks = [...form.elements].filter(input => input.name === 'release' && input.checked);
+        const picks = [...form.elements].filter(input => isPick(input) && input.checked && input.value);
         const selected = new Set(picks.map(input => input.value));
         for (const warning of document.querySelectorAll('.first-watch [data-watch-after]')) {
             const choice = warning.closest('.anilist-result').querySelector('[name="release"]');
@@ -42,7 +44,7 @@
     }
 
     function onChange(event) {
-        if (event.target.name === 'release' && event.target.form?.id === formId) refresh();
+        if (isPick(event.target) && event.target.form?.id === formId) refresh();
     }
 
     function revealRelease(hash) {

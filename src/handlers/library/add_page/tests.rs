@@ -1,3 +1,4 @@
+mod adaptations;
 mod first_watch_flow;
 mod suggested_order;
 

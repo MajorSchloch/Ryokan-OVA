@@ -24,6 +24,7 @@ pub(super) struct Step {
     pub extras: Vec<Part>,
     pub extra_heading: &'static str,
     pub edition: Option<&'static str>,
+    pub choose_one: bool,
 }
 
 #[derive(Clone)]
@@ -70,6 +71,7 @@ fn step(title: &'static str, reason: &'static str, main: Vec<Part>) -> Step {
         extras: vec![],
         extra_heading: "",
         edition: None,
+        choose_one: false,
     }
 }
 
@@ -224,8 +226,13 @@ impl Guide {
     }
 
     pub fn all_tracked(&self, group: &Franchise) -> bool {
-        self.core().all(|part| {
-            group.tracked(&part.id) || (part.announced && group.release(&part.id).is_none())
+        self.steps.iter().all(|step| {
+            if step.choose_one {
+                return step.has_version(group);
+            }
+            step.main.iter().all(|part| {
+                group.tracked(&part.id) || (part.announced && group.release(&part.id).is_none())
+            })
         })
     }
 
@@ -241,6 +248,17 @@ impl Guide {
 }
 
 impl Step {
+    pub fn has_version(&self, group: &Franchise) -> bool {
+        self.main.iter().any(|part| group.tracked(&part.id))
+    }
+
+    pub fn selected_versions(&self, selected: &std::collections::HashSet<i64>) -> usize {
+        self.main
+            .iter()
+            .filter(|part| selected.contains(&part.id))
+            .count()
+    }
+
     pub fn show_extras(
         &self,
         group: &Franchise,
@@ -271,17 +289,24 @@ pub(super) fn for_entries(entries: &[Entry]) -> Option<Route> {
     }
 
     let sequence = suggested::order(entries)?;
-    if sequence.iter().any(|entry| {
-        curated_guides::covers(entry.provider_id)
-            || guides.iter().any(|guide| guide.includes(entry.provider_id))
-    }) {
+    if sequence
+        .iter()
+        .flat_map(|s| std::iter::once(s.release).chain(s.alternative))
+        .any(|entry| {
+            curated_guides::covers(entry.provider_id)
+                || guides.iter().any(|guide| guide.includes(entry.provider_id))
+        })
+    {
         return None;
     }
     let mut steps = Vec::new();
-    for entry in sequence {
+    for item in sequence {
+        let entry = item.release;
         let id = entry.provider_id;
         let title = if steps.is_empty() {
             "Start here"
+        } else if item.alternative.is_some() {
+            "Choose one version"
         } else if entry.related.as_ref()?.status == "NOT_YET_RELEASED" {
             "Coming up"
         } else {
@@ -294,20 +319,19 @@ pub(super) fn for_entries(entries: &[Entry]) -> Option<Route> {
                 (parent == id).then(|| extra(other.provider_id, "", note))
             })
             .collect();
-        // A release can be useful for context even when a previous decision
-        // says it should stay outside the library.
-        let mut main = part(id, "");
-        if entry.series_id.is_none() && (entry.excluded || entry.choice == Some(false)) {
-            main.manual_only = true;
-            main.note = if entry.excluded {
-                "Excluded from sync. Select this release manually to add it."
-            } else {
-                "Previously skipped. Select this release manually to add it."
-            };
+        let mut main = vec![suggested_part(entry)];
+        if let Some(film) = item.alternative {
+            let mut other = suggested_part(film);
+            // Suggest the TV version for a fresh start only. Never route
+            // around a skip, exclusion or existing choice of either edition.
+            main[0].manual_only |= film.series_id.is_some() || other.manual_only;
+            other.manual_only = true;
+            main.push(other);
         }
         steps.push(Step {
             extras,
-            ..step(title, "", vec![main])
+            choose_one: item.alternative.is_some(),
+            ..step(title, "", main)
         });
     }
     Some(Cow::Owned(Guide {
@@ -315,4 +339,17 @@ pub(super) fn for_entries(entries: &[Entry]) -> Option<Route> {
         tip: "",
         source: None,
     }))
+}
+
+fn suggested_part(entry: &Entry) -> Part {
+    let mut main = part(entry.provider_id, "");
+    if entry.series_id.is_none() && (entry.excluded || entry.choice == Some(false)) {
+        main.manual_only = true;
+        main.note = if entry.excluded {
+            "Excluded from sync. Select this release manually to add it."
+        } else {
+            "Previously skipped. Select this release manually to add it."
+        };
+    }
+    main
 }

@@ -25,6 +25,7 @@ struct Selection {
     timeline: Timeline,
     relations: String,
     releases: HashSet<i64>,
+    adaptation: Option<i64>,
     guide_input: Option<GuideInput>,
     configure_follow: bool,
 }
@@ -49,6 +50,7 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, &'static str> {
     let mut guide_entries = None;
     let mut configure_follow = None;
     let mut releases = HashSet::new();
+    let mut adaptation = None;
     for (name, value) in fields {
         match name.as_str() {
             "franchise_id" if seed.is_none() => {
@@ -81,11 +83,13 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, &'static str> {
                     _ => return Err("Choose how to monitor the selected releases."),
                 });
             }
+            "adaptation" if adaptation.is_none() => adaptation = Some(value),
             "release" => {
                 releases.insert(provider_id(&value).ok_or("Choose a valid release.")?);
             }
-            "franchise_id" | "q" | "source" | "monitor_mode" | "order" | "branch" | "timeline"
-            | "relations" | "guide_name" | "guide_entries" | "configure_follow" => {
+            "adaptation" | "franchise_id" | "q" | "source" | "monitor_mode" | "order"
+            | "branch" | "timeline" | "relations" | "guide_name" | "guide_entries"
+            | "configure_follow" => {
                 return Err("Reload the franchise and review your choices.");
             }
             _ => {}
@@ -97,6 +101,14 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, &'static str> {
         (None, None) => None,
         _ => return Err("Open an AniList franchise and preview the guide again."),
     };
+    if adaptation.is_some() && (order != Some(ReleaseOrder::First) || guide_input.is_some()) {
+        return Err("Review the versions in First watch.");
+    }
+    let adaptation = adaptation
+        .filter(|value| !value.is_empty())
+        .map(|value| provider_id(&value).ok_or("Choose a valid version."))
+        .transpose()?;
+    releases.extend(adaptation);
     Ok(Selection {
         seed,
         query: query.unwrap_or_default(),
@@ -107,6 +119,7 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, &'static str> {
         timeline: timeline.unwrap_or_default(),
         relations: relations.unwrap_or_default(),
         releases,
+        adaptation,
         guide_input,
         configure_follow: seed > 0 && configure_follow.unwrap_or_default(),
     })
@@ -211,6 +224,41 @@ pub(in crate::handlers::library) async fn save(
     } else if view.order == ReleaseOrder::First {
         // A cropped or changed catalogue must never add a hidden selection.
         let guide = super::first_watch::for_entries(&resolved.group.entries);
+        let versions = guide
+            .as_ref()
+            .and_then(|route| route.steps.iter().find(|step| step.choose_one));
+        // A second tab may have added the other version since the radio
+        // buttons were rendered. Never turn that default into a second copy.
+        let stale = selection.adaptation.is_some_and(|id| {
+            versions.is_none_or(|step| {
+                !step.main.iter().any(|part| part.id == id)
+                    || resolved.group.entries.iter().any(|entry| {
+                        entry.series_id.is_some()
+                            && step.main.iter().any(|part| part.id == entry.provider_id)
+                    })
+            })
+        });
+        if stale || versions.is_some_and(|step| step.selected_versions(&view.selected_releases) > 1)
+        {
+            if let Some(id) = selection.adaptation {
+                view.selected_releases.remove(&id);
+            }
+            if let Some(step) = versions {
+                for part in &step.main {
+                    view.selected_releases.remove(&part.id);
+                }
+            }
+            return selection_error(
+                &state,
+                view,
+                seed,
+                resolved,
+                StatusCode::CONFLICT,
+                "Review the available versions and choose one. Use All releases to add both."
+                    .into(),
+            )
+            .await;
+        }
         resolved
             .group
             .entries
