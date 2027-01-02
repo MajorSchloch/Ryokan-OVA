@@ -32,6 +32,27 @@ async function checkLayout(name) {
 try {
     for (const width of [1366, 390]) {
         await page.setViewportSize({ width, height: 820 });
+        await page.goto(origin + '/discover?franchise_id=80504');
+        const starts = page.locator('.discover-start a');
+        assert.equal(await starts.count(), 1);
+        await starts.press('Enter');
+        await page.waitForURL(/#discover-release-80501$/);
+        await checkLayout('starting-point');
+        await navigate(page.locator('.discover-release-toolbar a[href*="select=true"]'));
+        assert.deepEqual(await selected(), []);
+        await choice(80502).check();
+        assert.deepEqual(await selected(), ['80502']);
+        await navigate(page.getByRole('link', {name:'Cancel'}));
+        await page.getByRole('heading', {name:'Start here'}).waitFor();
+        await page.goto(origin + '/discover?franchise_id=80602');
+        assert.equal(await starts.count(), 2);
+        await checkLayout('alternatives');
+        await navigate(page.locator('.discover-release-toolbar a[href*="select=true"]'));
+        assert.deepEqual(await selected(), []);
+        await choice(80601).check();
+        await choice(80602).check();
+        assert.deepEqual((await selected()).sort(), ['80601', '80602']);
+        await checkLayout('alternative-selection');
         await page.goto(origin + '/discover?franchise_id=80104');
         const opened = page.locator('.watch-path[open]');
         await opened.getByText('Opened release').waitFor();

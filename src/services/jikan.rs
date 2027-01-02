@@ -13,6 +13,8 @@ use crate::services::anilist::{
 use crate::services::http_body::CappedBody;
 use crate::services::logger;
 
+pub(crate) mod promotion;
+
 /// Default base URL for the MAL metadata fallback. Tenrai's v1 API is a
 /// drop-in continuation of Jikan v4 (identical response schema, authless);
 /// Jikan's public API at api.jikan.moe is being discontinued October 1,
@@ -126,10 +128,14 @@ fn is_rate_limited(status: reqwest::StatusCode, body: &str) -> bool {
 }
 
 async fn get_text_with_retry(client: &reqwest::Client, url: &str) -> Result<String, String> {
+    get_text(client, url, 3).await
+}
+
+async fn get_text(client: &reqwest::Client, url: &str, retries: usize) -> Result<String, String> {
     let mut backoff = Duration::from_millis(700);
     let mut last_err = String::new();
 
-    for attempt in 0..4 {
+    for attempt in 0..=retries {
         let resp = client
             .get(url)
             .header("User-Agent", "Ryokan/0.1")
@@ -159,7 +165,7 @@ async fn get_text_with_retry(client: &reqwest::Client, url: &str) -> Result<Stri
         // parse_jikan_error above.
         let preview: String = text.chars().take(200).collect();
         last_err = format!("HTTP {status}: {preview}");
-        if is_rate_limited(status, &text) && attempt < 3 {
+        if is_rate_limited(status, &text) && attempt < retries {
             tokio::time::sleep(backoff).await;
             backoff *= 2;
             continue;
@@ -701,11 +707,13 @@ pub(crate) async fn get_anime_preview(mal_id: i64) -> Result<AnimeDetail, String
     Ok(preview_from_full(anime))
 }
 
-async fn fetch_full_anime(mal_id: i64) -> Result<FullAnime, String> {
-    let client = &*HTTP_CLIENT;
+fn full_url(mal_id: i64) -> String {
     let api_base = std::env::var("JIKAN_API_BASE").unwrap_or_else(|_| JIKAN_API.to_string());
-    let url = format!("{}/anime/{}/full", api_base.trim_end_matches('/'), mal_id);
-    let body: FullResponse = get_json_with_retry(client, &url)
+    format!("{}/anime/{}/full", api_base.trim_end_matches('/'), mal_id)
+}
+
+async fn fetch_full_anime(mal_id: i64) -> Result<FullAnime, String> {
+    let body: FullResponse = get_json_with_retry(&HTTP_CLIENT, &full_url(mal_id))
         .await
         .map_err(|e| format!("Jikan detail failed: {}", e))?;
     Ok(body.data)

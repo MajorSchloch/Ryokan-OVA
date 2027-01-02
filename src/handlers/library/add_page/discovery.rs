@@ -21,7 +21,7 @@ use super::{
 };
 use crate::handlers::library::{
     availability::premiere_label,
-    groups::{self, Entry, Group},
+    groups::{self, Entry, Group, suggested::orientation},
 };
 
 const DETAIL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -37,6 +37,8 @@ pub(super) struct Franchise {
     pub rating: Option<i32>,
     pub can_select: bool,
     pub refresh_pending: bool,
+    pub checking_format: bool,
+    pub orientation: Option<orientation::Hint>,
     pub first_watch: Option<super::first_watch::Route>,
     pub has_multiple: bool,
     pub has_branch_map: bool,
@@ -141,6 +143,7 @@ impl ReleaseSection {
 
 pub(super) struct FranchiseRelease {
     pub id: i64,
+    pub watch_note: Option<&'static str>,
     pub row: ResultRow,
     pub date: String,
     pub relationships: Vec<Relationship>,
@@ -497,6 +500,7 @@ fn release_sections(
             .or(entry.rating);
         FranchiseRelease {
             id: entry.provider_id,
+            watch_note: None,
             upcoming: entry.related.as_ref().is_some_and(|rel| {
                 crate::handlers::library::availability::upcoming_status(&rel.status)
             }),
@@ -666,7 +670,7 @@ fn release_sections(
 
 pub(super) async fn open(state: &AppState, view: &AddPage, seed: i64) -> Result<Franchise, String> {
     let (resolved, pending) = resolve(state, view, seed, true).await?;
-    let mut franchise = project(state, view, seed, resolved).await;
+    let mut franchise = render_group(state, view, seed, resolved, !pending).await;
     franchise.refresh_pending = pending;
     Ok(franchise)
 }
@@ -676,6 +680,16 @@ pub(super) async fn project(
     view: &AddPage,
     seed: i64,
     resolved: ResolvedFranchise,
+) -> Franchise {
+    render_group(state, view, seed, resolved, false).await
+}
+
+async fn render_group(
+    state: &AppState,
+    view: &AddPage,
+    seed: i64,
+    resolved: ResolvedFranchise,
+    browsing: bool,
 ) -> Franchise {
     let ResolvedFranchise {
         mut group,
@@ -710,7 +724,7 @@ pub(super) async fn project(
         None
     };
     let first_watch = super::first_watch::for_entries(&group.entries);
-    let (sections, order_hint) = release_sections(
+    let (mut sections, order_hint) = release_sections(
         &group,
         view,
         seed,
@@ -753,13 +767,38 @@ pub(super) async fn project(
             Err(error) => tracing::warn!(%error, "Could not read franchise follows"),
         }
     }
+    let mut orientation = None;
+    let mut checking_format = false;
     let order_hint = if view.order == ReleaseOrder::Auto
         && has_branch_map
         && first_watch.is_none()
         && !sections.iter().any(|s| s.path.is_some())
         && view.guide_input.is_none()
     {
-        if super::curated_guides::available(&group.entries).is_some() {
+        // Keep the fallback entirely outside the guide, follow and bulk-add
+        // paths. Only a normal visit may ask for corroborating format evidence.
+        if browsing
+            && view.guide.is_none()
+            && !group
+                .entries
+                .iter()
+                .any(|e| super::first_watch::editorial(e.provider_id))
+        {
+            let mut promo = None;
+            if let Some(pair) = orientation::promotion_pair(&group.entries) {
+                (promo, checking_format) =
+                    crate::services::jikan::promotion::lookup(pair, !view.select).await;
+            }
+            if let Some(hint) = orientation::hint(&group.entries, promo) {
+                for row in sections.iter_mut().flat_map(|s| &mut s.releases) {
+                    row.watch_note = hint.notes.get(&row.id).copied();
+                }
+                orientation = Some(hint);
+            }
+        }
+        if orientation.is_some() || checking_format {
+            ""
+        } else if super::curated_guides::available(&group.entries).is_some() {
             "Open Branch map for a curated first-watch guide."
         } else if group
             .entries
@@ -775,6 +814,8 @@ pub(super) async fn project(
     };
     Franchise {
         refresh_pending: false,
+        checking_format,
+        orientation,
         first_watch,
         synopsis: main_detail.as_ref().map_or_else(String::new, |detail| {
             sanitize_rich_description(&detail.description, true)

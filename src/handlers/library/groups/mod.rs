@@ -162,6 +162,8 @@ pub(super) struct Entry {
     pub(super) franchise_owner: Option<i64>,
     pub(super) related: Option<RelatedEntry>,
     pub(super) mal_id: Option<i64>,
+    // Display evidence only. Never promote an ID or group releases with this.
+    guide_mal: Option<i64>,
     pub(super) excluded: bool,
     pub(super) choice: Option<bool>,
     pub(super) title: String,
@@ -301,10 +303,20 @@ impl Entry {
 }
 
 impl Catalog {
-    fn remember(&mut self, id: i64, mal: Option<i64>, entry: Entry) {
+    // Record conflicting positive IDs even if a later record replaces a
+    // search hit or lacks an ID. Only a one-to-one pair can identify a promo.
+    fn note_mal(&mut self, id: i64, mal: Option<i64>) {
         if let Some(mal) = mal.filter(|m| *m > 0 && id > 0) {
             self.by_mal.entry(mal).or_default().insert(id);
+            let e = self.entries.entry(id).or_default();
+            if e.guide_mal.replace(mal).is_some_and(|old| old != mal) {
+                e.direct.hint_conflict = true;
+            }
         }
+    }
+
+    fn remember(&mut self, id: i64, mal: Option<i64>, entry: Entry) {
+        self.note_mal(id, mal);
         let old = self.entries.entry(id).or_default();
         old.mal_id = mal.or(old.mal_id);
         if old.date.len() < entry.date.len() {
@@ -429,6 +441,7 @@ impl Catalog {
     fn remember_search_hit(&mut self, hit: &AnimeSearchHit, lang: &str) {
         let e = &hit.entry;
         let display_title = pick_title(lang, &e.title_english, &e.title_romaji, &e.title_native);
+        self.note_mal(e.id, e.id_mal);
         let own = self.entries.entry(e.id).or_default();
         own.direct.check_metadata(
             own.related.as_ref(),
@@ -577,6 +590,13 @@ impl Catalog {
                 links.sort_by(|a, b| (&a.label, &a.peer).cmp(&(&b.label, &b.peer)));
                 let entry = self.entries.get_mut(&id).unwrap();
                 entry.provider_id = id;
+                entry.guide_mal = entry.guide_mal.filter(|m| {
+                    entry.related.as_ref().and_then(|r| r.id_mal) == Some(*m)
+                        && self
+                            .by_mal
+                            .get(m)
+                            .is_some_and(|ids| ids.len() == 1 && ids.contains(&id))
+                });
                 // Even a peer already assigned to a different saved franchise
                 // can contradict this sequence. Check before dropping its link.
                 if let Some(neighbors) = self.neighbors.get(&id) {
@@ -814,6 +834,9 @@ async fn load_catalog(
             id = al;
         }
         library_ids.insert(s.anilist_id, id);
+        if discovery.is_some() {
+            catalog.note_mal(id, s.mal_id);
+        }
         let e = catalog.entries.entry(id).or_default();
         e.mal_id = s.mal_id.or(e.mal_id);
         e.series_id = Some(s.id);
